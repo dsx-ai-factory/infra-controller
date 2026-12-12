@@ -33,7 +33,8 @@ tokio::task_local! {
 }
 
 /// Publish authenticated whole-host inventory. Empty reports require an eligible
-/// firmware phase and a collection made strictly after its inventory cutoff.
+/// firmware phase or pending idle preparation on Ready, and a collection made
+/// strictly after its inventory cutoff.
 /// Missing-target recovery infers eligibility from the current target and Scout
 /// poll; reports are not correlated to an individual request.
 pub(super) async fn publish(
@@ -68,29 +69,38 @@ pub(super) async fn publish(
                     None => initial::refresh_requested_after(&mut txn, host, &operation).await?,
                 }
             }
-            Some(ManagedHostState::HostInit {
-                machine_state: MachineState::CheckingNicFirmware { preparation },
-            }) => db::machine::find_one(&mut txn, &host, Default::default())
-                .await?
-                .filter(|host| {
-                    matches!(
-                        initial::action(host, &preparation),
+            Some(
+                ManagedHostState::HostInit {
+                    machine_state: MachineState::CheckingNicFirmware { .. },
+                }
+                | ManagedHostState::Ready,
+            ) => {
+                let current = db::machine::find_one(&mut txn, &host, Default::default()).await?;
+                if let Some(current) = current
+                    && let Some(preparation) = initial::preparation(&mut txn, &current).await?
+                    && matches!(
+                        initial::action(&current, &preparation),
                         rpc::forge_agent_control_response::Action::MlxDeviceInfoReport(_)
                     )
-                })
-                .map(|host| preparation.inventory_not_before(&host.status)),
+                {
+                    Some(preparation.inventory_not_before(&current.status))
+                } else {
+                    None
+                }
+            }
             _ => None,
         };
         if not_before.is_none_or(|boundary| observation.observed_at <= boundary) {
             return Err(CarbideError::InvalidArgument(
-                "empty MLX inventory requires an eligible firmware phase and a collection after its inventory cutoff".into(),
+                "empty MLX inventory requires eligible firmware preparation or execution and a collection after its inventory cutoff".into(),
             ));
         }
     }
     store(txn, host, &observation).await
 }
 
-/// Retain a live admin diagnostic, skipping busy hosts and firmware operations.
+/// Retain a live admin diagnostic, skipping busy hosts, firmware operations and
+/// pending firmware preparation.
 /// The stream caller forwards the reply even if this optional snapshot write fails.
 pub(super) async fn retain_admin_snapshot(
     pool: &PgPool,
@@ -113,7 +123,12 @@ pub(super) async fn retain_admin_snapshot(
             Some(ManagedHostState::NicFirmwareUpdating { .. } | ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { .. }
             })
-        ) || initial::enrolled_stage(&mut txn, host).await?.is_some() {
+        ) || db::nic_firmware::baseline::find(&mut txn, host)
+            .await?
+            .is_some_and(|baseline| {
+                baseline.initial_preparation.is_some() || baseline.idle_update.is_some()
+            })
+        {
             tracing::debug!(%machine_id, "Keeping Scout inventory during NIC firmware verification");
             return Ok(());
         }

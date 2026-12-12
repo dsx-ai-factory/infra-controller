@@ -42,6 +42,7 @@ use crate::nic_firmware::{
 use crate::pci::PciBdfOrderingKey;
 
 pub mod baseline;
+pub mod idle;
 pub mod initial;
 
 #[cfg(test)]

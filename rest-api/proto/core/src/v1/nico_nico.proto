@@ -1069,6 +1069,11 @@ service Forge {
   rpc SetTenantNicFirmwareConfig(SetTenantNicFirmwareConfigRequest) returns (SetTenantNicFirmwareConfigResponse);
   // Get desired firmware for each device using stored host observations.
   rpc GetDesiredNicFirmware(GetDesiredNicFirmwareRequest) returns (GetDesiredNicFirmwareResponse);
+  // Idle NIC firmware execution, separate from the configuration-only methods above.
+  // Queue the current configured selection on one idle host; only operators may call it.
+  rpc RequestNicFirmwareUpdate(RequestNicFirmwareUpdateRequest) returns (NicFirmwareUpdateStatus);
+  // Read the saved request, firmware progress and previous approvals without contacting Scout.
+  rpc GetNicFirmwareUpdateStatus(GetNicFirmwareUpdateStatusRequest) returns (NicFirmwareUpdateStatus);
 
   // Create A SKU to be assigned to a machine so the machine hardware can be validated.
   rpc CreateSku(SkuList) returns (SkuIdList);
@@ -6968,9 +6973,11 @@ message ForgeAgentControlResponse {
   }
 
   // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-  // Used during initial preparation, when locating a selected card, and after activation.
+  // Used during initial or pending idle preparation, when locating a selected
+  // card, and after activation.
   // The report has no correlation token. A confirmed empty inventory is accepted
-  // only during an eligible firmware phase and if Scout collected it strictly
+  // only during an eligible firmware phase or pending idle preparation on Ready,
+  // and if Scout collected it strictly
   // after the applicable inventory cutoff. During missing-target recovery, Core
   // infers eligibility from the phase, target absence and a recorded Scout contact
   // (which need not be in the current phase);
@@ -14781,4 +14788,105 @@ message NicFirmwareDispatchStatus {
     // such an attempt it requires manual intervention.
     optional google.protobuf.Timestamp reconcile_after = 5;
   }
+}
+
+// Queue one idle host for the currently configured NIC firmware selection.
+// Requires firmware_global.nic_firmware_updates_enabled. The host must be Ready
+// and usable for allocation, with no instance or deletion. Creating a request
+// also requires no reset, unresolved hardware command, unverified host/DPU
+// reboot, or maintenance already in progress. Otherwise returns
+// FAILED_PRECONDITION. Missing inventory or qualification evidence is collected
+// before the manager can reserve the host.
+// The pending NIC request does not reserve the host; ordinary allocation
+// eligibility still applies. Allocation can withdraw the request.
+// The manager resolves the selection again at reservation and uses its existing
+// capacity limit and timer. A repeated request while still pending returns the
+// original request without restarting preparation if updates remain enabled
+// and the host remains usable for allocation. Started work cannot be retargeted
+// or canceled through this API. No firmware command runs in this RPC. Database
+// attempts are bounded; a timeout does not establish whether the request committed.
+// Read GetNicFirmwareUpdateStatus before retrying an uncertain response.
+message RequestNicFirmwareUpdateRequest {
+  // Required stable or predicted host ID. Missing or non-host IDs return
+  // INVALID_ARGUMENT; an unknown host returns NOT_FOUND.
+  common.MachineId machine_id = 1;
+}
+
+// Read the persisted update request and per-card evidence in one database snapshot.
+// This succeeds even when new NIC firmware updates are disabled. The database
+// read is bounded and can return DEADLINE_EXCEEDED under contention.
+message GetNicFirmwareUpdateStatusRequest {
+  // Required host ID, with the same validation as RequestNicFirmwareUpdateRequest.
+  common.MachineId machine_id = 1;
+}
+
+enum NicFirmwareUpdateState {
+  NIC_FIRMWARE_UPDATE_STATE_UNSPECIFIED = 0; // Never emitted by Core.
+  // No pending idle request. This is not a receipt proving an earlier request succeeded.
+  NIC_FIRMWARE_UPDATE_STATE_NO_REQUEST = 1;
+  // The NIC request does not reserve the host while waiting for preparation or
+  // manager capacity; ordinary allocation eligibility still applies.
+  NIC_FIRMWARE_UPDATE_STATE_PENDING = 2;
+  // Maintenance reserved the host, including any preceding DPU or subsequent discovery work.
+  NIC_FIRMWARE_UPDATE_STATE_STARTED = 3;
+}
+
+// Status of the idle request plus the host's existing firmware operation and approvals.
+// Completion removes the idle request. Approved cards retain the verified firmware;
+// a withdrawn request and a completed request both return NO_REQUEST.
+message NicFirmwareUpdateStatus {
+  // Always present on success.
+  common.MachineId machine_id = 1;
+  NicFirmwareUpdateState state = 2;
+  // Absent without an idle request. AdminCli identifies an operator request;
+  // AutomaticNicFirmwareUpdate identifies manager-discovered work. This is the
+  // request source, not an authenticated operator name.
+  optional string initiator = 3;
+  optional google.protobuf.Timestamp requested_at = 4;
+  // Absent until maintenance reserves the host.
+  optional google.protobuf.Timestamp started_at = 5;
+  // Existing machine-controller state and last outcome; diagnostic text only.
+  string host_state = 6;
+  optional ControllerStateReason state_reason = 7;
+  // Saved pending/post-DPU preparation blocker or scheduling wait, or the active
+  // operation's failure reason. A saved wait describes the last check, not a live guarantee.
+  optional string diagnostic = 8;
+  // Present only while an actual generic firmware operation is saved. It can
+  // belong to initial or release preparation without an idle request.
+  optional string operation_id = 9;
+  // Human-readable operation phase, absent when no operation is saved.
+  optional string phase = 10;
+  // Pending and post-DPU preparation targets are mutable; operation targets
+  // are frozen. Order follows the saved plan. May be empty while waiting for
+  // inventory or during DPU/discovery work before a new preparation is saved.
+  repeated NicFirmwareUpdateTarget targets = 11;
+  // Historical approvals in saved order. These are not an assertion that today's
+  // inventory is unchanged. An unresolved write makes the approval unusable.
+  repeated NicFirmwareVerifiedCard verified_cards = 12;
+}
+
+// One target from pending/post-DPU preflight or a saved firmware operation.
+message NicFirmwareUpdateTarget {
+  NicFirmwareCardSelector selector = 1;
+  string pci_name = 2;
+  string profile_id = 3;
+  string profile_version = 4;
+  mlx_device.FirmwareSpec firmware = 5;
+  // Absent before a correlated execution receipt has arrived. No receipt or
+  // diagnostic permits the caller to repeat a firmware mutation.
+  mlx_device.FirmwareOperation receipt = 6;
+  // Per-card read-only lockdown progress before execution, or the saved
+  // execution diagnostic. It does not assert that a firmware mutation ran.
+  optional string diagnostic = 7;
+}
+
+// An approved physical card and the firmware previously verified on it.
+message NicFirmwareVerifiedCard {
+  NicFirmwareCardSelector selector = 1;
+  string profile_id = 2;
+  string profile_version = 3;
+  mlx_device.FirmwareSpec firmware = 4;
+  google.protobuf.Timestamp observed_at = 5;
+  // A recorded firmware write still prevents using this historical approval.
+  bool has_unresolved_write = 6;
 }

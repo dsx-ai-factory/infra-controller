@@ -771,18 +771,36 @@ impl MachineStateHandler {
     /// request and allocation cannot claim the host during the attempt.
     /// Returns `None` on DPU lock contention, changed request/host identity or
     /// routing, or higher-priority work that must precede a new claim.
-    async fn claim_ready_dpf_reprovision(
+    /// The returned flag identifies a committed start. Classic work without a
+    /// qualified NIC continuation keeps its existing start-after-restart path.
+    ///
+    /// # Arguments
+    /// * `state` - Captured Ready host and DPU requests to recheck under their locks.
+    /// * `reprov_state` - Selected DPU path, which must still match after locking.
+    /// * `ctx` - Controller services supplying the database and current site policy.
+    async fn claim_ready_dpu_reprovision(
         &self,
         state: &ManagedHostStateSnapshot,
         reprov_state: &ReprovisionState,
         ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
-    ) -> Result<Option<ManagedHostStateSnapshot>, StateHandlerError> {
+    ) -> Result<Option<(ManagedHostStateSnapshot, bool)>, StateHandlerError> {
+        let dpf_reprovision = state.host_snapshot.config.dpf.used_for_ingestion
+            && matches!(reprov_state, ReprovisionState::DpfStates { .. });
         let mut txn = ctx
             .services
             .db_pool
             .txn_begin()
             .await
             .map_err(StateHandlerError::from_transaction)?;
+        if !dpf_reprovision
+            && !db::machine::try_lock_machine_state_history(
+                txn.as_mut(),
+                &state.host_snapshot.id.into(),
+            )
+            .await?
+        {
+            return Ok(None);
+        }
         if !Self::lock_dpu_reprovision_requests(state, txn.as_mut()).await? {
             txn.rollback()
                 .await
@@ -809,7 +827,8 @@ impl MachineStateHandler {
         if !matches!(current.managed_state, ManagedHostState::Ready)
             || current.host_snapshot.state.version != state.host_snapshot.state.version
             || current.instance.is_some()
-            || !current.host_snapshot.config.dpf.used_for_ingestion
+            || current.host_snapshot.config.dpf.used_for_ingestion
+                != state.host_snapshot.config.dpf.used_for_ingestion
             || current.host_snapshot.status.bmc_info.mac != state.host_snapshot.status.bmc_info.mac
             || attached_dpus(&current) != attached_dpus(state)
             || current.dpu_snapshots.len() != state.dpu_snapshots.len()
@@ -850,6 +869,20 @@ impl MachineStateHandler {
             return Ok(None);
         }
 
+        let nic_continuation = nic_firmware::idle::continue_after_dpu(
+            &mut txn,
+            &current.host_snapshot,
+            &ctx.services.site_config,
+        )
+        .await?;
+        if !dpf_reprovision && !nic_continuation {
+            // Keep any pending qualification diagnostic, but do not change the
+            // start/cancellation boundary for ordinary classic DPU maintenance.
+            txn.commit()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            return Ok(Some((current, false)));
+        }
         let started_at = Utc::now();
         for dpu in &mut current.dpu_snapshots {
             if let Some(request) = &mut dpu.reprovision_requested
@@ -875,7 +908,7 @@ impl MachineStateHandler {
         txn.commit()
             .await
             .map_err(StateHandlerError::from_transaction)?;
-        Ok(Some(current))
+        Ok(Some((current, true)))
     }
 
     async fn clear_scout_timeout_alert(
@@ -949,6 +982,12 @@ impl MachineStateHandler {
                 .await
                 .map_err(StateHandlerError::from_transaction)?;
             db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Decommission owns the host from this transition onward. Release
+            // idle scheduling capacity without discarding firmware recovery evidence.
+            db::nic_firmware::baseline::update(&mut txn, *host_machine_id, |baseline| {
+                baseline.idle_update = None;
+            })
+            .await?;
             // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
             if mh_snapshot
                 .host_snapshot
@@ -1571,27 +1610,37 @@ impl MachineStateHandler {
                                 .await;
                             }
                         }
-                        let Some(current) = self
-                            .claim_ready_dpf_reprovision(mh_snapshot, &reprov_state, ctx)
+                    }
+                    let mut claimed = false;
+                    if dpf_reprovision
+                        || ctx
+                            .services
+                            .site_config
+                            .firmware_global
+                            .nic_firmware_updates_enabled
+                    {
+                        let Some((current, start_committed)) = self
+                            .claim_ready_dpu_reprovision(mh_snapshot, &reprov_state, ctx)
                             .await?
                         else {
                             return Ok(StateHandlerOutcome::wait(
-                                "DPU reprovision request or host changed during compatibility check"
+                                "DPU reprovision request or host changed before its maintenance claim"
                                     .to_string(),
                             ));
                         };
                         *mh_snapshot = current;
+                        claimed = start_committed;
                     }
                     let mut dpus_for_reprov = vec![];
                     for dpu_snapshot in &mh_snapshot.dpu_snapshots {
-                        if dpu_snapshot.reprovision_requested.is_some() {
+                        if let Some(request) = &dpu_snapshot.reprovision_requested {
                             handler_restart_dpu(
                                 dpu_snapshot,
                                 ctx,
                                 mh_snapshot.host_snapshot.config.dpf.used_for_ingestion,
                             )
                             .await?;
-                            if !dpf_reprovision {
+                            if !claimed && request.started_at.is_none() {
                                 ctx.pending_db_writes.push(
                                     MachineWriteOp::UpdateDpuReprovisionStartTime {
                                         machine_id: dpu_snapshot.id,
@@ -1618,7 +1667,7 @@ impl MachineStateHandler {
                             .collect(),
                     )?;
 
-                    if dpf_reprovision {
+                    if claimed {
                         return Ok(StateHandlerOutcome::transition(next_state));
                     }
                     let health_override = create_host_update_health_report_dpufw();

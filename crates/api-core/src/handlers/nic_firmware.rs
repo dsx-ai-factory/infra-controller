@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+pub(crate) mod update;
+
 use ::rpc::errors::RpcDataConversionError;
 use carbide_uuid::machine::HostMachineId;
 use config_version::ConfigVersion;

@@ -333,7 +333,8 @@ message ProfileTargetConstraints {
 // report.filters must be
 // absent or contain no filters. Every nonempty set is rejected, including
 // match-all filters. Core accepts an empty inventory only in an eligible
-// firmware phase, with collection strictly after its inventory cutoff. During
+// firmware phase or pending idle preparation on Ready, with collection strictly
+// after its inventory cutoff. During
 // missing-target recovery, eligibility requires a missing target and a recorded
 // Scout contact, which need not be in the current phase. Core does not require
 // proof that it sent an inventory request. The state revision, reboot and settled

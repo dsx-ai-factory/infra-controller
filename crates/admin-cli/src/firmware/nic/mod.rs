@@ -8,6 +8,7 @@ mod machine;
 mod profile;
 mod site;
 mod tenant;
+mod update;
 
 use clap::Parser;
 
@@ -35,6 +36,9 @@ Inspect saved machine and card selections:
 Show desired firmware from the stored device report:
     $ nico-admin-cli firmware nic desired fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg
 
+Queue configured firmware on an idle host:
+    $ nico-admin-cli firmware nic update request fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg
+
 ")]
 pub(crate) enum Cmd {
     #[dispatch]
@@ -52,6 +56,9 @@ pub(crate) enum Cmd {
         about = "Manage machine and card NIC firmware configuration"
     )]
     Machine(machine::Cmd),
+    #[dispatch]
+    #[clap(subcommand, about = "Request or inspect idle NIC firmware updates")]
+    Update(update::Cmd),
     #[command(about = "Show desired NIC firmware and selection diagnostics")]
     Desired(desired::Args),
 }

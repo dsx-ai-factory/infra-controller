@@ -133,23 +133,53 @@ async fn test_download_without_checksum() -> Result<(), std::io::Error> {
     .unwrap();
     let metrics = MetricsCapture::for_registry(instrumentation_test_meter.registry());
 
-    let mut count = 0;
-    loop {
-        if downloader.available(&filename, &url, "").await != ArtifactStatus::Available {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            count += 1;
-            if count >= 1000 {
-                panic!("Should not have taken this long");
-            }
-        } else {
-            // >=1 rather than an exact delta: concurrent tests can add ok
-            // samples, but if the ok emit vanished nothing could satisfy this.
-            wait_for_downloads(&metrics, "ok", 1).await;
-            assert_eq!(std::fs::read(&filename)?, std::fs::read(&src_filename)?);
-            assert!(std::fs::metadata(&filename)?.len() > 1);
-            return Ok(());
-        }
-    }
+    assert_eq!(
+        status_after_download(&downloader, &filename, &url, "").await,
+        ArtifactStatus::Available,
+    );
+    wait_for_downloads(&metrics, "ok", 1).await;
+    assert_eq!(
+        metrics.histogram_count_delta(DOWNLOAD_DURATION_METRIC, &[("outcome", "ok")]),
+        1,
+        "the successful download must record exactly one completion",
+    );
+    assert_eq!(std::fs::read(&filename)?, std::fs::read(&src_filename)?);
+    assert!(std::fs::metadata(&filename)?.len() > 1);
+
+    // Keep the first capture open while another downloader completes. Its
+    // separate registry must not add a sample to the first download's count.
+    let unrelated_metrics = MetricsCapture::owned();
+    let unrelated = FirmwareDownloader::new(unrelated_metrics.instrumentation().clone());
+    assert_eq!(
+        status_after_download(&unrelated, &temp_dir.path().join("unrelated.bin"), &url, "").await,
+        ArtifactStatus::Available,
+    );
+    wait_for_downloads(&unrelated_metrics, "ok", 1).await;
+    assert_eq!(
+        unrelated_metrics.histogram_count_delta(DOWNLOAD_DURATION_METRIC, &[("outcome", "ok")]),
+        1,
+        "the second registry must observe its own completion",
+    );
+    assert_eq!(
+        metrics.histogram_count_delta(DOWNLOAD_DURATION_METRIC, &[("outcome", "ok")]),
+        1,
+        "an unrelated completion must not change the first registry",
+    );
+    // Counting every outcome also catches a second, incorrectly labelled
+    // completion that the expected-outcome assertion would miss.
+    let completed: u64 = instrumentation_test_meter
+        .registry()
+        .gather()
+        .iter()
+        .filter(|family| family.name() == DOWNLOAD_DURATION_METRIC)
+        .flat_map(|family| family.get_metric())
+        .map(|metric| metric.get_histogram().get_sample_count())
+        .sum();
+    assert_eq!(
+        completed, 1,
+        "one download must have one completion outcome"
+    );
+    Ok(())
 }
 
 /// A matching checksum accepts surrounding whitespace and uppercase hexadecimal.
@@ -312,6 +342,43 @@ async fn test_available_fetch_failure_counts() -> Result<(), std::io::Error> {
     assert!(error.contains("could not open source"), "{error}");
     assert!(!filename.exists());
     assert!(!temp_dir.path().join("firmware.bin.download").exists());
+    assert_eq!(
+        metrics.histogram_count_delta(DOWNLOAD_DURATION_METRIC, &[("outcome", "fetch")]),
+        1,
+        "the failed fetch must record exactly one completion",
+    );
+
+    // The same failure in another registry must not inflate this attempt's count.
+    let unrelated_metrics = MetricsCapture::owned();
+    let unrelated = FirmwareDownloader::new(unrelated_metrics.instrumentation().clone());
+    assert!(matches!(
+        status_after_download(&unrelated, &temp_dir.path().join("unrelated.bin"), &url, "").await,
+        ArtifactStatus::Failed { .. },
+    ));
+    assert_eq!(
+        unrelated_metrics.histogram_count_delta(DOWNLOAD_DURATION_METRIC, &[("outcome", "fetch")]),
+        1,
+        "the second registry must observe its own failed fetch",
+    );
+    assert_eq!(
+        metrics.histogram_count_delta(DOWNLOAD_DURATION_METRIC, &[("outcome", "fetch")]),
+        1,
+        "an unrelated completion must not change the first registry",
+    );
+    // A failed attempt must not additionally emit a completion under another
+    // outcome, even when the expected fetch count is still exactly one.
+    let completed: u64 = instrumentation_test_meter
+        .registry()
+        .gather()
+        .iter()
+        .filter(|family| family.name() == DOWNLOAD_DURATION_METRIC)
+        .flat_map(|family| family.get_metric())
+        .map(|metric| metric.get_histogram().get_sample_count())
+        .sum();
+    assert_eq!(
+        completed, 1,
+        "one failed fetch must have one completion outcome"
+    );
     Ok(())
 }
 

@@ -15,8 +15,9 @@
  * limitations under the License.
  */
 
-//! Exercise admitted NIC work through authenticated reporting, Scout delivery,
-//! and persisted controller iterations. Admission itself remains disabled.
+//! Exercise NIC work through authenticated reporting, Scout delivery, and
+//! persisted controller iterations. Delivery fixtures keep new starts disabled;
+//! initial, release, and idle modules also exercise their preparation paths.
 
 use std::error::Error as _;
 
@@ -79,6 +80,12 @@ use crate::tests::mlx_device_report::{
     live_report, observation as stored_inventory, scout_connection,
 };
 
+mod idle_allocation;
+mod idle_lifecycle;
+mod idle_preflight;
+mod idle_preparation;
+mod idle_recovery;
+mod idle_request;
 mod initial_preparation;
 mod release;
 
@@ -686,7 +693,7 @@ async fn empty_scout_inventory_waits_for_the_current_firmware_phase(pool: sqlx::
     let error = result.unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert!(error.message().contains(
-        "requires an eligible firmware phase and a collection after its inventory cutoff"
+        "requires eligible firmware preparation or execution and a collection after its inventory cutoff"
     ));
     assert_eq!(
         stored_inventory(&env.pool, id).await.as_ref(),
@@ -3641,6 +3648,24 @@ async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::P
         diagnostic: None,
     });
     seed(&env, host_id, admitted.clone()).await;
+    // The admitted idle window remains occupied until the existing firmware
+    // recovery yields to decommission, then only its scheduling marker retires.
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::baseline::update(&mut txn, host_id, |baseline| {
+        baseline.idle_update = Some(
+            model::machine::nic_firmware::idle::NicFirmwareIdleUpdate::Started {
+                initiator: "AdminCli".into(),
+                requested_at: Utc::now(),
+                started_at: Utc::now(),
+            },
+        );
+        baseline
+            .cards
+            .push(fixtures::verified_card("retained-card", "ConnectX-7"));
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
     let state_version = machine(&env, host_id).await.state.version;
     env.api
         .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
@@ -3707,6 +3732,14 @@ async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::P
     assert!(machine(&env, host_id).await.decommission_requested);
 
     // Safe failure must not strand the request in the firmware intervention state.
+    let mut recovery_evidence = saved_baseline(&env, host_id).await;
+    assert!(recovery_evidence.idle_update.is_some());
+    assert!(
+        db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&host_id)
+    );
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let decommissioning = machine(&env, host_id).await;
@@ -3717,6 +3750,14 @@ async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::P
         }
     );
     assert!(!decommissioning.decommission_requested);
+    recovery_evidence.idle_update = None;
+    assert_eq!(saved_baseline(&env, host_id).await, recovery_evidence);
+    assert!(
+        !db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&host_id)
+    );
 }
 
 // An operation that has never submitted must not wait for a supervisor to

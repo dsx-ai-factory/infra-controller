@@ -36,7 +36,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareGlobal {
-    /// Check selected NIC firmware during ingestion and ordinary instance release.
+    /// Check selected NIC firmware during ingestion, ordinary instance release
+    /// and idle Ready maintenance, including operator requests.
     /// Defaults to false; changes require a Core restart. Already-admitted
     /// operations continue while disabled. Release retains unresolved writes
     /// and waits if resolving them needs a new flash while updates are disabled

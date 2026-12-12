@@ -1137,13 +1137,15 @@ async fn initial_preparation_retains_locked_card_policy_after_disable(pool: sqlx
 }
 
 /// Force deletion preserves unresolved writes, including a GUID learned for a
-/// MAC target. Once safe, retirement must survive an external cleanup failure.
+/// MAC target. Once safe, retirement releases its idle slot even if external
+/// cleanup fails, without removing the saved firmware approvals.
 #[crate::sqlx_test]
 async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(pool: sqlx::PgPool) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use carbide_machine_controller::dpf::MockDpfOperations;
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
     use model::machine::{
         FailureCause, FailureDetails, FailureSource, MachineMaintenanceOperation,
     };
@@ -1152,9 +1154,11 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
     let mut dpf = MockDpfOperations::new();
     let attempts = calls.clone();
     dpf.expect_force_delete_host()
-        .times(6)
+        .times(7)
         .returning(move |_, _| {
-            if attempts.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
+            // The first host also retries an older retained reservation. Each
+            // other host fails cleanup once before its ordinary successful retry.
+            if matches!(attempts.fetch_add(1, Ordering::SeqCst), 0 | 1 | 3 | 5) {
                 Err(carbide_dpf::DpfError::InvalidState(
                     "injected cleanup failure".into(),
                 ))
@@ -1238,12 +1242,26 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             state,
             ManagedHostState::Failed { .. } | ManagedHostState::NicFirmwareUpdating { .. }
         );
+        let started = NicFirmwareIdleUpdate::Started {
+            initiator: "AdminCli".into(),
+            requested_at: Utc::now() - chrono::Duration::minutes(2),
+            started_at: Utc::now() - chrono::Duration::minutes(1),
+        };
+        let approved = model::machine::nic_firmware::baseline::VerifiedNicFirmware::from_inventory(
+            &card,
+            identity.clone(),
+            &observed,
+            Utc::now(),
+            Utc::now(),
+        );
         let mut txn = env.db_txn().await;
         db::machine::update_state(&mut txn, &id, &state)
             .await
             .unwrap();
         db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
             baseline.initial_preparation = Some(stage);
+            baseline.idle_update = Some(started.clone());
+            baseline.cards.push(approved.clone());
             if unresolved {
                 baseline.record_submission(
                     &failed.operation_id,
@@ -1383,7 +1401,41 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
         );
         let retired = saved_baseline(&env, id).await;
         assert_eq!(retired.initial_preparation, None, "{scenario}");
+        assert_eq!(retired.idle_update, None, "{scenario}");
+        assert_eq!(retired.cards, vec![approved.clone()], "{scenario}");
         assert!(retired.writes.is_empty(), "{scenario}");
+        assert!(
+            !db::nic_firmware::idle::in_progress(&env.pool)
+                .await
+                .unwrap()
+                .contains(&id),
+            "{scenario}: terminal cleanup must not retain an update slot"
+        );
+        if matches!(state, ManagedHostState::NicFirmwareUpdating { .. }) {
+            // An earlier version may have committed ForceDeletion but retained
+            // Started. A failed cleanup retry must repair that reservation too.
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+                baseline.idle_update = Some(started);
+            })
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            let error = env
+                .api
+                .admin_force_delete_machine(request())
+                .await
+                .unwrap_err();
+            assert!(error.message().contains("injected cleanup failure"));
+            let repaired = saved_baseline(&env, id).await;
+            assert_eq!(repaired, retired);
+            assert!(
+                !db::nic_firmware::idle::in_progress(&env.pool)
+                    .await
+                    .unwrap()
+                    .contains(&id)
+            );
+        }
         assert!(
             env.api
                 .admin_force_delete_machine(request())
@@ -1401,12 +1453,12 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             "{scenario}"
         );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
 }
 
 /// Finish the initial check before these tests install a NIC policy. The
 /// ordinary Ready fixture expects Discovered to finish in one iteration.
-async fn create_ready_host_with_initial_nic_checks(env: &TestEnv) -> TestManagedHost {
+pub(super) async fn create_ready_host_with_initial_nic_checks(env: &TestEnv) -> TestManagedHost {
     let host = create_managed_host_with_config(
         env,
         ManagedHostConfig {

@@ -944,6 +944,7 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             ipmi_tool.clone(),
             seed_data,
             firmware_downloader,
+            firmware_artifact_cache.clone(),
             cancel_token.clone(),
         )
         .await?;
@@ -1892,6 +1893,7 @@ async fn initialize_and_start_controllers<'a>(
     ipmi_tool: Arc<dyn IPMITool>,
     seed_data: Option<SeedData<'a>>,
     downloader: FirmwareDownloader,
+    firmware_artifact_cache: FirmwareArtifactCache,
     cancel_token: CancellationToken,
 ) -> eyre::Result<()> {
     let Api {
@@ -2847,6 +2849,7 @@ async fn initialize_and_start_controllers<'a>(
         dpf_sdk.clone(),
         api_service.instrumentation.clone(),
     )
+    .with_firmware_artifact_cache(firmware_artifact_cache)
     .start(join_set, cancel_token.clone())?;
 
     let preingestion_manager = PreingestionManager::new(

@@ -10,6 +10,7 @@ pub use assessment::{
 use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
 use model::machine::HostMachine;
+use model::machine::nic_firmware::initial::NicFirmwarePreparationTarget;
 use model::machine::status::{MlxDeviceObservation, managed_dpu_machine_ids};
 use model::machine_interface::InterfaceType;
 use model::nic_firmware::{
@@ -44,6 +45,108 @@ enum Plan {
 }
 
 type SiteSelection = (String, String, NicFirmwareProfileId);
+
+/// Why retained inventory cannot establish a qualified idle update.
+pub enum IdleUpdateBlocker {
+    /// A later Scout collection may provide the missing hardware evidence.
+    Inventory(String),
+    /// The current selection or platform qualification must change before use.
+    Policy(String),
+}
+
+impl IdleUpdateBlocker {
+    /// Return the diagnostic saved with the pending request.
+    pub fn into_diagnostic(self) -> String {
+        match self {
+            Self::Inventory(reason) | Self::Policy(reason) => reason,
+        }
+    }
+}
+
+/// Check retained whole-host inventory for work worth preparing on an idle host.
+/// Missing or incomplete evidence requests fresh inventory; matching cards and
+/// hosts without an applicable selection need no pending request. This does not
+/// qualify an update or approve firmware: admission still requires a new
+/// collection and a locked assessment of the current policy and hardware.
+///
+/// # Arguments
+/// * `db` - Reader shared across the policy and retained-approval queries.
+/// * `host` - Host snapshot supplying configured selections and retained inventory.
+pub async fn needs_update<DB>(db: &mut DB, host: &HostMachine) -> DatabaseResult<bool>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let inventory = current_inventory(host).map(|(report, _)| report);
+    let Plan::Selected(cards) = plan(&mut *db, host, inventory).await? else {
+        return Ok(true);
+    };
+    if cards.is_empty() {
+        return Ok(false);
+    }
+    let baseline = super::baseline::find(&mut *db, host.id)
+        .await?
+        .unwrap_or_default();
+    Ok(inventory.is_none_or(|report| {
+        cards.iter().any(|card| {
+            !assessment::firmware_is_current(card, &report.devices[card.device_index], &baseline)
+        })
+    }))
+}
+
+/// Check whether retained inventory establishes qualified NIC work to continue
+/// after an unassigned DPU update. `true` means a selected card needs a write;
+/// `false` means no selected card does. A diagnostic means inventory or policy
+/// cannot establish eligible work yet. This neither admits an operation nor
+/// replaces the fresh inventory and lockdown checks after DPU maintenance.
+///
+/// # Arguments
+/// * `db` - Reader for current selections and saved card approvals.
+/// * `host` - Locked host whose retained inventory describes the current boot.
+/// * `qualify` - The same platform and execution-policy check used at admission.
+pub async fn qualifies_idle_update<DB>(
+    db: &mut DB,
+    host: &HostMachine,
+    qualify: impl FnOnce(&[SelectedCard], &[NicFirmwarePreparationTarget]) -> Result<(), &'static str>,
+) -> DatabaseResult<Result<bool, IdleUpdateBlocker>>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let inventory = current_inventory(host);
+    let cards = match plan(&mut *db, host, inventory.map(|(report, _)| report)).await? {
+        Plan::Selected(cards) => cards,
+        Plan::NeedInventory(reason) => return Ok(Err(IdleUpdateBlocker::Inventory(reason))),
+        Plan::InvalidSelection(reason) => return Ok(Err(IdleUpdateBlocker::Policy(reason))),
+    };
+    if cards.is_empty() {
+        return Ok(Ok(false));
+    }
+    let Some((report, received_at)) = inventory else {
+        return Ok(Err(IdleUpdateBlocker::Inventory(
+            "waiting for NIC inventory".into(),
+        )));
+    };
+    let baseline = super::baseline::find(&mut *db, host.id)
+        .await?
+        .unwrap_or_default();
+    let changes = assessment::card_evidence(&cards, &baseline, report, received_at, &[]).changes;
+    if changes.is_empty() {
+        return Ok(Ok(false));
+    }
+    if host
+        .status
+        .hardware_info
+        .as_ref()
+        .and_then(|info| info.dmi_data.as_ref())
+        .is_none()
+    {
+        return Ok(Err(IdleUpdateBlocker::Inventory(
+            "waiting for the host DMI identity for NIC firmware qualification".into(),
+        )));
+    }
+    Ok(qualify(&cards, &changes)
+        .map(|()| true)
+        .map_err(|reason| IdleUpdateBlocker::Policy(reason.to_string())))
+}
 
 #[derive(sqlx::FromRow)]
 struct Catalog {
@@ -347,6 +450,62 @@ mod tests {
             targets: Vec::new(),
             observed_dispatch: None,
         }
+    }
+
+    /// The idle candidate filter reuses current observations without another
+    /// scan, but neither a previous boot nor missing inventory proves no work.
+    #[crate::sqlx_test]
+    async fn idle_candidates_use_only_current_retained_inventory(
+        pool: sqlx::PgPool,
+    ) -> DatabaseResult<()> {
+        use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+
+        use crate::TransactionVending as _;
+
+        let mut txn = pool.txn_begin().await?;
+        let mut host: HostMachine = crate::machine::create(
+            &mut txn,
+            None,
+            &machine_snapshot::host_machine_id().into(),
+            ManagedHostState::Ready,
+            None,
+            CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?
+        .try_into_subtype()
+        .unwrap();
+        let profile = site_catalog().profiles.remove(0);
+        crate::nic_firmware::create(&mut txn, &profile.id, &profile.config).await?;
+        host.config.nic_firmware_profile_id = Some(profile.id);
+        let now = chrono::Utc::now();
+        let current = MlxDeviceObservation {
+            observed_at: now,
+            received_at: Some(now),
+            devices: vec![card(1)],
+        };
+        let mut older_version = current.clone();
+        older_version.devices[0].fw_version_running = Some("older".into());
+        for (scenario, report, last_reboot, expected) in [
+            // Reusing an unchanged current report avoids a new scan every pass.
+            ("current", Some(current.clone()), None, false),
+            // An accepted reboot invalidates the previous boot's current version.
+            ("previous boot", Some(current), Some(now), true),
+            // Installed firmware alone cannot prove the running image changed.
+            ("older running image", Some(older_version), None, true),
+            // Existing Ready hosts can predate retained generic observations.
+            ("missing inventory", None, None, true),
+        ] {
+            host.status.mlx_device_observation = report;
+            host.status.last_reboot_time = last_reboot;
+            assert_eq!(needs_update(&mut txn, &host).await?, expected, "{scenario}");
+        }
+        assert!(
+            crate::nic_firmware::baseline::find(&mut txn, host.id)
+                .await?
+                .is_none()
+        );
+        txn.commit().await?;
+        Ok(())
     }
 
     /// A legacy CX7 write survives initial discovery on a host without policy.

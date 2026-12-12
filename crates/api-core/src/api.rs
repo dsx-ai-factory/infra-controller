@@ -3429,6 +3429,20 @@ impl Forge for Api {
         crate::handlers::nic_firmware::get_desired(self, request).await
     }
 
+    async fn request_nic_firmware_update(
+        &self,
+        request: Request<rpc::RequestNicFirmwareUpdateRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::update::request(self, request).await
+    }
+
+    async fn get_nic_firmware_update_status(
+        &self,
+        request: Request<rpc::GetNicFirmwareUpdateStatusRequest>,
+    ) -> Result<Response<rpc::NicFirmwareUpdateStatus>, Status> {
+        crate::handlers::nic_firmware::update::status(self, request).await
+    }
+
     async fn delete_nic_firmware_profile(
         &self,
         request: Request<rpc::DeleteNicFirmwareProfileRequest>,

@@ -439,6 +439,8 @@ const (
 	Forge_GetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/GetTenantNicFirmwareConfig"
 	Forge_SetTenantNicFirmwareConfig_FullMethodName                         = "/forge.Forge/SetTenantNicFirmwareConfig"
 	Forge_GetDesiredNicFirmware_FullMethodName                              = "/forge.Forge/GetDesiredNicFirmware"
+	Forge_RequestNicFirmwareUpdate_FullMethodName                           = "/forge.Forge/RequestNicFirmwareUpdate"
+	Forge_GetNicFirmwareUpdateStatus_FullMethodName                         = "/forge.Forge/GetNicFirmwareUpdateStatus"
 	Forge_CreateSku_FullMethodName                                          = "/forge.Forge/CreateSku"
 	Forge_GenerateSkuFromMachine_FullMethodName                             = "/forge.Forge/GenerateSkuFromMachine"
 	Forge_VerifySkuForMachine_FullMethodName                                = "/forge.Forge/VerifySkuForMachine"
@@ -1499,6 +1501,11 @@ type ForgeClient interface {
 	SetTenantNicFirmwareConfig(ctx context.Context, in *SetTenantNicFirmwareConfigRequest, opts ...grpc.CallOption) (*SetTenantNicFirmwareConfigResponse, error)
 	// Get desired firmware for each device using stored host observations.
 	GetDesiredNicFirmware(ctx context.Context, in *GetDesiredNicFirmwareRequest, opts ...grpc.CallOption) (*GetDesiredNicFirmwareResponse, error)
+	// Idle NIC firmware execution, separate from the configuration-only methods above.
+	// Queue the current configured selection on one idle host; only operators may call it.
+	RequestNicFirmwareUpdate(ctx context.Context, in *RequestNicFirmwareUpdateRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error)
+	// Read the saved request, firmware progress and previous approvals without contacting Scout.
+	GetNicFirmwareUpdateStatus(ctx context.Context, in *GetNicFirmwareUpdateStatusRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -6086,6 +6093,26 @@ func (c *forgeClient) GetDesiredNicFirmware(ctx context.Context, in *GetDesiredN
 	return out, nil
 }
 
+func (c *forgeClient) RequestNicFirmwareUpdate(ctx context.Context, in *RequestNicFirmwareUpdateRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareUpdateStatus)
+	err := c.cc.Invoke(ctx, Forge_RequestNicFirmwareUpdate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetNicFirmwareUpdateStatus(ctx context.Context, in *GetNicFirmwareUpdateStatusRequest, opts ...grpc.CallOption) (*NicFirmwareUpdateStatus, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(NicFirmwareUpdateStatus)
+	err := c.cc.Invoke(ctx, Forge_GetNicFirmwareUpdateStatus_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateSku(ctx context.Context, in *SkuList, opts ...grpc.CallOption) (*SkuIdList, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SkuIdList)
@@ -8533,6 +8560,11 @@ type ForgeServer interface {
 	SetTenantNicFirmwareConfig(context.Context, *SetTenantNicFirmwareConfigRequest) (*SetTenantNicFirmwareConfigResponse, error)
 	// Get desired firmware for each device using stored host observations.
 	GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error)
+	// Idle NIC firmware execution, separate from the configuration-only methods above.
+	// Queue the current configured selection on one idle host; only operators may call it.
+	RequestNicFirmwareUpdate(context.Context, *RequestNicFirmwareUpdateRequest) (*NicFirmwareUpdateStatus, error)
+	// Read the saved request, firmware progress and previous approvals without contacting Scout.
+	GetNicFirmwareUpdateStatus(context.Context, *GetNicFirmwareUpdateStatusRequest) (*NicFirmwareUpdateStatus, error)
 	// Create A SKU to be assigned to a machine so the machine hardware can be validated.
 	CreateSku(context.Context, *SkuList) (*SkuIdList, error)
 	// Generate a SKU from the hardware inventory of a machine.
@@ -10190,6 +10222,12 @@ func (UnimplementedForgeServer) SetTenantNicFirmwareConfig(context.Context, *Set
 }
 func (UnimplementedForgeServer) GetDesiredNicFirmware(context.Context, *GetDesiredNicFirmwareRequest) (*GetDesiredNicFirmwareResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetDesiredNicFirmware not implemented")
+}
+func (UnimplementedForgeServer) RequestNicFirmwareUpdate(context.Context, *RequestNicFirmwareUpdateRequest) (*NicFirmwareUpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method RequestNicFirmwareUpdate not implemented")
+}
+func (UnimplementedForgeServer) GetNicFirmwareUpdateStatus(context.Context, *GetNicFirmwareUpdateStatusRequest) (*NicFirmwareUpdateStatus, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetNicFirmwareUpdateStatus not implemented")
 }
 func (UnimplementedForgeServer) CreateSku(context.Context, *SkuList) (*SkuIdList, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateSku not implemented")
@@ -18154,6 +18192,42 @@ func _Forge_GetDesiredNicFirmware_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_RequestNicFirmwareUpdate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RequestNicFirmwareUpdateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).RequestNicFirmwareUpdate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_RequestNicFirmwareUpdate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).RequestNicFirmwareUpdate(ctx, req.(*RequestNicFirmwareUpdateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetNicFirmwareUpdateStatus_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetNicFirmwareUpdateStatusRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetNicFirmwareUpdateStatus(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetNicFirmwareUpdateStatus_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetNicFirmwareUpdateStatus(ctx, req.(*GetNicFirmwareUpdateStatusRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateSku_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SkuList)
 	if err := dec(in); err != nil {
@@ -22581,6 +22655,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetDesiredNicFirmware",
 			Handler:    _Forge_GetDesiredNicFirmware_Handler,
+		},
+		{
+			MethodName: "RequestNicFirmwareUpdate",
+			Handler:    _Forge_RequestNicFirmwareUpdate_Handler,
+		},
+		{
+			MethodName: "GetNicFirmwareUpdateStatus",
+			Handler:    _Forge_GetNicFirmwareUpdateStatus_Handler,
 		},
 		{
 			MethodName: "CreateSku",

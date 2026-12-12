@@ -267,6 +267,43 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                 != host_machine.current_version();
 
         match state {
+            ManagedHostState::Ready
+                if api
+                    .runtime_config
+                    .firmware_global
+                    .nic_firmware_updates_enabled =>
+            {
+                // The contact write holds the same row used to reserve maintenance
+                // or withdraw a pending request when allocation wins.
+                let action = if state_version_changed {
+                    Action::noop()
+                } else {
+                    let host =
+                        db::machine::find_one(&mut txn, &host_machine.id, Default::default())
+                            .await?
+                            .ok_or_else(|| CarbideError::NotFoundError {
+                                kind: "machine",
+                                id: host_machine.id.to_string(),
+                            })?;
+                    match super::nic_firmware_operation::initial::preparation(&mut txn, &host)
+                        .await?
+                    {
+                        Some(preparation) => {
+                            check_scout_handout_identity()?;
+                            if crate::auth::authenticated_machine_id(&request)?.is_none() {
+                                // Machineatron has no physical-host identity for
+                                // preflight. Keep its ordinary Noop and contact
+                                // commit while the authenticated Scout gathers it.
+                                Action::noop()
+                            } else {
+                                super::nic_firmware_operation::initial::action(&host, &preparation)
+                            }
+                        }
+                        None => Action::noop(),
+                    }
+                };
+                (action, Some(txn))
+            }
             ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { preparation },
             } => {

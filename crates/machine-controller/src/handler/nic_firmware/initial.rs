@@ -6,6 +6,7 @@
 
 use db::TransactionVending as _;
 use db::nic_firmware::initial::{Check, assess, recheck_qualified_cards};
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::{
     InitialNicFirmwareStage, NicFirmwarePreparation, merge_verified_card_selectors,
 };
@@ -27,7 +28,8 @@ type Outcome = StateHandlerOutcome<ManagedHostState>;
 /// Enroll ingestion (including full re-ingestion) at the DPU-to-host handoff and
 /// release when deprovisioning starts, including recovery from a failed release.
 /// Release keeps its ordinary cleanup and validation before the NIC check.
-/// Routine SKU validation and DPU reprovision do not enroll another check.
+/// Idle DPU maintenance retains a requested NIC check through the same window.
+/// Routine SKU validation does not enroll another check.
 pub(in crate::handler) async fn lifecycle_transition(
     snapshot: &ManagedHostStateSnapshot,
     mut outcome: Outcome,
@@ -156,9 +158,14 @@ pub(in crate::handler) async fn lifecycle_transition(
                 .as_ref()
                 .is_some_and(|r| r.started_at.is_some())
             {
+                // A reserved idle window still needs its NIC check after
+                // host reprovision, including when reset re-enters ingestion.
                 if matches!(
                     baseline.initial_preparation,
                     Some(InitialNicFirmwareStage::Discovery)
+                ) && !matches!(
+                    baseline.idle_update,
+                    Some(NicFirmwareIdleUpdate::Started { .. })
                 ) {
                     baseline.initial_preparation = None;
                 }
@@ -179,17 +186,6 @@ pub(in crate::handler) async fn lifecycle_transition(
     else {
         return Ok(outcome.with_txn(txn));
     };
-    if !enabled && matches!(stage, InitialNicFirmwareStage::Discovery) {
-        // `firmware_global.nic_firmware_updates_enabled` is off and this
-        // discovery marker has not started an update. Clear it at Ready.
-        if entering_ready {
-            db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
-                baseline.initial_preparation = None;
-            })
-            .await?;
-        }
-        return Ok(outcome.with_txn(txn));
-    }
     // Instance deletion can mark an existing host reprovision as started before
     // release. Run that existing workflow first, without exposing Ready to an
     // allocator or dropping the NIC check that must follow it. Read through the
@@ -239,6 +235,23 @@ pub(in crate::handler) async fn lifecycle_transition(
                 .is_some_and(|request| request.started_at.is_some())
         })
     {
+        return Ok(outcome.with_txn(txn));
+    }
+    if !enabled && matches!(stage, InitialNicFirmwareStage::Discovery) {
+        // The reserved maintenance window outlives its existing host and DPU
+        // work. With no admitted NIC operation, disablement skips the next flash.
+        if entering_ready {
+            db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                baseline.initial_preparation = None;
+                if matches!(
+                    baseline.idle_update,
+                    Some(NicFirmwareIdleUpdate::Started { .. })
+                ) {
+                    baseline.idle_update = None;
+                }
+            })
+            .await?;
+        }
         return Ok(outcome.with_txn(txn));
     }
     if finishing_boot {
@@ -370,10 +383,74 @@ pub(in crate::handler) async fn check(
             );
             Check::Waiting
         };
+    if matches!(decision, Check::Waiting)
+        && matches!(
+            baseline.initial_preparation,
+            Some(InitialNicFirmwareStage::Discovery)
+        )
+        && baseline.writes.is_empty()
+        && baseline.restoring.is_none()
+        && !host
+            .status
+            .hardware_dispatch
+            .as_ref()
+            .is_some_and(|dispatch| dispatch.is_pending())
+        && pending.current_inventory(&host.status).is_some()
+        && let Some(NicFirmwareIdleUpdate::Started {
+            initiator,
+            requested_at,
+            ..
+        }) = &baseline.idle_update
+        && let Err(db::nic_firmware::initial::IdleUpdateBlocker::Policy(reason)) =
+            db::nic_firmware::initial::qualifies_idle_update(&mut txn, &host, |cards, changes| {
+                site.firmware_global
+                    .initial_nic_firmware_options(
+                        &host,
+                        cards.iter().map(|card| &card.resolution.entry.firmware),
+                        changes,
+                        &site.legacy_supernic_firmware_pairs,
+                    )
+                    .map(|_| ())
+            })
+            .await?
+    {
+        // This window has not admitted a NIC write. A policy rejection must not
+        // keep completed DPU maintenance unavailable; ordinary missing inventory
+        // and lockdown readbacks still wait here with the reservation intact.
+        pending.diagnostic = Some(reason);
+        // Preserve the operator's request time without weakening the inventory
+        // cutoff established after DPU maintenance.
+        pending.retry_inventory_after = pending
+            .retry_inventory_after
+            .max(Some(pending.requested_at));
+        pending.requested_at = *requested_at;
+        db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+            baseline.initial_preparation = None;
+            baseline.idle_update = Some(NicFirmwareIdleUpdate::Pending {
+                initiator: initiator.clone(),
+                preparation: pending,
+            });
+        })
+        .await?;
+        return Ok(Outcome::transition(
+            pending_ready_boot_config_state(&host).unwrap_or(ManagedHostState::Ready),
+        )
+        .with_txn(txn));
+    }
     match decision {
         Check::Current(current) => {
             let boot = pending_ready_boot_config_state(&host);
             db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                if boot.is_none()
+                    && matches!(
+                        baseline.idle_update,
+                        Some(NicFirmwareIdleUpdate::Started { .. })
+                    )
+                {
+                    // Release the maintenance slot with the final Ready transition,
+                    // after DPU requests and firmware execution have both finished.
+                    baseline.idle_update = None;
+                }
                 baseline.initial_preparation = boot.as_ref().map(|_| {
                     let mut cards = retained.to_vec();
                     merge_verified_card_selectors(
