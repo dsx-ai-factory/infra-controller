@@ -138,18 +138,18 @@ struct LegacyState {
 /// expanded entry bodies. `ReferenceLeaf` keeps only IDs, so a scan can validate
 /// the entire page chain before reading individual entries.
 #[derive(Deserialize)]
-struct LogEntryPage {
+struct LogEntryPage<M> {
     #[serde(rename = "@odata.id")]
     odata_id: ODataId,
     #[serde(rename = "Members")]
-    members: Vec<ReferenceLeaf>,
+    members: Vec<M>,
     #[serde(rename = "Members@odata.count")]
     member_count: Option<usize>,
     #[serde(rename = "Members@odata.nextLink")]
     next_link: Option<ODataId>,
 }
 
-impl EntityTypeRef for LogEntryPage {
+impl<M: Send + Sync> EntityTypeRef for LogEntryPage<M> {
     fn odata_id(&self) -> &ODataId {
         &self.odata_id
     }
@@ -159,13 +159,32 @@ impl EntityTypeRef for LogEntryPage {
     }
 }
 
-/// Cached URIs for a log service and its entries collection, plus the SDK flag
-/// allowing oversized member counts on filtered scans.
+/// A `LogEntryPage` member: a bare reference or a listed entry.
+trait PageMember: for<'de> Deserialize<'de> + Send + Sync + 'static {
+    fn member_id(&self) -> &ODataId;
+}
+
+impl PageMember for ReferenceLeaf {
+    fn member_id(&self) -> &ODataId {
+        &self.odata_id
+    }
+}
+
+impl PageMember for LogEntry {
+    fn member_id(&self) -> &ODataId {
+        self.odata_id()
+    }
+}
+
+type ListedEntry = (Arc<LogEntryPage<LogEntry>>, usize);
+
+/// Cached URIs for a log service and its entries collection, plus its SDK quirk flags.
 #[derive(Clone)]
 struct ServiceRef {
     id: ODataId,
     entries: ODataId,
     filtered_count_is_unreliable: bool,
+    single_entry_reads_are_incomplete: bool,
 }
 
 struct LogsCollectorState {
@@ -342,6 +361,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
                     id: raw.odata_id.clone(),
                     entries: entries.id().clone(),
                     filtered_count_is_unreliable: service.filtered_entries_count_is_unreliable(),
+                    single_entry_reads_are_incomplete: service.single_entry_reads_are_incomplete(),
                 });
             }
         };
@@ -533,18 +553,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             .await
             .map_err(|error| HealthError::BmcError(Box::new(error)))?;
 
-        let machine_id = self.event_context.machine_id().map(|id| id.to_string());
-
-        let CollectorEvent::Log(record) = entry_to_log(
-            &entry,
-            machine_id.as_deref(),
-            &service.id.to_string(),
-            self.include_diagnostics,
-        ) else {
-            return Err(HealthError::GenericError(
-                "expected mapped log record".to_string(),
-            ));
-        };
+        let record = self.map_entry(service, &entry)?;
 
         let anchor = match entry.id.parse::<i64>() {
             Ok(id) => Some(LogAnchor {
@@ -556,6 +565,27 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         };
 
         Ok((anchor, record))
+    }
+
+    fn map_entry(
+        &self,
+        service: &ServiceRef,
+        entry: &LogEntry,
+    ) -> Result<Box<LogRecord>, HealthError> {
+        let machine_id = self.event_context.machine_id().map(|id| id.to_string());
+
+        let CollectorEvent::Log(record) = entry_to_log(
+            entry,
+            machine_id.as_deref(),
+            &service.id.to_string(),
+            self.include_diagnostics,
+        ) else {
+            return Err(HealthError::GenericError(
+                "expected mapped log record".to_string(),
+            ));
+        };
+
+        Ok(record)
     }
 
     async fn verify_anchor(
@@ -578,13 +608,13 @@ impl<B: Bmc + 'static> LogsCollector<B> {
     /// Collects navigation IDs, following even empty pages with continuations.
     /// Paginated responses require a stable count matching the complete walk,
     /// except for oversized filtered counts covered by the SDK quirk.
-    async fn collect_entry_uris(
+    async fn collect_entry_uris<M: PageMember>(
         &self,
         base: &Url,
         service: &ServiceRef,
         cursor: Option<i64>,
         filter_disabled: &mut bool,
-    ) -> Result<Vec<ODataId>, HealthError> {
+    ) -> Result<Vec<(ODataId, Arc<LogEntryPage<M>>, usize)>, HealthError> {
         let mut uri = resolve_log_uri(base, "/", &service.entries.to_string())?;
         let mut visited = HashSet::new();
         let mut member_count = None;
@@ -609,10 +639,10 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
                 // Redfish Id is a string even when the local cursor is numeric.
                 self.bmc
-                    .filter::<LogEntryPage>(&uri, FilterQuery::gt(&"Id", cursor.to_string()))
+                    .filter::<LogEntryPage<M>>(&uri, FilterQuery::gt(&"Id", cursor.to_string()))
                     .await
             } else {
-                self.bmc.get::<LogEntryPage>(&uri).await
+                self.bmc.get::<LogEntryPage<M>>(&uri).await
             };
 
             let page = match result {
@@ -620,7 +650,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
                     filtered = false;
                     *filter_disabled = true;
                     self.read_limiter.acquire().await;
-                    self.bmc.get::<LogEntryPage>(&uri).await
+                    self.bmc.get::<LogEntryPage<M>>(&uri).await
                 }
                 result => result,
             }
@@ -639,12 +669,12 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
             let current_uri = uri.to_string();
 
-            for member in &page.members {
-                members.push(resolve_log_uri(
-                    base,
-                    &current_uri,
-                    &member.odata_id.to_string(),
-                )?);
+            for (index, member) in page.members.iter().enumerate() {
+                members.push((
+                    resolve_log_uri(base, &current_uri, &member.member_id().to_string())?,
+                    Arc::clone(&page),
+                    index,
+                ));
             }
 
             let Some(next) = &page.next_link else {
@@ -703,9 +733,20 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         // Freeze eligibility before traversal; page order must not advance the cursor.
         let cursor = original.map(|anchor| anchor.id);
 
-        let members = self
-            .collect_entry_uris(&base, service, cursor, filter_disabled)
-            .await?;
+        let members: Vec<(ODataId, Option<ListedEntry>)> =
+            if service.single_entry_reads_are_incomplete {
+                self.collect_entry_uris::<LogEntry>(&base, service, cursor, filter_disabled)
+                    .await?
+                    .into_iter()
+                    .map(|(uri, page, index)| (uri, Some((page, index))))
+                    .collect()
+            } else {
+                self.collect_entry_uris::<ReferenceLeaf>(&base, service, cursor, filter_disabled)
+                    .await?
+                    .into_iter()
+                    .map(|(uri, _, _)| (uri, None))
+                    .collect()
+            };
 
         // An empty baseline must still collect its first future entry.
         let skip_nonnumeric = previous.skip_nonnumeric || (baseline && !members.is_empty());
@@ -715,8 +756,12 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         let mut emitted = 0;
         let mut entry_ids = HashSet::new();
 
-        for member_uri in members {
+        for (member_uri, listed) in members {
             let (anchor, mut record) = self.read_entry(service, &member_uri).await?;
+
+            if let Some((page, index)) = &listed {
+                record = self.map_entry(service, &page.members[*index])?;
+            }
 
             if let Some(anchor) = &anchor
                 && !entry_ids.insert(anchor.id)
@@ -1045,6 +1090,8 @@ mod tests {
         page_size: usize,
         reset_on_read: Option<(String, usize, Vec<Value>)>,
         reset_before_read: bool,
+        inline_members: bool,
+        strip_single_reads: bool,
     }
 
     fn respond_entries(source: &mut Source, uri: &Uri) -> Response {
@@ -1096,7 +1143,13 @@ mod tests {
             .iter()
             .skip(skip)
             .take(page_size)
-            .map(|e| json!({"@odata.id":format!("/entries/{}", e["Id"].as_str().unwrap())}))
+            .map(|e| {
+                if source.inline_members {
+                    (*e).clone()
+                } else {
+                    json!({"@odata.id":format!("/entries/{}", e["Id"].as_str().unwrap())})
+                }
+            })
             .collect();
 
         let mut page = json!({"@odata.id":"/entries", "Members":members,
@@ -1207,7 +1260,13 @@ mod tests {
                             path == format!("/entries/{}", entry["Id"].as_str().unwrap())
                         })
                     })
-                    .cloned();
+                    .cloned()
+                    .map(|mut entry| {
+                        if source.strip_single_reads {
+                            entry["Message"] = json!("stripped");
+                        }
+                        entry
+                    });
 
                 response
                     .map(|entry| Json(entry).into_response())
@@ -1573,6 +1632,28 @@ mod tests {
             assert_eq!(source.reads, expected_reads + 1);
             assert_eq!(source.filtered_reads, expected_reads + 1);
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_single_entry_reads_emit_listed_entries_without_replay() {
+        let mut rig = Rig::new(false);
+
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.inline_members = true;
+            source.strip_single_reads = true;
+        }
+
+        rig.collect(&[(1, "psu4 off")], Some(1), &["stripped"])
+            .await;
+
+        rig.source.lock().unwrap().vendor = Some("LITE-ON TECHNOLOGY CORP.");
+        rig.collector.state = None;
+
+        let entries = [(1, "psu4 off"), (2, "psu5 off")];
+
+        rig.collect(&entries, Some(2), &["psu5 off"]).await;
+        rig.collect(&entries, Some(2), &[]).await;
     }
 
     #[tokio::test]
