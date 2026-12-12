@@ -66,7 +66,7 @@ use model::firmware::{Firmware, FirmwareComponent, FirmwareComponentType, Firmwa
 use model::rack_type::RackProfileConfig;
 use model::site_explorer::{
     BlueFieldOperatingMode, ExploredEndpoint, InitialBmcResetPhase, InitialResetPhase,
-    PowerDrainState, PreingestionState, TimeSyncResetPhase,
+    PowerDrainState, PreingestionState, TimeSyncResetPhase, UpgradeFirmwareWait,
 };
 use opentelemetry::metrics::Meter;
 use sqlx::PgPool;
@@ -526,13 +526,14 @@ async fn one_endpoint(
                 .await?;
             false
         }
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id,
             final_version,
             upgrade_type,
             power_drains_needed,
             firmware_number,
-        } => {
+            ..
+        }) => {
             static_info
                 .in_upgrade_firmware_wait(&InUpgradeFirmwareWaitArgs {
                     endpoint,
@@ -1165,17 +1166,47 @@ impl PreingestionManagerStatic {
                     }
                     OperationStatus::Failed { state, message } => {
                         let task_message = message.as_deref().unwrap_or_default();
+                        // The stored count plus the push that failed now. This is
+                        // the number of failed pushes so far, and the value to
+                        // store if a retry remains.
+                        let retry_count = endpoint
+                            .preingestion_state
+                            .failed_firmware_pushes()
+                            .saturating_add(1);
+                        // The first push, plus the configured retries.
+                        let max_attempts =
+                            self.config.max_firmware_upgrade_retries.saturating_add(1);
                         let msg = format!(
-                            "Failure in firmware upgrade for {}: {} {:?}",
-                            endpoint.address, state, task_message,
+                            "Failure in firmware upgrade for {} ({} to {}, attempt {} of {}): {} {:?}",
+                            endpoint.address,
+                            upgrade_type,
+                            final_version,
+                            retry_count,
+                            max_attempts,
+                            state,
+                            task_message,
                         );
 
                         self.with_txn(|txn| {
                             async move {
+                                // True when the last allowed attempt failed.
+                                if retry_count >= max_attempts {
+                                    // Terminal until an operator clears the
+                                    // error, which moves it back to `Initial`.
+                                    return db::explored_endpoints::set_preingestion_failed(
+                                        endpoint.address,
+                                        msg,
+                                        txn,
+                                    )
+                                    .await;
+                                }
                                 // Wait for site explorer to refresh it then try again after that.
                                 db::explored_endpoints::set_preingestion_recheck_versions_reason(
                                     endpoint.address,
                                     msg,
+                                    retry_count,
+                                    *upgrade_type,
+                                    final_version,
                                     txn,
                                 )
                                 .await?;
@@ -3860,11 +3891,20 @@ impl PreingestionManagerStatic {
         self.with_txn(|txn| {
             Box::pin(db::explored_endpoints::set_preingestion_waittask(
                 endpoint_clone.address,
-                task,
-                &to_install.version,
-                firmware_type,
-                to_install.power_drains_needed,
-                firmware_number,
+                UpgradeFirmwareWait {
+                    task_id: task,
+                    final_version: to_install.version.clone(),
+                    upgrade_type: *firmware_type,
+                    power_drains_needed: to_install.power_drains_needed,
+                    firmware_number: Some(firmware_number),
+                    // Copy the count of failed pushes from the old state, but only
+                    // when the old state is for the same component and target
+                    // version (a retry, or the next file of the same update).
+                    // Otherwise start at 0.
+                    retry_count: endpoint_clone
+                        .preingestion_state
+                        .failed_firmware_pushes_for(*firmware_type, &to_install.version),
+                },
                 txn,
             ))
         })

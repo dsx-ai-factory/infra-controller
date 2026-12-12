@@ -27,7 +27,7 @@ use model::machine_boot_interface::MachineBootInterface;
 use model::site_explorer::{
     EndpointExplorationReport, ExploredEndpoint, GPU_CHASSIS_ID_PREFIX, GpuChassisSku,
     HardwareClassCount, InitialBmcResetPhase, InitialResetPhase, PowerDrainState,
-    PreingestionState, TimeSyncResetPhase,
+    PreingestionState, TimeSyncResetPhase, UpgradeFirmwareWait,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
@@ -954,28 +954,26 @@ pub async fn set_preingestion_firmware_check_refresh_wait(
 pub async fn set_preingestion_recheck_versions_reason(
     address: IpAddr,
     reason: String,
+    retry_count: u32,
+    upgrade_type: FirmwareComponentType,
+    final_version: &str,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let state = PreingestionState::RecheckVersionsAfterFailure { reason };
+    let state = PreingestionState::RecheckVersionsAfterFailure {
+        reason,
+        retry_count,
+        upgrade_type: Some(upgrade_type),
+        final_version: Some(final_version.to_string()),
+    };
     set_preingestion(address, state, txn).await
 }
 
 pub async fn set_preingestion_waittask(
     address: IpAddr,
-    task_id: String,
-    final_version: &str,
-    upgrade_type: &FirmwareComponentType,
-    power_drains_needed: Option<u32>,
-    firmware_number: u32,
+    wait: UpgradeFirmwareWait,
     txn: &mut PgConnection,
 ) -> Result<(), DatabaseError> {
-    let state = PreingestionState::UpgradeFirmwareWait {
-        task_id,
-        final_version: final_version.to_owned(),
-        upgrade_type: *upgrade_type,
-        power_drains_needed,
-        firmware_number: Some(firmware_number),
-    };
+    let state = PreingestionState::UpgradeFirmwareWait(wait);
     set_preingestion(address, state, txn).await
 }
 
@@ -1871,13 +1869,14 @@ mod tests {
     /// An `UpgradeFirmwareWait` state — the one the "installing" predicate keys
     /// on. Built from the real enum so the row-returning path can deserialize it.
     fn installing_state() -> PreingestionState {
-        PreingestionState::UpgradeFirmwareWait {
+        PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
             task_id: "task-1".to_string(),
             final_version: "1.2.3".to_string(),
             upgrade_type: FirmwareComponentType::default(),
             power_drains_needed: None,
             firmware_number: None,
-        }
+            retry_count: 0,
+        })
     }
 
     /// Inserts an explored endpoint with a fat, *decodable* `exploration_report`

@@ -137,12 +137,20 @@ flowchart TD
     C1 -- "No: no entry, no version, or a version that does not compare" --> A1
     D -- No --> J
     D -- Yes --> E["Select next mismatched component in ordering"]
-    E --> F["Run upgrade script or upload artifacts through Redfish"]
+    E --> P{"Firmware entry has a script?"}
+    P -- Yes --> FS["Run upgrade script"]
+    FS -- "Script succeeds" --> I
+    FS -- "Script fails" --> X["Failed until an operator clears the error"]
+    P -- No --> F["Upload artifacts through Redfish"]
     F --> G["Wait for installation and perform activation resets"]
-    G --> H{"Fresh inventory reports the target?"}
+    G -- "Redfish task completes" --> H{"Fresh inventory reports the target?"}
+    G -- "Redfish task fails" --> U{"Retries remain for this component and target version?"}
+    U -- No --> X
+    U -- Yes --> W["Wait for refreshed inventory"]
+    W --> I
     H -- No --> K["Wait for inventory or retry activation"]
     K --> H
-    H -- Yes --> I{"Another ordered component needs an update?"}
+    H -- Yes --> I{"An ordered component still needs an update?"}
     I -- Yes --> E
     I -- No --> J
 ```
@@ -236,10 +244,18 @@ The following metrics provide site-wide visibility:
 
 NICo retries most transient conditions on later pre-ingestion passes. These
 include an unavailable BMC, a busy upload limit, artifact download still in
-progress, Redfish upload errors, and inventory that has not yet refreshed. A
-failed Redfish task causes NICo to refresh inventory and evaluate the component
-again. If an installed version is still not reported after 30 minutes, NICo can
+progress, Redfish upload errors, and inventory that has not yet refreshed. If an
+installed version is still not reported after 30 minutes, NICo can
 repeat the activation reset unless `firmware_global.no_reset_retries` is set.
+
+A Redfish firmware task that ends in `Exception`, `Interrupted`, `Killed`, or
+`Cancelled` is a failed push. NICo refreshes inventory, evaluates the component
+again, and repeats the upload if it is still needed. NICo allows
+`firmware_global.max_firmware_upgrade_retries` retries per endpoint for an
+update of one component to one target version (default `5`). The failed-push
+count survives Core restarts. A different component or target version starts
+with a fresh budget. When the first push and all retries for that update have
+failed, the endpoint moves to `Failed`.
 
 Rack compute pre-ingestion retries unavailable SOT downloads, BMC credentials,
 artifact-token credentials, RMS status reads, and submission failures that occur

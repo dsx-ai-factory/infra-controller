@@ -437,6 +437,9 @@ mod tests {
                         "10.0.0.3",
                         PreingestionState::RecheckVersionsAfterFailure {
                             reason: "job failed".to_string(),
+                            retry_count: 1,
+                            upgrade_type: None,
+                            final_version: None,
                         },
                         true,
                         false,
@@ -659,7 +662,7 @@ mod tests {
                 version_at(micros),
             )
         };
-        let explored = [
+        let explored = vec![
             complete("10.0.0.1", 20),
             complete("10.0.0.2", 21),
             complete("10.0.0.3", 22),
