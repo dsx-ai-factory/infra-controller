@@ -64,9 +64,9 @@ pub trait NetworkProvider: Send + Sync + std::fmt::Debug {
     async fn list_vpcs(&self, page_token: Option<&str>) -> Result<Page<Vpc>, NetworkProviderError>;
 
     /// Creates the segment or converges it to `segment`. The provider chooses the segment's
-    /// prefixes and gateways and reports them once the segment is realized. Only `dhcp_relay` and
-    /// `service_prefixes` may change after creation. Any other change is refused with
-    /// [`NetworkProviderError::Invalid`].
+    /// prefixes, and a bridged segment's gateways, and reports them once the segment is realized.
+    /// Only `dhcp_relay` and `service_prefixes` may change after creation. Any other change is
+    /// refused with [`NetworkProviderError::Invalid`].
     async fn ensure_segment(
         &self,
         segment: &SegmentSpec,
@@ -276,7 +276,10 @@ pub struct Vpc {
 pub enum SegmentMode {
     /// One broadcast domain with a gateway. Needs `bridged_segments`.
     Bridged,
-    /// Routed per port, without a shared broadcast domain. Needs `routed_segments`.
+    /// Each attachment gets a point-to-point link of its own, a /31 for IPv4 or a /127 for IPv6,
+    /// with the gateway on the lower address and the host on the upper one. That's how FNN
+    /// connects a host behind a DPU, so a host looks the same with or without one. Needs
+    /// `routed_segments`.
     Routed,
 }
 
@@ -304,13 +307,15 @@ pub struct SegmentSpec {
     pub service_prefixes: Vec<IpNetwork>,
 }
 
-/// A prefix the provider assigned to a segment.
+/// A prefix the provider assigned to a segment: a bridged segment's subnet, or the pool a routed
+/// segment carves its links from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SegmentPrefix {
     /// The prefix.
     pub prefix: IpNetwork,
-    /// The gateway address inside `prefix`.
-    pub gateway: IpAddr,
+    /// The gateway address inside `prefix` of a bridged segment. `None` on a routed segment,
+    /// where each link has its own.
+    pub gateway: Option<IpAddr>,
 }
 
 /// A segment as the provider reports it.
@@ -381,11 +386,12 @@ pub struct EndpointSpec {
 /// An address the provider allocated to an attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allocation {
-    /// The address.
+    /// The address. On a routed segment, the upper address of the attachment's link.
     pub address: IpAddr,
-    /// Length of the segment prefix the address is in.
+    /// Length of the segment prefix the address is in, or on a routed segment of the link: 31
+    /// for IPv4, 127 for IPv6.
     pub prefix_length: u8,
-    /// The segment's gateway for the address.
+    /// The segment's gateway, or on a routed segment the lower address of the link.
     pub gateway: IpAddr,
     /// The provider's handle for the allocation, the same until the attachment is removed.
     pub handle: String,

@@ -77,10 +77,10 @@ service NetworkProvider {
   rpc ListVpcs(ListVpcsRequest) returns (ListVpcsResponse);
 
   // Creates the segment or converges it to the spec. The provider chooses the
-  // segment's prefixes and gateways and returns them once realized. Only
-  // `dhcp_relay` and `service_prefixes` may change after creation, so the
-  // prefixes and the addresses endpoints hold in them stay valid. A change to
-  // any other field is refused with INVALID_ARGUMENT.
+  // segment's prefixes, and a bridged segment's gateways, and returns them
+  // once realized. Only `dhcp_relay` and `service_prefixes` may change after
+  // creation, so the prefixes and the addresses endpoints hold in them stay
+  // valid. A change to any other field is refused with INVALID_ARGUMENT.
   rpc EnsureSegment(EnsureSegmentRequest) returns (Segment);
   // Removes the segment. Refused with FAILED_PRECONDITION while an endpoint is
   // attached to it. Deleting a segment that does not exist succeeds, and
@@ -214,7 +214,10 @@ enum SegmentMode {
   SEGMENT_MODE_UNSPECIFIED = 0;
   // One broadcast domain with a gateway.
   SEGMENT_MODE_BRIDGED = 1;
-  // Routed per port, without a shared broadcast domain.
+  // Each attachment gets a point-to-point link of its own, a /31 for IPv4 or
+  // a /127 for IPv6, with the gateway on the lower address and the host on
+  // the upper one. That's how FNN connects a host behind a DPU, so a host
+  // looks the same with or without one.
   SEGMENT_MODE_ROUTED = 2;
 }
 
@@ -244,12 +247,14 @@ message EnsureSegmentRequest {
   string request_id = 3;
 }
 
-// A prefix the provider assigned to a segment.
+// A prefix the provider assigned to a segment: a bridged segment's subnet, or
+// the pool a routed segment carves its links from.
 message SegmentPrefix {
   // CIDR notation.
   string prefix = 1;
-  // Gateway address inside `prefix`, without a prefix length.
-  string gateway = 2;
+  // Gateway address inside `prefix`, without a prefix length. Unset on a
+  // routed segment, where each link has its own.
+  optional string gateway = 2;
 }
 
 message Segment {
@@ -338,12 +343,17 @@ message EnsureEndpointRequest {
   string request_id = 3;
 }
 
-// An address the provider allocated to an attachment.
+// An address the provider allocated to an attachment. On a routed segment it
+// is the host's end of the attachment's own link.
 message Allocation {
-  // The address, without a prefix length.
+  // The address, without a prefix length. On a routed segment, the upper
+  // address of the link.
   string address = 1;
-  // Prefix length of the segment prefix the address is in.
+  // Prefix length of the segment prefix the address is in, or on a routed
+  // segment of the link: 31 for IPv4, 127 for IPv6.
   uint32 prefix_length = 2;
+  // The segment's gateway, or on a routed segment the lower address of the
+  // link.
   string gateway = 3;
   // The provider's handle for this allocation. It stays the same until the
   // attachment is removed.

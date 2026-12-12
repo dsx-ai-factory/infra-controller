@@ -25,7 +25,8 @@ use crate::{
 /// Ensure and Delete record intent and answer with the object pending. The fabric catches up
 /// after [`InMemoryConfig::realize_delay`], removing an endpoint's old attachments before it adds
 /// new ones. Segment and delegated prefixes are carved from the configured pools, endpoint
-/// addresses from their segment's prefix, and both go back when the fabric no longer uses them.
+/// addresses from their segment's prefix, as a /31 or /127 link on a routed segment, and both go
+/// back when the fabric no longer uses them.
 /// Objects are found by NICo id; handles are returned but not checked.
 ///
 /// Each value calls the provider as one client identity. [`Self::for_client`] calls the same
@@ -143,7 +144,8 @@ struct Fabric {
     page_size: NonZeroUsize,
     cabling: Option<Vec<CabledInterface>>,
     pools: Pools,
-    // Endpoint addresses in use, in every segment.
+    // Endpoint addresses in use, in every segment. A routed segment's link is taken while its
+    // upper address is.
     hosts: BTreeSet<IpAddr>,
     changes: Vec<Change>,
     handles: Handles,
@@ -514,8 +516,13 @@ impl Objects {
             if !family.declared(capabilities) {
                 return Err(NetworkProviderError::Unsupported(family.to_string()));
             }
-            // The first host address is the gateway, and an endpoint needs another one.
-            if length > family.max_length() - 2 {
+            // A bridged segment's first host address is the gateway, and an endpoint needs
+            // another one. A routed segment needs room for one link.
+            let longest = match spec.mode {
+                SegmentMode::Bridged => family.max_length() - 2,
+                SegmentMode::Routed => family.link_length(),
+            };
+            if length > longest {
                 return Err(NetworkProviderError::Invalid(format!(
                     "a /{length} {family} segment has no room for a gateway and a host"
                 )));
@@ -554,7 +561,7 @@ impl Objects {
             match fabric.pools.carve(family, length) {
                 Ok(prefix) => prefixes.push(SegmentPrefix {
                     prefix,
-                    gateway: first_host(prefix),
+                    gateway: (spec.mode == SegmentMode::Bridged).then(|| first_host(prefix)),
                 }),
                 Err(error) => {
                     for prefix in prefixes {
@@ -793,8 +800,8 @@ impl Objects {
         Ok(())
     }
 
-    // Allocates the attachment's VLAN tag, an address in each prefix of its segment and its
-    // delegated prefixes. On failure the caller releases what was allocated.
+    // Allocates the attachment's VLAN tag, an address or a link in each prefix of its segment and
+    // its delegated prefixes. On failure the caller releases what was allocated.
     fn allocate(
         &self,
         fabric: &mut Fabric,
@@ -815,25 +822,42 @@ impl Objects {
         // check_attachments found the segment.
         let segment = &self.segments[&spec.nico_segment_id];
         for prefix in &segment.prefixes {
-            let broadcast = prefix.prefix.is_ipv4().then(|| prefix.prefix.broadcast());
-            // The first two addresses are the subnet's own and the gateway.
-            let address = prefix
-                .prefix
-                .iter()
-                .skip(2)
-                .filter(|address| Some(*address) != broadcast)
-                .find(|address| !fabric.hosts.contains(address))
-                .ok_or_else(|| {
-                    NetworkProviderError::Exhausted(format!(
-                        "no free address left in {} of segment {}",
-                        prefix.prefix, spec.nico_segment_id
-                    ))
-                })?;
+            let allocation = match prefix.gateway {
+                Some(gateway) => {
+                    let broadcast = prefix.prefix.is_ipv4().then(|| prefix.prefix.broadcast());
+                    // The first two addresses are the subnet's own and the gateway.
+                    prefix
+                        .prefix
+                        .iter()
+                        .skip(2)
+                        .filter(|address| Some(*address) != broadcast)
+                        .find(|address| !fabric.hosts.contains(address))
+                        .map(|address| (address, prefix.prefix.prefix(), gateway))
+                }
+                // A routed segment's prefix has no gateway. Each attachment gets a link of its
+                // own, the switch port on the lower address and the host on the upper.
+                None => {
+                    let length = Family::of(&prefix.prefix).link_length();
+                    prefix
+                        .prefix
+                        .iter()
+                        .step_by(2)
+                        .filter_map(|lower| IpNetwork::new(lower, length).ok())
+                        .find(|link| !fabric.hosts.contains(&link.broadcast()))
+                        .map(|link| (link.broadcast(), length, link.network()))
+                }
+            };
+            let (address, prefix_length, gateway) = allocation.ok_or_else(|| {
+                NetworkProviderError::Exhausted(format!(
+                    "no free address left in {} of segment {}",
+                    prefix.prefix, spec.nico_segment_id
+                ))
+            })?;
             fabric.hosts.insert(address);
             attachment.addresses.push(Allocation {
                 address,
-                prefix_length: prefix.prefix.prefix(),
-                gateway: prefix.gateway,
+                prefix_length,
+                gateway,
                 handle: fabric.handles.next("allocation"),
             });
         }
@@ -1182,6 +1206,11 @@ impl Family {
             Self::Ipv4 => 32,
             Self::Ipv6 => 128,
         }
+    }
+
+    // The length of a routed segment's links, which have room for the gateway and the host.
+    fn link_length(self) -> u8 {
+        self.max_length() - 1
     }
 
     // The prefix length of a segment that leaves the choice to the provider. A pool smaller

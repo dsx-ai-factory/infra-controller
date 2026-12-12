@@ -10,7 +10,10 @@
 //! repeated call gets the same result, and the refusals a client can provoke: UNIMPLEMENTED for
 //! each capability the provider does not declare, NOT_FOUND, FAILED_PRECONDITION, INVALID_ARGUMENT,
 //! including generation 0 and a change to a fixed segment field, and ABORTED for a call older
-//! than one already accepted, also after a delete.
+//! than one already accepted, also after a delete. It makes segments in each mode the provider
+//! declares and checks their addresses: on a bridged segment every attachment shares the
+//! segment's prefix and gateway, and on a routed one each gets a /31 or /127 link of its own from
+//! the segment's prefix, with the gateway on the lower address and the host on the upper.
 //!
 //! The rest is left to each provider's own tests. That a converged call makes no downstream writes
 //! (invariant 1) and that each write carries its request id (invariant 7) can't be seen through the
@@ -57,8 +60,9 @@ pub struct Fixture {
     /// IPv6 prefixes are left to the provider. Delegated prefixes, when the provider declares
     /// them, are asked for at the length of the segment's own prefix.
     pub ipv4_prefix_length: Option<u8>,
-    /// How many times the suite attaches an endpoint and isolates it again. More cycles than the
-    /// segment's IPv4 prefix has addresses catches a provider that does not release them.
+    /// How many times the suite attaches an endpoint and isolates it again, on a segment of each
+    /// mode. More cycles than the segment's IPv4 prefix has addresses catches a provider that does
+    /// not release them.
     pub attach_cycles: usize,
     /// The longest a change takes to be realized. The suite polls Get until then, and waits this
     /// long before checking that a superseded change never took effect.
@@ -142,6 +146,22 @@ fn major(version: &str) -> Option<u64> {
         .map(|version| version.major)
 }
 
+// The modes of the suite's segments. The first is bridged and the second routed when the
+// provider realizes both, so a run covers each mode it declares.
+fn segment_modes(capabilities: &Capabilities) -> [SegmentMode; 2] {
+    let first = if capabilities.bridged_segments {
+        SegmentMode::Bridged
+    } else {
+        SegmentMode::Routed
+    };
+    let second = if capabilities.routed_segments {
+        SegmentMode::Routed
+    } else {
+        first
+    };
+    [first, second]
+}
+
 struct Run<'a> {
     provider: &'a dyn NetworkProvider,
     fixture: &'a Fixture,
@@ -204,14 +224,11 @@ impl Run<'_> {
         let capabilities = self.capabilities.clone();
         // Documentation addresses (RFC 5737).
         let relay = vec![IpAddr::from([192, 0, 2, 67])];
+        let modes = segment_modes(&capabilities);
         let template = SegmentSpec {
             nico_segment_id: SEGMENTS[0].to_owned(),
             nico_vpc_id: VPCS[0].to_owned(),
-            mode: if capabilities.bridged_segments {
-                SegmentMode::Bridged
-            } else {
-                SegmentMode::Routed
-            },
+            mode: modes[0],
             ipv4: capabilities.ipv4,
             ipv6: capabilities.ipv6,
             ipv4_prefix_length: self.fixture.ipv4_prefix_length,
@@ -294,15 +311,20 @@ impl Run<'_> {
             assert_refused(result, code, call);
         }
 
-        let specs = SEGMENTS.map(|id| SegmentSpec {
-            nico_segment_id: id.to_owned(),
-            dhcp_relay: if capabilities.dhcp_relay {
-                relay.clone()
-            } else {
-                Vec::new()
-            },
-            ..template.clone()
-        });
+        let specs: Vec<SegmentSpec> = SEGMENTS
+            .into_iter()
+            .zip(modes)
+            .map(|(id, mode)| SegmentSpec {
+                nico_segment_id: id.to_owned(),
+                mode,
+                dhcp_relay: if capabilities.dhcp_relay {
+                    relay.clone()
+                } else {
+                    Vec::new()
+                },
+                ..template.clone()
+            })
+            .collect();
         for spec in &specs {
             let segment = self.ensure_segment(spec).await;
             self.segments.push(segment);
@@ -451,6 +473,13 @@ impl Run<'_> {
         let other = self
             .ensure_endpoint(&endpoint(ENDPOINTS[1], second, second_attachments))
             .await;
+        // A move from one segment to another, then isolation. `ensure_endpoint` checks that each
+        // removal takes effect before the addition (invariant 6).
+        let on_s2 = self
+            .ensure_endpoint(&endpoint(ENDPOINTS[0], first, vec![self.attachment(&s2)]))
+            .await;
+        // A routed attachment's address is the upper end of its link, so two attachments on one
+        // link would share an address too.
         let addresses = |endpoint: &Endpoint| -> BTreeSet<IpAddr> {
             endpoint
                 .attachments
@@ -459,17 +488,14 @@ impl Run<'_> {
                 .map(|allocation| allocation.address)
                 .collect()
         };
-        assert!(
-            addresses(&on_s1).is_disjoint(&addresses(&other)),
-            "invariant 5: {} and {} were allocated the same address",
-            ENDPOINTS[0],
-            ENDPOINTS[1]
-        );
-
-        // A move from one segment to another, then isolation. `ensure_endpoint` checks that each
-        // removal takes effect before the addition (invariant 6).
-        self.ensure_endpoint(&endpoint(ENDPOINTS[0], first, vec![self.attachment(&s2)]))
-            .await;
+        for held in [&on_s1, &on_s2] {
+            assert!(
+                addresses(held).is_disjoint(&addresses(&other)),
+                "invariant 5: {} and {} were allocated the same address or link",
+                ENDPOINTS[0],
+                ENDPOINTS[1]
+            );
+        }
         self.ensure_endpoint(&endpoint(ENDPOINTS[0], first, Vec::new()))
             .await;
 
@@ -513,18 +539,22 @@ impl Run<'_> {
     }
 
     /// Invariant 5: attaching and isolating more times than the segment has addresses works only
-    /// if isolation releases them.
+    /// if isolation releases them. A provider can release a routed link apart from a bridged
+    /// address, so this runs on a segment of each mode the suite made.
     async fn attach_cycles(&mut self) {
         let first = &self.fixture.interfaces[0];
-        let attached = endpoint(
-            ENDPOINTS[0],
-            first,
-            vec![self.attachment(&self.segments[0])],
-        );
+        let [mode, other_mode] = segment_modes(&self.capabilities);
+        let cycled = if mode == other_mode { 1 } else { 2 };
+        let attachments: Vec<EndpointSpec> = self.segments[..cycled]
+            .iter()
+            .map(|segment| endpoint(ENDPOINTS[0], first, vec![self.attachment(segment)]))
+            .collect();
         let isolated = endpoint(ENDPOINTS[0], first, Vec::new());
-        for _ in 0..self.fixture.attach_cycles {
-            self.ensure_endpoint(&attached).await;
-            self.ensure_endpoint(&isolated).await;
+        for attached in &attachments {
+            for _ in 0..self.fixture.attach_cycles {
+                self.ensure_endpoint(attached).await;
+                self.ensure_endpoint(&isolated).await;
+            }
         }
     }
 
@@ -761,12 +791,20 @@ impl Run<'_> {
             );
         }
         for prefix in &ready.prefixes {
-            assert!(
-                prefix.prefix.contains(prefix.gateway) && prefix.gateway != prefix.prefix.network(),
-                "the gateway {} of segment {id} is not a host of {}",
-                prefix.gateway,
-                prefix.prefix
-            );
+            match (spec.mode, prefix.gateway) {
+                (SegmentMode::Bridged, Some(gateway)) => assert!(
+                    prefix.prefix.contains(gateway) && gateway != prefix.prefix.network(),
+                    "the gateway {gateway} of segment {id} is not a host of {}",
+                    prefix.prefix
+                ),
+                // Each link of a routed segment has its own gateway, which the allocation carries.
+                (SegmentMode::Routed, None) => {}
+                (mode, gateway) => panic!(
+                    "a bridged segment has a gateway in each prefix and a routed one has none, \
+                     but {mode:?} segment {id} has {gateway:?} in {}",
+                    prefix.prefix
+                ),
+            }
             if let Some(length) = spec.ipv4_prefix_length
                 && prefix.prefix.is_ipv4()
             {
@@ -933,12 +971,34 @@ impl Run<'_> {
                             allocation.address
                         )
                     });
-                assert!(
-                    allocation.address != prefix.gateway
-                        && allocation.gateway == prefix.gateway
-                        && allocation.prefix_length == prefix.prefix.prefix(),
-                    "allocation {allocation:?} of {id} does not fit {prefix:?} of {segment_id}"
-                );
+                match prefix.gateway {
+                    Some(gateway) => assert!(
+                        allocation.address != gateway
+                            && allocation.gateway == gateway
+                            && allocation.prefix_length == prefix.prefix.prefix(),
+                        "allocation {allocation:?} of {id} does not fit {prefix:?} of {segment_id}"
+                    ),
+                    // ensure_segment checked that only a routed segment's prefixes have no
+                    // gateway.
+                    None => {
+                        let length = if allocation.address.is_ipv4() {
+                            31
+                        } else {
+                            127
+                        };
+                        let link = IpNetwork::new(allocation.address, length)
+                            .expect("a /31 or /127 fits its family");
+                        assert!(
+                            allocation.prefix_length == length
+                                && allocation.gateway == link.network()
+                                && allocation.address == link.broadcast()
+                                && prefix.prefix.contains(link.network()),
+                            "allocation {allocation:?} of {id} on the routed segment {segment_id} \
+                             is not a /{length} link in {prefix:?} with the gateway on its lower \
+                             address and the host on the upper"
+                        );
+                    }
+                }
             }
             match attachment.vlan {
                 Some(vlan) => assert!(
@@ -1193,11 +1253,11 @@ mod tests {
                 prefixes: vec![
                     SegmentPrefix {
                         prefix: "192.0.2.0/28".parse().expect("valid prefix"),
-                        gateway: "192.0.2.1".parse().expect("valid address"),
+                        gateway: Some("192.0.2.1".parse().expect("valid address")),
                     },
                     SegmentPrefix {
                         prefix: "2001:db8::/64".parse().expect("valid prefix"),
-                        gateway: "2001:db8::1".parse().expect("valid address"),
+                        gateway: Some("2001:db8::1".parse().expect("valid address")),
                     },
                 ],
             }],
