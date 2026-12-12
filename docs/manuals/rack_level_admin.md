@@ -22,7 +22,8 @@ must be configured with a component-manager backend for each role being managed:
 - [RMS](../configuration/rms.md) can provide compute, switch,
   and power-shelf management.
 - An externally managed NSM is required only when the switch backend is set to
-  `nsm`.
+  `nsm`. NVSwitch ingestion and NMX-C configuration need the `rms` switch backend;
+  refer to [NVSwitch and NVLink Requirements](../architecture/backends/rms.md#nvswitch-and-nvlink-requirements).
 - An externally managed PSM is required only when the power-shelf backend is
   set to `psm`.
 

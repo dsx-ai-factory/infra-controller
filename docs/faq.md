@@ -97,7 +97,7 @@ NICo supports NVLink bring-up through [Rack-Level Administration (RLA)](manuals/
 
 **Does NICo support NVLink partitioning?**
 
-Yes, NICo supports NVLink partitioning.
+Yes, NICo supports NVLink partitioning. For hosts in a rack, it needs RMS to ingest and configure the NVSwitches; refer to [NVSwitch and NVLink Requirements](architecture/backends/rms.md#nvswitch-and-nvlink-requirements).
 
 **How does NICo maintain tenancy enforcement between Ethernet (N/S), Infiniband (E/W), NVLink (GPU-to-GPU) networks?**
 

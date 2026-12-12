@@ -337,6 +337,8 @@ replacement process.
 ### Configuring NMX-C-based NVLink Partitioning
 
 NMX-C is the supported gRPC control path for NVLink partition management.
+For hosts in a rack, it also needs RMS to ingest and configure the NVSwitches; refer to
+[NVSwitch and NVLink Requirements](../architecture/backends/rms.md#nvswitch-and-nvlink-requirements).
 
 <Note title="Compatibility note">
 NMX-M is no longer supported. The legacy
