@@ -5199,11 +5199,11 @@ async fn handle_dpu_reprovision(
             .await?
             .check_applied()?;
 
-            // Clear reprovisioning requests only after the terminal host reboot is accepted.
-            for dpu_snapshot in &state.dpu_snapshots {
-                db::machine::clear_dpu_reprovisioning_request(&mut txn, &dpu_snapshot.id, false)
-                    .await?;
-            }
+            // `Restart` updates the request without changing the host version.
+            // Reject completion if any request differs from this iteration's snapshot.
+            db::machine::try_clear_dpu_reprovisioning_requests(&mut txn, &state.dpu_snapshots)
+                .await?
+                .check_applied()?;
 
             // We need to wait for the host to reboot and submit its new Hardware information in
             // case of Ready.
