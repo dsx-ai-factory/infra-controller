@@ -20,7 +20,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use carbide_libmlx_model::nvconfig::{DpuNvConfigProfile, GB200_B3240_V1_PF_TOTAL_SF};
+use carbide_libmlx_model::nvconfig::{
+    DpuNvConfigProfile, GB200_B3240_V1_PF_TOTAL_SF, append_roce_optimized_firmware_parameters,
+};
 use kube::core::ObjectMeta;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -48,6 +50,10 @@ use crate::types::{
 };
 
 pub const DEFAULT_FLAVOR_NAME: &str = "dpu-flavor";
+/// DPF v30.0.0 accepts at most this many NVConfig parameters per flavor entry.
+///
+/// See <https://networking-docs.nvidia.com/dpf/30.0.0/api-reference#nvconfig>.
+pub const MAX_DPF_NVCONFIG_PARAMETERS: usize = 64;
 /// Directory containerd reads per-registry host configuration from.
 const CONTAINERD_CERTS_DIR: &str = "/etc/containerd/certs.d";
 const DELAY_HOST_OS_INIT_PARAMETER: &str = "DELAY_HOST_OS_INIT=0x3";
@@ -788,6 +794,7 @@ pub fn default_flavor_for(
         deployment_type,
         DEFAULT_DPU_NUM_OF_VFS,
         pf_total_sf,
+        false,
         None,
         None,
         ServiceVpcSlots::default(),
@@ -813,6 +820,7 @@ pub(crate) fn default_flavor_for_with_topology(
     deployment_type: DpuDeploymentType,
     num_of_vfs: u32,
     pf_total_sf: u32,
+    roce_optimized_firmware: bool,
     intercept_bridging: Option<&DpfInterceptBridging>,
     dhcp_acl_interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>,
     service_vpc_slots: ServiceVpcSlots,
@@ -827,6 +835,7 @@ pub(crate) fn default_flavor_for_with_topology(
             registry_mirrors,
             num_of_vfs,
             pf_total_sf,
+            roce_optimized_firmware,
             intercept_bridging,
             dhcp_acl_interfaces,
             service_vpc_slots,
@@ -844,6 +853,7 @@ pub(crate) fn default_flavor_for_with_topology(
             deployment_type,
             num_of_vfs,
             pf_total_sf,
+            roce_optimized_firmware,
             intercept_bridging,
             dhcp_acl_interfaces,
             service_vpc_slots,
@@ -873,6 +883,7 @@ pub fn flavor_bf4(
         &[],
         DEFAULT_DPU_NUM_OF_VFS,
         DEFAULT_PF_TOTAL_SF_RESERVED,
+        false,
         None,
         None,
         ServiceVpcSlots::default(),
@@ -891,6 +902,7 @@ fn flavor_bf4_with_topology(
     registry_mirrors: &[DpfRegistryMirror],
     num_of_vfs: u32,
     pf_total_sf: u32,
+    roce_optimized_firmware: bool,
     intercept_bridging: Option<&DpfInterceptBridging>,
     dhcp_acl_interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>,
     service_vpc_slots: ServiceVpcSlots,
@@ -929,6 +941,7 @@ fn flavor_bf4_with_topology(
             nvconfig: Some(vec![get_bf4_nvconfig(
                 num_of_vfs,
                 pf_total_sf,
+                roce_optimized_firmware,
                 enable_delay_host_init,
                 enable_pci_switch_emulation,
             )]),
@@ -1221,6 +1234,7 @@ pub fn default_flavor(
         DpuDeploymentType::Bf3,
         DEFAULT_DPU_NUM_OF_VFS,
         DEFAULT_PF_TOTAL_SF_RESERVED,
+        false,
         None,
         None,
         ServiceVpcSlots::default(),
@@ -1240,6 +1254,7 @@ fn default_flavor_with_topology(
     deployment_type: DpuDeploymentType,
     num_of_vfs: u32,
     pf_total_sf: u32,
+    roce_optimized_firmware: bool,
     intercept_bridging: Option<&DpfInterceptBridging>,
     dhcp_acl_interfaces: Option<&[DpuServiceInterfaceTemplateDefinition]>,
     service_vpc_slots: ServiceVpcSlots,
@@ -1279,6 +1294,7 @@ fn default_flavor_with_topology(
                 num_of_vfs,
                 pf_total_sf,
                 deployment_type,
+                roce_optimized_firmware,
                 enable_delay_host_init,
                 enable_pci_switch_emulation,
             )]),
@@ -1595,6 +1611,7 @@ fn ovn_encap_systemd_service() -> DpuFlavorSystemdServices {
 fn get_bf4_nvconfig(
     num_of_vfs: u32,
     pf_total_sf: u32,
+    roce_optimized_firmware: bool,
     enable_delay_host_init: bool,
     enable_pci_switch_emulation: bool,
 ) -> DpuFlavorNvconfig {
@@ -1619,6 +1636,10 @@ fn get_bf4_nvconfig(
     }
     if enable_pci_switch_emulation {
         parameters.push("PCI_SWITCH_EMULATION_ENABLE=1".to_string());
+    }
+
+    if roce_optimized_firmware {
+        append_roce_optimized_firmware_parameters(&mut parameters);
     }
 
     DpuFlavorNvconfig {
@@ -1851,6 +1872,7 @@ fn get_bf3_nvconfig(
     num_of_vfs: u32,
     pf_total_sf: u32,
     deployment_type: DpuDeploymentType,
+    roce_optimized_firmware: bool,
     enable_delay_host_init: bool,
     enable_pci_switch_emulation: bool,
 ) -> DpuFlavorNvconfig {
@@ -1890,8 +1912,12 @@ fn get_bf3_nvconfig(
             .map(|parameter| nvconfig_parameter_name(parameter).to_string())
             .collect::<BTreeSet<_>>();
 
-        // These two assignments only restate firmware defaults, so omit them to keep the profile
-        // minimal. Values already present in the BF3 base stay in their native DPF representation.
+        // These two assignments only restate firmware defaults, so omit them to
+        // keep the default GB200 flavor hash stable when
+        // `roce_optimized_firmware` is off (upgrade must not reprovision). DPF
+        // v30.0.0's 64-parameter budget still leaves room for RoCE firmware
+        // params when the flag is enabled. Values already present in the BF3
+        // base stay in their native DPF representation.
         parameters.extend(
             DpuNvConfigProfile::Gb200B3240V1
                 .parameters()
@@ -1905,6 +1931,12 @@ fn get_bf3_nvconfig(
                 })
                 .map(|parameter| (*parameter).to_string()),
         );
+    }
+
+    if roce_optimized_firmware {
+        // Flag-on path uses the raised DPF v30 budget so BF3 GB200 can take
+        // RoCE firmware assignments without skipping.
+        append_roce_optimized_firmware_parameters(&mut parameters);
     }
 
     DpuFlavorNvconfig {
@@ -2848,8 +2880,11 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Output};
 
+    use carbide_libmlx_model::nvconfig::ROCE_OPTIMIZED_FIRMWARE_PARAMETERS;
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::{Case, check_cases, scenarios, value_scenarios};
+    use carbide_test_support::{
+        Case, Check, check_cases, check_values, scenarios, value_scenarios,
+    };
 
     use super::*;
     use crate::types::{
@@ -4110,6 +4145,7 @@ done
                 DpuDeploymentType::Bf3,
                 3,
                 61,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -4128,6 +4164,7 @@ done
                 &[],
                 5,
                 63,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -4183,6 +4220,7 @@ done
                         deployment_type,
                         DEFAULT_DPU_NUM_OF_VFS,
                         DEFAULT_PF_TOTAL_SF_RESERVED,
+                        false,
                         None,
                         None,
                         ServiceVpcSlots::default(),
@@ -4227,6 +4265,7 @@ done
                 deployment_type,
                 DEFAULT_DPU_NUM_OF_VFS,
                 DEFAULT_PF_TOTAL_SF_RESERVED,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -4244,6 +4283,7 @@ done
                 &[],
                 DEFAULT_DPU_NUM_OF_VFS,
                 DEFAULT_PF_TOTAL_SF_RESERVED,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -4313,12 +4353,257 @@ done
     }
 
     #[test]
+    fn nvconfig_appends_roce_optimized_firmware_when_enabled() {
+        #[derive(Clone, Copy, Debug)]
+        enum Profile {
+            Bf3,
+            Bf3Gb200,
+            Bf4Generic,
+        }
+
+        value_scenarios!(
+            run = |profile: Profile| {
+                let parameters = match profile {
+                    Profile::Bf3 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3,
+                        true,
+                        false,
+                        false,
+                    ),
+                    Profile::Bf3Gb200 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3Gb200,
+                        true,
+                        false,
+                        false,
+                    ),
+                    Profile::Bf4Generic => get_bf4_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        true,
+                        false,
+                        false,
+                    ),
+                }
+                .parameters
+                .unwrap();
+                let has_all_roce = ROCE_OPTIMIZED_FIRMWARE_PARAMETERS.iter().all(|parameter| {
+                    parameters.iter().any(|value| value == parameter)
+                });
+                let omits_pci_switch0_defaults = !parameters.iter().any(|value| {
+                    matches!(
+                        value.as_str(),
+                        "PCI_SWITCH0_UPSTREAM_PORT_BUS=0" | "PCI_SWITCH0_UPSTREAM_PORT_PEX=0"
+                    )
+                });
+                (has_all_roce, omits_pci_switch0_defaults)
+            };
+
+            "BF3 and generic BF4 append all six RoCE keys" {
+                Profile::Bf3 => (true, true),
+                Profile::Bf4Generic => (true, true),
+            }
+
+            "BF3 GB200 appends RoCE keys and still omits firmware-default PCI_SWITCH0 entries" {
+                Profile::Bf3Gb200 => (true, true),
+            }
+        );
+    }
+
+    #[test]
+    fn nvconfig_parameter_counts_stay_within_dpf_budget() {
+        #[derive(Clone, Copy, Debug)]
+        enum Profile {
+            Bf3,
+            Bf3Gb200,
+            Bf4Generic,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        struct Row {
+            profile: Profile,
+            roce_optimized_firmware: bool,
+            enable_delay_host_init: bool,
+            enable_pci_switch_emulation: bool,
+        }
+
+        // Every builder profile × (roce, delay-host-init, pci-switch-emulation)
+        // combination. Counts are fixed by those inputs, so CI is the right place
+        // to catch a future profile change that would exceed DPF's budget.
+        const ROWS: &[(&str, Profile, bool, bool, bool)] = &[
+            ("BF3 / flags off", Profile::Bf3, false, false, false),
+            ("BF3 / delay only", Profile::Bf3, false, true, false),
+            ("BF3 / pci only", Profile::Bf3, false, false, true),
+            ("BF3 / delay+pci", Profile::Bf3, false, true, true),
+            ("BF3 / roce only", Profile::Bf3, true, false, false),
+            ("BF3 / roce+delay", Profile::Bf3, true, true, false),
+            ("BF3 / roce+pci", Profile::Bf3, true, false, true),
+            ("BF3 / all flags", Profile::Bf3, true, true, true),
+            (
+                "BF3 GB200 / flags off",
+                Profile::Bf3Gb200,
+                false,
+                false,
+                false,
+            ),
+            (
+                "BF3 GB200 / delay only",
+                Profile::Bf3Gb200,
+                false,
+                true,
+                false,
+            ),
+            (
+                "BF3 GB200 / pci only",
+                Profile::Bf3Gb200,
+                false,
+                false,
+                true,
+            ),
+            (
+                "BF3 GB200 / delay+pci",
+                Profile::Bf3Gb200,
+                false,
+                true,
+                true,
+            ),
+            (
+                "BF3 GB200 / roce only",
+                Profile::Bf3Gb200,
+                true,
+                false,
+                false,
+            ),
+            (
+                "BF3 GB200 / roce+delay",
+                Profile::Bf3Gb200,
+                true,
+                true,
+                false,
+            ),
+            ("BF3 GB200 / roce+pci", Profile::Bf3Gb200, true, false, true),
+            ("BF3 GB200 / all flags", Profile::Bf3Gb200, true, true, true),
+            (
+                "BF4 generic / flags off",
+                Profile::Bf4Generic,
+                false,
+                false,
+                false,
+            ),
+            (
+                "BF4 generic / delay only",
+                Profile::Bf4Generic,
+                false,
+                true,
+                false,
+            ),
+            (
+                "BF4 generic / pci only",
+                Profile::Bf4Generic,
+                false,
+                false,
+                true,
+            ),
+            (
+                "BF4 generic / delay+pci",
+                Profile::Bf4Generic,
+                false,
+                true,
+                true,
+            ),
+            (
+                "BF4 generic / roce only",
+                Profile::Bf4Generic,
+                true,
+                false,
+                false,
+            ),
+            (
+                "BF4 generic / roce+delay",
+                Profile::Bf4Generic,
+                true,
+                true,
+                false,
+            ),
+            (
+                "BF4 generic / roce+pci",
+                Profile::Bf4Generic,
+                true,
+                false,
+                true,
+            ),
+            (
+                "BF4 generic / all flags",
+                Profile::Bf4Generic,
+                true,
+                true,
+                true,
+            ),
+        ];
+
+        check_values(
+            ROWS.iter().map(
+                |(
+                    scenario,
+                    profile,
+                    roce_optimized_firmware,
+                    enable_delay_host_init,
+                    enable_pci_switch_emulation,
+                )| Check {
+                    scenario,
+                    input: Row {
+                        profile: *profile,
+                        roce_optimized_firmware: *roce_optimized_firmware,
+                        enable_delay_host_init: *enable_delay_host_init,
+                        enable_pci_switch_emulation: *enable_pci_switch_emulation,
+                    },
+                    expect: true,
+                },
+            ),
+            |row: Row| {
+                let parameters = match row.profile {
+                    Profile::Bf3 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3,
+                        row.roce_optimized_firmware,
+                        row.enable_delay_host_init,
+                        row.enable_pci_switch_emulation,
+                    ),
+                    Profile::Bf3Gb200 => get_bf3_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        DpuDeploymentType::Bf3Gb200,
+                        row.roce_optimized_firmware,
+                        row.enable_delay_host_init,
+                        row.enable_pci_switch_emulation,
+                    ),
+                    Profile::Bf4Generic => get_bf4_nvconfig(
+                        16,
+                        DEFAULT_PF_TOTAL_SF_RESERVED,
+                        row.roce_optimized_firmware,
+                        row.enable_delay_host_init,
+                        row.enable_pci_switch_emulation,
+                    ),
+                }
+                .parameters
+                .unwrap();
+                parameters.len() <= MAX_DPF_NVCONFIG_PARAMETERS
+            },
+        );
+    }
+
+    #[test]
     fn gb200_bf3_nvconfig_appends_the_bounded_profile_in_order() {
         let parameters = |deployment_type| {
             get_bf3_nvconfig(
                 16,
                 DEFAULT_PF_TOTAL_SF_RESERVED,
                 deployment_type,
+                false,
                 true,
                 false,
             )
@@ -4389,6 +4674,7 @@ done
             deployment_type,
             DEFAULT_DPU_NUM_OF_VFS,
             DEFAULT_PF_TOTAL_SF_RESERVED,
+            false,
             None,
             None,
             ServiceVpcSlots::default(),
@@ -4484,6 +4770,7 @@ done
             deployment_type,
             DEFAULT_DPU_NUM_OF_VFS,
             DEFAULT_PF_TOTAL_SF_RESERVED,
+            false,
             None,
             None,
             ServiceVpcSlots::default(),
@@ -4548,6 +4835,7 @@ done
                 DpuDeploymentType::Bf3,
                 DEFAULT_DPU_NUM_OF_VFS,
                 DEFAULT_PF_TOTAL_SF_RESERVED,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -4600,6 +4888,7 @@ done
                 DpuDeploymentType::Bf3,
                 16,
                 DEFAULT_PF_TOTAL_SF_RESERVED + 7,
+                false,
                 Some(topology),
                 Some(&interfaces),
                 ServiceVpcSlots::default(),
@@ -5433,6 +5722,7 @@ done
                 deployment_type,
                 DEFAULT_DPU_NUM_OF_VFS,
                 DEFAULT_PF_TOTAL_SF_RESERVED,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -5477,6 +5767,7 @@ done
                 DpuDeploymentType::Bf3,
                 DEFAULT_DPU_NUM_OF_VFS,
                 DEFAULT_PF_TOTAL_SF_RESERVED,
+                false,
                 None,
                 None,
                 ServiceVpcSlots::default(),
@@ -6626,6 +6917,7 @@ done
             16,
             DEFAULT_PF_TOTAL_SF_RESERVED,
             DpuDeploymentType::Bf3,
+            false,
             false,
             false,
         );
