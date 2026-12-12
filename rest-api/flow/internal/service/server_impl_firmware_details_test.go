@@ -163,6 +163,8 @@ func newFirmwareDetailsFixture() *firmwareDetailsFixture {
 // TestFlowServerImpl_GetTrayFirmwareDetails proves composition and failure
 // independence at the public service boundary, without repeating backend parsers.
 func TestFlowServerImpl_GetTrayFirmwareDetails(t *testing.T) {
+	t.Run("artifact locations withheld before proxy serialization", testTrayFirmwareDetailsArtifactLocations)
+
 	tests := []struct {
 		name      string
 		configure func(*firmwareDetailsFixture)
@@ -512,7 +514,7 @@ func TestFlowServerImpl_GetTrayFirmwareDetails(t *testing.T) {
 
 // TestFlowServerImpl_ReadCoreFirmwareDetails pins independent acceptance gates.
 // Missing evidence must not look empty, while typed Core errors and nested
-// presence are forwarded intact for consumers of the Core schema to interpret.
+// presence remain available while action object IDs follow the display filter.
 func TestFlowServerImpl_ReadCoreFirmwareDetails(t *testing.T) {
 	unsupported := pb.FirmwareDetailsReadError_FIRMWARE_DETAILS_READ_ERROR_UNSUPPORTED
 	invalid := pb.FirmwareDetailsReadError_FIRMWARE_DETAILS_READ_ERROR_INVALID_RESPONSE
@@ -592,6 +594,45 @@ func TestFlowServerImpl_ReadCoreFirmwareDetails(t *testing.T) {
 			}
 		})
 	}
+}
+
+// testTrayFirmwareDetailsArtifactLocations proves the public RPC filters before
+// Temporal records its response, while preserving metadata and reader ownership.
+func testTrayFirmwareDetailsArtifactLocations(t *testing.T) {
+	f := newFirmwareDetailsFixture()
+	f.entry.Actions.Stored.Current = append(f.entry.Actions.Stored.Current, &corev1.ComponentCurrentFirmwareWork{
+		Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{
+			FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: proto.String("https://user:private-artifact-data@artifact/image")},
+		}},
+	})
+	f.entry.Actions.Stored.OutstandingRequests = []*corev1.ComponentFirmwareRequest{
+		// NVOS keeps its version even when its object ID contains private input.
+		{Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_Nvos{
+			Nvos: &corev1.ComponentNvosFirmwareTarget{ObjectId: proto.String("//artifact/private-artifact-data"), Version: proto.String("24.10")},
+		}}},
+		// Safe opaque IDs are retained byte-for-byte, including whitespace.
+		{Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_FirmwareObject{
+			FirmwareObject: &corev1.ComponentFirmwareObjectTarget{ObjectId: proto.String(" vendor-%2F-image ")},
+		}}},
+		// The action path must use the stricter ID policy, not the version predicate.
+		{Target: &corev1.ComponentFirmwareWorkTarget{Target: &corev1.ComponentFirmwareWorkTarget_Nvos{
+			Nvos: &corev1.ComponentNvosFirmwareTarget{ObjectId: proto.String(`"\ud800"`), Version: proto.String("24.10")},
+		}}},
+	}
+	original := proto.Clone(f.entry).(*corev1.ComponentFirmwareDetails)
+	want := proto.Clone(f.entry.Actions).(*corev1.ComponentFirmwareActions)
+	want.Stored.Current[1].Target.GetFirmwareObject().ObjectId = nil
+	want.Stored.OutstandingRequests[0].Target.GetNvos().ObjectId = nil
+	want.Stored.OutstandingRequests[2].Target.GetNvos().ObjectId = nil
+
+	response, err := flowRPCClient(t, f.server).GetTrayFirmwareDetails(t.Context(), &pb.GetTrayFirmwareDetailsRequest{Id: "aa:bb:cc:dd:ee:ff"})
+	require.NoError(t, err)
+	encoded, err := protojson.Marshal(response)
+
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), "private-artifact-data")
+	require.True(t, proto.Equal(want, response.GetDetails().GetOperations().GetActions().GetValue()), "only the unsafe IDs may change")
+	require.True(t, proto.Equal(original, f.entry), "source evidence remains owned by the reader")
 }
 
 // TestBoundFirmwareDetailsResponse protects optional-first degradation and the

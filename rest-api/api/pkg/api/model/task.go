@@ -24,6 +24,15 @@ var ProtoToAPITaskStatusName = map[flowv1.TaskStatus]string{
 	flowv1.TaskStatus_TASK_STATUS_WAITING:    "Pending",
 }
 
+// APITaskStatus is the public task lifecycle: Pending, Running, Succeeded, Failed,
+// Terminated, or Unknown. Pending includes tasks waiting for admission.
+type APITaskStatus string
+
+// FromProto uses the shared task vocabulary and keeps future service values unknown.
+func (s *APITaskStatus) FromProto(p flowv1.TaskStatus) {
+	*s = APITaskStatus(enumOr(ProtoToAPITaskStatusName, p, "Unknown"))
+}
+
 // APITaskStats counts non-terminal tasks currently associated with an
 // inventory resource. Pending combines Flow's Waiting and Pending states,
 // while Active represents Running. Every count is serialized, including zero.
@@ -59,6 +68,49 @@ type APITask struct {
 	Created  time.Time        `json:"created"`
 	Updated  time.Time        `json:"updated"`
 	Report   *APITaskReportV1 `json:"report,omitempty"`
+}
+
+// APITaskTargetGroup groups selected components by their recorded type,
+// using external IDs from retained inventory, including soft-deleted rows.
+type APITaskTargetGroup struct {
+	// Type is the recorded component type.
+	Type string `json:"type"`
+	// ComponentIDs lists external IDs. The containing endpoint defines their order.
+	ComponentIDs []string `json:"componentIds"`
+}
+
+// taskTargetGroupsFromProto matches external identities against the complete
+// recorded selection in service order. Failure returns no partial groups, so a
+// task cannot appear to target fewer components or fall back to internal UUIDs.
+func taskTargetGroupsFromProto(recorded *flowv1.ComponentsByType, external []*flowv1.ExternalRef) ([]APITaskTargetGroup, bool) {
+	groups := []APITaskTargetGroup{}
+	nextTarget := 0
+	for _, group := range recorded.GetGroups() {
+		if len(group.GetComponentIds()) == 0 {
+			continue
+		}
+		componentType, known := ProtoToAPIRackComponentTypeName[group.GetType()]
+		if !known || group.GetType() == flowv1.ComponentType_COMPONENT_TYPE_UNKNOWN {
+			return nil, false
+		}
+		entry := APITaskTargetGroup{Type: componentType, ComponentIDs: []string{}}
+		for range group.GetComponentIds() {
+			if nextTarget >= len(external) {
+				return nil, false
+			}
+			target := external[nextTarget]
+			if target.GetType() != group.GetType() || target.GetId() == "" {
+				return nil, false
+			}
+			entry.ComponentIDs = append(entry.ComponentIDs, target.GetId())
+			nextTarget++
+		}
+		groups = append(groups, entry)
+	}
+	if nextTarget != len(external) {
+		return nil, false
+	}
+	return groups, true
 }
 
 // APITaskReportV1Status enumerates per-stage and per-step execution

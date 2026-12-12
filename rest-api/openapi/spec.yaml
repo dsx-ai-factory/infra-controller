@@ -18641,6 +18641,71 @@ paths:
         in: path
         required: true
         description: Component ID or component MAC address
+    get:
+      summary: Get Tray firmware state
+      operationId: get-tray-firmware-state
+      description: |-
+        Read live installed firmware, effective expected firmware, recorded Core actions, and outstanding Flow firmware tasks for a compute tray, NVLink switch, or power shelf. Accepts the same component ID or BMC/PMC MAC selector as tray inventory. This request does not start an update.
+
+        Org must have an Infrastructure Provider entity. User must have the Provider Admin role in that Org. The Site must belong to that Provider and have the `flow` capability enabled.
+
+        Each section is collected independently. Installed versions, effective expectations, saved requests, backend jobs, and task status can describe different instants. They do not establish whole-update completion, which image is active or staged, or a universal compliance verdict. A `Running` Flow task does not prove hardware dispatch or correlate to a Core action. A failed Core RPC makes all three Core sections unavailable, while Flow tasks remain independently available.
+
+        All response fields are present. Null indicates unavailable or inapplicable information as documented on each field. Successful empty collections are arrays; unavailable evidence has an explicit read error. An unimplemented Core read or absent evidence reports `Unsupported` in the affected sections. Core read timeouts report `DeadlineExceeded`. Other Core read failures, including permission denials and unavailable dependencies, report `ReadFailed`; a permission denial alone does not identify an older Core. A wrong component identity or entry count in Core's top-level reply reports `InvalidResponse`. An explicit unimplemented-method response from Flow or the site-agent proxy returns HTTP 501; a site worker that cannot execute the proxy workflow can instead time out.
+
+        Component and rack IDs are external inventory identifiers. A tray can be read by MAC before it has a managed component ID. Task targets use retained inventory, including soft-deleted rows, at read time; they are not historical copies saved with the task. Internal hardware UUIDs are never substituted for external IDs. Unavailable target identities set the task's `rackId` and `targets` to null with a `targetsError`, while preserving the task's other fields.
+
+        Tray tasks include only recorded membership within the tray's current rack; firmware work on a shelf does not imply work on other rack members. After a successful task-store read, more than 256 outstanding firmware tasks across that rack makes `operations.tasks` unavailable with `tasksError: LimitExceeded`, before filtering for this tray. For selected tasks waiting for admission, the separate waiting-context limit is 256 nonterminal tasks of all types across the rack; exceeding it sets `waitingContext.error: LimitExceeded` while retaining the firmware tasks.
+
+        Flow limits the encoded proxy response to 1,991,680 bytes, independently of HTTP response size. On overflow, it first removes populated waiting references, then successful external target identities, then the complete task section, reporting `LimitExceeded` at each affected section. Existing errors in retained sections are preserved and target selections are never truncated. If the remaining response still exceeds the allowance, the request fails with HTTP 429.
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site that owns the tray.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Tray firmware state, including independently unavailable sections.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrayFirmwareState'
+        '400':
+          description: The Org has no Infrastructure Provider, the site selector is invalid, missing, or names a site that does not exist, the component selector is empty or malformed, or the selected component type does not support firmware state reads.
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: No tray matches the component ID or MAC address.
+          $ref: '#/components/responses/GenericHttpError'
+        '412':
+          description: Flow is disabled for the Site, or the selector matches multiple trays.
+          $ref: '#/components/responses/GenericHttpError'
+        '429':
+          description: Request throttling, or the encoded Flow response still exceeds its allowance after the task section is removed. Retrying may resolve throttling, but an unchanged oversized response requires reducing the returned data.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Internal or dependency failure.
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: Flow or the site-agent proxy explicitly reports that the firmware state method is unimplemented.
+          $ref: '#/components/responses/GenericHttpError'
+        '502':
+          description: Flow returned a response without tray firmware state.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: Flow or inventory reports an Unavailable status. Other connection failures can return HTTP 500.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: The Flow inventory read or proxy execution reached its deadline, or the REST caller stopped waiting. A deadline in an independently collected section can instead appear as a read error in an HTTP 200 response.
+          $ref: '#/components/responses/GatewayTimeoutError'
+      tags:
+        - Tray
     patch:
       summary: Firmware update a Tray
       operationId: firmware-update-tray
@@ -31849,19 +31914,75 @@ components:
           actionsError: NotLinked
           tasks: []
           tasksError: null
+    TrayFirmwareState:
+      title: TrayFirmwareState
+      type: object
+      description: Firmware information for one tray, using external inventory identifiers. Readable by MAC before a managed
+        component ID exists; unavailable IDs are null without an internal UUID or MAC fallback.
+      required:
+        - id
+        - type
+        - rackId
+        - actual
+        - desired
+        - operations
+      properties:
+        id:
+          type:
+          - string
+          - 'null'
+          description: External inventory component ID, matching the tray's ID. Null until the inventory member has a
+            managed Core identity or when the service or proxy does not supply the ID.
+        type:
+          type: string
+          description: Tray type; `Unknown` is reserved for an unrecognized service value.
+          enum:
+          - Compute
+          - NVSwitch
+          - PowerShelf
+          - Unknown
+        rackId:
+          type:
+          - string
+          - 'null'
+          description: External inventory ID of the tray's assigned rack, including a retained soft-deleted rack.
+            Null without rack assignment, when its external identity cannot be read, or when the service or proxy
+            does not supply the ID.
+        actual:
+          $ref: '#/components/schemas/FirmwareObservation'
+        desired:
+          $ref: '#/components/schemas/ExpectedFirmware'
+        operations:
+          $ref: '#/components/schemas/FirmwareOperations'
+      example:
+        id: null
+        type: NVSwitch
+        rackId: rack-01
+        actual:
+          observed: null
+          entries: []
+          error: NotLinked
+        desired:
+          observed: null
+          host: null
+          comparisons: null
+          error: NotLinked
+        operations:
+          actions: []
+          actionsError:
+            read: NotLinked
+            stored: null
+            rackContext: null
+            backend: null
+          tasks: []
+          tasksError: null
     FirmwareObservation:
       title: FirmwareObservation
       type: object
       description: Live firmware inventory. Individual member failures remain alongside healthy members.
         Reported versions do not establish active or staged image choice, or update completion.
-      required: [source, observed, entries, error]
+      required: [observed, entries, error]
       properties:
-        source:
-          oneOf:
-            - $ref: '#/components/schemas/FirmwareSource'
-            - type: 'null'
-          description: Selected `Redfish` or `RMS` reader, including after a read failure.
-            Null if selection did not complete or the source is unavailable or unrecognized.
         observed:
           type: [string, 'null']
           format: date-time
@@ -31878,7 +31999,6 @@ components:
             - type: 'null'
           description: Collection read failure, or null on success. Individual member failures remain in entries.
       example:
-        source: Redfish
         observed: '2026-11-30T18:00:02Z'
         entries:
           - inventoryId: BMC_Firmware
@@ -31931,16 +32051,10 @@ components:
     ExpectedFirmware:
       title: ExpectedFirmware
       type: object
-      description: Effective configured host defaults or logical RMS comparisons, independent of an operation's requested firmware.
+      description: Effective configured host defaults or logical firmware comparisons, independent of an operation's requested firmware.
         Exactly one of `host` or `comparisons` is populated on success. Both are null when `error` is set.
-      required: [source, observed, host, comparisons, error]
+      required: [observed, host, comparisons, error]
       properties:
-        source:
-          oneOf:
-            - $ref: '#/components/schemas/FirmwareSource'
-            - type: 'null'
-          description: Selected `EffectiveHostConfiguration` or `RMS` source, including after a read failure.
-            Null if selection did not complete or the source is unavailable or unrecognized.
         observed:
           type: [string, 'null']
           format: date-time
@@ -31952,7 +32066,7 @@ components:
           description: Matched effective host configuration, or null for comparisons or an unavailable result.
         comparisons:
           type: [array, 'null']
-          description: Logical RMS comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result;
+          description: Logical firmware comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result;
             an available empty comparison is an empty array. Rows do not identify physical inventory instances or prove complete manifest compliance.
           items:
             $ref: '#/components/schemas/FirmwareComparison'
@@ -31962,7 +32076,6 @@ components:
             - type: 'null'
           description: Expectation read failure, or null on success. A failure leaves host and comparisons null.
       example:
-        source: EffectiveHostConfiguration
         observed: null
         host:
           vendor: dell
@@ -32014,7 +32127,7 @@ components:
     FirmwareComparison:
       title: FirmwareComparison
       type: object
-      description: A logical RMS component and SKU comparison. Classifications come from RMS;
+      description: A logical component and SKU comparison. Classifications come from the firmware provider;
         they are not calculated from installed inventory.
       required: [componentName, proposedVersion, sku, status]
       properties:
@@ -32026,7 +32139,7 @@ components:
           description: Proposed manifest version, or null when unavailable. Does not fall back to installed firmware.
         sku:
           type: [string, 'null']
-          description: RMS SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
+          description: Firmware SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
         status:
           type: string
           description: Reported logical classification. `Unspecified` means no classification was supplied;
@@ -32037,13 +32150,6 @@ components:
         proposedVersion: '24.10.01'
         sku: null
         status: Mismatched
-    FirmwareSource:
-      title: FirmwareSource
-      type: string
-      description: Selected reader or effective configuration source, retained after a read failure.
-        Null when selection did not complete or the source is unavailable or unrecognized.
-      enum: [Redfish, RMS, EffectiveHostConfiguration]
-      example: RMS
     FirmwareReadError:
       title: FirmwareReadError
       type: string
@@ -32053,7 +32159,7 @@ components:
         `Disabled` means component management is not configured. `EndpointUnavailable` and `CredentialsUnavailable` describe management access failures.
         `ConfigurationUnavailable` and `ManifestUnavailable` describe missing or unreadable expectation sources.
         `DeadlineExceeded` and `LimitExceeded` describe read limits. `ReadFailed` includes failed reads or inconsistent results reported by a firmware reader.
-        `TrackingReadFailed`, `JobNotFound`, `PollFailed` and `StatusUnavailable` describe unavailable operation evidence.
+        `ReadFailed` also covers unavailable job records or failed status reads; `StatusUnavailable` means no usable job status was returned.
         `InvalidResponse` includes provider replies whose component identities or result counts do not match the request,
         and unrecognized or unspecified error categories.
         Dependency diagnostics, credentials and manifest URLs are excluded.
@@ -32072,9 +32178,6 @@ components:
         - CredentialsUnavailable
         - ConfigurationUnavailable
         - ManifestUnavailable
-        - TrackingReadFailed
-        - JobNotFound
-        - PollFailed
         - StatusUnavailable
       example: Unsupported
     FirmwareOperations:
@@ -32090,7 +32193,7 @@ components:
       properties:
         actions:
           type: array
-          description: Current work, requests, backend jobs, unresolved references, then a local stage. Service order is
+          description: Current work, requests, jobs, then unresolved references. Service order is
             preserved within each category. Usable rows remain visible beside independent read failures.
           items:
             $ref: '#/components/schemas/FirmwareAction'
@@ -32111,11 +32214,14 @@ components:
           - $ref: '#/components/schemas/FirmwareReadError'
           - type: 'null'
           description: Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means
-            the tray has no linked rack; `LimitExceeded` means the list exceeded a service bound. Other read failures retain
+            the tray has no linked rack. `LimitExceeded` means more than 256 outstanding firmware tasks exist across the rack
+            (before tray filtering), or the encoded Flow response still exceeds its size allowance after optional data
+            is removed. Other read failures retain
             their reported category. This does not describe the result of executing a task.
       example:
         actions:
-        - current:
+        - kind: Current
+          current:
             target:
               host:
                 type: BMC
@@ -32125,11 +32231,9 @@ components:
               nvos: null
             jobId: firmware-job-7
             started: '2026-12-03T18:00:01Z'
-            passwordRecoveryJobId: null
           request: null
           job: null
           unresolved: null
-          localStage: null
         actionsError: null
         tasks:
         - id: bbbbbbbb-2222-4222-8222-222222222222
@@ -32153,8 +32257,8 @@ components:
           - BMC
           overrideReadinessCheck: false
           overrideVersionCheck: false
-          startTime: null
-          endTime: null
+          requestedWindowStart: null
+          requestedWindowEnd: null
           waitingContext:
             activeConflicts:
             - id: aaaaaaaa-1111-4111-8111-111111111111
@@ -32195,44 +32299,93 @@ components:
           - $ref: '#/components/schemas/FirmwareReadError'
           - type: 'null'
           description: Backend evidence read failure, including disabled or unavailable access. `Unsupported` means the section
-            was omitted or the backend reader does not support this component. A completed tracking reply can retain a local stage after a tracking failure.
+            was omitted or the backend reader does not support this component.
       example:
         read: null
         stored: null
         rackContext: NotFound
         backend: null
+    FirmwareActionKind:
+      title: FirmwareActionKind
+      type: string
+      description: Identifies the single populated firmware action payload.
+      enum: [Current, Request, Job, Unresolved]
+      example: Current
+    TaskStatus:
+      title: TaskStatus
+      type: string
+      description: Public task status. Waiting and admitted pending tasks both report `Pending`;
+        `Running` does not prove hardware dispatch. `Unknown` includes unrecognized service values.
+      enum: [Pending, Running, Unknown, Succeeded, Failed, Terminated]
+      example: Pending
     FirmwareAction:
       title: FirmwareAction
       type: object
       description: One independent firmware work record. Exactly one payload is populated. Records have no synthetic action
         ID and are not correlated into a whole-update history.
       required:
+      - kind
       - current
       - request
       - job
       - unresolved
-      - localStage
-      # A conditional enforces one populated payload without changing SDK field types.
+      # Match the kind to exactly one payload without changing SDK field types.
       if:
         oneOf:
-        - properties:
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Current
             current:
               type: object
-        - properties:
+            request:
+              type: 'null'
+            job:
+              type: 'null'
+            unresolved:
+              type: 'null'
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Request
+            current:
+              type: 'null'
             request:
               type: object
-        - properties:
+            job:
+              type: 'null'
+            unresolved:
+              type: 'null'
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Job
+            current:
+              type: 'null'
+            request:
+              type: 'null'
             job:
               type: object
-        - properties:
             unresolved:
-              type: object
-        - properties:
-            localStage:
+              type: 'null'
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Unresolved
+            current:
+              type: 'null'
+            request:
+              type: 'null'
+            job:
+              type: 'null'
+            unresolved:
               type: object
       else:
         not: {}
       properties:
+        kind:
+          $ref: '#/components/schemas/FirmwareActionKind'
+          description: Identifies the single populated payload.
         current:
           oneOf:
           - $ref: '#/components/schemas/FirmwareCurrentWork'
@@ -32253,12 +32406,8 @@ components:
           - $ref: '#/components/schemas/FirmwareUnresolvedReference'
           - type: 'null'
           description: Retained job reference with unknown state; null for other record kinds.
-        localStage:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareLocalStage'
-          - type: 'null'
-          description: Process-local submission stage; null for other record kinds.
       example:
+        kind: Current
         current:
           target:
             host:
@@ -32269,11 +32418,9 @@ components:
             nvos: null
           jobId: firmware-job-7
           started: '2026-12-03T18:00:01Z'
-          passwordRecoveryJobId: null
         request: null
         job: null
         unresolved: null
-        localStage: null
     FirmwareCurrentWork:
       title: FirmwareCurrentWork
       type: object
@@ -32283,7 +32430,6 @@ components:
       - target
       - jobId
       - started
-      - passwordRecoveryJobId
       properties:
         target:
           oneOf:
@@ -32301,11 +32447,6 @@ components:
           - 'null'
           description: Recorded start time, or null without a usable timestamp. Poll times do not substitute for the start.
           format: date-time
-        passwordRecoveryJobId:
-          type:
-          - string
-          - 'null'
-          description: Separate recorded password-recovery job handle, or null when unknown.
       example:
         target:
           host:
@@ -32316,7 +32457,6 @@ components:
           nvos: null
         jobId: firmware-job-7
         started: '2026-12-03T18:00:01Z'
-        passwordRecoveryJobId: null
     FirmwareRequest:
       title: FirmwareRequest
       type: object
@@ -32479,7 +32619,6 @@ components:
       - kind
       - jobId
       - state
-      - source
       - observed
       properties:
         kind:
@@ -32491,11 +32630,6 @@ components:
         state:
           $ref: '#/components/schemas/FirmwareJobState'
           description: Reported nonterminal state. `Unknown` means the service value is unrecognized.
-        source:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareSource'
-          - type: 'null'
-          description: Selected reader, or null when absent or unrecognized.
         observed:
           type:
           - string
@@ -32506,7 +32640,6 @@ components:
         kind: FirmwareObject
         jobId: firmware-job-7
         state: InProgress
-        source: RMS
         observed: '2026-12-03T18:00:05Z'
     FirmwareUnresolvedReference:
       title: FirmwareUnresolvedReference
@@ -32517,7 +32650,6 @@ components:
       - kind
       - jobId
       - error
-      - source
       - observed
       properties:
         kind:
@@ -32529,11 +32661,6 @@ components:
         error:
           $ref: '#/components/schemas/FirmwareReadError'
           description: Reason the job state could not be established; always non-null for this record.
-        source:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareSource'
-          - type: 'null'
-          description: Selected reader, or null when absent or unrecognized.
         observed:
           type:
           - string
@@ -32543,41 +32670,7 @@ components:
       example:
         kind: SwitchSystemImage
         jobId: image-job-4
-        error: JobNotFound
-        source: RMS
-        observed: '2026-12-03T18:00:05Z'
-    FirmwareLocalStage:
-      title: FirmwareLocalStage
-      type: object
-      description: A firmware-object phase sampled in one updater process. It can change before the reply, differ between
-        replicas, or disappear on restart. No durable admission is implied.
-      required:
-      - state
-      - systemImageJobId
-      - source
-      - observed
-      properties:
-        state:
-          $ref: '#/components/schemas/FirmwareLocalStageState'
-          description: "`Queued` or `Submitting`; neither proves backend acceptance. `Unknown` means an unrecognized service value."
-        systemImageJobId:
-          type: string
-          description: Preceding system-image handle, not a whole-update identity.
-        source:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareSource'
-          - type: 'null'
-          description: Selected reader, or null when absent or unrecognized.
-        observed:
-          type:
-          - string
-          - 'null'
-          description: NICo backend reply receipt time, not the time of the local-stage sample; null without a usable receipt.
-          format: date-time
-      example:
-        state: Queued
-        systemImageJobId: image-job-4
-        source: RMS
+        error: ReadFailed
         observed: '2026-12-03T18:00:05Z'
     FirmwareTask:
       title: FirmwareTask
@@ -32598,8 +32691,8 @@ components:
       - subTargets
       - overrideReadinessCheck
       - overrideVersionCheck
-      - startTime
-      - endTime
+      - requestedWindowStart
+      - requestedWindowEnd
       - waitingContext
       properties:
         id:
@@ -32631,16 +32724,8 @@ components:
             retained inventory could not resolve the selection. Other read failures retain their reported category.
             No internal UUID substitutes for missing inventory identity.
         status:
-          type: string
-          description: Public task status. `Waiting` and admitted `Pending` both report `Pending`; `Running` does not prove hardware
-            dispatch.
-          enum:
-          - Pending
-          - Running
-          - Unknown
-          - Succeeded
-          - Failed
-          - Terminated
+          $ref: '#/components/schemas/TaskStatus'
+          description: Public task status; waiting for admission and admitted pending work both report Pending.
         created:
           type:
           - string
@@ -32675,14 +32760,14 @@ components:
         overrideVersionCheck:
           type: boolean
           description: Whether the request asked to bypass the updater version check. The effect depends on backend support.
-        startTime:
+        requestedWindowStart:
           type:
           - integer
           - 'null'
           description: Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null;
             the requested window does not establish whether the selected backend enforces it.
           format: int64
-        endTime:
+        requestedWindowEnd:
           type:
           - integer
           - 'null'
@@ -32717,8 +32802,8 @@ components:
         - BMC
         overrideReadinessCheck: false
         overrideVersionCheck: false
-        startTime: null
-        endTime: null
+        requestedWindowStart: null
+        requestedWindowEnd: null
         waitingContext:
           activeConflicts:
           - id: aaaaaaaa-1111-4111-8111-111111111111
@@ -32747,7 +32832,7 @@ components:
           - CDU
         componentIds:
           type: array
-          description: External inventory component IDs in recorded selection order.
+          description: External inventory component IDs in ascending lexical order within each component type.
           items:
             type: string
       example:
@@ -32901,16 +32986,6 @@ components:
       - Queued
       - InProgress
       - Verifying
-      - Unknown
-      example: Queued
-    FirmwareLocalStageState:
-      title: FirmwareLocalStageState
-      type: string
-      description: Process-local submission phase. `Queued` can persist after the preceding image completes; `Submitting` does
-        not prove acceptance.
-      enum:
-      - Queued
-      - Submitting
       - Unknown
       example: Queued
     FirmwareTaskOperation:

@@ -111,7 +111,7 @@ func TestAPITrayPowerState_FromProto(t *testing.T) {
 				assert.Equal(t, cutil.GetPtr(time.Date(2026, 10, 7, 17, 55, 0, 0, time.UTC)), task.Created)
 				assert.Equal(t, cutil.GetPtr(time.Date(2026, 10, 7, 17, 56, 0, 0, time.UTC)), task.Updated)
 				assert.Nil(t, task.Started)
-				assert.Equal(t, []APIPowerTaskTargetGroup{
+				assert.Equal(t, []APITaskTargetGroup{
 					{Type: "CDU", ComponentIDs: []string{"cdu-inventory-id"}},
 					{Type: "NVSwitch", ComponentIDs: []string{"z-switch", "a-switch", "a-switch"}},
 					{Type: "PowerShelf", ComponentIDs: []string{"z-switch"}},
@@ -256,7 +256,7 @@ func TestAPITrayPowerState_FromProto(t *testing.T) {
 				assert.Equal(t, cutil.GetPtr(APIPowerReadError("NotLinked")), failed.TargetsError)
 				assert.Equal(t, "458746fb-4124-465a-b522-ff2a9eb99d39", healthy.ID)
 				assert.Equal(t, cutil.GetPtr("rack-inventory-id"), healthy.RackID)
-				assert.Equal(t, []APIPowerTaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"managed-compute"}}}, healthy.Targets)
+				assert.Equal(t, []APITaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"managed-compute"}}}, healthy.Targets)
 				assert.Nil(t, healthy.TargetsError)
 				assert.NotContains(t, encoded, "partial-rack-id")
 				assert.NotContains(t, encoded, "partial-switch-id")
@@ -398,7 +398,7 @@ func TestAPIPowerTask_FromProto(t *testing.T) {
 			check: func(t *testing.T, got APIPowerTask) {
 				assert.Equal(t, &APIPowerTaskWaitingContext{ActiveConflicts: []APITaskSummary{}, EarlierWaiting: []APITaskSummary{}}, got.WaitingContext)
 				assert.Equal(t, cutil.GetPtr("rack-inventory-id"), got.RackID)
-				assert.Equal(t, []APIPowerTaskTargetGroup{}, got.Targets)
+				assert.Equal(t, []APITaskTargetGroup{}, got.Targets)
 			},
 		},
 		{

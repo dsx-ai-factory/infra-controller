@@ -31,8 +31,6 @@ type FirmwareJob struct {
 	JobId string `json:"jobId"`
 	// Reported nonterminal state. `Unknown` means the service value is unrecognized.
 	State FirmwareJobState `json:"state"`
-	// Selected reader, or null when absent or unrecognized.
-	Source NullableFirmwareSource `json:"source"`
 	// Time NICo received the backend reply, not a remote job timestamp; null without a usable receipt.
 	Observed NullableTime `json:"observed"`
 }
@@ -43,12 +41,11 @@ type _FirmwareJob FirmwareJob
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareJob(kind FirmwareJobKind, jobId string, state FirmwareJobState, source NullableFirmwareSource, observed NullableTime) *FirmwareJob {
+func NewFirmwareJob(kind FirmwareJobKind, jobId string, state FirmwareJobState, observed NullableTime) *FirmwareJob {
 	this := FirmwareJob{}
 	this.Kind = kind
 	this.JobId = jobId
 	this.State = state
-	this.Source = source
 	this.Observed = observed
 	return &this
 }
@@ -133,32 +130,6 @@ func (o *FirmwareJob) SetState(v FirmwareJobState) {
 	o.State = v
 }
 
-// GetSource returns the Source field value
-// If the value is explicit nil, the zero value for FirmwareSource will be returned
-func (o *FirmwareJob) GetSource() FirmwareSource {
-	if o == nil || o.Source.Get() == nil {
-		var ret FirmwareSource
-		return ret
-	}
-
-	return *o.Source.Get()
-}
-
-// GetSourceOk returns a tuple with the Source field value
-// and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareJob) GetSourceOk() (*FirmwareSource, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.Source.Get(), o.Source.IsSet()
-}
-
-// SetSource sets field value
-func (o *FirmwareJob) SetSource(v FirmwareSource) {
-	o.Source.Set(&v)
-}
-
 // GetObserved returns the Observed field value
 // If the value is explicit nil, the zero value for time.Time will be returned
 func (o *FirmwareJob) GetObserved() time.Time {
@@ -198,7 +169,6 @@ func (o FirmwareJob) ToMap() (map[string]interface{}, error) {
 	toSerialize["kind"] = o.Kind
 	toSerialize["jobId"] = o.JobId
 	toSerialize["state"] = o.State
-	toSerialize["source"] = o.Source.Get()
 	toSerialize["observed"] = o.Observed.Get()
 	return toSerialize, nil
 }
@@ -238,9 +208,6 @@ func (o *FirmwareJob) decodeOneOfVariant(data []byte, strict bool) error {
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
-	}
-	if _, exists := allProperties["source"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "source")
 	}
 	if _, exists := allProperties["observed"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "observed")
