@@ -11054,15 +11054,16 @@ Expected by Flow but not found in the component manager service </p></td>
                   <td>components</td>
                   <td><a href="#v1.WouldBeTaskComponent">WouldBeTaskComponent</a></td>
                   <td>repeated</td>
-                  <td><p>Components the task would operate on. </p></td>
+                  <td><p>Components the operation rule would operate on. </p></td>
                 </tr>
 
                 <tr>
                   <td>skipped_components</td>
                   <td><a href="#v1.WouldBeTaskComponent">WouldBeTaskComponent</a></td>
                   <td>repeated</td>
-                  <td><p>Components selected by the request but excluded before execution
-(only possible with EXECUTION_MODE_BEST_EFFORT). </p></td>
+                  <td><p>Components selected by the request but not operated on: excluded
+before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the
+operation rule has no step for. </p></td>
                 </tr>
 
                 <tr>
@@ -12520,7 +12521,7 @@ Known disagreement takes precedence and reports Mixed instead.</p></td>
               <tr>
                 <td>TASK_ADMISSION_RUN</td>
                 <td>1</td>
-                <td><p>No conflicting active task; the task would start immediately.</p></td>
+                <td><p>No conflicting active task, so admission would neither queue nor reject.</p></td>
               </tr>
 
               <tr>

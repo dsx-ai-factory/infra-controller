@@ -809,7 +809,7 @@ message SubmitTaskResponse {
 // TaskAdmission is the conflict outcome a task would have if it were submitted.
 enum TaskAdmission {
     TASK_ADMISSION_UNSPECIFIED = 0;
-    // No conflicting active task; the task would start immediately.
+    // No conflicting active task, so admission would neither queue nor reject.
     TASK_ADMISSION_RUN = 1;
     // A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE;
     // the task would wait until the rack is available.
@@ -835,10 +835,11 @@ message WouldBeTaskComponent {
 message WouldBeTask {
     UUID rack_id = 1;
     string rack_name = 2;
-    // Components the task would operate on.
+    // Components the operation rule would operate on.
     repeated WouldBeTaskComponent components = 3;
-    // Components selected by the request but excluded before execution
-    // (only possible with EXECUTION_MODE_BEST_EFFORT).
+    // Components selected by the request but not operated on: excluded
+    // before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the
+    // operation rule has no step for.
     repeated WouldBeTaskComponent skipped_components = 4;
     // The operation rule that would be applied. rule_id is unset when the
     // built-in default rule applies.

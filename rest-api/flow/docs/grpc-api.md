@@ -3266,8 +3266,8 @@ execution time, such as component readiness, are not evaluated.
 | ----- | ---- | ----- | ----------- |
 | rack_id | [UUID](#v1-UUID) |  |  |
 | rack_name | [string](#string) |  |  |
-| components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components the task would operate on. |
-| skipped_components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components selected by the request but excluded before execution (only possible with EXECUTION_MODE_BEST_EFFORT). |
+| components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components the operation rule would operate on. |
+| skipped_components | [WouldBeTaskComponent](#v1-WouldBeTaskComponent) | repeated | Components selected by the request but not operated on: excluded before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the operation rule has no step for. |
 | rule_id | [UUID](#v1-UUID) | optional | The operation rule that would be applied. rule_id is unset when the built-in default rule applies. |
 | rule_name | [string](#string) |  |  |
 | admission | [TaskAdmission](#v1-TaskAdmission) |  |  |
@@ -3731,7 +3731,7 @@ TaskAdmission is the conflict outcome a task would have if it were submitted.
 | Name | Number | Description |
 | ---- | ------ | ----------- |
 | TASK_ADMISSION_UNSPECIFIED | 0 |  |
-| TASK_ADMISSION_RUN | 1 | No conflicting active task; the task would start immediately. |
+| TASK_ADMISSION_RUN | 1 | No conflicting active task, so admission would neither queue nor reject. |
 | TASK_ADMISSION_QUEUE | 2 | A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE; the task would wait until the rack is available. |
 | TASK_ADMISSION_REJECT | 3 | The task would not be admitted (conflicting task with CONFLICT_STRATEGY_REJECT, or the rack&#39;s waiting queue is full). A real submission of the same request fails as a whole. |
 

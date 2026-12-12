@@ -15,6 +15,7 @@ import (
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/conflict"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
 	identifier "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/Identifier"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
@@ -156,6 +157,45 @@ func TestManagerImpl_PreviewTask_ExecutionMode(t *testing.T) {
 			require.NotEmpty(t, previews[0].Skipped[0].Reason)
 		})
 	}
+}
+
+// TestManagerImpl_PreviewTask_RuleScope proves the preview lists what the rule
+// operates on, not everything the selection resolved: the default AC power
+// cycle rule only has a compute step.
+func TestManagerImpl_PreviewTask_RuleScope(t *testing.T) {
+	rackID := uuid.New()
+	selected := newTestRack(rackID, "rack-1")
+	compute := newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeCompute, "compute-1")
+	nvswitch := newTestComponent(uuid.New(), rackID, devicetypes.ComponentTypeNVSwitch, "switch-1")
+	selected.AddComponent(compute)
+	selected.AddComponent(nvswitch)
+
+	info, err := (&operations.PowerControlTaskInfo{Operation: operations.PowerOperationColdReset}).Marshal()
+	require.NoError(t, err)
+	req := previewRackRequest(t, rackID, operation.ConflictStrategyReject)
+	req.Operation = operation.Wrapper{
+		Type: taskcommon.TaskTypePowerControl,
+		Code: taskcommon.OpCodePowerControlColdReset,
+		Info: info,
+	}
+
+	store := &managerTaskStore{}
+	m := &ManagerImpl{
+		inventoryStore:   &submitTaskInventory{rack: selected},
+		taskStore:        store,
+		ruleResolver:     operationrules.NewResolver(store),
+		conflictResolver: conflict.NewResolver(store),
+	}
+
+	previews, err := m.PreviewTask(t.Context(), req)
+
+	require.NoError(t, err)
+	require.Len(t, previews, 1)
+	require.Len(t, previews[0].Components, 1)
+	require.Equal(t, compute.Info.ID, previews[0].Components[0].ID)
+	require.Len(t, previews[0].Skipped, 1)
+	require.Equal(t, nvswitch.Info.ID, previews[0].Skipped[0].ID)
+	require.NotEmpty(t, previews[0].Skipped[0].Reason)
 }
 
 // TestManagerImpl_PreviewTask_Unsupported proves unsupported requests are

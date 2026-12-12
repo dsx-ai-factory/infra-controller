@@ -772,7 +772,7 @@ type TaskAdmission int32
 
 const (
 	TaskAdmission_TASK_ADMISSION_UNSPECIFIED TaskAdmission = 0
-	// No conflicting active task; the task would start immediately.
+	// No conflicting active task, so admission would neither queue nor reject.
 	TaskAdmission_TASK_ADMISSION_RUN TaskAdmission = 1
 	// A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE;
 	// the task would wait until the rack is available.
@@ -6916,10 +6916,11 @@ type WouldBeTask struct {
 	state    protoimpl.MessageState `protogen:"open.v1"`
 	RackId   *UUID                  `protobuf:"bytes,1,opt,name=rack_id,json=rackId,proto3" json:"rack_id,omitempty"`
 	RackName string                 `protobuf:"bytes,2,opt,name=rack_name,json=rackName,proto3" json:"rack_name,omitempty"`
-	// Components the task would operate on.
+	// Components the operation rule would operate on.
 	Components []*WouldBeTaskComponent `protobuf:"bytes,3,rep,name=components,proto3" json:"components,omitempty"`
-	// Components selected by the request but excluded before execution
-	// (only possible with EXECUTION_MODE_BEST_EFFORT).
+	// Components selected by the request but not operated on: excluded
+	// before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the
+	// operation rule has no step for.
 	SkippedComponents []*WouldBeTaskComponent `protobuf:"bytes,4,rep,name=skipped_components,json=skippedComponents,proto3" json:"skipped_components,omitempty"`
 	// The operation rule that would be applied. rule_id is unset when the
 	// built-in default rule applies.

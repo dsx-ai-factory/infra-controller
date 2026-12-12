@@ -97,7 +97,19 @@ func (m *ManagerImpl) PreviewTask(
 		targetRack := targets.racks[id]
 		resolution := targets.resolutions[id]
 
-		preview := TaskPreview{RackID: id, RackName: targetRack.Info.Name}
+		rule, err := m.resolveOperationRule(ctx, req.Operation, id)
+		if err != nil {
+			return nil, err
+		}
+		stepTypes := map[devicetypes.ComponentType]struct{}{}
+		for _, step := range rule.RuleDefinition.Steps {
+			stepTypes[step.ComponentType] = struct{}{}
+		}
+
+		preview := TaskPreview{
+			RackID: id, RackName: targetRack.Info.Name,
+			RuleID: rule.ID, RuleName: rule.Name,
+		}
 
 		skipped := map[uuid.UUID]struct{}{}
 		if resolution != nil {
@@ -112,14 +124,16 @@ func (m *ManagerImpl) PreviewTask(
 			if _, isSkipped := skipped[c.Info.ID]; isSkipped {
 				continue
 			}
-			preview.Components = append(preview.Components, PreviewComponent{Type: c.Type, ID: c.Info.ID})
+			pc := PreviewComponent{Type: c.Type, ID: c.Info.ID}
+			// Only component types with a rule step are operated on; the rule,
+			// not the selection, decides the execution scope.
+			if _, ok := stepTypes[c.Type]; !ok {
+				pc.Reason = "component type has no step in the operation rule"
+				preview.Skipped = append(preview.Skipped, pc)
+				continue
+			}
+			preview.Components = append(preview.Components, pc)
 		}
-
-		rule, err := m.resolveOperationRule(ctx, req.Operation, id)
-		if err != nil {
-			return nil, err
-		}
-		preview.RuleID, preview.RuleName = rule.ID, rule.Name
 
 		// Build the task exactly as SubmitTask does so the conflict check sees
 		// the same operation and component membership.
