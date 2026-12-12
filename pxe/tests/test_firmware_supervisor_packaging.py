@@ -329,6 +329,7 @@ class FirmwareSupervisorPackagingTest(unittest.TestCase):
                 image = self.directory / f"{arch}-image"
                 helper = image / "opt/forge" / SUPERVISOR
                 gpu_cli = image / "usr/bin/nvidia-container-cli"
+                nerdctl = image / "usr/local/bin/nerdctl"
                 for guard in ("if [ ! -e $bin ]", "$(ldd ${bin} | fgrep -c 'not found')"):
                     matching = [(binaries, body) for binaries, body in loops if guard in body]
                     self.assertEqual(len(matching), 1, guard)
@@ -355,10 +356,11 @@ class FirmwareSupervisorPackagingTest(unittest.TestCase):
                     # GPU containers cannot start without the host CLI or its libraries.
                     ("missing GPU CLI", gpu_cli, False, False, 1),
                     ("missing GPU CLI library", gpu_cli, True, True, 1),
+                    ("missing nerdctl", nerdctl, False, False, 1),
                 ]
                 for name, checked_binary, present, missing_library, expected_exit in cases:
                     with self.subTest(check=name):
-                        for binary in (helper, gpu_cli):
+                        for binary in (helper, gpu_cli, nerdctl):
                             binary.write_bytes(b"fixture command")
                         if not present:
                             checked_binary.unlink()
