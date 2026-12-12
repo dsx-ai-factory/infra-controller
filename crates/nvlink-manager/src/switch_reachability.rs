@@ -22,8 +22,8 @@
 //! `nico-api`. The hardware health service can scrape NMX-T, but it is an
 //! optional component. This periodic task fills the gap from inside the API:
 //! each pass opens a TCP connection to every ready switch's NVOS management
-//! address and, on primary switches, to the NMX-T telemetry port that only
-//! they host.
+//! address and, on primary switches, to the configured NMX-T port (the
+//! management port by default).
 //!
 //! A single failed check is routine on a loaded site, so each service is
 //! debounced separately: its alert is raised after
@@ -31,8 +31,9 @@
 //! first check that connects. The stored report is read from the database
 //! each pass rather than remembered here, so a restart or an operator removing
 //! the report cannot leave the two out of step. Only passes without a stored
-//! alert count towards the threshold, and writes are confirmed after they
-//! succeed, so a failed write is retried on the next pass.
+//! alert count towards the threshold. A failed probe at a changed target
+//! refreshes the stored alert while preserving its outage start time. Writes
+//! are confirmed after they succeed, so a failed write is retried on the next pass.
 //!
 //! The streak counts live in memory, so they are only meaningful if the same
 //! replica sees every pass. One replica therefore owns the monitor: it takes
@@ -73,7 +74,7 @@ const SWITCH_REACHABILITY_SOURCE: &str = "switch-reachability-monitor";
 enum SwitchService {
     /// The NVOS management address, probed on every switch.
     Nvos,
-    /// The NMX-T telemetry listener, probed on primary switches.
+    /// The configured NMX-T endpoint, probed on primary switches.
     NmxT,
 }
 
@@ -137,8 +138,9 @@ impl SwitchProber for TcpProber {
 enum AlertAction {
     /// Leave the stored alert, if any, as it is.
     Keep,
-    /// Write the alert: the service failed `threshold` checks in a row without
-    /// a stored alert. Carries the last failure reason and when the run began.
+    /// Write the alert after `threshold` failures without a stored alert, or
+    /// refresh a stored alert for a changed target after a failed probe.
+    /// Carries the last failure reason and when the outage began.
     Set {
         reason: String,
         since: DateTime<Utc>,
@@ -170,32 +172,41 @@ struct UnreachableTracker {
 impl UnreachableTracker {
     /// Records this pass's outcome for one switch service and decides the
     /// action. `failure` is the connection error, or `None` when the service
-    /// accepted a connection. `alert_stored` is whether the switch currently
-    /// carries this service's alert. Only passes without a stored alert count
-    /// towards `threshold`, so an alert removed elsewhere during an ongoing
-    /// outage is written again only after `threshold` further failures. The
-    /// streak is kept until [`Self::confirm`] reports the write succeeded.
+    /// accepted a connection. `stored_alert` is the service's current alert.
+    /// A failed probe at a changed `target` refreshes that alert immediately.
+    /// Only passes without a stored alert count towards `threshold`, so an
+    /// alert removed elsewhere during an ongoing outage is written again only
+    /// after `threshold` further failures. The streak is kept until
+    /// [`Self::confirm`] reports the write succeeded.
     fn observe(
         &mut self,
         key: &StreakKey,
         failure: Option<&str>,
         threshold: u32,
-        alert_stored: bool,
+        stored_alert: Option<&HealthProbeAlert>,
+        target: &str,
     ) -> AlertAction {
         match failure {
             None => {
                 self.streaks.remove(key);
-                if alert_stored {
+                if stored_alert.is_some() {
                     AlertAction::Clear
                 } else {
                     AlertAction::Keep
                 }
             }
-            Some(_) if alert_stored => {
-                self.streaks.remove(key);
-                AlertAction::Keep
-            }
             Some(reason) => {
+                if let Some(alert) = stored_alert {
+                    self.streaks.remove(key);
+                    return if alert.target.as_deref() == Some(target) {
+                        AlertAction::Keep
+                    } else {
+                        AlertAction::Set {
+                            reason: reason.to_string(),
+                            since: alert.in_alert_since.unwrap_or_else(Utc::now),
+                        }
+                    };
+                }
                 let streak = self.streaks.entry(*key).or_insert_with(|| Streak {
                     passes: 0,
                     since: Utc::now(),
@@ -605,16 +616,18 @@ impl SwitchReachabilityMonitor {
                     if failure.is_some() {
                         metrics.probe_failures += 1;
                     }
-                    let alert_stored = stored_alerts
+                    let stored_alert = stored_alerts
                         .iter()
-                        .any(|alert| alert.id == service.probe_id());
+                        .find(|alert| alert.id == service.probe_id());
+                    let target = addr.to_string();
                     let action = tracker.observe(
                         &(outcome.switch_id, *service),
                         failure.as_deref(),
                         threshold,
-                        alert_stored,
+                        stored_alert,
+                        &target,
                     );
-                    actions.push((*service, action, addr.to_string()));
+                    actions.push((*service, action, target));
                 }
                 // A stored alert for a service this switch is no longer eligible
                 // for, such as NMX-T after it stopped being primary, is cleared.
@@ -843,10 +856,13 @@ mod tests {
     fn actions(threshold: u32, passes: &[Pass]) -> Vec<Action> {
         let mut tracker = UnreachableTracker::default();
         let key = (switch(), SwitchService::Nvos);
+        let target = "10.0.0.1:443";
+        let alert = key.1.alert(target.into(), "refused", Utc::now());
         passes
             .iter()
             .map(|(failure, stored)| {
-                let action = tracker.observe(&key, *failure, threshold, *stored);
+                let action =
+                    tracker.observe(&key, *failure, threshold, stored.then_some(&alert), target);
                 tracker.confirm(&key.0, &[(key.1, action.clone())], true);
                 match action {
                     AlertAction::Keep => Action::Keep,
@@ -905,11 +921,11 @@ mod tests {
         let key = (switch(), SwitchService::NmxT);
         let before = Utc::now();
         assert_eq!(
-            tracker.observe(&key, Some("down"), 2, false),
+            tracker.observe(&key, Some("down"), 2, None, "10.0.0.1:9351"),
             AlertAction::Keep
         );
         let AlertAction::Set { since, reason } =
-            tracker.observe(&key, Some("still down"), 2, false)
+            tracker.observe(&key, Some("still down"), 2, None, "10.0.0.1:9351")
         else {
             panic!("second failure should set");
         };
@@ -925,16 +941,57 @@ mod tests {
         );
         assert!(tracker.pending_writes.contains(&key.0));
         assert!(matches!(
-            tracker.observe(&key, Some("down"), 2, false),
+            tracker.observe(&key, Some("down"), 2, None, "10.0.0.1:9351"),
             AlertAction::Set { .. }
         ));
+    }
+
+    #[test]
+    fn stored_alerts_follow_changed_probe_targets_and_retry_failed_writes() {
+        let mut tracker = UnreachableTracker::default();
+        let key = (switch(), SwitchService::NmxT);
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let stored = key.1.alert("10.0.0.1:9352".into(), "old failure", since);
+        let target = "10.0.0.1:9351";
+        let action = tracker.observe(&key, Some("new failure"), 3, Some(&stored), target);
+        assert_eq!(
+            action,
+            AlertAction::Set {
+                reason: "new failure".into(),
+                since,
+            }
+        );
+
+        tracker.confirm(&key.0, &[(key.1, action.clone())], false);
+        let retry = tracker.observe(&key, Some("new failure"), 3, Some(&stored), target);
+        assert_eq!(retry, action);
+        let alerts = desired_alerts(
+            std::slice::from_ref(&stored),
+            &[(key.1, retry.clone(), target.into())],
+        )
+        .expect("changed target rewrites the report");
+        assert_eq!(alerts[0].target.as_deref(), Some(target));
+        assert!(alerts[0].message.contains("10.0.0.1:9351"));
+        assert!(alerts[0].message.contains("new failure"));
+        assert!(!alerts[0].message.contains("9352"));
+        assert_eq!(alerts[0].in_alert_since, Some(since));
+
+        tracker.confirm(&key.0, &[(key.1, retry)], true);
+        assert_eq!(
+            tracker.observe(&key, Some("new failure"), 3, Some(&alerts[0]), target),
+            AlertAction::Keep
+        );
+        assert_eq!(
+            tracker.observe(&key, None, 3, Some(&stored), target),
+            AlertAction::Clear
+        );
     }
 
     #[test]
     fn desired_alerts_merges_services_and_reports_no_change() {
         let since = Utc::now();
         let nvos = HealthProbeAlert::switch_unreachable("10.0.0.1:443".into(), "refused", since);
-        let nmxt = HealthProbeAlert::nmxt_unreachable("10.0.0.1:9352".into(), "refused", since);
+        let nmxt = HealthProbeAlert::nmxt_unreachable("10.0.0.1:9351".into(), "refused", since);
         let set = |reason: &str| AlertAction::Set {
             reason: reason.to_string(),
             since,
@@ -952,7 +1009,7 @@ mod tests {
                 (
                     SwitchService::NmxT,
                     set("timed out"),
-                    "10.0.0.1:9352".into(),
+                    "10.0.0.1:9351".into(),
                 ),
             ],
         )
@@ -970,7 +1027,7 @@ mod tests {
             &[(
                 SwitchService::NmxT,
                 AlertAction::Clear,
-                "10.0.0.1:9352".into(),
+                "10.0.0.1:9351".into(),
             )],
         )
         .expect("clear changes the report");
@@ -1145,6 +1202,39 @@ mod tests {
         );
 
         // Still down: the stored alert is not rewritten.
+        assert_eq!(monitor.run_single_iteration().await?, 0);
+
+        // A failed probe refreshes a report retained from another port.
+        let since = Utc::now() - chrono::Duration::hours(1);
+        let mut txn = pool.begin().await?;
+        db::switch::insert_health_report(
+            txn.as_mut(),
+            &switch.id,
+            HealthReportApplyMode::Merge,
+            &HealthReport {
+                alerts: vec![HealthProbeAlert::nmxt_unreachable(
+                    SocketAddr::new(nvos_ip, 9352).to_string(),
+                    "old failure",
+                    since,
+                )],
+                ..HealthReport::empty(SWITCH_REACHABILITY_SOURCE.to_string())
+            },
+        )
+        .await?;
+        txn.commit().await?;
+        assert_eq!(monitor.run_single_iteration().await?, 1);
+        let reports =
+            db::switch::find_health_reports_by_merge_source(&pool, SWITCH_REACHABILITY_SOURCE)
+                .await?;
+        let (_, report) = reports
+            .into_iter()
+            .find(|(id, _)| *id == switch.id)
+            .expect("the switch has a reachability report");
+        let alert = &report.alerts[0];
+        assert_eq!(alert.target, nmxt_target);
+        assert!(alert.message.contains(":9351"));
+        assert!(!alert.message.contains(":9352"));
+        assert_eq!(alert.in_alert_since, Some(since));
         assert_eq!(monitor.run_single_iteration().await?, 0);
 
         // NVOS goes down too: after its threshold both alerts are stored.
