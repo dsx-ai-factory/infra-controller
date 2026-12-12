@@ -48,7 +48,7 @@ use rpc::model::instance::snapshot::instance_snapshot_derive_status;
 use crate::errors::{CarbideError, CarbideErrorWithLocation};
 use crate::tests::common;
 use crate::tests::common::api_fixtures::dpu::create_dpu_machine_in_waiting_for_network_install;
-use crate::tests::common::api_fixtures::instance::TestInstance;
+use crate::tests::common::api_fixtures::instance::{TestInstance, single_interface_network_config};
 use crate::tests::common::api_fixtures::rpc_instance::RpcInstance;
 use crate::tests::common::api_fixtures::test_machine::TestMachineInterface;
 use crate::tests::common::api_fixtures::test_managed_host::TestAnyManagedHost;
@@ -56,6 +56,7 @@ use crate::tests::common::api_fixtures::{
     TestEnv, TestMachine, TestManagedHost, create_managed_host, forge_agent_control,
     update_time_params,
 };
+use crate::tests::common::rpc_builder::InstanceConfigExt;
 
 const DGX_H100_INFO_JSON: &[u8] = br#"{
     "machine_type": "x86_64",
@@ -2411,17 +2412,28 @@ async fn pending_force_delete_consumes_started_dpu_reprovision_restarts(pool: sq
             mixed_siblings: true,
         },
     ] {
-        // The started request selects recovery; the normal Instance fixture supplies allocated addresses.
         let managed_host = if case.mixed_siblings {
             create_managed_host_multi_dpu(&env, 3).await
         } else {
             create_managed_host(&env).await
         };
-        let instance = managed_host
-            .instance_builer(&env)
-            .single_interface_network_config(segment_id)
-            .build()
-            .await;
+        // Allocation reserves the addresses; `update_state` below supplies each scenario's state.
+        let instance_id = env
+            .api
+            .allocate_instance(
+                rpc::forge::InstanceAllocationRequest::builder(false)
+                    .machine_id(managed_host.id)
+                    .config(
+                        rpc::forge::InstanceConfig::default_tenant_and_os()
+                            .network(single_interface_network_config(segment_id)),
+                    )
+                    .tonic_request(),
+            )
+            .await
+            .expect("allocate the recovery scenario's Instance")
+            .into_inner()
+            .id
+            .expect("allocated Instance has an ID");
         managed_host.mark_machine_for_updates().await;
         managed_host
             .host()
@@ -2494,7 +2506,26 @@ async fn pending_force_delete_consumes_started_dpu_reprovision_restarts(pool: sq
         db::machine::update_state(txn.as_mut(), &managed_host.id, &initial_state)
             .await
             .expect("persist the recovery state");
+        // Preserve the Tenant-to-Admin setup so a missing Admin write cannot pass on the default.
+        let (mut tenant, network_config_version) =
+            db::machine::get_network_config(txn.as_mut(), &managed_host.id)
+                .await
+                .expect("load the allocated host's network configuration")
+                .take();
+        tenant.use_admin_network = Some(false);
+        assert_eq!(
+            db::machine::try_update_network_config(
+                txn.as_mut(),
+                &managed_host.id,
+                network_config_version,
+                &tenant,
+            )
+            .await
+            .expect("seed Tenant networking before the Admin request"),
+            db::ConditionalWrite::Applied(()),
+        );
         let host = managed_host.host().db_machine(&mut txn).await;
+        assert_eq!(host.network_config.value.use_admin_network, Some(false));
         let mut admin = host.network_config.value.clone();
         admin.use_admin_network = Some(true);
         assert!(matches!(
@@ -2513,12 +2544,12 @@ async fn pending_force_delete_consumes_started_dpu_reprovision_restarts(pool: sq
             .execute(txn.as_mut())
             .await
             .expect("persist pending force-delete intent even without the optional Admin wait");
-        db::instance::mark_as_deleted(instance.id, txn.as_mut())
+        db::instance::mark_as_deleted(instance_id, txn.as_mut())
             .await
             .expect("soft-delete the retained Instance");
         let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
             txn.as_mut(),
-            &instance.id,
+            &instance_id,
             &segment_id,
         )
         .await
@@ -2689,8 +2720,15 @@ async fn pending_force_delete_consumes_started_dpu_reprovision_restarts(pool: sq
             recovered.host_snapshot.force_delete_requires_admin_ack,
             Some(false)
         );
-        assert!(recovered.use_admin_network());
-        let retained_instance = db::instance::find_by_id(txn.as_mut(), instance.id)
+        assert_eq!(
+            recovered
+                .host_snapshot
+                .network_config
+                .value
+                .use_admin_network,
+            Some(true),
+        );
+        let retained_instance = db::instance::find_by_id(txn.as_mut(), instance_id)
             .await
             .expect("find the retained Instance")
             .expect("the administrative poll still owns Instance deletion");
@@ -2701,7 +2739,7 @@ async fn pending_force_delete_consumes_started_dpu_reprovision_restarts(pool: sq
         assert!(retained_instance.deleted.is_some());
         let persisted_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
             txn.as_mut(),
-            &instance.id,
+            &instance_id,
             &segment_id,
         )
         .await
