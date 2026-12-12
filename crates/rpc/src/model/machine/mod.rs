@@ -502,7 +502,7 @@ pub fn get_action_for_dpu_state(
                 ReprovisionState::WaitingForNetworkInstall
                 | ReprovisionState::DpfStates {
                     substate: DpfState::WaitingForReady { .. },
-                } => fac::Action::Discovery(fac::Discovery {}),
+                } => fac::Action::discovery(),
                 _ => {
                     tracing::info!(
                         dpu_machine_id = %dpu_machine_id,
@@ -524,7 +524,7 @@ pub fn get_action_for_dpu_state(
                 DpuInitState::Init
                 | DpuInitState::DpfStates {
                     state: DpfState::WaitingForReady { .. },
-                } => fac::Action::Discovery(fac::Discovery {}),
+                } => fac::Action::discovery(),
                 _ => {
                     tracing::info!(
                         dpu_machine_id = %dpu_machine_id,

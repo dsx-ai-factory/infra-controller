@@ -16,4 +16,4 @@
  */
 mod cmdrun;
 mod scrabbing;
-pub(super) use scrabbing::{do_cleanup, prepare_discovery};
+pub(super) use scrabbing::{NicOptionRom, do_cleanup, prepare_discovery};
