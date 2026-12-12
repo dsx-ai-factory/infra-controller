@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use bmc_vendor::BMCVendor;
 use carbide_uuid::device::DeviceId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 
@@ -26,7 +27,7 @@ pub enum FirmwareBaselineScope {
     /// Machines outside racks whose explored report has this vendor and model.
     VendorModel {
         /// The report's vendor.
-        vendor: String,
+        vendor: BMCVendor,
         /// The report's model, matched case-insensitively.
         model: String,
     },
@@ -34,4 +35,21 @@ pub enum FirmwareBaselineScope {
     Rack(RackId),
     /// One device.
     Device(DeviceId),
+}
+
+impl FirmwareBaselineScope {
+    /// Whether this is a vendor-model scope covering a machine whose BMC
+    /// report has `vendor` and `model`. A report also matches its vendor's
+    /// firmware fallback, as host firmware configuration lookups do.
+    pub fn covers_vendor_model(&self, vendor: BMCVendor, model: &str) -> bool {
+        let Self::VendorModel {
+            vendor: scope_vendor,
+            model: scope_model,
+        } = self
+        else {
+            return false;
+        };
+        scope_model.to_lowercase() == model.to_lowercase()
+            && (*scope_vendor == vendor || vendor.firmware_fallback() == Some(*scope_vendor))
+    }
 }

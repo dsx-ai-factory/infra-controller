@@ -15,9 +15,13 @@
  * limitations under the License.
  */
 
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
+
 use carbide_uuid::DbTable;
 use carbide_uuid::device::DeviceId;
 use carbide_uuid::firmware_baseline::FirmwareBaselineId;
+use carbide_uuid::machine::MachineId;
 use carbide_uuid::rack::{RackId, RackProfileId};
 use chrono::{DateTime, Utc};
 use model::firmware_baseline::FirmwareBaselineScope;
@@ -87,9 +91,10 @@ impl<'r> sqlx::FromRow<'r, PgRow> for FirmwareBaselineAssignment {
             row.try_get::<Option<DeviceId>, _>("device_id")?,
         ) {
             (Some(id), None, None, None, None) => FirmwareBaselineScope::RackProfile(id),
-            (None, Some(vendor), Some(model), None, None) => {
-                FirmwareBaselineScope::VendorModel { vendor, model }
-            }
+            (None, Some(vendor), Some(model), None, None) => FirmwareBaselineScope::VendorModel {
+                vendor: vendor.as_str().into(),
+                model,
+            },
             (None, None, None, Some(id), None) => FirmwareBaselineScope::Rack(id),
             (None, None, None, None, Some(id)) => FirmwareBaselineScope::Device(id),
             _ => {
@@ -108,13 +113,13 @@ impl<'r> sqlx::FromRow<'r, PgRow> for FirmwareBaselineAssignment {
     }
 }
 
-#[derive(Clone, Copy)]
 struct ScopeColumns<'a> {
     rack_profile_id: Option<&'a RackProfileId>,
-    vendor: Option<&'a str>,
+    vendor: Option<String>,
     model: Option<&'a str>,
     rack_id: Option<&'a RackId>,
     device_id: Option<&'a DeviceId>,
+    lock_kind: &'static str,
     key: &'static str,
     condition: &'static str,
 }
@@ -127,31 +132,36 @@ impl<'a> From<&'a FirmwareBaselineScope> for ScopeColumns<'a> {
             model: None,
             rack_id: None,
             device_id: None,
+            lock_kind: "",
             key: "",
             condition: "",
         };
         match scope {
             FirmwareBaselineScope::RackProfile(id) => Self {
                 rack_profile_id: Some(id),
+                lock_kind: "rack_profile",
                 key: "rack_profile_id",
                 condition: "rack_profile_id = $1",
                 ..none
             },
             FirmwareBaselineScope::VendorModel { vendor, model } => Self {
-                vendor: Some(vendor),
+                vendor: Some(vendor.to_pascalcase()),
                 model: Some(model),
+                lock_kind: "vendor_model",
                 key: "vendor, lower(model)",
                 condition: "vendor = $2 AND lower(model) = lower($3)",
                 ..none
             },
             FirmwareBaselineScope::Rack(id) => Self {
                 rack_id: Some(id),
+                lock_kind: "rack",
                 key: "rack_id",
                 condition: "rack_id = $4",
                 ..none
             },
             FirmwareBaselineScope::Device(id) => Self {
                 device_id: Some(id),
+                lock_kind: "device",
                 key: "device_id",
                 condition: "device_id = $5",
                 ..none
@@ -248,6 +258,34 @@ pub async fn assign(
         .map_err(|e| DatabaseError::query(&query, e))
 }
 
+/// Locks `scope` until the transaction ends, so writers to the same scope's
+/// assignments run one at a time.
+pub async fn lock_scope(
+    txn: &mut PgConnection,
+    scope: &FirmwareBaselineScope,
+) -> DatabaseResult<()> {
+    let columns = ScopeColumns::from(scope);
+    let query = r#"
+        SELECT pg_advisory_xact_lock(hashtextextended(
+            concat_ws(':', 'firmware_baseline', $1::text, $2::text, $3::text,
+                lower($4::text), $5::text, $6::text),
+            0
+        ))
+    "#;
+
+    sqlx::query(query)
+        .bind(columns.lock_kind)
+        .bind(columns.rack_profile_id)
+        .bind(columns.vendor)
+        .bind(columns.model)
+        .bind(columns.rack_id)
+        .bind(columns.device_id)
+        .execute(txn)
+        .await
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
 /// The assignments in `scope`, ordered by device type.
 pub async fn assignments(
     conn: impl DbReader<'_>,
@@ -273,6 +311,151 @@ pub async fn assignments(
         .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))
+}
+
+/// Deletes every baseline assignment in `scope`.
+pub(crate) async fn delete_assignments(
+    txn: &mut PgConnection,
+    scope: &FirmwareBaselineScope,
+) -> DatabaseResult<()> {
+    let columns = ScopeColumns::from(scope);
+    let query = format!(
+        "DELETE FROM firmware_baseline_assignments WHERE {}",
+        columns.condition
+    );
+
+    sqlx::query(sqlx::AssertSqlSafe(query.as_str()))
+        .bind(columns.rack_profile_id)
+        .bind(columns.vendor)
+        .bind(columns.model)
+        .bind(columns.rack_id)
+        .bind(columns.device_id)
+        .execute(txn)
+        .await
+        .map(|_| ())
+        .map_err(|e| DatabaseError::query(&query, e))
+}
+
+/// SQL selecting the devices in the racks that the `racks` SQL selects.
+fn devices_in_racks(racks: &str) -> String {
+    format!(
+        r#"
+        SELECT id FROM machines WHERE rack_id IN ({racks})
+        UNION ALL
+        SELECT id FROM switches WHERE deleted IS NULL AND rack_id IN ({racks})
+        UNION ALL
+        SELECT id FROM power_shelves WHERE deleted IS NULL AND rack_id IN ({racks})
+    "#
+    )
+}
+
+/// The narrower assignments of `device_types` that take precedence over
+/// `scope` for some of its devices, ordered by rack, vendor, device, then
+/// device type:
+/// - rack profile: assignments on its racks and on devices in those racks;
+/// - rack: assignments on devices in the rack;
+/// - vendor and model: assignments on host machines outside racks whose BMC
+///   report the scope covers, and assignments for the same model on a vendor
+///   whose BMC reports match this one (`LenovoAMI` for `Lenovo`);
+/// - device: none.
+pub async fn overriding_assignments<DB>(
+    db: &mut DB,
+    scope: &FirmwareBaselineScope,
+    device_types: &[RackCapabilityType],
+) -> DatabaseResult<Vec<FirmwareBaselineAssignment>>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    const PROFILE_RACKS: &str =
+        "SELECT id FROM racks WHERE rack_profile_id = $2 AND deleted IS NULL";
+    let condition = match scope {
+        FirmwareBaselineScope::RackProfile(_) => format!(
+            "rack_id IN ({PROFILE_RACKS}) OR device_id IN ({})",
+            devices_in_racks(PROFILE_RACKS)
+        ),
+        FirmwareBaselineScope::VendorModel { .. } => {
+            "device_id IN (SELECT id FROM machines WHERE rack_id IS NULL) \
+            OR (vendor <> $4 AND lower(model) = lower($5))"
+                .to_string()
+        }
+        FirmwareBaselineScope::Rack(_) => format!("device_id IN ({})", devices_in_racks("$3")),
+        FirmwareBaselineScope::Device(_) => return Ok(Vec::new()),
+    };
+    let columns = ScopeColumns::from(scope);
+    let query = format!(
+        r#"
+        SELECT {ASSIGNMENT_COLUMNS}
+        FROM firmware_baseline_assignments
+        WHERE device_type = ANY($1) AND ({condition})
+        ORDER BY rack_id, vendor, device_id, device_type
+    "#
+    );
+
+    let assignments = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .bind(device_types)
+        .bind(columns.rack_profile_id)
+        .bind(columns.rack_id)
+        .bind(columns.vendor)
+        .bind(columns.model)
+        .fetch_all(&mut *db)
+        .await
+        .map_err(|e| DatabaseError::query(&query, e))?;
+    match scope {
+        FirmwareBaselineScope::VendorModel { .. } => {
+            covered_by_bmc_report(db, scope, assignments).await
+        }
+        _ => Ok(assignments),
+    }
+}
+
+/// The `assignments` the vendor-model `scope` covers the BMC reports of: the
+/// vendor-model assignments whose vendor and model it covers, and the machine
+/// assignments whose machine's BMC report it covers.
+async fn covered_by_bmc_report<DB>(
+    db: &mut DB,
+    scope: &FirmwareBaselineScope,
+    assignments: Vec<FirmwareBaselineAssignment>,
+) -> DatabaseResult<Vec<FirmwareBaselineAssignment>>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    let machine_id = |assignment: &FirmwareBaselineAssignment| match assignment.scope {
+        FirmwareBaselineScope::Device(DeviceId::Machine(id)) => Some(id),
+        _ => None,
+    };
+    let machine_ids: Vec<MachineId> = assignments.iter().filter_map(machine_id).collect();
+
+    let bmc_ips: HashMap<MachineId, IpAddr> =
+        crate::machine_topology::find_machine_bmc_pairs_by_machine_id(&mut *db, machine_ids)
+            .await?
+            .into_iter()
+            .filter_map(|(id, ip)| Some((id, ip?.parse().ok()?)))
+            .collect();
+    let covered_ips: HashSet<IpAddr> =
+        crate::explored_endpoints::find_by_ips(db, bmc_ips.values().copied().collect())
+            .await?
+            .into_iter()
+            .filter(|endpoint| {
+                let report = &endpoint.report;
+                report
+                    .vendor
+                    .zip(report.model.as_deref())
+                    .is_some_and(|(vendor, model)| scope.covers_vendor_model(vendor, model))
+            })
+            .map(|endpoint| endpoint.address)
+            .collect();
+
+    Ok(assignments
+        .into_iter()
+        .filter(|assignment| match &assignment.scope {
+            FirmwareBaselineScope::VendorModel { vendor, model } => {
+                scope.covers_vendor_model(*vendor, model)
+            }
+            _ => machine_id(assignment)
+                .and_then(|id| bmc_ips.get(&id))
+                .is_some_and(|ip| covered_ips.contains(ip)),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -341,7 +524,7 @@ mod tests {
         let profile =
             FirmwareBaselineScope::RackProfile(RackProfileId::new("GB200_NVL72R1_C2G4_NVIDIA"));
         let vendor_model = |model: &str| FirmwareBaselineScope::VendorModel {
-            vendor: "Nvidia".to_string(),
+            vendor: "Nvidia".into(),
             model: model.to_string(),
         };
         let rack = FirmwareBaselineScope::Rack(RackId::new("rack-1"));

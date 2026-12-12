@@ -17,6 +17,7 @@
 
 use std::collections::HashMap;
 
+use carbide_uuid::device::DeviceId;
 use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackProfileId;
@@ -24,6 +25,7 @@ use chrono::prelude::*;
 use config_version::{ConfigVersion, Versioned};
 use health_report::{HealthReport, HealthReportApplyMode};
 use model::controller_outcome::PersistentStateHandlerOutcome;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::metadata::Metadata;
 use model::power_shelf::{
     NewPowerShelf, PowerShelf, PowerShelfControllerState, PowerShelfMaintenanceOperation,
@@ -173,6 +175,20 @@ pub async fn find_by_name(
             ),
         ))
     }
+}
+
+/// Lock one active power shelf until the caller's transaction completes.
+pub async fn lock_for_update(
+    txn: &mut PgConnection,
+    power_shelf_id: &PowerShelfId,
+) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM power_shelves WHERE id = $1 AND deleted IS NULL FOR UPDATE";
+    sqlx::query_as::<_, (PowerShelfId,)>(query)
+        .bind(power_shelf_id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::new(query, e))
+        .map(|row| row.is_some())
 }
 
 pub async fn find_by_id(
@@ -739,9 +755,14 @@ pub async fn final_delete(
 
     let power_shelf: PowerShelfId = query
         .bind(power_shelf_id)
-        .fetch_one(txn)
+        .fetch_one(&mut *txn)
         .await
         .map_err(|e| DatabaseError::new("final_delete", e))?;
+    crate::firmware_baseline::delete_assignments(
+        txn,
+        &FirmwareBaselineScope::Device(DeviceId::PowerShelf(power_shelf)),
+    )
+    .await?;
 
     Ok(power_shelf)
 }
