@@ -283,7 +283,7 @@ test-sdk-standard:
 test-mcp:
 	cd mcp && go test -p 1 ./... -count=1
 
-test: test-ipam test-db test-api test-auth test-common test-cert-manager test-site-workflow test-cli test-site-manager test-workflow test-site-agent test-flow test-powershelf-manager test-nvswitch-manager test-proto test-sdk-simple test-mcp
+test: test-ipam test-db test-api test-auth test-common test-cert-manager test-site-workflow test-cli test-site-manager test-workflow test-site-agent test-flow test-powershelf-manager test-nvswitch-manager test-proto test-sdk-simple test-sdk-standard test-mcp
 
 build:
 	mkdir -p $(BUILD_DIR)
