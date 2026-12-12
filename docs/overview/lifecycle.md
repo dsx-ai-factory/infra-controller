@@ -136,11 +136,14 @@ tenant-free state before any reuse:
   tenant traffic.
 - **Routes withdrawn and addresses reclaimed.** When NICo tears down the tenant
   VRF, the DPU stops advertising its BGP EVPN routes. The fabric withdraws the
-  routes, and NICo returns tenant IP, VNI, and DPU-loopback allocations to their
-  pools.
+  released interface's type-5 prefixes.
 - **DHCP and metadata redirected.** NICo reconfigures the DPU-side DHCP and
   metadata services for the post-tenant phase. The released host then boots
   the discovery image and cannot access the prior tenant's metadata.
+- **Addresses reclaimed.** NICo releases IPs allocated exclusively to the
+  instance. The VPC keeps its active VNI. A per-VPC loopback stays on the DPU
+  while an Admin segment references the VPC or another host or service
+  interface on the same DPU uses it.
 - **Convergence gated.** NICo does not report the release complete until the
   DPU confirms that it has moved off all tenant networks. This gate prevents a
   released instance from lingering on the wire or leaking connectivity,
