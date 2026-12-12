@@ -485,6 +485,29 @@ impl ManagedHostStateSnapshot {
         !self.dpu_snapshots.is_empty()
     }
 
+    /// A host ingested through DPF can enter BMC rotation only while the site
+    /// still enables DPF, including when an operator requested the rotation.
+    ///
+    /// # Arguments
+    /// * `dpf_enabled` - The site's DPF enablement setting.
+    pub fn site_allows_bmc_rotation(&self, dpf_enabled: bool) -> bool {
+        !self.host_snapshot.config.dpf.used_for_ingestion || dpf_enabled
+    }
+
+    /// Return the host and attached DPUs whose BMC rotation an operator requested.
+    pub fn forced_bmc_machine_ids(&self) -> impl Iterator<Item = MachineId> + '_ {
+        self.host_snapshot
+            .bmc_credential_rotation_requested
+            .then(|| self.host_snapshot.id.into())
+            .into_iter()
+            .chain(
+                self.dpu_snapshots
+                    .iter()
+                    .filter(|dpu| dpu.bmc_credential_rotation_requested)
+                    .map(|dpu| dpu.id.into()),
+            )
+    }
+
     /// Returns `true` if this managed host is currently operating on the
     /// admin network (rather than a tenant overlay).
     ///
@@ -1392,6 +1415,15 @@ impl<ID: MachineIdSubtypeTrait> Machine<ID> {
     /// Return the current version of state of the machine.
     pub fn current_version(&self) -> ConfigVersion {
         self.state.version
+    }
+
+    /// Whether SKU verification is pending for the current state revision.
+    /// Callers separately apply BOM enablement and assigned-SKU policy.
+    pub fn is_sku_verification_requested(&self) -> bool {
+        self.status
+            .hw_sku
+            .as_ref()
+            .is_some_and(|status| status.verification_requested_for(self.state.version))
     }
 
     /// Returns the desired boot-interface version whose persisted convergence

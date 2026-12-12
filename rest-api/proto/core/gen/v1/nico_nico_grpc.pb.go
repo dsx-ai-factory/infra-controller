@@ -1831,11 +1831,12 @@ type ForgeClient interface {
 	// Release the DPF maintenance hold for named machines and complete their
 	// pending DPU service sync.
 	//
-	// Bypasses the host-state requirement nico applies to itself -- that is
-	// what strands a host which can never reach Ready, and a site that has turned
-	// the automatic rollout off. It does not bypass the DPU currency check: new
-	// services must never land on a DPU whose OS is about to be replaced, and that
-	// holds however the release was asked for.
+	// Operators can release a hold outside Ready or with automatic rollout off.
+	// No outstanding request returns NOT_PENDING. Failure to claim the request
+	// or observe its hold returns FAILED. After observing the hold, Core checks
+	// DPU currency first. With current DPUs it rechecks the request, idle NIC
+	// reservation and tenant before releasing. An idle reservation keeps the
+	// hold pending and returns FAILED. Retry when the host returns to Ready.
 	ReleaseDPUServiceSyncHold(ctx context.Context, in *ReleaseDPUServiceSyncHoldRequest, opts ...grpc.CallOption) (*ReleaseDPUServiceSyncHoldResponse, error)
 	// --- Component management (unified switch + power shelf operations) ---
 	ComponentPowerControl(ctx context.Context, in *ComponentPowerControlRequest, opts ...grpc.CallOption) (*ComponentPowerControlResponse, error)
@@ -8933,11 +8934,12 @@ type ForgeServer interface {
 	// Release the DPF maintenance hold for named machines and complete their
 	// pending DPU service sync.
 	//
-	// Bypasses the host-state requirement nico applies to itself -- that is
-	// what strands a host which can never reach Ready, and a site that has turned
-	// the automatic rollout off. It does not bypass the DPU currency check: new
-	// services must never land on a DPU whose OS is about to be replaced, and that
-	// holds however the release was asked for.
+	// Operators can release a hold outside Ready or with automatic rollout off.
+	// No outstanding request returns NOT_PENDING. Failure to claim the request
+	// or observe its hold returns FAILED. After observing the hold, Core checks
+	// DPU currency first. With current DPUs it rechecks the request, idle NIC
+	// reservation and tenant before releasing. An idle reservation keeps the
+	// hold pending and returns FAILED. Retry when the host returns to Ready.
 	ReleaseDPUServiceSyncHold(context.Context, *ReleaseDPUServiceSyncHoldRequest) (*ReleaseDPUServiceSyncHoldResponse, error)
 	// --- Component management (unified switch + power shelf operations) ---
 	ComponentPowerControl(context.Context, *ComponentPowerControlRequest) (*ComponentPowerControlResponse, error)

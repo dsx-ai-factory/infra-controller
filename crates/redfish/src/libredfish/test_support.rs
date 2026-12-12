@@ -268,6 +268,11 @@ pub struct RedfishSimAuthAttempt {
 #[derive(Debug)]
 struct RedfishSimHostState {
     power: PowerState,
+    power_action_pause: Option<(
+        SystemPowerControl,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
     onboard_nics: Option<EnabledDisabled>,
     lockdown: libredfish::EnabledDisabled,
     actions: Vec<RedfishSimAction>,
@@ -298,6 +303,7 @@ impl Default for RedfishSimHostState {
     fn default() -> Self {
         Self {
             power: PowerState::default(),
+            power_action_pause: None,
             onboard_nics: None,
             lockdown: libredfish::EnabledDisabled::Disabled,
             actions: Vec::default(),
@@ -672,6 +678,32 @@ impl RedfishSim {
         let (started, receiver) = tokio::sync::oneshot::channel();
         self.state.lock().unwrap().next_power_action_delay = Some((action, delay, started));
         receiver
+    }
+
+    /// Pause the next matching power request for this BMC before applying it.
+    /// The receiver signals entry. Sending or dropping the sender resumes it.
+    ///
+    /// # Arguments
+    /// * `host` - BMC address used by the simulated Redfish client.
+    /// * `action` - Power command to pause at that BMC.
+    pub fn pause_next_power_action(
+        &self,
+        host: &str,
+        action: SystemPowerControl,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.into())
+            .or_default()
+            .power_action_pause = Some((action, started, paused));
+        (entered, resume)
     }
 
     /// Set whether clients report AC power cycle support through `power`.
@@ -1199,12 +1231,23 @@ impl Redfish for RedfishSimClient {
         action: libredfish::SystemPowerControl,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
         Box::pin(async move {
-            let delay = {
+            let (pause, delay) = {
                 let mut state = self.state.lock().unwrap();
-                state
+                let pause = state
+                    .hosts
+                    .get_mut(&self._host)
+                    .unwrap()
+                    .power_action_pause
+                    .take_if(|(expected, _, _)| *expected == action);
+                let delay = state
                     .next_power_action_delay
-                    .take_if(|(delayed_action, _, _)| *delayed_action == action)
+                    .take_if(|(delayed_action, _, _)| *delayed_action == action);
+                (pause, delay)
             };
+            if let Some((_, started, paused)) = pause {
+                started.send(()).ok();
+                paused.await.ok();
+            }
             if let Some((_, delay, started)) = delay {
                 let sleep = tokio::time::sleep(delay);
                 started.send(()).ok();

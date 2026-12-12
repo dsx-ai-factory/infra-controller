@@ -1438,11 +1438,12 @@ service Forge {
   // Release the DPF maintenance hold for named machines and complete their
   // pending DPU service sync.
   //
-  // Bypasses the host-state requirement nico applies to itself -- that is
-  // what strands a host which can never reach Ready, and a site that has turned
-  // the automatic rollout off. It does not bypass the DPU currency check: new
-  // services must never land on a DPU whose OS is about to be replaced, and that
-  // holds however the release was asked for.
+  // Operators can release a hold outside Ready or with automatic rollout off.
+  // No outstanding request returns NOT_PENDING. Failure to claim the request
+  // or observe its hold returns FAILED. After observing the hold, Core checks
+  // DPU currency first. With current DPUs it rechecks the request, idle NIC
+  // reservation and tenant before releasing. An idle reservation keeps the
+  // hold pending and returns FAILED. Retry when the host returns to Ready.
   rpc ReleaseDPUServiceSyncHold(ReleaseDPUServiceSyncHoldRequest) returns (ReleaseDPUServiceSyncHoldResponse);
 
   // --- Component management (unified switch + power shelf operations) ---
@@ -6959,10 +6960,12 @@ message ForgeAgentControlRequest {
   reserved 2;
   reserved "capabilities";
   // This Scout can pass authenticated SiteCache delivery to the durable
-  // firmware supervisor. Omission is false. This advertises code support, not
-  // transport readiness. Unsupported SiteCache polls return FAILED_PRECONDITION
-  // without changing saved progress or selecting anonymous Direct delivery.
-  // Receipt observation and recovery do not require current download settings.
+  // firmware supervisor. Omission is false. Local transport settings are
+  // checked separately. Under SiteCache, an unsupported physical Scout gets
+  // NOOP for idle preparation on Ready. For an admitted SiteCache operation,
+  // the observation, unlock and update phases require this capability and
+  // return FAILED_PRECONDITION if absent. Inventory and restoration remain
+  // available. Existing receipt observation needs no current download settings.
   bool nic_firmware_site_cache_supported = 3;
 }
 
@@ -7172,17 +7175,19 @@ message ForgeAgentControlResponse {
     }
   }
 
-  // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-  // Used during initial preparation, when locating a selected card, and after activation.
-  // The report has no correlation token. A confirmed empty inventory is accepted
-  // only during an eligible firmware phase and if Scout collected it strictly
-  // after the applicable inventory cutoff. During missing-target recovery, Core
-  // infers eligibility from the phase, target absence and a recorded Scout contact
-  // (which need not be in the current phase);
-  // the state revision, reboot and settled hardware-command times bound freshness,
-  // not later heartbeats. It does not require a matching inventory request.
-  // Core can advance the cutoff
-  // after activation when it needs another collection.
+  // Collect whole-host NIC inventory for preparation, missing-target recovery
+  // or post-activation verification. The action field determines whether Scout
+  // includes report.machine_id for S-VPC interface processing. Both forms use
+  // PublishMlxDeviceReport and follow mlx_device.PublishMlxDeviceReportRequest.
+  // A confirmed empty inventory requires a collection strictly after the
+  // applicable cutoff. During preparation the saved request must need inventory.
+  // On Ready, idle updates must be enabled and the host eligible for preflight.
+  // Publication checks neither a preceding handout nor SiteCache capability.
+  // During missing-target recovery, Core infers eligibility from the phase,
+  // target absence and a recorded Scout contact, which can predate the phase.
+  // The state revision, reboot and settled hardware-command times bound
+  // freshness. Later heartbeats do not advance the cutoff. Core can advance
+  // it after activation when another collection is needed.
   // Eligible collection times are compared at the database's
   // microsecond precision. An older report is acknowledged without replacing the
   // stored inventory; equal times may replace it.
@@ -7210,6 +7215,13 @@ message ForgeAgentControlResponse {
     // Skip the mlxconfig reset and link settings on all InfiniBand cards.
     // A separate action keeps older Scouts from performing ordinary discovery.
     Discovery rediscovery = 14;
+    // Collect idle Ready inventory when DPA and S-VPC are both enabled.
+    // Scout omits report.machine_id from PublishMlxDeviceReport. Its authenticated
+    // identity supplies the host for inventory storage, and the report cannot
+    // register or refresh S-VPC interfaces. Startup publication stays independent.
+    // Older Scouts ignore this action (legacy NOOP). The host remains allocatable
+    // while preparation waits for fresh inventory.
+    MlxDeviceInfoReport idle_mlx_device_info_report = 15;
   }
 }
 

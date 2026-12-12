@@ -729,7 +729,15 @@ async fn handle_action(
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
-            mlx_device::publish_requested_device_report(config, *machine_id, device_report_pending)
+            mlx_device::publish_requested_device_report(
+                config,
+                Some(*machine_id),
+                device_report_pending,
+            )
+            .await?;
+        }
+        fac::Action::IdleMlxDeviceInfoReport(_) => {
+            mlx_device::publish_requested_device_report(config, None, device_report_pending)
                 .await?;
         }
         fac::Action::FirmwareUpgrade(firmware_upgrade) => {

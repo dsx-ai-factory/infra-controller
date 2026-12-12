@@ -328,22 +328,21 @@ async fn release_one(
     use rpc::DpuServiceSyncReleaseStatus as ProtoStatus;
 
     let (status, detail) = match release_one_inner(api, dpf_sdk, machine_id, tenant_policy).await {
-        Ok(None) => (ProtoStatus::NotPending, String::new()),
-        Ok(Some(ReleaseOutcome::Released)) => (ProtoStatus::Released, String::new()),
-        Ok(Some(ReleaseOutcome::DeferredDpuOutdated { dpu })) => (
+        Ok(ReleaseOutcome::NotPending) => (ProtoStatus::NotPending, String::new()),
+        Ok(ReleaseOutcome::Released) => (ProtoStatus::Released, String::new()),
+        Ok(ReleaseOutcome::DeferredDpuOutdated { dpu }) => (
             ProtoStatus::DeferredDpuOutdated,
             format!("DPU {dpu} does not match its DPUDeployment and awaits reprovisioning"),
         ),
-        Ok(Some(ReleaseOutcome::DeferredUnknown { dpu, reason })) => (
+        Ok(ReleaseOutcome::DeferredUnknown { dpu, reason }) => (
             ProtoStatus::DeferredUnknown,
             format!("could not evaluate DPU {dpu}: {reason}"),
         ),
-        Ok(Some(ReleaseOutcome::DeferredHostAssigned { instance })) => (
+        Ok(ReleaseOutcome::DeferredHostAssigned { instance }) => (
             ProtoStatus::DeferredHostAssigned,
             format!("host is assigned to instance {instance}; name that instance to release it"),
         ),
-        Ok(Some(ReleaseOutcome::Failed { reason })) => (ProtoStatus::Failed, reason),
-        Err(reason) => (ProtoStatus::Failed, reason),
+        Ok(ReleaseOutcome::Failed { reason }) | Err(reason) => (ProtoStatus::Failed, reason),
     };
 
     rpc::DpuServiceSyncReleaseResult {
@@ -353,25 +352,13 @@ async fn release_one(
     }
 }
 
-/// `Ok(None)` means nothing was owed for this machine.
+/// Skip the Kubernetes checks when no service update is pending.
 async fn release_one_inner(
     api: &Api,
     dpf_sdk: &dyn carbide_machine_controller::dpf::DpfOperations,
     machine_id: HostMachineId,
     tenant_policy: &TenantPolicy,
-) -> Result<Option<ReleaseOutcome>, String> {
-    //
-    // There is nothing here to roll back: the only write is the completion, and
-    // it is the last statement, reached only once the hold has actually been
-    // released. Every earlier failure returns having written nothing.
-    //
-    // Wrapping it would be worse than useless. Its one effect would be to undo
-    // that completion when the commit itself failed -- after the release had
-    // already happened externally and could not be taken back -- leaving the
-    // hold lifted while the record still said the work was owed. It would also
-    // pin the connection `idle in transaction` across a Kubernetes round trip
-    // per DPU, neither of which has a timeout.
-
+) -> Result<ReleaseOutcome, String> {
     let outstanding = db::machine_pending_action::is_outstanding(
         &api.database_connection,
         &machine_id,
@@ -380,7 +367,7 @@ async fn release_one_inner(
     .await
     .map_err(|error| format!("could not read the pending action: {error}"))?;
     if !outstanding {
-        return Ok(None);
+        return Ok(ReleaseOutcome::NotPending);
     }
 
     let snapshot = load_snapshot(
@@ -399,17 +386,15 @@ async fn release_one_inner(
         }
     };
 
-    Ok(Some(
-        release_hold_if_dpus_are_current(
-            dpf_sdk,
-            &api.database_connection,
-            &snapshot.host_snapshot,
-            &snapshot.dpu_snapshots,
-            policy,
-            MachinePendingActionActor::AdminCli,
-        )
-        .await,
-    ))
+    Ok(release_hold_if_dpus_are_current(
+        dpf_sdk,
+        &api.database_connection,
+        &snapshot.host_snapshot,
+        &snapshot.dpu_snapshots,
+        policy,
+        MachinePendingActionActor::AdminCli,
+    )
+    .await)
 }
 
 /// The managed state of each machine, for the worklist's "why is this waiting"
