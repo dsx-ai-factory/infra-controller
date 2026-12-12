@@ -127,10 +127,12 @@ impl InstanceNetworkStatus {
         for config_iface in &config.interfaces {
             let device_locator = config_iface.device_locator.as_ref();
 
-            let dpu_machine_id = device_locator.and_then(|dl| {
-                dpu_id_to_device_map
-                    .get(&dl.device)
-                    .and_then(|id_vec| id_vec.get(dl.device_instance))
+            let dpu_machine_id = config_iface.dpu_machine_id.as_ref().or_else(|| {
+                device_locator.and_then(|dl| {
+                    dpu_id_to_device_map
+                        .get(&dl.device)
+                        .and_then(|id_vec| id_vec.get(dl.device_instance))
+                })
             });
             match dpu_machine_id {
                 Some(dpu_machine_id) => match observations.get(dpu_machine_id) {
@@ -719,6 +721,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::new_v4(),
                     vpc_id: None,
                 },
@@ -744,6 +747,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::new_v4(),
                     vpc_id: None,
                 },
@@ -769,6 +773,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::new_v4(),
                     vpc_id: None,
                 },
@@ -809,6 +814,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: internal_uuid1,
                     vpc_id: None,
                 },
@@ -834,6 +840,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: internal_uuid2,
                     vpc_id: None,
                 },
@@ -859,6 +866,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: internal_uuid3,
                     vpc_id: None,
                 },
@@ -1152,6 +1160,37 @@ mod tests {
         assert!(!status.interfaces.is_empty());
         for iface in &status.interfaces {
             assert_eq!(iface.dpu_machine_id, Some(dpu2));
+        }
+    }
+
+    #[test]
+    fn network_status_reports_dpu_selected_by_machine_id() {
+        // Interfaces select the second DPU by machine ID. No device map is
+        // needed, as on a host without discovered NIC data.
+        const DPU_ID2: &str = "fm100ds038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg";
+        let dpu1 = MachineId::from_str(DPU_ID1).unwrap();
+        let dpu2 = MachineId::from_str(DPU_ID2).unwrap();
+        let mut config = network_config();
+        for iface in config.interfaces.iter_mut() {
+            iface.dpu_machine_id = Some(dpu2);
+        }
+        let version = ConfigVersion::initial();
+        let mut observations = observations_for_config(&config, version);
+        let observation = observations.remove(&dpu1).unwrap();
+        observations.insert(dpu2, observation);
+
+        let status = InstanceNetworkStatus::from_config_and_observations(
+            HashMap::default(),
+            Versioned::new(&config, version),
+            &observations,
+            false,
+        );
+
+        assert_eq!(status.configs_synced, SyncState::Synced);
+        assert!(!status.interfaces.is_empty());
+        for iface in &status.interfaces {
+            assert_eq!(iface.dpu_machine_id, Some(dpu2));
+            assert!(!iface.addresses.is_empty());
         }
     }
 

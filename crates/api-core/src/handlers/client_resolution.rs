@@ -88,6 +88,7 @@ pub(super) struct OverlayAddressOwner {
 struct InstanceAttachment<'a> {
     function_id: &'a InterfaceFunctionId,
     device_locator: Option<&'a DeviceLocator>,
+    dpu_machine_id: Option<DpuMachineId>,
 }
 
 fn matching_instance_attachments<'a>(
@@ -114,6 +115,7 @@ fn matching_instance_attachments<'a>(
         .map(|interface| InstanceAttachment {
             function_id: &interface.function_id,
             device_locator: interface.device_locator.as_ref(),
+            dpu_machine_id: interface.dpu_machine_id,
         })
         .collect()
 }
@@ -426,6 +428,7 @@ fn physical_interface_macs(
             let attachment = InstanceAttachment {
                 function_id: &interface.function_id,
                 device_locator: interface.device_locator.as_ref(),
+                dpu_machine_id: interface.dpu_machine_id,
             };
             select_instance_attachment(
                 client_ip,
@@ -471,9 +474,26 @@ fn select_instance_attachment<'a>(
         .find(|interface| interface.primary_interface);
     let mut selected: Option<(&InterfaceFunctionId, Option<&MachineInterfaceSnapshot>)> = None;
     for attachment in attachments {
-        let interface = match attachment.device_locator {
-            None => primary,
-            Some(locator) => {
+        let interface = match (attachment.dpu_machine_id, attachment.device_locator) {
+            (Some(dpu_id), _) => {
+                let mut interfaces = host_interfaces.iter().filter(|interface| {
+                    interface.interface_type == InterfaceType::Data
+                        && interface.attached_dpu_machine_id == Some(dpu_id)
+                });
+                let interface = interfaces.next().ok_or_else(|| {
+                    CarbideError::FailedPrecondition(format!(
+                        "client IP {client_ip} has no host interface for DPU {dpu_id}"
+                    ))
+                })?;
+                if interfaces.next().is_some() {
+                    return Err(CarbideError::FailedPrecondition(format!(
+                        "client IP {client_ip} has multiple host interfaces for DPU {dpu_id}"
+                    )));
+                }
+                Some(interface)
+            }
+            (None, None) => primary,
+            (None, Some(locator)) => {
                 let dpu_id = dpu_ids_by_device
                     .get(&locator.device)
                     .and_then(|ids| ids.get(locator.device_instance))
@@ -874,19 +894,23 @@ mod tests {
             HashSet::from([
                 InstanceAttachment {
                     function_id: &InterfaceFunctionId::Virtual { id: 1 },
-                    device_locator: None
+                    device_locator: None,
+                    dpu_machine_id: None
                 },
                 InstanceAttachment {
                     function_id: &InterfaceFunctionId::Virtual { id: 2 },
-                    device_locator: None
+                    device_locator: None,
+                    dpu_machine_id: None
                 },
                 InstanceAttachment {
                     function_id: &InterfaceFunctionId::Virtual { id: 3 },
-                    device_locator: None
+                    device_locator: None,
+                    dpu_machine_id: None
                 },
                 InstanceAttachment {
                     function_id: &InterfaceFunctionId::Virtual { id: 1 },
-                    device_locator: Some(&secondary_locator)
+                    device_locator: Some(&secondary_locator),
+                    dpu_machine_id: None
                 },
             ]),
         );
@@ -914,6 +938,7 @@ mod tests {
         let implicit_pf = InstanceAttachment {
             function_id: &InterfaceFunctionId::Physical {},
             device_locator: None,
+            dpu_machine_id: None,
         };
         let primary_pf = InstanceAttachment {
             device_locator: Some(&primary_locator),
@@ -999,6 +1024,7 @@ mod tests {
         let explicit = InstanceAttachment {
             function_id: &InterfaceFunctionId::Physical {},
             device_locator: Some(&locator),
+            dpu_machine_id: None,
         };
         let implicit = InstanceAttachment {
             device_locator: None,

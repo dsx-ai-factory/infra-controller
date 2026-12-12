@@ -2111,6 +2111,7 @@ async fn update_instance_network_config(
         runtime_config,
         vf_inventory_source,
     )?;
+    crate::instance::validate_interface_dpu_machine_ids(network, mh_snapshot)?;
     validate_instance_interface_routing_profiles(txn, network, runtime_config.fnn.as_ref()).await?;
 
     validate_service_vpc_tenant_overlap(api, txn, instance, network).await?;

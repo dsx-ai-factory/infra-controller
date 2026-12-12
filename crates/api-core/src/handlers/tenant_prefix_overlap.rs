@@ -725,16 +725,20 @@ async fn retained_policy_vpcs(
     let mut vpc_ids = HashSet::new();
     let mut segment_ids = HashSet::new();
     for interface in configs.flat_map(|config| &config.interfaces) {
-        let has_dpu =
-            host.dpu_snapshots
-                .iter()
-                .any(|dpu| match interface.device_locator.as_ref() {
-                    None => host.host_snapshot.primary_attached_dpu_machine_id() == Some(dpu.id),
-                    Some(locator) => host
-                        .host_snapshot
-                        .get_device_locator_for_dpu_id(&dpu.id)
-                        .is_ok_and(|device| device == *locator),
-                });
+        let has_dpu = host.dpu_snapshots.iter().any(|dpu| {
+            let dpu_device_locator = match interface.device_locator {
+                Some(_) => host
+                    .host_snapshot
+                    .get_device_locator_for_dpu_id(&dpu.id)
+                    .ok(),
+                None => None,
+            };
+            interface.is_placed_on(
+                &dpu.id,
+                host.host_snapshot.primary_attached_dpu_machine_id() == Some(dpu.id),
+                dpu_device_locator.as_ref(),
+            )
+        });
         if !has_dpu {
             continue;
         }

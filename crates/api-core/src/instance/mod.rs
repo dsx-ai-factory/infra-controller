@@ -59,8 +59,8 @@ use model::instance::config::extension_services::{
 };
 use model::instance::config::infiniband::InstanceInfinibandConfig;
 use model::instance::config::network::{
-    InstanceInterfaceIpFamilyMode, InstanceNetworkConfig, InterfaceFunctionId, Ipv6InterfaceConfig,
-    NetworkDetails,
+    InstanceInterfaceIpFamilyMode, InstanceNetworkConfig, InterfaceDpuSelector,
+    InterfaceFunctionId, Ipv6InterfaceConfig, NetworkDetails,
 };
 use model::instance::config::spx::InstanceSpxConfig;
 use model::instance::nic_firmware::NicFirmwareAllocationTarget;
@@ -214,6 +214,28 @@ pub(crate) fn instance_vf_inventory_source(
 /// Every DPF profile uses configured intercept topology when present. Topology-free Astra uses its
 /// static provisioned inventory, while other topology-free DPF profiles retain historical behavior.
 /// A non-DPF host follows `hbn_reps`, capped by the configured hardware VF population.
+/// Rejects interfaces that select a DPU by machine ID when that DPU is not
+/// attached to the host.
+pub(crate) fn validate_interface_dpu_machine_ids(
+    network: &InstanceNetworkConfig,
+    mh_snapshot: &ManagedHostStateSnapshot,
+) -> CarbideResult<()> {
+    for (idx, iface) in network.interfaces.iter().enumerate() {
+        if let Some(dpu_machine_id) = iface.dpu_machine_id
+            && !mh_snapshot
+                .dpu_snapshots
+                .iter()
+                .any(|dpu| dpu.id == dpu_machine_id)
+        {
+            return Err(CarbideError::InvalidArgument(format!(
+                "network interface at index {idx} selects DPU {dpu_machine_id}, which is not attached to host {}",
+                mh_snapshot.host_snapshot.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_instance_vfs_against_effective_dpu_inventory(
     network: &InstanceNetworkConfig,
     config: &CarbideConfig,
@@ -265,15 +287,15 @@ pub(crate) fn assign_implicit_instance_vfs_from_effective_dpu_inventory(
             continue;
         }
 
-        let device_locator = interface.device_locator.clone();
+        let selector = interface.dpu_selector();
         let next_vf_index = next_vf_index_by_device
-            .entry(device_locator.clone())
+            .entry(selector.clone())
             .or_insert(0usize);
         let Some(selected_vf) = selected_vfs.get(*next_vf_index).copied() else {
-            let device = device_locator
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "the default device".to_string());
+            let device = match &selector {
+                InterfaceDpuSelector::Primary => "the default device".to_string(),
+                other => other.to_string(),
+            };
             let inventory = match inventory_source {
                 InstanceVfInventorySource::HbnRepresentors => "configured instance VF inventory",
                 InstanceVfInventorySource::DpfInterceptTopology => {
@@ -2518,6 +2540,7 @@ pub(crate) async fn batch_allocate_instances(
             &api.runtime_config,
             vf_inventory_source,
         )?;
+        validate_interface_dpu_machine_ids(&request.config.network, &mh_snapshot)?;
         validate_instance_interface_routing_profiles(
             &mut txn,
             &request.config.network,

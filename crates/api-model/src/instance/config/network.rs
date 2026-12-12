@@ -268,6 +268,7 @@ impl InstanceNetworkConfig {
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::nil(),
                     vpc_id: vpc_ids.first().copied(),
                 }],
@@ -295,6 +296,7 @@ impl InstanceNetworkConfig {
                         network_segment_gateways: HashMap::default(),
                         host_inband_mac_address: None,
                         device_locator: Some(dl.clone()),
+                        dpu_machine_id: None,
                         internal_uuid: uuid::Uuid::nil(),
                         vpc_id: vpc_ids.get(dl_index).copied(),
                     })
@@ -322,6 +324,7 @@ impl InstanceNetworkConfig {
                 network_segment_gateways: HashMap::default(),
                 host_inband_mac_address: None,
                 device_locator: None,
+                dpu_machine_id: None,
                 internal_uuid: uuid::Uuid::nil(),
                 vpc_id,
             }],
@@ -357,12 +360,29 @@ impl InstanceNetworkConfig {
         }
     }
 
+    /// Whether the interfaces select their DPUs by DPU machine ID.
+    pub fn uses_dpu_machine_ids(&self) -> bool {
+        self.interfaces
+            .iter()
+            .any(|iface| iface.dpu_machine_id.is_some())
+    }
+
     /// Returns the DPU machine IDs used by the instance network configuration.
     pub fn get_used_dpus(
         &self,
         device_to_id_map: &HashMap<String, Vec<DpuMachineId>>,
         primary_dpu_machine_id: Option<DpuMachineId>,
     ) -> Vec<DpuMachineId> {
+        if self.uses_dpu_machine_ids() {
+            return self
+                .interfaces
+                .iter()
+                .filter_map(|iface| iface.dpu_machine_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+        }
+
         let device_locators: Vec<&DeviceLocator> = self
             .interfaces
             .iter()
@@ -446,6 +466,7 @@ impl InstanceNetworkConfig {
             if let Some(iface) = self.interfaces.iter().find(|iface| {
                 !matches!(iface.function_id, InterfaceFunctionId::Physical {})
                     || iface.device_locator.is_some()
+                    || iface.dpu_machine_id.is_some()
             }) {
                 return Err(ConfigValidationError::InvalidValue(format!(
                     "auto network configs hold only system-resolved physical host-inband \
@@ -454,10 +475,12 @@ impl InstanceNetworkConfig {
                 )));
             }
         } else {
+            validate_interface_dpu_selectors(&self.interfaces)
+                .map_err(ConfigValidationError::InvalidValue)?;
             validate_interface_function_ids(
                 &self.interfaces,
                 |iface| &iface.function_id,
-                |iface| iface.device_locator.as_ref(),
+                |iface| iface.dpu_selector(),
             )
             .map_err(ConfigValidationError::InvalidValue)?;
         }
@@ -643,9 +666,10 @@ impl InstanceNetworkConfig {
                 };
 
                 if is_network_same {
-                    // Exactly same interface id and device locator must be used.
+                    // Exactly same interface id and DPU selector must be used.
                     interface.function_id == x.function_id
                         && interface.device_locator == x.device_locator
+                        && interface.dpu_machine_id == x.dpu_machine_id
                 } else {
                     false
                 }
@@ -704,12 +728,47 @@ impl InstanceNetworkConfig {
     }
 }
 
+/// Validates how interfaces select their DPUs: an interface names a DPU
+/// machine ID or a device locator, not both, and an instance that selects by
+/// DPU machine ID does so on every interface.
+///
+/// One selection scheme per instance keeps placement checkable. Function IDs
+/// are validated per selector, so mixing schemes would let the same DPU be
+/// named twice, once by its position (`device`/`device_instance` or the
+/// primary DPU) and once by machine ID, and a duplicate PF or VF on that DPU
+/// would go unnoticed.
+pub fn validate_interface_dpu_selectors(
+    interfaces: &[InstanceInterfaceConfig],
+) -> Result<(), String> {
+    if let Some((idx, _)) = interfaces
+        .iter()
+        .enumerate()
+        .find(|(_, iface)| iface.dpu_machine_id.is_some() && iface.device_locator.is_some())
+    {
+        return Err(format!(
+            "network interface at index {idx} sets both a DPU machine ID and a device; set one"
+        ));
+    }
+    let with_dpu_machine_id = interfaces
+        .iter()
+        .filter(|iface| iface.dpu_machine_id.is_some())
+        .count();
+    if with_dpu_machine_id > 0 && with_dpu_machine_id != interfaces.len() {
+        return Err(
+            "all network interfaces must set a DPU machine ID when any interface sets one"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Validates that any container which has elements that have InterfaceFunctionIds
 /// assigned assigned is using unique and valid FunctionIds.
 pub fn validate_interface_function_ids<
     T,
+    K: std::hash::Hash + Eq + Display,
     F: Fn(&T) -> &InterfaceFunctionId,
-    G: Fn(&T) -> Option<&DeviceLocator>,
+    G: Fn(&T) -> K,
 >(
     container: &[T],
     get_function_id: F,
@@ -723,7 +782,7 @@ pub fn validate_interface_function_ids<
 
     // We need 1 physical interface, virtual interfaces must start at VFID 0,
     // and IDs must not be duplicated
-    let mut used_functions: HashMap<Option<&DeviceLocator>, Vec<i32>> = HashMap::new();
+    let mut used_functions: HashMap<K, Vec<i32>> = HashMap::new();
 
     for (idx, iface) in container.iter().enumerate() {
         let function_id = get_function_id(iface);
@@ -758,13 +817,13 @@ pub fn validate_interface_function_ids<
             if *pf != -1 {
                 return Err(format!(
                     "Missing Physical Function for device {}",
-                    device_locator.cloned().unwrap_or_default(),
+                    device_locator,
                 ));
             }
         } else {
             return Err(format!(
                 "No Function is given for device {}",
-                device_locator.cloned().unwrap_or_default(),
+                device_locator,
             ));
         };
 
@@ -773,8 +832,7 @@ pub fn validate_interface_function_ids<
             // Duplicate function ids are present.
             return Err(format!(
                 "Duplicate fucntion ids are present for device {}: {:?}",
-                device_locator.cloned().unwrap_or_default(),
-                fids
+                device_locator, fids
             ));
         }
     }
@@ -827,6 +885,27 @@ pub struct DeviceLocator {
 impl Display for DeviceLocator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}/{}", self.device, self.device_instance)
+    }
+}
+
+/// How an interface selects the DPU it is placed on.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum InterfaceDpuSelector {
+    /// Neither a device locator nor a DPU machine ID: the host's primary DPU.
+    Primary,
+    /// A device locator, resolved through the host's DPU device map.
+    Locator(DeviceLocator),
+    /// A DPU machine ID.
+    Dpu(DpuMachineId),
+}
+
+impl Display for InterfaceDpuSelector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Primary => write!(f, "{}", DeviceLocator::default()),
+            Self::Locator(locator) => write!(f, "{locator}"),
+            Self::Dpu(dpu_machine_id) => write!(f, "DPU {dpu_machine_id}"),
+        }
     }
 }
 
@@ -924,6 +1003,14 @@ pub struct InstanceInterfaceConfig {
     /// The DPU device this interface corresponds to.  The device/instance pair will be mapped to a specific DPU
     pub device_locator: Option<DeviceLocator>,
 
+    /// The DPU this interface is placed on, selected by its machine ID.
+    ///
+    /// An alternative to `device_locator` that does not depend on the host's
+    /// discovered NIC order. The two are mutually exclusive, and an instance
+    /// that uses it on one interface uses it on all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpu_machine_id: Option<DpuMachineId>,
+
     /// An internal ID used to associate an interface status with the interface config
     pub internal_uuid: uuid::Uuid,
 
@@ -936,6 +1023,48 @@ pub struct InstanceInterfaceConfig {
 }
 
 impl InstanceInterfaceConfig {
+    /// How this interface selects its DPU.
+    pub fn dpu_selector(&self) -> InterfaceDpuSelector {
+        match (self.dpu_machine_id, self.device_locator.as_ref()) {
+            (Some(dpu_machine_id), _) => InterfaceDpuSelector::Dpu(dpu_machine_id),
+            (None, Some(locator)) => InterfaceDpuSelector::Locator(locator.clone()),
+            (None, None) => InterfaceDpuSelector::Primary,
+        }
+    }
+
+    /// Resolves the DPU this interface is placed on, if it can be resolved.
+    pub fn resolve_dpu(
+        &self,
+        device_to_id_map: &HashMap<String, Vec<DpuMachineId>>,
+        primary_dpu_machine_id: Option<DpuMachineId>,
+    ) -> Option<DpuMachineId> {
+        match self.dpu_selector() {
+            InterfaceDpuSelector::Dpu(dpu_machine_id) => Some(dpu_machine_id),
+            InterfaceDpuSelector::Locator(locator) => device_to_id_map
+                .get(&locator.device)
+                .and_then(|dpu_ids| dpu_ids.get(locator.device_instance))
+                .copied(),
+            InterfaceDpuSelector::Primary => primary_dpu_machine_id,
+        }
+    }
+
+    /// Whether this interface is placed on `dpu_machine_id`.
+    ///
+    /// `dpu_device_locator` is that DPU's device locator on the host, when it
+    /// has one. It is only consulted for interfaces that select by locator.
+    pub fn is_placed_on(
+        &self,
+        dpu_machine_id: &DpuMachineId,
+        is_primary_dpu: bool,
+        dpu_device_locator: Option<&DeviceLocator>,
+    ) -> bool {
+        match self.dpu_selector() {
+            InterfaceDpuSelector::Dpu(selected) => selected == *dpu_machine_id,
+            InterfaceDpuSelector::Locator(locator) => dpu_device_locator == Some(&locator),
+            InterfaceDpuSelector::Primary => is_primary_dpu,
+        }
+    }
+
     /// Returns the resolved VPC prefix IDs keyed by address family.
     pub fn resolved_vpc_prefixes(&self) -> Option<InstanceInterfaceResolvedVpcPrefixes> {
         let primary_vpc_prefix_id = match self.network_details.as_ref() {
@@ -1304,6 +1433,7 @@ mod tests {
             network_details: None,
             vpc_selection: None,
             device_locator: None,
+            dpu_machine_id: None,
             internal_uuid,
             vpc_id: None,
         };
@@ -1344,6 +1474,7 @@ mod tests {
                     network_details: None,
                     vpc_selection: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::new_v4(),
                     vpc_id: None,
                 }
@@ -1854,6 +1985,113 @@ mod tests {
     // Input is (config, allow_instance_vf). ConfigValidationError is not
     // PartialEq, so rejections assert only that validation errs (Fails); the
     // exact error value is not part of the contract here.
+    const SELECTOR_DPU_1: &str = "fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg";
+    const SELECTOR_DPU_2: &str = "fm100ds038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg";
+
+    fn selector_dpu(id: &str) -> DpuMachineId {
+        id.parse().unwrap()
+    }
+
+    /// A PF and VF0 on each of two DPUs, selected by DPU machine ID.
+    fn two_dpu_config_by_machine_id() -> InstanceNetworkConfig {
+        let mut config = create_valid_network_config();
+        config.interfaces.truncate(2);
+        let mut second = config.interfaces.clone();
+        for (idx, iface) in second.iter_mut().enumerate() {
+            iface.network_segment_id = Some(offset_segment_id(100 + idx as u8));
+            iface.internal_uuid = uuid::Uuid::new_v4();
+            iface.dpu_machine_id = Some(selector_dpu(SELECTOR_DPU_2));
+        }
+        for iface in config.interfaces.iter_mut() {
+            iface.dpu_machine_id = Some(selector_dpu(SELECTOR_DPU_1));
+        }
+        config.interfaces.extend(second);
+        config
+    }
+
+    #[test]
+    fn dpu_machine_id_selector_buckets_functions_per_dpu() {
+        // The same PF and VF0 on two DPUs is valid: function IDs are unique per DPU.
+        let config = two_dpu_config_by_machine_id();
+        assert!(config.validate(true).is_ok(), "{:?}", config.validate(true));
+        assert_eq!(
+            config.get_used_dpus(&HashMap::default(), None).len(),
+            2,
+            "both selected DPUs are used, with no device map"
+        );
+    }
+
+    #[test]
+    fn dpu_machine_id_selector_rejects_duplicate_function_on_one_dpu() {
+        let mut config = two_dpu_config_by_machine_id();
+        config.interfaces[3].dpu_machine_id = Some(selector_dpu(SELECTOR_DPU_1));
+        assert!(config.validate(true).is_err());
+    }
+
+    #[test]
+    fn dpu_machine_id_selector_excludes_device_locator() {
+        let mut config = two_dpu_config_by_machine_id();
+        config.interfaces[0].device_locator = Some(DeviceLocator {
+            device: "BlueField-3".to_string(),
+            device_instance: 0,
+        });
+        let err = config.validate(true).unwrap_err().to_string();
+        assert!(err.contains("both a DPU machine ID and a device"), "{err}");
+    }
+
+    #[test]
+    fn dpu_machine_id_selector_is_all_or_none() {
+        let mut config = two_dpu_config_by_machine_id();
+        config.interfaces[3].dpu_machine_id = None;
+        let err = config.validate(true).unwrap_err().to_string();
+        assert!(
+            err.contains("all network interfaces must set a DPU machine ID"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn interface_placement_by_selector() {
+        let dpu1 = selector_dpu(SELECTOR_DPU_1);
+        let dpu2 = selector_dpu(SELECTOR_DPU_2);
+        let locator = DeviceLocator {
+            device: "BlueField-3".to_string(),
+            device_instance: 1,
+        };
+        let device_map = HashMap::from([("BlueField-3".to_string(), vec![dpu1, dpu2])]);
+        let mut iface = create_valid_network_config().interfaces.remove(0);
+
+        // No selector: the primary DPU.
+        assert!(iface.is_placed_on(&dpu1, true, None));
+        assert!(!iface.is_placed_on(&dpu2, false, Some(&locator)));
+        assert_eq!(iface.resolve_dpu(&device_map, Some(dpu1)), Some(dpu1));
+
+        // Device locator: the DPU at that position.
+        iface.device_locator = Some(locator.clone());
+        assert!(iface.is_placed_on(&dpu2, false, Some(&locator)));
+        assert!(!iface.is_placed_on(&dpu1, true, None));
+        assert_eq!(iface.resolve_dpu(&device_map, Some(dpu1)), Some(dpu2));
+
+        // DPU machine ID: that DPU, with no device map and regardless of primary.
+        iface.device_locator = None;
+        iface.dpu_machine_id = Some(dpu2);
+        assert!(iface.is_placed_on(&dpu2, false, None));
+        assert!(!iface.is_placed_on(&dpu1, true, None));
+        assert_eq!(
+            iface.resolve_dpu(&HashMap::default(), Some(dpu1)),
+            Some(dpu2)
+        );
+    }
+
+    #[test]
+    fn dpu_machine_id_is_omitted_from_stored_json_when_unset() {
+        let iface = create_valid_network_config().interfaces.remove(0);
+        let json = serde_json::to_string(&iface).unwrap();
+        assert!(!json.contains("dpu_machine_id"), "{json}");
+        let round_trip: InstanceInterfaceConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip.dpu_machine_id, None);
+    }
+
     #[test]
     fn validate_network_config() {
         const DUPLICATE_SEGMENT_ID: uuid::Uuid =
@@ -1966,6 +2204,7 @@ mod tests {
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::new_v4(),
                     vpc_id: None,
                 })

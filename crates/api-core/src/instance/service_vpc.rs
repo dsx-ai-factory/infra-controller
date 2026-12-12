@@ -851,9 +851,11 @@ fn host_vpc_ids_for_target_dpus(
         .iter()
         .filter(|interface| interface.function_id == InterfaceFunctionId::Physical {})
     {
-        // Only locator-free legacy interfaces may fall back to the primary attached DPU.
-        let dpu_id = match &interface.device_locator {
-            Some(locator) => device_to_id
+        // A DPU machine ID names the DPU. Only locator-free legacy interfaces may
+        // fall back to the primary attached DPU.
+        let dpu_id = match (&interface.dpu_machine_id, &interface.device_locator) {
+            (Some(dpu_machine_id), _) => *dpu_machine_id,
+            (None, Some(locator)) => device_to_id
                 .get(&locator.device)
                 .and_then(|dpus| dpus.get(locator.device_instance))
                 .copied()
@@ -863,7 +865,7 @@ fn host_vpc_ids_for_target_dpus(
                         locator.device, locator.device_instance
                     ))
                 })?,
-            None => primary_dpu.ok_or_else(|| {
+            (None, None) => primary_dpu.ok_or_else(|| {
                 CarbideError::FailedPrecondition(
                     "a legacy physical interface cannot resolve a primary attached DPU".to_string(),
                 )

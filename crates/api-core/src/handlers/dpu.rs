@@ -599,9 +599,11 @@ async fn render_network_config(
                     .interfaces
                     .iter()
                     .any(|interface_config| {
-                        (interface_config.device_locator.is_none() && is_primary_dpu)
-                            || (interface_config.device_locator.is_some()
-                                && device_locator == interface_config.device_locator)
+                        interface_config.is_placed_on(
+                            &dpu_machine_id,
+                            is_primary_dpu,
+                            device_locator.as_ref(),
+                        )
                     })
             });
 
@@ -820,11 +822,7 @@ async fn render_network_config(
             // if there is no device then this is a legacy config and only the primary dpu is allowed.
             // all other DPUs don't get interfaces
             for iface in interfaces.iter().filter(|i| {
-                (i.device_locator.is_none() && is_primary_dpu)
-                    || (i
-                        .device_locator
-                        .as_ref()
-                        .is_some_and(|dl| device_locator.as_ref().is_some_and(|dl2| dl2 == dl)))
+                i.is_placed_on(&dpu_machine_id, is_primary_dpu, device_locator.as_ref())
             }) {
                 // This can not happen as validated during instance creation.
                 let Some(iface_segment) = iface.network_segment_id else {

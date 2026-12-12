@@ -4583,11 +4583,10 @@ message InstanceInterfaceConfig {
   // fabric - are available, this selects the device among these. This paramter will
   // increment for each network device.
   //
-  // Device Instance 0 represents the primary device
-  // All non-primary devices are sorted by slot number
-  //
-  // NICo will the above strategy to achieve deterministic device selection
-  // via `device_instance`.
+  // Device Instance 0 represents the primary device. Other devices are
+  // numbered in the order the host's hardware report lists their NICs; that
+  // order is not sorted. To select a DPU independently of that order, use
+  // `dpu_machine_id` instead.
   uint32 device_instance = 8;
 
   // If the interface is defined as a virtual function (associated
@@ -4607,6 +4606,12 @@ message InstanceInterfaceConfig {
   // narrow prefix-list options that are already allowed by the owning VPC's
   // routing profile.
   optional InstanceInterfaceRoutingProfile routing_profile = 12;
+
+  // Selects the DPU this interface is placed on by its machine ID, instead of
+  // `device` and `device_instance`. Must name a DPU attached to the host, and
+  // must not be combined with `device`. When one interface of an instance sets
+  // it, every interface must.
+  optional common.MachineId dpu_machine_id = 14;
 }
 
 // Automatic VPC-backed network selection for one instance interface.
