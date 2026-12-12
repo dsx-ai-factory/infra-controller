@@ -111,29 +111,9 @@ For single and batch rack/tray firmware updates, use `downloadCredentials` inste
 
 - `isCloudInit` on create and update requests is deprecated and ignored. The value returned in API responses is derived from whether `userData` is non-empty.
 
-### Tenant Account
-
-- `accountNumber`, `subscriptionId`, and `subscriptionTier` attributes were deprecated and will be removed on **September 10th, 2026 0:00 UTC**. Please update your usage accordingly.
-
-### Allocation
-
-- `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and will be removed on **September 10th, 2026 0:00 UTC**. Please use `resourceTypeId` instead.
-
-### Instance Type
-
-- `id` attribute on Machine Instance Type association was deprecated in favor of `machineId` and will be removed on **September 10th, 2026 0:00 UTC**. Please use `machineId` instead.
-
-### NVLink Logical Partition
-
-- `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and will be removed on **September 10th, 2026 0:00 UTC**. Please use `nvLinkLogicalPartitionId` instead.
-
-### Network Security Group
-
-- `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and will be removed on **September 10th, 2026 0:00 UTC**. Please use `objectId` instead.
-
 ### Instance
 
-- `infrastructureProviderId` query parameter on the list Instances endpoint was deprecated and will be removed on **October 10th, 2026 0:00 UTC**. Instances will no longer be filtered by Infrastructure Provider; results are scoped to the org's Tenant. Use the `siteId` parameter to scope results to a specific Infrastructure Provider's Sites.
+- `infrastructureProviderId` query parameter on the list Instances endpoint was deprecated. Its removal was scheduled for **October 10th, 2026 0:00 UTC**; that date has passed and the parameter is still accepted and still filters by Infrastructure Provider. Use the `siteId` parameter to scope results to a specific Infrastructure Provider's Sites.
 
 ### Expected Machine
 
@@ -142,6 +122,26 @@ For single and batch rack/tray firmware updates, use `downloadCredentials` inste
 ## Recent Deprecations
 
 Following deprecations were removed from the API in the recent past:
+
+### Tenant Account
+
+- `accountNumber`, `subscriptionId`, and `subscriptionTier` attributes were deprecated and were removed on **September 10th, 2026 0:00 UTC**.
+
+### Allocation
+
+- `ResourceTypeID` attribute on Allocation Constraint was deprecated in favor of `resourceTypeId` and was removed on **September 10th, 2026 0:00 UTC**. Please use `resourceTypeId` instead.
+
+### Instance Type
+
+- `id` attribute on Machine Instance Type association was deprecated in favor of `machineId` and was removed on **August 9th, 2026 0:00 UTC**. Please use `machineId` instead.
+
+### NVLink Logical Partition
+
+- `nvLinklogicalPartitionId` attribute on NVLink Interface was deprecated in favor of `nvLinkLogicalPartitionId` and was removed on **September 10th, 2026 0:00 UTC**. Please use `nvLinkLogicalPartitionId` instead.
+
+### Network Security Group
+
+- `object_id` attribute on Network Security Group propagation details was deprecated in favor of `objectId` and was removed on **September 10th, 2026 0:00 UTC**. Please use `objectId` instead.
 
 ### Machine
 
