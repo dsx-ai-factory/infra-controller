@@ -18,7 +18,7 @@ use model::switch::SwitchControllerState;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
 
 /// An actual discovered tray and its observed, versioned lifecycle state.
@@ -85,7 +85,7 @@ impl ResolvedNvLinkDomain {
 pub struct UnresolvedNvLinkDomain {
     /// Declaration identity.
     pub id: Uuid,
-    /// Why resolution failed, matching the error `resolve_domain_members` returns.
+    /// Why the declaration could not be resolved against inventory.
     pub reason: String,
 }
 
@@ -162,10 +162,10 @@ fn insert(
         .or_insert(Occupant::Tray(tray));
 }
 
-async fn load_inventory<DB>(db: &mut DB, members: &[TrayPosition]) -> DatabaseResult<Inventory>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+async fn load_inventory<DB: AsDbReader>(
+    db: &mut DB,
+    members: &[TrayPosition],
+) -> DatabaseResult<Inventory> {
     let mut inventory = Inventory::default();
     let (rack_ids, slots) = positions(members, NvLinkDomainMemberType::Compute);
     if !rack_ids.is_empty() {
@@ -182,7 +182,7 @@ where
         )> = sqlx::query_as(query)
             .bind(rack_ids)
             .bind(slots)
-            .fetch_all(&mut *db)
+            .fetch_all(db.as_db_reader())
             .await
             .map_err(|e| DatabaseError::query(query, e))?;
         for (id, rack_id, slot_number, state, version) in rows {
@@ -218,7 +218,7 @@ where
         )> = sqlx::query_as(query)
             .bind(rack_ids)
             .bind(slots)
-            .fetch_all(db)
+            .fetch_all(db.as_db_reader())
             .await
             .map_err(|e| DatabaseError::query(query, e))?;
         for (switch_id, rack_id, slot_number, state, version) in rows {
@@ -239,20 +239,21 @@ where
 /// Resolve every Domain member, using RackGroup only to map rack index to rack ID.
 /// Device identity and state come from actual inventory, matched by slot_number (SlotID).
 /// Missing trays remain None; invalid rack indexes and ambiguous inventory are errors.
-/// Each device type is read in one batch through the supplied reader.
-pub async fn resolve_domain_members<DB>(
+/// Inventory is read in one batch per device type with declared positions.
+///
+/// Each query borrows the supplied [`AsDbReader`]; no transaction is started here.
+/// A shared snapshot depends on the caller's handle and isolation level.
+pub async fn resolve_domain_members<DB: AsDbReader>(
     db: &mut DB,
     domain: &NvLinkDomain,
-) -> DatabaseResult<Vec<ResolvedNvLinkDomainMember>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let group = crate::expected_rack_group::find_by_rack_group_id(&mut *db, &domain.rack_group_id)
-        .await?
-        .ok_or_else(|| DatabaseError::NotFoundError {
-            kind: "expected_rack_group",
-            id: domain.rack_group_id.to_string(),
-        })?;
+) -> DatabaseResult<Vec<ResolvedNvLinkDomainMember>> {
+    let group =
+        crate::expected_rack_group::find_by_rack_group_id(db.as_db_reader(), &domain.rack_group_id)
+            .await?
+            .ok_or_else(|| DatabaseError::NotFoundError {
+                kind: "expected_rack_group",
+                id: domain.rack_group_id.to_string(),
+            })?;
     let mut members = member_racks(domain, &group).map_err(DatabaseError::FailedPrecondition)?;
     let positions = tray_positions(&members);
     let inventory = load_inventory(db, &positions).await?;
@@ -264,15 +265,19 @@ where
 /// Resolve every Domain without a pending deletion in one inventory pass.
 ///
 /// Uses the same rack-index mapping and position matching as
-/// [`resolve_domain_members`], reading all rack groups and each device type
-/// once. A Domain whose rack group is missing, whose rack index is outside the
-/// group, or whose position is ambiguous is reported in `unresolved` instead of
-/// failing the pass. Database errors still fail the whole call.
-pub async fn resolve_all_domain_members<DB>(db: &mut DB) -> DatabaseResult<ResolvedNvLinkDomains>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let domains = super::find_not_deleted(&mut *db).await?;
+/// [`resolve_domain_members`], reading all rack groups together and inventory in
+/// one batch per device type with declared positions. A Domain whose rack group
+/// is missing, whose rack index is outside the group, or whose position is ambiguous
+/// is reported in `unresolved` instead of failing the pass. Database errors still fail
+/// the whole call.
+///
+/// Each query borrows the supplied [`AsDbReader`]; no transaction is started here.
+/// Pool reads can observe different snapshots between the declaration, rack-group,
+/// and inventory queries.
+pub async fn resolve_all_domain_members<DB: AsDbReader>(
+    db: &mut DB,
+) -> DatabaseResult<ResolvedNvLinkDomains> {
+    let domains = super::find_not_deleted(db.as_db_reader()).await?;
     let mut group_ids: Vec<RackGroupId> = domains
         .iter()
         .map(|domain| domain.rack_group_id.clone())
@@ -280,7 +285,7 @@ where
     group_ids.sort();
     group_ids.dedup();
     let groups: HashMap<RackGroupId, ExpectedRackGroup> =
-        crate::expected_rack_group::find_by_ids(&mut *db, &group_ids)
+        crate::expected_rack_group::find_by_ids(db.as_db_reader(), &group_ids)
             .await?
             .into_iter()
             .map(|group| (group.rack_group_id.clone(), group))
@@ -381,15 +386,13 @@ fn attach_trays(
 
 /// Find an actual tray by rack, component type, and slot_number (SlotID).
 /// Returns None if undiscovered; rejects multiple active matches.
-pub async fn find_tray<DB>(
+/// The inventory query borrows the supplied [`AsDbReader`], including any caller-owned transaction.
+pub async fn find_tray<DB: AsDbReader>(
     db: &mut DB,
     rack_id: &RackId,
     component_type: NvLinkDomainMemberType,
     slot_index: u32,
-) -> DatabaseResult<Option<NvLinkDomainTray>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Option<NvLinkDomainTray>> {
     let position = TrayPosition {
         rack_id: rack_id.clone(),
         slot_index,
