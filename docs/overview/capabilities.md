@@ -58,16 +58,18 @@ NICo maintains a consistent hardware baseline across the fleet on an ongoing bas
 - **Any OS**: Supports any operating system installable via iPXE; NICo imposes no OS requirements.
 - **BYO monitoring**: Provides Prometheus metrics export, which integrates with Grafana, Loki, and OpenTelemetry-compatible stacks.
 - **Kubernetes-native**: Deploys on any conformant Kubernetes v1.30+ environment
-- **Broad hardware support**: Supports NVIDIA L40/L40S PCIe, HGX/DGX A100/H100/B200, GB200 NVL72, CPU-only x86, and Grace systems
+- **Broad hardware support**: Supports NVIDIA L40/L40S PCIe, HGX/DGX A100/H100/B200, GB200 NVL72, CPU-only x86, and Grace systems. See the [Hardware Compatibility List](../hcl.md) for supported hardware.
 
-## GB200 NVL72 and Rack-Scale Capabilities
+<a id="gb200-nvl72-and-rack-scale-capabilities"></a>
 
-For GB200 NVL72 SuperCluster deployments, NICo extends lifecycle management to the rack level:
+## Rack-Scale Capabilities for Supported NVLink Systems
+
+For supported NVLink systems, NICo extends lifecycle management to the rack level:
 
 **NICo Flow** treats racks and NVL domains as first-class management entities rather than collections of individual hosts. It sequences power operations, firmware updates, and maintenance workflows safely across rack components, preventing unsafe actions and ensuring correct ordering across dense, multi-tray systems.
 
-**NVLink Clustering** manages NVLink domain formation, health monitoring, and partition management. NICo gates instance allocation on cluster readiness — if the NVLink fabric is not healthy or fully formed, provisioning is blocked until it is.
+**NVLink Clustering** manages NVLink domains and partitions and monitors GPU health. The partition monitor is off by default. When `nvlink_config.enabled` is `true`, the monitor raises an alert on the affected host if NMX-C reports an unhealthy GPU. By default, this alert blocks instance allocation on that host. An unknown GPU health reading neither raises nor clears an alert. An eligible request targeting a specific host can bypass the health alert with `allowUnhealthyMachine`.
 
 **Leakage Detection** integrates BMS and tray sensor signals and applies configurable, policy-based responses: graceful shutdown of affected trays, gravity-aware handling of trays below a leak source, and rack-level isolation decisions. Critical safety actions remain with BMS; NICo handles orchestration and automation for non-critical conditions.
 
-**Domain Power Provisioning** supports Max-P and Max-Q power profiles per instance. NICo coordinates with the external power engine before and after lifecycle events (power-on, firmware updates, maintenance) to prevent unsafe power states and enable optimal power utilization across racks.
+**Domain Power Provisioning** requires the site's `dpsPowerManagement` capability to set a nonempty instance power profile. When DPS integration is enabled, the VPC must have a power resource group to set or clear an instance power profile. When DPS integration is enabled, NICo checks the profile against the DPS catalog. Max-P and Max-Q are examples when available. To clear an existing profile, set it to an empty string. Clearing it requires neither the site capability nor a catalog check. NICo coordinates with the external power engine before and after lifecycle events (power-on, firmware updates, maintenance) to prevent unsafe power states and enable optimal power utilization across racks.
