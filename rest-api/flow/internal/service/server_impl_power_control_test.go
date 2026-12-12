@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
+	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 )
@@ -53,6 +55,7 @@ func TestFlowServerImpl_ACPowerCycleRack(t *testing.T) {
 }
 
 type powerControlTaskManager struct {
+	err     error
 	request *operation.Request
 }
 
@@ -63,6 +66,9 @@ func (m *powerControlTaskManager) SubmitTask(
 	request *operation.Request,
 ) ([]uuid.UUID, error) {
 	m.request = request
+	if m.err != nil {
+		return nil, m.err
+	}
 	return []uuid.UUID{uuid.New()}, nil
 }
 func (*powerControlTaskManager) CancelTask(context.Context, uuid.UUID) error { return nil }
@@ -87,6 +93,27 @@ func TestExecutionModeFromProto(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestFlowServerImpl_PowerOnRack(t *testing.T) {
+	tests := []struct {
+		name  string
+		cause error
+		code  codes.Code
+	}{
+		{name: "rack conflict", cause: taskmanager.ErrRackConflict, code: codes.FailedPrecondition},
+		{name: "queue full", cause: taskmanager.ErrQueueFull, code: codes.ResourceExhausted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := flowRPCClient(t, &FlowServerImpl{taskManager: &powerControlTaskManager{err: tt.cause}})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			response, err := c.PowerOnRack(ctx, &pb.PowerOnRackRequest{TargetSpec: &pb.OperationTargetSpec{Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}}}}}})
+			require.Equal(t, tt.code, status.Code(err))
+			require.Nil(t, response)
 		})
 	}
 }
