@@ -517,6 +517,12 @@ const (
 	Forge_GetAttestationProfile_FullMethodName                              = "/forge.Forge/GetAttestationProfile"
 	Forge_ListAttestationProfiles_FullMethodName                            = "/forge.Forge/ListAttestationProfiles"
 	Forge_GetAttestationCoverage_FullMethodName                             = "/forge.Forge/GetAttestationCoverage"
+	Forge_CreateUefiSettingsBaseline_FullMethodName                         = "/forge.Forge/CreateUefiSettingsBaseline"
+	Forge_UpdateUefiSettingsBaseline_FullMethodName                         = "/forge.Forge/UpdateUefiSettingsBaseline"
+	Forge_DeleteUefiSettingsBaseline_FullMethodName                         = "/forge.Forge/DeleteUefiSettingsBaseline"
+	Forge_GetUefiSettingsBaseline_FullMethodName                            = "/forge.Forge/GetUefiSettingsBaseline"
+	Forge_ListUefiSettingsBaselines_FullMethodName                          = "/forge.Forge/ListUefiSettingsBaselines"
+	Forge_GetUefiSettingsFixedSettings_FullMethodName                       = "/forge.Forge/GetUefiSettingsFixedSettings"
 	Forge_SignMachineIdentity_FullMethodName                                = "/forge.Forge/SignMachineIdentity"
 	Forge_GetTenantIdentityConfiguration_FullMethodName                     = "/forge.Forge/GetTenantIdentityConfiguration"
 	Forge_SetTenantIdentityConfiguration_FullMethodName                     = "/forge.Forge/SetTenantIdentityConfiguration"
@@ -1628,6 +1634,13 @@ type ForgeClient interface {
 	GetAttestationProfile(ctx context.Context, in *GetAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
 	ListAttestationProfiles(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ListAttestationProfilesResponse, error)
 	GetAttestationCoverage(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetAttestationCoverageResponse, error)
+	CreateUefiSettingsBaseline(ctx context.Context, in *CreateUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*UefiSettingsBaseline, error)
+	UpdateUefiSettingsBaseline(ctx context.Context, in *UpdateUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*UefiSettingsBaseline, error)
+	DeleteUefiSettingsBaseline(ctx context.Context, in *DeleteUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*DeleteUefiSettingsBaselineResponse, error)
+	GetUefiSettingsBaseline(ctx context.Context, in *GetUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*UefiSettingsBaseline, error)
+	ListUefiSettingsBaselines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ListUefiSettingsBaselinesResponse, error)
+	// The UEFI settings NICo's drivers set themselves on a hardware class, which no baseline can set.
+	GetUefiSettingsFixedSettings(ctx context.Context, in *GetUefiSettingsFixedSettingsRequest, opts ...grpc.CallOption) (*UefiSettingsFixedSettings, error)
 	// SPIFFE Machine Identity APIs
 	// Signs a JWT-SVID token for machine identity
 	SignMachineIdentity(ctx context.Context, in *MachineIdentityRequest, opts ...grpc.CallOption) (*MachineIdentityResponse, error)
@@ -6866,6 +6879,66 @@ func (c *forgeClient) GetAttestationCoverage(ctx context.Context, in *emptypb.Em
 	return out, nil
 }
 
+func (c *forgeClient) CreateUefiSettingsBaseline(ctx context.Context, in *CreateUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*UefiSettingsBaseline, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UefiSettingsBaseline)
+	err := c.cc.Invoke(ctx, Forge_CreateUefiSettingsBaseline_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) UpdateUefiSettingsBaseline(ctx context.Context, in *UpdateUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*UefiSettingsBaseline, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UefiSettingsBaseline)
+	err := c.cc.Invoke(ctx, Forge_UpdateUefiSettingsBaseline_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) DeleteUefiSettingsBaseline(ctx context.Context, in *DeleteUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*DeleteUefiSettingsBaselineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DeleteUefiSettingsBaselineResponse)
+	err := c.cc.Invoke(ctx, Forge_DeleteUefiSettingsBaseline_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetUefiSettingsBaseline(ctx context.Context, in *GetUefiSettingsBaselineRequest, opts ...grpc.CallOption) (*UefiSettingsBaseline, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UefiSettingsBaseline)
+	err := c.cc.Invoke(ctx, Forge_GetUefiSettingsBaseline_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ListUefiSettingsBaselines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ListUefiSettingsBaselinesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListUefiSettingsBaselinesResponse)
+	err := c.cc.Invoke(ctx, Forge_ListUefiSettingsBaselines_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetUefiSettingsFixedSettings(ctx context.Context, in *GetUefiSettingsFixedSettingsRequest, opts ...grpc.CallOption) (*UefiSettingsFixedSettings, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(UefiSettingsFixedSettings)
+	err := c.cc.Invoke(ctx, Forge_GetUefiSettingsFixedSettings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) SignMachineIdentity(ctx context.Context, in *MachineIdentityRequest, opts ...grpc.CallOption) (*MachineIdentityResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(MachineIdentityResponse)
@@ -8662,6 +8735,13 @@ type ForgeServer interface {
 	GetAttestationProfile(context.Context, *GetAttestationProfileRequest) (*AttestationProfile, error)
 	ListAttestationProfiles(context.Context, *emptypb.Empty) (*ListAttestationProfilesResponse, error)
 	GetAttestationCoverage(context.Context, *emptypb.Empty) (*GetAttestationCoverageResponse, error)
+	CreateUefiSettingsBaseline(context.Context, *CreateUefiSettingsBaselineRequest) (*UefiSettingsBaseline, error)
+	UpdateUefiSettingsBaseline(context.Context, *UpdateUefiSettingsBaselineRequest) (*UefiSettingsBaseline, error)
+	DeleteUefiSettingsBaseline(context.Context, *DeleteUefiSettingsBaselineRequest) (*DeleteUefiSettingsBaselineResponse, error)
+	GetUefiSettingsBaseline(context.Context, *GetUefiSettingsBaselineRequest) (*UefiSettingsBaseline, error)
+	ListUefiSettingsBaselines(context.Context, *emptypb.Empty) (*ListUefiSettingsBaselinesResponse, error)
+	// The UEFI settings NICo's drivers set themselves on a hardware class, which no baseline can set.
+	GetUefiSettingsFixedSettings(context.Context, *GetUefiSettingsFixedSettingsRequest) (*UefiSettingsFixedSettings, error)
 	// SPIFFE Machine Identity APIs
 	// Signs a JWT-SVID token for machine identity
 	SignMachineIdentity(context.Context, *MachineIdentityRequest) (*MachineIdentityResponse, error)
@@ -10424,6 +10504,24 @@ func (UnimplementedForgeServer) ListAttestationProfiles(context.Context, *emptyp
 }
 func (UnimplementedForgeServer) GetAttestationCoverage(context.Context, *emptypb.Empty) (*GetAttestationCoverageResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetAttestationCoverage not implemented")
+}
+func (UnimplementedForgeServer) CreateUefiSettingsBaseline(context.Context, *CreateUefiSettingsBaselineRequest) (*UefiSettingsBaseline, error) {
+	return nil, status.Error(codes.Unimplemented, "method CreateUefiSettingsBaseline not implemented")
+}
+func (UnimplementedForgeServer) UpdateUefiSettingsBaseline(context.Context, *UpdateUefiSettingsBaselineRequest) (*UefiSettingsBaseline, error) {
+	return nil, status.Error(codes.Unimplemented, "method UpdateUefiSettingsBaseline not implemented")
+}
+func (UnimplementedForgeServer) DeleteUefiSettingsBaseline(context.Context, *DeleteUefiSettingsBaselineRequest) (*DeleteUefiSettingsBaselineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method DeleteUefiSettingsBaseline not implemented")
+}
+func (UnimplementedForgeServer) GetUefiSettingsBaseline(context.Context, *GetUefiSettingsBaselineRequest) (*UefiSettingsBaseline, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetUefiSettingsBaseline not implemented")
+}
+func (UnimplementedForgeServer) ListUefiSettingsBaselines(context.Context, *emptypb.Empty) (*ListUefiSettingsBaselinesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListUefiSettingsBaselines not implemented")
+}
+func (UnimplementedForgeServer) GetUefiSettingsFixedSettings(context.Context, *GetUefiSettingsFixedSettingsRequest) (*UefiSettingsFixedSettings, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetUefiSettingsFixedSettings not implemented")
 }
 func (UnimplementedForgeServer) SignMachineIdentity(context.Context, *MachineIdentityRequest) (*MachineIdentityResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SignMachineIdentity not implemented")
@@ -19558,6 +19656,114 @@ func _Forge_GetAttestationCoverage_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_CreateUefiSettingsBaseline_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CreateUefiSettingsBaselineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).CreateUefiSettingsBaseline(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_CreateUefiSettingsBaseline_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).CreateUefiSettingsBaseline(ctx, req.(*CreateUefiSettingsBaselineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_UpdateUefiSettingsBaseline_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UpdateUefiSettingsBaselineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).UpdateUefiSettingsBaseline(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_UpdateUefiSettingsBaseline_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).UpdateUefiSettingsBaseline(ctx, req.(*UpdateUefiSettingsBaselineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_DeleteUefiSettingsBaseline_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteUefiSettingsBaselineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).DeleteUefiSettingsBaseline(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_DeleteUefiSettingsBaseline_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).DeleteUefiSettingsBaseline(ctx, req.(*DeleteUefiSettingsBaselineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetUefiSettingsBaseline_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetUefiSettingsBaselineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetUefiSettingsBaseline(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetUefiSettingsBaseline_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetUefiSettingsBaseline(ctx, req.(*GetUefiSettingsBaselineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ListUefiSettingsBaselines_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ListUefiSettingsBaselines(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ListUefiSettingsBaselines_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ListUefiSettingsBaselines(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetUefiSettingsFixedSettings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetUefiSettingsFixedSettingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetUefiSettingsFixedSettings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetUefiSettingsFixedSettings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetUefiSettingsFixedSettings(ctx, req.(*GetUefiSettingsFixedSettingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_SignMachineIdentity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(MachineIdentityRequest)
 	if err := dec(in); err != nil {
@@ -22893,6 +23099,30 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetAttestationCoverage",
 			Handler:    _Forge_GetAttestationCoverage_Handler,
+		},
+		{
+			MethodName: "CreateUefiSettingsBaseline",
+			Handler:    _Forge_CreateUefiSettingsBaseline_Handler,
+		},
+		{
+			MethodName: "UpdateUefiSettingsBaseline",
+			Handler:    _Forge_UpdateUefiSettingsBaseline_Handler,
+		},
+		{
+			MethodName: "DeleteUefiSettingsBaseline",
+			Handler:    _Forge_DeleteUefiSettingsBaseline_Handler,
+		},
+		{
+			MethodName: "GetUefiSettingsBaseline",
+			Handler:    _Forge_GetUefiSettingsBaseline_Handler,
+		},
+		{
+			MethodName: "ListUefiSettingsBaselines",
+			Handler:    _Forge_ListUefiSettingsBaselines_Handler,
+		},
+		{
+			MethodName: "GetUefiSettingsFixedSettings",
+			Handler:    _Forge_GetUefiSettingsFixedSettings_Handler,
 		},
 		{
 			MethodName: "SignMachineIdentity",

@@ -114,6 +114,7 @@ pub(super) mod tenant_prefix_overlap;
 pub(super) mod tpm_ca;
 pub(super) mod uefi;
 pub(super) mod uefi_credential_rotation;
+pub(super) mod uefi_settings_baseline;
 mod utils;
 mod vni;
 pub(super) mod vpc;
