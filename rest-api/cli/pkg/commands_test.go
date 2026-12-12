@@ -1677,6 +1677,12 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 	}{
 		{name: "tray factory reset", path: []string{"tray", "factory-reset"}},
 		{name: "domain factory reset", path: []string{"domain", "nvlink", "factory-reset"}},
+		{name: "site routing profile definition detail", path: []string{"site", "routing-profile-definition", "get"}},
+		{name: "site routing profile definition list", path: []string{"site", "routing-profile-definition", "list"}},
+		{name: "tenant routing profile detail", path: []string{"tenant", "routing-profile", "get"}},
+		{name: "current tenant routing profile detail", path: []string{"tenant", "routing-profile", "current"}},
+		{name: "tenant routing profile update", path: []string{"tenant", "routing-profile", "update"}},
+		{name: "current tenant routing profile update", path: []string{"tenant", "routing-profile", "update-current"}},
 		{name: "DNS Domain create", path: []string{"dns-domain", "create"}},
 		{name: "DNS Domain list", path: []string{"dns-domain", "list"}},
 		{name: "DNS Domain get", path: []string{"dns-domain", "get"}},

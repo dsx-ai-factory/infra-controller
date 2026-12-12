@@ -570,7 +570,7 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
                       example_extras=None, oneof_alternatives=None,
                       required_delete=None, has_delete_by_id=False, create_example_name=None,
                       has_update=False, update_example_name=None, id_placeholder='resource_id',
-                      list_example_name=None):
+                      list_example_name=None, get_example_name=None):
     """Generate EXAMPLES string.
 
     Pass ``arg_spec`` so the examples only include parameters the module actually
@@ -593,7 +593,10 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
     performs (create-only action modules such as task_run_resume).  Pass
     ``has_update`` with ``update_example_name`` for update-only modules (no
     create, no delete — action modules such as machine_power) so their example
-    task exercises the update instead of being empty.
+    task exercises the update instead of being empty.  Pass
+    ``list_example_name`` and ``get_example_name`` to title info tasks after a
+    nested resource's own operations, and ``id_placeholder`` when the item path
+    is keyed by something other than an ID (site_routing_profile by name).
     """
     lines = []
     full_name = 'nvidia.infra_controller.%s' % module_name
@@ -647,13 +650,13 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
         lines.extend(_extra_lines())
         if has_get_by_id and arg_spec is not None and 'id' in arg_spec:
             lines.append('')
-            lines.append('- name: Get a specific %s by ID' % tag)
+            lines.append('- name: %s' % (get_example_name or 'Get a specific %s by ID' % tag))
             lines.append('  %s:' % full_name)
             lines.extend(_auth_lines())
             # 'id' is emitted explicitly below; exclude it here so it is never
             # a duplicate YAML key when it is also a required argument.
             lines.extend(_required_extra_lines(exclude=('id',)))
-            lines.append('    id: "{{ resource_id }}"')
+            lines.append('    id: "{{ %s }}"' % id_placeholder)
     elif is_batch:
         lines.append('- name: Batch create %s resources' % tag)
         lines.append('  %s:' % full_name)
@@ -811,6 +814,32 @@ def _lifecycle_description(tag, resource_info, has_create):
     return '%s %s.' % (verb_phrase.capitalize(), subject)
 
 
+def _id_param_semantics(resource_info):
+    """Describe the lookup id when its item path placeholder is not ID-like.
+
+    The lookup id doubles as the item path's identifier placeholder. When
+    that placeholder is not an ID-like name (machine health-report keys its
+    item path by {source}, site routing-profile by {profileName}), return
+    ``(semantic, placeholder)``: what the value actually identifies and the
+    example placeholder to use for it.  Plain <resource>Id placeholders
+    return None and keep the generic wording.
+    """
+    id_param = resource_info.get('id_param')
+    id_param_snake = camel_to_snake(id_param) if id_param else 'id'
+    if not id_param or id_param_snake == 'id' or id_param_snake.endswith('_id'):
+        return None
+    id_param_desc = next(
+        (p.get('description', '') for p in resource_info.get('path_parameters', [])
+         if p.get('name') == id_param),
+        '',
+    ).strip().rstrip('.')
+    if id_param_desc and not id_param_desc.upper().startswith(('ID ', 'ID', 'UUID')):
+        return id_param_desc[0].lower() + id_param_desc[1:], id_param_snake
+    if not id_param_desc:
+        return id_param_snake.replace('_', ' '), id_param_snake
+    return None
+
+
 def generate_crud_module(resource_info, spec, overrides, version_added=None):
     """Generate the Python source for a CRUD module."""
     module_name = resource_info['module_name']
@@ -821,29 +850,12 @@ def generate_crud_module(resource_info, spec, overrides, version_added=None):
     has_delete = resource_info.get('has_delete', False)
     state_choices = ['present', 'absent'] if has_delete else ['present']
 
-    # The lookup id doubles as the item path's identifier placeholder. When
-    # that placeholder is not an ID-like name (machine health-report keys its
-    # item path by {source}), say what the value actually identifies and use
-    # it as the example placeholder; plain <resource>Id placeholders keep the
-    # generic wording.
     id_description = 'ID of the resource. Used for lookup.'
     id_placeholder = 'resource_id'
-    id_param = resource_info.get('id_param')
-    id_param_snake = camel_to_snake(id_param) if id_param else 'id'
-    if id_param and id_param_snake != 'id':
-        id_param_desc = next(
-            (p.get('description', '') for p in resource_info.get('path_parameters', [])
-             if p.get('name') == id_param),
-            '',
-        ).strip().rstrip('.')
-        id_semantic = None
-        if id_param_desc and not id_param_desc.upper().startswith(('ID ', 'ID', 'UUID')):
-            id_semantic = id_param_desc[0].lower() + id_param_desc[1:]
-        elif not id_param_desc:
-            id_semantic = id_param_snake.replace('_', ' ')
-        if id_semantic:
-            id_description += ' For this resource the ID is the %s.' % id_semantic
-            id_placeholder = id_param_snake
+    id_semantics = _id_param_semantics(resource_info)
+    if id_semantics:
+        id_semantic, id_placeholder = id_semantics
+        id_description += ' For this resource the ID is the %s.' % id_semantic
     arg_spec['id'] = {'type': 'str', 'description': id_description}
     arg_spec['state'] = {
         'type': 'str',
@@ -1188,8 +1200,14 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     # DELETE-only) must not expose an id lookup that would GET a path the API
     # does not serve.
     has_get_by_id = bool(resource_info.get('has_get_by_id'))
+    id_placeholder = 'resource_id'
     if has_get_by_id:
-        arg_spec['id'] = {'type': 'str', 'description': 'ID of the resource to retrieve.'}
+        id_description = 'ID of the resource to retrieve.'
+        id_semantics = _id_param_semantics(resource_info)
+        if id_semantics:
+            id_semantic, id_placeholder = id_semantics
+            id_description += ' For this resource the ID is the %s.' % id_semantic
+        arg_spec['id'] = {'type': 'str', 'description': id_description}
 
     filter_fields = []
     for param in resource_info.get('list_query_params', []):
@@ -1242,18 +1260,20 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     resource_config_str = format_resource_config(resource_config)
     doc_str = generate_doc_string(module_name, tag, resource_info['description'], arg_spec, is_info=True, version_added=version_added)
     # Nested resources (rack_task under the Rack tag) would otherwise title
-    # their list example after the parent tag ("List all Rack resources");
-    # use the operation's own summary instead.
+    # their list and lookup examples after the parent tag ("List all Rack
+    # resources"); use the operations' own summaries instead.
     list_example_name = None
+    get_example_name = None
     if resource_info['module_name'] != tag_to_module_name(tag):
-        summary = (resource_info.get('description') or '').strip()
-        if summary:
-            list_example_name = summary
+        list_example_name = (resource_info.get('description') or '').strip() or None
+        get_example_name = (resource_info.get('get_summary') or '').strip() or None
     examples_str = generate_examples(
         module_name, tag, is_info=True, arg_spec=arg_spec,
         has_get_by_id=has_get_by_id,
         example_extras=overrides.get('example_extras'),
         list_example_name=list_example_name,
+        get_example_name=get_example_name,
+        id_placeholder=id_placeholder,
     )
     return_str = generate_return_doc(resource_info.get('response_schema'), spec, is_info=True)
 

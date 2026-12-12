@@ -121,6 +121,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 	for i := 0; i < 34; i++ {
 		ctrlTenant := &corev1.Tenant{
 			OrganizationId: pagedTenants[i].Org,
+			Version:        "V7-T1761856992374052",
 			Metadata: &corev1.Metadata{
 				Name: pagedTenants[i].Name,
 			},
@@ -246,6 +247,38 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 			wantLogMessage:   "Tenant does not have a record in DB, possibly created directly on Site",
 			wantLogLevel:     "warn",
 			absentLogMessage: "Tenant is not associated with Site",
+			wantNoWorkflow:   true,
+		},
+		{
+			name: "test Tenant inventory processing, out-of-sync Tenant without a version",
+			fields: fields{
+				dbSession:        dbSession,
+				siteClientPool:   tSiteClientPool,
+				clientPoolClient: &tmocks.Client{},
+				env:              env,
+			},
+			args: args{
+				ctx:    ctx,
+				siteID: st.ID,
+				vpcInventory: &corev1.TenantInventory{
+					Tenants: []*corev1.Tenant{{
+						OrganizationId: pagedTenants[0].Org,
+						Metadata:       &corev1.Metadata{},
+					}},
+					Timestamp:       timestamppb.Now(),
+					InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
+					InventoryPage: &corev1.InventoryPage{
+						CurrentPage: 1,
+						TotalPages:  2,
+						PageSize:    20,
+						TotalItems:  38,
+						ItemIds:     []string{pagedTenants[0].Org},
+					},
+				},
+			},
+			wantLogMessage:   "skipping Tenant update because Site did not report a Tenant version",
+			wantLogLevel:     "warn",
+			absentLogMessage: "workflow to update Tenant",
 			wantNoWorkflow:   true,
 		},
 		{
@@ -384,6 +417,7 @@ func TestManageTenant_UpdateTenantsInDB(t *testing.T) {
 					scReq := scCall.Arguments[3].(*corev1.UpdateTenantRequest)
 					if scReq.OrganizationId == tenant.Org {
 						found = true
+						assert.Equal(t, "V7-T1761856992374052", scReq.GetIfVersionMatch())
 					}
 				}
 				assert.True(t, found, fmt.Sprintf("UpdateTenant workflow was not triggered for Tenant %v", tenant.Org))

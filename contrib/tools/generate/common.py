@@ -252,7 +252,7 @@ def analyze_resource(tag, group, spec):
     ``response_schema``, ``create_response_schema``, ``update_response_schema``,
     ``delete_response_schema``, ``path_parameters``, ``list_query_params``,
     ``item_query_params``, ``delete_query_params``, ``collection_path``,
-    ``item_path``, ``id_param``, ``description``.
+    ``item_path``, ``id_param``, ``description``, ``get_summary``.
     """
     module_name = group['module_name']
     operations = group['operations']
@@ -282,6 +282,7 @@ def analyze_resource(tag, group, spec):
         'item_query_params': [],
         'delete_query_params': [],
         'description': '',
+        'get_summary': '',
         'create_summary': '',
         'create_description': '',
         'create_response_schema': None,
@@ -393,6 +394,7 @@ def analyze_resource(tag, group, spec):
             if method == 'GET':
                 resource_info['has_get'] = True
                 resource_info['has_get_by_id'] = True
+                resource_info['get_summary'] = operation.get('summary') or ''
                 for param in operation.get('parameters', []):
                     if param.get('in') == 'query' and param.get('name') not in (
                         'pageNumber', 'pageSize', 'orderBy', 'includeRelation',

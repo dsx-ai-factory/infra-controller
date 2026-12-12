@@ -264,7 +264,9 @@ Fetch the VPC before updating it. Afterward, callers with the required capabilit
 
 See the [REST schemas and operation descriptions](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/openapi/spec.yaml) for the complete override fields, and the [profile resolver](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/file.rs) for inheritance behavior.
 
-## Changing a Tenant’s Routing Profile
+## Tenant’s Default Routing Profile
+
+When FNN is enabled, the API server assigns a default routing profile to each newly created tenant whose creation request does not supply one. This default is controlled by the `default_tenant_routing_profile_type` field in the API server configuration, and defaults to `EXTERNAL` if not set.
 
 A tenant's routing profile can only be changed if *the tenant has no active FNN VPCs*. Otherwise, the API server rejects the update.
 
@@ -274,20 +276,116 @@ This restriction exists because FNN VPC behavior depends on the tenant's permitt
 
 ### Process for Changing a Tenant's Routing Profile
 
-The following is a safe operational sequence for changing a tenant's routing profile:
+A Tenant's default routing profile can be changed via either the REST API (preferred route) or the [`nico-admin-cli`](#using-the-admin-cli). Follow this sequence for either method:
 
-1. Confirm that the destination routing profile is already defined in `fnn.routing_profiles` on the API server.
-2. Verify that the tenant has no active FNN VPCs.
-3. Update the tenant's `routing_profile_type`.
-4. Create new VPCs for that tenant using the updated profile policy.
+1. Confirm the tenant's current default routing profile.
+2. Confirm that the destination routing profile is already defined in `fnn.routing_profiles` on the API server.
+3. Verify that the tenant has no active FNN VPCs.
+4. Update the tenant's `routing_profile_type`.
+5. Verify that the tenant's default routing profile was successfully updated.
 
 If the tenant has active FNN VPCs, those VPCs must be deleted before the tenant profile can be changed. Non-FNN VPCs can remain active.
 
+### Using the REST API
+
+The REST API changes a Tenant's default routing profile at one Site, which must be Registered with native networking enabled. If the Tenant has active FNN VPCs, or the Tenant changes concurrently, the request fails with HTTP 412; REST does not retry it.
+
+A `PROVIDER_ADMIN` updates a Tenant by its REST Tenant ID. The Provider must own the Site, and the Tenant must have a Ready Tenant Account with that Provider. Replace the example host, organization, IDs, and bearer token with your deployment's values:
+
+```http
+PATCH /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile HTTP/1.1
+Host: api.example.com
+Authorization: Bearer <access-token>
+Content-Type: application/json
+
+{
+  "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+  "defaultRoutingProfile": "internal"
+}
+```
+
+A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site can change its own default by sending the same body to `PATCH /v2/org/{org}/nico/tenant/current/routing-profile`, or to the Tenant ID path with its own ID. The Tenant can select only a profile whose access tier is numerically greater than or equal to that of its current default; otherwise, the request fails with HTTP 403. An unset access tier counts as zero. After a Tenant moves to a numerically higher tier, which grants narrower access, it cannot select a broader profile again; only the Provider can restore one. When a user with both `TENANT_ADMIN` and `PROVIDER_ADMIN` updates the org's own Tenant by ID, the Provider rules apply if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the Tenant rules apply.
+
+REST translates `external`, `internal`, and `privileged-internal` to `EXTERNAL`, `INTERNAL`, and `PRIVILEGED_INTERNAL`; other configured names pass through unchanged. A Provider request for a profile that the Site does not define fails with HTTP 400. A Tenant request for such a profile fails with HTTP 403, because the profile is not among those the Tenant may select.
+
+HTTP 200 returns the new `defaultRoutingProfile` and the `permittedRoutingProfiles` the Tenant may select when creating a VPC. The list contains only the default unless the Tenant has effective TargetedInstanceCreation at the Site. If the update commits but the permitted profiles cannot be retrieved afterward, the request fails with the retrieval error, and its message states that the default was updated. If a submitted update fails with HTTP 500, 503, or 504, it may have committed. Before submitting another request, retrieve the Tenant's profiles by sending `GET` to the same path with the `siteId` query parameter.
+
+This is the recommended workflow for changing a Tenant's routing profile using the REST API. Replace the example host, organizations, IDs, and bearer token with your deployment's values.
+
+1. Review the Tenant's current routing profiles at the Site.
+
+   Request as a `PROVIDER_ADMIN` or `PROVIDER_VIEWER`:
+
+   ```http
+   GET /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   ```
+
+   Request as a `TENANT_ADMIN`:
+
+   ```http
+   GET /v2/org/example-tenant/nico/tenant/current/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   ```
+
+   In the response, `defaultRoutingProfile` is the Tenant's current default, and `permittedRoutingProfiles` lists the names of the profiles the Tenant may select at the Site. If the Tenant has effective TargetedInstanceCreation there, the list contains the default and every profile whose access tier is equal to or numerically higher than the default's; otherwise, it contains only the default. A Provider receives the same list, which describes the Tenant's choices rather than the profiles the Provider may assign. If the default is empty, a `PROVIDER_ADMIN` must set the initial profile through the Tenant ID endpoint before tenant self-service can be used.
+
+2. Confirm that the desired routing profile is defined at the Site and that the caller may assign it:
+
+   - A `PROVIDER_ADMIN` can assign any routing profile defined at the Site.
+   - A `TENANT_ADMIN` can change its own default only if its Tenant has effective TargetedInstanceCreation at the Site, and the desired profile must appear in the `permittedRoutingProfiles` returned in step 1. Otherwise, the update fails with HTTP 403.
+
+   To see full profile definitions rather than only their names, send the following request in the caller's own org. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` whose Provider owns the Site receives every profile. A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site sends the request to the Tenant's org, such as `example-tenant`, and receives only profiles whose access tier is equal to or numerically higher than that of its default:
+
+   ```http
+   GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   ```
+
+   By default this request will return only 20 results at a time. Users can append the query parameters `pageSize=<value>` and `pageNumber=<value>` to the URL to control how many results are returned and which page of results they see. Ex: `GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08&pageSize=50&pageNumber=2`.
+
+   Users may add the optional `internal` and `minimumAccessTier` query parameters to filter the list. Providers can also access a single routing profile definition at `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. Retrieving one by name, or setting `minimumAccessTier` below the default's tier, fails with HTTP 403 for Tenant users.
+
+3. Confirm that the Tenant has no active FNN VPCs.
+
+4. Apply the update.
+
+   Request as a `PROVIDER_ADMIN`:
+
+   ```http
+   PATCH /v2/org/example-provider/nico/tenant/12345678-1234-5678-90ab-cdef01234567/routing-profile HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   Content-Type: application/json
+
+   {
+     "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+     "defaultRoutingProfile": "MAINTENANCE"
+   }
+   ```
+
+   Request as a `TENANT_ADMIN`, assuming the Tenant's current default is `INTERNAL`, so that `external`, whose access tier is numerically higher, is among its permitted profiles:
+
+   ```http
+   PATCH /v2/org/example-tenant/nico/tenant/current/routing-profile HTTP/1.1
+   Host: api.example.com
+   Authorization: Bearer <access-token>
+   Content-Type: application/json
+
+   {
+     "siteId": "497f6eca-6276-4993-bfeb-53cbbbba6f08",
+     "defaultRoutingProfile": "external"
+   }
+   ```
+
+5. Verify the update by repeating step 1.
+
 ### Using the admin-cli
 
-When FNN is enabled, the API server assigns newly created tenants a default routing profile. This default is controlled by the `default_tenant_routing_profile_type` field in the API server configuration, and defaults to `EXTERNAL` if not set.
-
-For deployments where this is insufficient, the gRPC admin-cli supports tenant profile updates through the `tenant update` command.
+The gRPC admin-cli supports tenant profile updates through the `tenant update` command.
 
 The tenant organization ID is required as a positional argument:
 
@@ -320,13 +418,19 @@ This is the recommended workflow for changing a tenant's routing profile using t
 
    `nico-admin-cli tenant show <tenant-org>`
 
-2. Confirm that the tenant has no active FNN VPCs.
+2. Confirm the existence of the desired new routing profile within the list of configured profiles:
 
-3. Apply the update:
+   `nico-admin-cli routing-profile show`
+
+3. Confirm that the tenant has no active FNN VPCs.
+
+4. Apply the update:
 
    ```bash
    nico-admin-cli tenant update <tenant-org> -p INTERNAL
    ```
+
+5. Verify the update by repeating step 1.
 
 The CLI also supports an optional version-match flag:
 
