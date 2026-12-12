@@ -11259,14 +11259,14 @@ pub async fn process_dpu_use_admin_network_state_change(
         let dpu_id = dpu.id;
         let dpu_has_tenant_interface_config = interface_configs.iter().any(|cfg| {
             let is_primary = primary_dpu_id == Some(dpu_id);
-            (cfg.device_locator.is_none() && is_primary)
-                || (cfg.device_locator.is_some()
-                    && mh_snapshot
-                        .host_snapshot
-                        .get_device_locator_for_dpu_id(&dpu_id)
-                        .ok()
-                        .as_ref()
-                        == cfg.device_locator.as_ref())
+            let dpu_device_locator = match cfg.device_locator {
+                Some(_) => mh_snapshot
+                    .host_snapshot
+                    .get_device_locator_for_dpu_id(&dpu_id)
+                    .ok(),
+                None => None,
+            };
+            cfg.is_placed_on(&dpu_id, is_primary, dpu_device_locator.as_ref())
         });
 
         if dpu_has_tenant_interface_config {
@@ -11553,6 +11553,18 @@ fn check_instance_network_synced_and_dpu_healthy(
         .filter_map(|i| i.device_locator.clone())
         .collect();
 
+    // Interfaces that select by DPU machine ID name their DPUs; no device map
+    // is needed. Validation requires every interface to do so, and allocation
+    // checks the IDs against the host's DPUs.
+    let selected_dpu_machine_ids: Vec<DpuMachineId> = instance
+        .config
+        .network
+        .interfaces
+        .iter()
+        .filter_map(|i| i.dpu_machine_id)
+        .unique()
+        .collect();
+
     let maps = mh_snapshot
         .host_snapshot
         .get_dpu_device_and_id_mappings()
@@ -11564,16 +11576,21 @@ fn check_instance_network_synced_and_dpu_healthy(
         .interfaces
         .iter()
         .filter(|iface| {
-            iface.function_id == InterfaceFunctionId::Physical {} && iface.device_locator.is_none()
+            iface.function_id == InterfaceFunctionId::Physical {}
+                && iface.device_locator.is_none()
+                && iface.dpu_machine_id.is_none()
         })
         .count();
 
-    let use_primary_dpu_only = legacy_physical_interface_count > 0
-        || device_locators.is_empty()
-        || maps.0.is_empty()
-        || maps.1.is_empty();
+    let use_primary_dpu_only = selected_dpu_machine_ids.is_empty()
+        && (legacy_physical_interface_count > 0
+            || device_locators.is_empty()
+            || maps.0.is_empty()
+            || maps.1.is_empty());
 
-    let dpu_machine_ids: Vec<DpuMachineId> = if use_primary_dpu_only {
+    let dpu_machine_ids: Vec<DpuMachineId> = if !selected_dpu_machine_ids.is_empty() {
+        selected_dpu_machine_ids
+    } else if use_primary_dpu_only {
         if legacy_physical_interface_count != 1 {
             return Err(StateHandlerError::GenericError(eyre!(
                 "more than one interface configured when only the primary dpu is allowed"
@@ -11835,11 +11852,13 @@ async fn vpc_dpu_memberships_for_interfaces(
             continue;
         };
 
-        // Locator-less legacy interfaces belong to the primary DPU. Explicit
-        // locators preserve exact membership on multi-DPU hosts.
-        let resolved_dpu_id = match &interface.device_locator {
-            Some(locator) => dpu_by_locator.get(locator).copied(),
-            None => primary_dpu_id,
+        // A DPU machine ID names the DPU. Locator-less legacy interfaces
+        // belong to the primary DPU. Explicit locators preserve exact
+        // membership on multi-DPU hosts.
+        let resolved_dpu_id = match (&interface.dpu_machine_id, &interface.device_locator) {
+            (Some(dpu_machine_id), _) => Some(*dpu_machine_id),
+            (None, Some(locator)) => dpu_by_locator.get(locator).copied(),
+            (None, None) => primary_dpu_id,
         };
 
         if let Some(dpu_id) = resolved_dpu_id {
