@@ -93,7 +93,111 @@ Wait for all declarations referencing the group to be removed before changing
 its `racks` or deleting the group. For site-wide RackGroup replacement or
 deletion, all Domain declarations for the Site must have been removed.
 
+## Rack profile selection
+
+A rack profile holds the per-rack settings Core needs for rack operations:
+product family, hardware topology, per-role vendor and expected component
+counts, and the optional firmware manifest. Profiles are defined in the
+`[rack_profiles]` table of Core's site configuration, not through the REST API.
+See [RMS Configuration](../configuration/rms.md#rack_profiles--node-descriptors-and-firmware-source)
+for the fields.
+
+**You cannot choose the profile in a REST request.** `rackProfileId` in the
+Expected Rack create request is deprecated and ignored. Core finds the one
+Expected Rack Group that lists the rack and derives the profile ID from that
+group's declaration:
+
+```text
+<TOPOLOGY>_<VENDOR>[_NO_POWERSHELF]
+```
+
+| Part | Source |
+| :--- | :----- |
+| `TOPOLOGY` | The group's `topology`, upper-cased. When `protocol` is exactly `NVLINK_V6`, a `gb<digits>_` or `GB<digits>_` prefix is rewritten to `vr_` first, and Core logs a warning. Omitted protocol and other spellings do not trigger this rewrite. |
+| `VENDOR` | `WIWYNN`, `LENOVO`, or `SMC` when any member of the rack has exactly that manufacturer name (case-insensitive, so `Lenovo Group` does not match; `Supermicro` counts as `SMC`), checked in that order. Otherwise `NVIDIA`. |
+| `_NO_POWERSHELF` | Appended when the rack declares no `PowerShelf` member. |
+
+For example, a `gb200_nvl72r1_c2g4` group whose members are all NVIDIA and
+that includes power shelves yields `GB200_NVL72R1_C2G4_NVIDIA`. The same group
+without power shelves yields `GB200_NVL72R1_C2G4_NVIDIA_NO_POWERSHELF`.
+
+Because the profile comes from the group, check these before you declare it:
+
+- Any member with a Wiwynn, Lenovo, or Supermicro/SMC manufacturer makes the
+  whole rack derive that vendor's profile, even if the other members are NVIDIA.
+- `topology` and the presence of a `PowerShelf` member change the ID.
+- Compute the ID from the table above and confirm it exists before creating
+  the group's racks.
+
+Core rejects the create request with `InvalidArgument` when:
+
+- no group, or more than one group, contains the rack;
+- the rack has no `Compute` member or no `NVSwitch` member, or a member's
+  manufacturer is blank;
+- the derived ID has no entry under `[rack_profiles]`
+  (`derived rack profile is not configured`).
+
+Core stores the derived profile and group with the Expected Rack. A later PATCH
+updates metadata only and keeps both. To select a different profile ID for an
+Expected Rack, correct the group declaration and recreate the Expected Rack.
+This procedure changes the declaration; it is not a hardware re-ingestion
+procedure. Observe the [Domain declaration restrictions](#nvlink-domain-declarations)
+before changing group membership.
+
+The Helm chart ships profiles for the GB200, GB300, and VR NVL72 topologies
+(for example `GB300_NVL72R1_C2G4_LENOVO` and `GB200_NVL72R1_C2G4_WIWYNN`), most
+with a `_NO_POWERSHELF` form. The vendors shipped differ by topology, so check
+the list for your derived ID. List the profiles the running Core has loaded,
+and show the one assigned to a rack:
+
+```bash
+nico-admin-cli rack profile list
+nico-admin-cli rack profile show <RACK_ID>
+```
+
+### When no shipped profile matches
+
+Work from the derived ID, because that is the only name Core will look up:
+
+1. Declare the group, then compute the ID from the table above.
+1. If a profile with that ID exists, compare its per-role vendors and component
+   counts with the hardware. Core does not derive those settings from the
+   declared member counts. Reuse the profile if its settings match.
+1. If it does not, add one under `[rack_profiles.<DERIVED_ID>]` in the site
+   configuration. Set the key to exactly the derived ID, including case and the
+   `_NO_POWERSHELF` suffix, with `product_family`, `rack_hardware_topology`,
+   and `rack_capabilities` for all three roles. The
+   [RMS configuration examples](../configuration/rms.md#examples) show the
+   shape. Site configuration merges over the shipped profiles per key, so you
+   can also override a shipped profile's vendor or counts without copying the
+   rest.
+1. Roll out the configuration, then create the Expected Racks.
+
+An override changes the shared profile entry, not an individual rack's settings.
+Check other racks using the same profile ID before changing its vendors or counts.
+
+The vendor segment can only be `WIWYNN`, `LENOVO`, `SMC`, or `NVIDIA`. A rack
+from any other manufacturer derives the `NVIDIA` form of its topology. If its
+hardware differs from that profile, such as a different compute vendor for RMS,
+override `rack_capabilities.<role>.vendor` on that profile in site
+configuration; a new vendor segment requires a Core change. RMS validates the
+vendor and product-family combination when a request is made.
+
 ## Prepare and register inventory
+
+### Map DCIM identities to REST fields
+
+| DCIM value | REST field | Use |
+| :--------- | :--------- | :-- |
+| Target NICo Site UUID | `siteId` | Scope each request to the intended Site. |
+| External group identifier | `rackGroupId` | Identify the Expected Rack Group within the Site. |
+| External rack identifier | `racks[].rackId` in a group; `rackId` on a rack or component | Use the same external rack identity across declarations. |
+| Device role, manufacturer, and external identifier | Group member `type`, `manufacturer`, and `id` | Use REST role names `Compute`, `NVSwitch`, or `PowerShelf`; these members do not create component records. |
+| Rack-unit position | Group member `position` | Physical U position, not a Domain slot index; see the position requirements above. |
+| BMC MAC and device serial | `bmcMacAddress` and `chassisSerialNumber`, `switchSerialNumber`, or `shelfSerialNumber` | Create the corresponding Machine, Switch, or Power Shelf record using its own schema. |
+| REST response record UUID | `id` | Address individual REST GET, PATCH, and DELETE operations. Do not substitute the external rack or group ID. |
+
+### Registration sequence
 
 1. Select the Site and confirm API access and site connectivity. Individual
    creates and full replacements require a Registered Site. Prepare a
@@ -106,9 +210,10 @@ deletion, all Domain declarations for the Site must have been removed.
    Expected Racks. Each rack must belong to exactly one declared group and
    have at least one `Compute` and one `NVSwitch` member in that group. The
    [Expected Rack create request](api:POST/v2/org/:org/nico/expected-rack)
-   describes how Core derives the rack profile ID. Configure that profile in
-   Core before creating the rack. Then register its machines, switches, and
-   power shelves. Register standalone machines without rack placement.
+   does not accept a profile. Core derives it from the group, so
+   [confirm that the derived profile exists](#rack-profile-selection) before
+   creating the rack. Then register its machines, switches, and power shelves.
+   Register standalone machines without rack placement.
 1. Read back the expected records and check their identities and associations
    against DCIM. A successful write confirms the inventory operation, not
    discovery or readiness of the hardware.
@@ -122,6 +227,28 @@ See [Ingesting Hosts (REST API)](ingesting-hosts-rest-api.md) for host onboardin
 [Credential Sources](../configuration/credential-sources.md) for discovery
 credentials, and [Configure Expected Machine Interfaces](expected-machine-interfaces.md)
 for host interface declarations.
+
+### Expected Rack request example
+
+After declaring the complete group containing external rack `rack-01` and
+configuring its derived profile, send
+`POST /v2/org/{org}/nico/expected-rack` with the following body. Replace
+`{org}` and the example Site UUID with your target values. The Site must be
+Registered and the caller must have access to it.
+
+```json
+{
+  "siteId": "f97df110-f4de-492e-8849-4a6af68026b0",
+  "rackId": "rack-01",
+  "name": "Rack 01"
+}
+```
+
+Omit `rackProfileId`: it cannot select a profile. After a successful create,
+read the response's `id`, `rackGroupId`, and `rackProfileId`. Use the returned
+record UUID for `GET /v2/org/{org}/nico/expected-rack/{id}` and compare the
+selected group and profile with the DCIM declaration. Registration of the
+individual components is still required.
 
 ## Incremental changes and full replacement
 
