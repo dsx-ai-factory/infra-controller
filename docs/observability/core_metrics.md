@@ -90,11 +90,14 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_dhcp_v6_requests_total</td><td>counter</td><td>Number of DHCPv6 requests received, by DHCP message type.</td></tr>
 <tr><td>carbide_dns_negative_cache_hit_count_total</td><td>counter</td><td>Number of negative DNS cache hits, by response code</td></tr>
 <tr><td>carbide_dns_negative_cache_miss_count_total</td><td>counter</td><td>Number of negative DNS cache misses, by response code</td></tr>
+<tr><td>carbide_dns_negative_cache_size</td><td>gauge</td><td>Number of entries in the negative DNS cache</td></tr>
 <tr><td>carbide_dns_queries_total</td><td>counter</td><td>Number of DNS queries received, by query type</td></tr>
 <tr><td>carbide_dns_request_duration_milliseconds</td><td>histogram</td><td>Time to process a DNS query, by query type and response code</td></tr>
 <tr><td>carbide_dns_responses_total</td><td>counter</td><td>Number of DNS responses sent, by response code</td></tr>
+<tr><td>carbide_dpa_monitor_interfaces_scanned_count</td><td>gauge</td><td>Number of DPA interfaces scanned in the last monitor iteration</td></tr>
 <tr><td>carbide_dpa_monitor_iteration_latency_milliseconds</td><td>histogram</td><td>Time consumed for one monitor iteration</td></tr>
 <tr><td>carbide_dpa_monitor_operations_latency_milliseconds</td><td>histogram</td><td>Time consumed for one operation</td></tr>
+<tr><td>carbide_dpu_agent_fmds_external_connected</td><td>gauge</td><td>Result of the DPU agent&#39;s latest connection attempt to its configured external FMDS (1 for success, 0 before success or after failure)</td></tr>
 <tr><td>carbide_dpu_agent_report_total</td><td>counter</td><td>Number of DPU-agent report-loop iterations, by loop and outcome</td></tr>
 <tr><td>carbide_dpu_agent_service_restart_attempts_total</td><td>counter</td><td>Number of DPU-agent service restart attempts, by service and result.</td></tr>
 <tr><td>carbide_dpu_agent_version_count</td><td>gauge</td><td>Number of DPU agents which have reported a certain version.</td></tr>
@@ -102,11 +105,13 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_dpu_client_certificate_expiration_time</td><td>gauge</td><td>The expiration time (epoch seconds) for the client certificate associated with a given DPU.</td></tr>
 <tr><td>carbide_dpu_client_certificate_expiration_time_seconds</td><td>gauge</td><td>The expiration time (epoch seconds) for the client certificate associated with a given DPU.</td></tr>
 <tr><td>carbide_dpu_firmware_version_count</td><td>gauge</td><td>Number of DPUs which have reported a certain firmware version.</td></tr>
+<tr><td>carbide_dpu_health_check_failed_count</td><td>gauge</td><td>Number of DPUs in the system that have failed a health-check.</td></tr>
 <tr><td>carbide_dpu_remediation_executor_failures_total</td><td>counter</td><td>Number of DPU remediation executor failures, by failure stage.</td></tr>
 <tr><td>carbide_dpu_uefi_password_setup_skips_total</td><td>counter</td><td>Number of DPU UEFI password setup operations skipped, by reason.</td></tr>
 <tr><td>carbide_dpus_healthy_count</td><td>gauge</td><td>Number of DPUs in the system that have reported healthy in the last report. Healthy does not imply up - the report from the DPU might be outdated.</td></tr>
 <tr><td>carbide_dpus_up_count</td><td>gauge</td><td>Number of DPUs in the system that are up. Up means we have received a health report less than 5 minutes ago.</td></tr>
 <tr><td>carbide_dsx_event_bus_publish_count_total</td><td>counter</td><td>Number of MQTT publish attempts</td></tr>
+<tr><td>carbide_dsx_event_bus_queue_depth</td><td>gauge</td><td>Number of state change messages currently queued for MQTT publishing</td></tr>
 <tr><td>carbide_dsx_exchange_consumer_alerts_detected_total</td><td>counter</td><td>Number of leak alerts detected</td></tr>
 <tr><td>carbide_dsx_exchange_consumer_dedup_skipped_total</td><td>counter</td><td>Number of messages skipped due to deduplication</td></tr>
 <tr><td>carbide_dsx_exchange_consumer_health_report_persist_failures_total</td><td>counter</td><td>Number of rack health report persist failures against the Carbide API</td></tr>
@@ -117,7 +122,9 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_endpoint_exploration_duration_milliseconds</td><td>histogram</td><td>The time it took to explore an endpoint</td></tr>
 <tr><td>carbide_endpoint_exploration_expected_machines_missing_overall_count</td><td>gauge</td><td>Number of machines expected but not identified</td></tr>
 <tr><td>carbide_endpoint_exploration_expected_power_shelves_missing_overall_count</td><td>gauge</td><td>Number of power shelves expected but not identified</td></tr>
+<tr><td>carbide_endpoint_exploration_expected_serial_number_mismatches_overall_count</td><td>gauge</td><td>Number of found expected machines by machine type where the observed and expected serial numbers do not match</td></tr>
 <tr><td>carbide_endpoint_exploration_failures_count</td><td>gauge</td><td>Number of failed endpoint explorations, by error</td></tr>
+<tr><td>carbide_endpoint_exploration_failures_overall_count</td><td>gauge</td><td>Number of failed endpoint explorations, by error</td></tr>
 <tr><td>carbide_endpoint_exploration_identified_managed_hosts_overall_count</td><td>gauge</td><td>Number of managed hosts identified by expectation</td></tr>
 <tr><td>carbide_endpoint_exploration_machines_explored_overall_count</td><td>gauge</td><td>Number of BMC endpoint records, by expectation and machine type</td></tr>
 <tr><td>carbide_endpoint_exploration_preingestions_incomplete_overall_count</td><td>gauge</td><td>Number of machines in a preingestion state by expectation and machine type</td></tr>
@@ -146,6 +153,7 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_firmware_updates_total</td><td>counter</td><td>Number of firmware updates started and completed, by update target and phase; only the host target emits both phases</td></tr>
 <tr><td>carbide_fmds_config_updates_total</td><td>counter</td><td>Number of FMDS gRPC config-update ingests, by outcome</td></tr>
 <tr><td>carbide_fmds_phone_home_total</td><td>counter</td><td>Number of FMDS tenant phone-home operations, by outcome</td></tr>
+<tr><td>carbide_gpus_in_use_by_tenant_count</td><td>gauge</td><td>Number of GPUs actively used by tenants as instances - by tenant</td></tr>
 <tr><td>carbide_gpus_in_use_count</td><td>gauge</td><td>Number of GPUs actively used by tenants in instances in the NICo deployment</td></tr>
 <tr><td>carbide_gpus_total_count</td><td>gauge</td><td>Number of GPUs in the NICo deployment</td></tr>
 <tr><td>carbide_gpus_usable_count</td><td>gauge</td><td>Number of remaining GPUs in the NICo deployment available for immediate instance creation</td></tr>
@@ -280,6 +288,7 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_health_redfish_sse_subscription_close_total</td><td>counter</td><td>Number of Redfish SSE streams closed, by what happened to the EventDestination each opened.</td></tr>
 <tr><td>carbide_health_redfish_sse_subscriptions_reaped_total</td><td>counter</td><td>Number of SSE EventDestinations the reap_on_cap sweep tried to delete on BMCs at their SSE subscription cap, by outcome.</td></tr>
 <tr><td>carbide_health_report_submissions_total</td><td>counter</td><td>Number of health report submissions to the NICo API, by report target and outcome.</td></tr>
+<tr><td>carbide_host_dpu_pairing_blockers_count</td><td>gauge</td><td>Number of host+DPU pairing blockers by reason. These are issues that prevent a host from being paired with its DPU(s) and require manual intervention.</td></tr>
 <tr><td>carbide_host_reconciler_phase_duration_milliseconds</td><td>histogram</td><td>Time one host reconciler phase took, including unsuccessful passes, by phase.</td></tr>
 <tr><td>carbide_host_reconciliation_failures_total</td><td>counter</td><td>Number of failed per-host reconciliation attempts, by phase.</td></tr>
 <tr><td>carbide_host_reprovision_retries_total</td><td>counter</td><td>Number of times a failed host firmware upgrade was retried during host reprovisioning</td></tr>
@@ -289,20 +298,29 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_hosts_dpu_service_sync_pending_count</td><td>gauge</td><td>Number of hosts whose DPUService rollout hold is still outstanding, by whether the host is past the SLA of its current state (above_sla) and whether an instance is allocated on it (in_use)</td></tr>
 <tr><td>carbide_hosts_health_overrides_count</td><td>gauge</td><td>Number of health overrides configured in the site</td></tr>
 <tr><td>carbide_hosts_health_status_count</td><td>gauge</td><td>Number of managed hosts in the system that have reported either a healthy or not healthy status - based on the presence of health probe alerts</td></tr>
+<tr><td>carbide_hosts_in_use_by_tenant_count</td><td>gauge</td><td>Number of hosts actively used by tenants as instances - by tenant</td></tr>
 <tr><td>carbide_hosts_in_use_count</td><td>gauge</td><td>Number of hosts actively used by tenants as instances in the NICo deployment</td></tr>
 <tr><td>carbide_hosts_unhealthy_by_classification_count</td><td>gauge</td><td>Number of objects marked with a certain classification due to being unhealthy</td></tr>
 <tr><td>carbide_hosts_unhealthy_by_probe_id_count</td><td>gauge</td><td>Number of objects which reported a certain Health Probe Alert</td></tr>
 <tr><td>carbide_hosts_usable_count</td><td>gauge</td><td>Number of remaining hosts in the NICo deployment available for immediate instance creation</td></tr>
 <tr><td>carbide_hosts_with_bios_password_set</td><td>gauge</td><td>Number of hosts in the system that have their BIOS password set.</td></tr>
 <tr><td>carbide_hosts_with_scout_heartbeat_timeout</td><td>gauge</td><td>Scout heartbeat timeout status for hosts</td></tr>
+<tr><td>carbide_ib_monitor_allow_insecure_fabric_configuration_count</td><td>gauge</td><td>Number of InfiniBand fabrics allowed to use insecure configuration</td></tr>
+<tr><td>carbide_ib_monitor_fabric_error_count</td><td>gauge</td><td>The errors encountered while checking fabric states</td></tr>
 <tr><td>carbide_ib_monitor_fabrics_count</td><td>gauge</td><td>Number of monitored InfiniBand fabrics</td></tr>
+<tr><td>carbide_ib_monitor_insecure_fabric_configuration_count</td><td>gauge</td><td>Number of InfiniBand fabrics not configured securely</td></tr>
 <tr><td>carbide_ib_monitor_iteration_latency_milliseconds</td><td>histogram</td><td>The time it took to perform one IB fabric monitor iteration</td></tr>
 <tr><td>carbide_ib_monitor_machine_ib_status_updates_count</td><td>gauge</td><td>Number of Machines whose InfiniBand status observation was updated</td></tr>
+<tr><td>carbide_ib_monitor_machines_by_port_state_count</td><td>gauge</td><td>Number of machines whose total and active port counts match the attribute values</td></tr>
+<tr><td>carbide_ib_monitor_machines_by_ports_with_partitions_count</td><td>gauge</td><td>Number of machines where a certain number of ports is associated with at least one partition</td></tr>
 <tr><td>carbide_ib_monitor_machines_with_missing_pkeys_count</td><td>gauge</td><td>Number of machines where at least one port is not assigned to the expected pkey on UFM</td></tr>
 <tr><td>carbide_ib_monitor_machines_with_unexpected_pkeys_count</td><td>gauge</td><td>Number of machines where at least one port is assigned to an unexpected pkey on UFM</td></tr>
 <tr><td>carbide_ib_monitor_machines_with_unknown_pkeys_count</td><td>gauge</td><td>Number of machines where at least one port is assigned to a pkey value not associated with any partition ID</td></tr>
 <tr><td>carbide_ib_monitor_partial_failures_total</td><td>counter</td><td>Number of IB fabric monitor partial failures, by failure stage.</td></tr>
 <tr><td>carbide_ib_monitor_ufm_changes_applied_total</td><td>counter</td><td>Number of changes performed at UFM</td></tr>
+<tr><td>carbide_ib_monitor_ufm_partitions_count</td><td>gauge</td><td>Number of partitions registered at UFM per fabric (including non-Forge partitions)</td></tr>
+<tr><td>carbide_ib_monitor_ufm_ports_by_state_count</td><td>gauge</td><td>Number of ports reported by UFM in each port state (including non-Forge-managed ports)</td></tr>
+<tr><td>carbide_ib_monitor_ufm_version_count</td><td>gauge</td><td>Number of UFM deployments per version</td></tr>
 <tr><td>carbide_ib_partition_mtu_fallback_total</td><td>counter</td><td>Number of IB partition MTU fallbacks for unrecognized stored integers during row decoding</td></tr>
 <tr><td>carbide_ib_partition_pkey_missing_total</td><td>counter</td><td>Number of IB partitions missing a pkey, by controller state</td></tr>
 <tr><td>carbide_ib_partitions_count</td><td>gauge</td><td>Number of carbide_ib_partitions in the system</td></tr>
@@ -330,6 +348,7 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_machine_identity_stored_secret_decryption_failures_total</td><td>counter</td><td>Number of stored machine identity secret decryption failures, by secret kind.</td></tr>
 <tr><td>carbide_machine_identity_token_exchange_failures_total</td><td>counter</td><td>Number of machine identity token exchange failures, by failure stage</td></tr>
 <tr><td>carbide_machine_instance_info</td><td>gauge</td><td>Association between a host machine and its tenant instance. Exposed only on the opt-in per-object endpoint.</td></tr>
+<tr><td>carbide_machine_inventory_component_version_count</td><td>gauge</td><td>Number of machines that report software components with a certain version.</td></tr>
 <tr><td>carbide_machine_reboot_duration_seconds</td><td>histogram</td><td>Time taken for machine/host to reboot in seconds</td></tr>
 <tr><td>carbide_machine_update_manager_completed_passes_total</td><td>counter</td><td>Number of successful machine update manager work passes, excluding lock skips and failed or cancelled passes</td></tr>
 <tr><td>carbide_machine_updates_started_count</td><td>gauge</td><td>Number of machines in the system in the process of updating</td></tr>
@@ -342,6 +361,7 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_machine_validation_result_persistence_attempts_total</td><td>counter</td><td>Number of machine validation result persistence attempts, by outcome.</td></tr>
 <tr><td>carbide_machine_validation_stale_runs_count</td><td>gauge</td><td>Number of active machine validation runs considered stale</td></tr>
 <tr><td>carbide_machine_validation_tests</td><td>gauge</td><td>The details of machine validation tests</td></tr>
+<tr><td>carbide_machine_validation_tests_on_machines</td><td>gauge</td><td>For a given context the count of machine validation tests failed.</td></tr>
 <tr><td>carbide_machines_count</td><td>gauge</td><td>Number of carbide_machines in the system</td></tr>
 <tr><td>carbide_machines_enqueuer_iteration_latency_milliseconds</td><td>histogram</td><td>The overall time it took to enqueue state handling tasks for all carbide_machines in the system</td></tr>
 <tr><td>carbide_machines_handler_latency_in_state_milliseconds</td><td>histogram</td><td>The amount of time it took to invoke the state handler for objects of type carbide_machines in a certain state</td></tr>
@@ -423,13 +443,24 @@ This file contains a list of metrics exported by NVIDIA Infra Controller (NICo).
 <tr><td>carbide_nvlink_partition_monitor_machine_status_updates_count</td><td>gauge</td><td>Number of machines whose NVLink status observation was refreshed from NMX-C during the most recent partition monitor iteration</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_nmx_c_unreachable_chassis_count</td><td>gauge</td><td>Number of machine groups (chassis or rack) where NMX-C was unreachable during partition monitor iteration</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_nmxc_changes_applied_total</td><td>counter</td><td>Number of changes requested to NMX-C</td></tr>
+<tr><td>carbide_nvlink_partition_monitor_nmxc_compute_node_count</td><td>gauge</td><td>Number of compute nodes NMX-C reports, by NVLink domain and health state</td></tr>
+<tr><td>carbide_nvlink_partition_monitor_nmxc_connect_error_count</td><td>gauge</td><td>The errors encountered while checking NMX-C</td></tr>
+<tr><td>carbide_nvlink_partition_monitor_nmxc_gpu_count</td><td>gauge</td><td>Number of GPUs NMX-C is reporting, by NVLink domain and health state</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_nmxc_op_latency_milliseconds</td><td>histogram</td><td>Time consumed for one NMX-C operation</td></tr>
+<tr><td>carbide_nvlink_partition_monitor_nmxc_partition_count</td><td>gauge</td><td>Number of partitions NMX-C is reporting, by NVLink domain and health state</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_num_logical_partitions</td><td>gauge</td><td>Number of monitored logical partitions</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_num_physical_partitions</td><td>gauge</td><td>Number of monitored physical partitions</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_stage_latency_milliseconds</td><td>histogram</td><td>Time consumed by one stage of a partition monitor iteration, by stage</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_stale_partitions_deleted</td><td>gauge</td><td>Number of stale physical partitions deleted from the DB during the most recent partition monitor iteration</td></tr>
 <tr><td>carbide_nvlink_partition_monitor_unhealthy_alert_write_failures_total</td><td>counter</td><td>Number of NvlinkUnhealthy health-report writes that failed and were deferred to the next pass</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_apply_error_count</td><td>gauge</td><td>Number of NMX-C switch certificate apply failures by error kind</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_apply_status</td><td>gauge</td><td>Number of NMX-C switch certificate apply outcomes by status</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_expiring_soon</td><td>gauge</td><td>Number of NMX-C certificates by rotation-window status</td></tr>
 <tr><td>carbide_nvlink_switch_cert_monitor_iteration_latency_milliseconds</td><td>histogram</td><td>Time consumed for one NMX-C switch certificate monitor iteration</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_observed_cert_expiration_time</td><td>gauge</td><td>Earliest expiration time (epoch seconds) for certificates served by NMX-C, by status</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_observed_cert_expiration_time_seconds</td><td>gauge</td><td>Earliest expiration time (Unix epoch seconds) for certificates served by NMX-C, by status</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_probe_error_count</td><td>gauge</td><td>Number of NMX-C endpoint probe failures by error kind</td></tr>
+<tr><td>carbide_nvlink_switch_cert_monitor_probe_success</td><td>gauge</td><td>Number of NMX-C TLS certificate probes by status</td></tr>
 <tr><td>carbide_object_info</td><td>gauge</td><td>Stable identifying traits for a state-controller object. Exposed only on the opt-in per-object endpoint.</td></tr>
 <tr><td>carbide_object_manual_intervention_required</td><td>gauge</td><td>Indicates that an object currently requires manual operator intervention. Exposed only on the opt-in per-object endpoint.</td></tr>
 <tr><td>carbide_object_state_entered_timestamp_seconds</td><td>gauge</td><td>Unix timestamp at which an object entered its current state. Exposed only on the opt-in per-object endpoint.</td></tr>
