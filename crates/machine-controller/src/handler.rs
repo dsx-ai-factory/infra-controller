@@ -256,6 +256,20 @@ pub struct ReachabilityParams {
     pub scout_reporting_timeout: chrono::Duration,
     pub waiting_for_measurements_timeout: chrono::Duration,
     pub uefi_boot_wait: chrono::Duration,
+    /// Overrides the first DPU
+    /// restart delay when set.
+    pub dpu_first_restart_delay: Option<chrono::Duration>,
+}
+
+impl ReachabilityParams {
+    /// Delay before the first
+    /// restart of a machine.
+    pub fn first_restart_delay(&self, is_dpu: bool) -> chrono::Duration {
+        match self.dpu_first_restart_delay {
+            Some(dpu_first_restart_delay) if is_dpu => dpu_first_restart_delay,
+            _ => chrono::Duration::minutes(5),
+        }
+    }
 }
 
 /// Parameters used by the HostStateMachineHandler.
@@ -342,6 +356,7 @@ impl MachineStateHandlerBuilder {
                 scout_reporting_timeout: chrono::Duration::zero(),
                 waiting_for_measurements_timeout: chrono::Duration::zero(),
                 uefi_boot_wait: chrono::Duration::zero(),
+                dpu_first_restart_delay: None,
             },
             firmware_downloader: None,
             no_firmware_update_reset_retries: false,
@@ -441,6 +456,16 @@ impl MachineStateHandlerBuilder {
 
     pub fn uefi_boot_wait(mut self, uefi_boot_wait: chrono::Duration) -> Self {
         self.reachability_params.uefi_boot_wait = uefi_boot_wait;
+        self
+    }
+
+    /// Sets the first DPU
+    /// restart delay.
+    pub fn dpu_first_restart_delay(
+        mut self,
+        dpu_first_restart_delay: Option<chrono::Duration>,
+    ) -> Self {
+        self.reachability_params.dpu_first_restart_delay = dpu_first_restart_delay;
         self
     }
 
@@ -5053,13 +5078,17 @@ async fn handle_dpu_reprovision(
             )
             .await
         }
-        ReprovisionState::PollingHostBiosSetup { retry_count } => {
+        ReprovisionState::PollingHostBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             handle_dpu_reprovision_host_boot_config_stage(
                 ctx,
                 state,
                 reachability_params,
                 HostBootConfigStage::PollingBiosSetup {
                     retry_count: *retry_count,
+                    bios_applied_at: *bios_applied_at,
                 },
             )
             .await
@@ -5297,9 +5326,13 @@ async fn handle_dpu_reprovision_host_boot_config_stage(
                 HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
                     ReprovisionState::WaitingForHostBiosJob { bios_config_info }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    ReprovisionState::PollingHostBiosSetup { retry_count }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => ReprovisionState::PollingHostBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => ReprovisionState::SetHostBootOrder {
@@ -6746,6 +6779,60 @@ fn get_reboot_cycle(
     Ok(cycle.num_minutes() / wait_period.num_minutes().max(1))
 }
 
+fn host_power_cycle_due(cycle: i64, allow_power_cycle: bool, first_restart_in_state: bool) -> bool {
+    allow_power_cycle && !first_restart_in_state && is_power_cycle_attempt(cycle)
+}
+
+struct RestartSchedule {
+    next_potential_reboot_time: DateTime<Utc>,
+    first_restart_in_state: bool,
+    max_retry_duration: Duration,
+}
+
+fn restart_schedule(
+    reachability_params: &ReachabilityParams,
+    is_dpu: bool,
+    wait_period: Duration,
+    last_reboot_requested_at: DateTime<Utc>,
+    entered_state_at: DateTime<Utc>,
+) -> RestartSchedule {
+    let first_restart_delay = reachability_params.first_restart_delay(is_dpu);
+    let first_restart_at = entered_state_at + first_restart_delay;
+    let retry_at = last_reboot_requested_at + wait_period;
+    let first_restart_in_state = last_reboot_requested_at <= entered_state_at;
+    let hold_first_restart = is_dpu && reachability_params.dpu_first_restart_delay.is_some();
+    let next_potential_reboot_time = if retry_at <= entered_state_at {
+        // Handles this case:
+        // T0: State A
+        //      DPU was hung--Reboot DPU
+        //      DPU last requested reboot requested time: T0
+        // T1 (T0 + 1 hour): State B
+        //      DPU was hung; DPU wait period is 45 mins
+        //      If we only calculate the next reboot time from the last requested reboot time
+        //      the DPU's next potential reboot time = T0 + 45 < T1
+        // Our logic to detect the reboot cycle will return an error here,
+        // because the next reboot time is before the time the DPU entered State B.
+        // Update the DPU's next reboot time to be 5 minutes after it entered State B to handle
+        // this edge case.
+        first_restart_at
+    } else if first_restart_in_state && hold_first_restart {
+        retry_at.max(first_restart_at)
+    } else {
+        retry_at
+    };
+    // Let's stop at 15 cycles of reboot.
+    let max_retry_duration = if hold_first_restart {
+        first_restart_delay + wait_period * 15
+    } else {
+        Duration::minutes(wait_period.num_minutes() * 15)
+    };
+    RestartSchedule {
+        next_potential_reboot_time,
+        first_restart_in_state,
+        max_retry_duration,
+    }
+}
+
 #[derive(Debug)]
 pub struct RebootStatus {
     increase_retry_count: bool, // the vague previous return value
@@ -7039,28 +7126,19 @@ async fn trigger_reboot_if_needed_with_policy(
 
     let current_time = Utc::now();
     let entered_state_at = target.state.version.timestamp();
-    let next_potential_reboot_time: DateTime<Utc> =
-        if last_reboot_requested.time + wait_period > entered_state_at {
-            last_reboot_requested.time + wait_period
-        } else {
-            // Handles this case:
-            // T0: State A
-            //      DPU was hung--Reboot DPU
-            //      DPU last requested reboot requested time: T0
-            // T1 (T0 + 1 hour): State B
-            //      DPU was hung; DPU wait period is 45 mins
-            //      If we only calculate the next reboot time from the last requested reboot time
-            //      the DPU's next potential reboot time = T0 + 45 < T1
-            // Our logic to detect the reboot cycle will return an error here,
-            // because the next reboot time is before the time the DPU entered State B.
-            // Update the DPU's next reboot time to be 5 minutes after it entered State B to handle
-            // this edge case.
-            entered_state_at + Duration::minutes(5)
-        };
+    let RestartSchedule {
+        next_potential_reboot_time,
+        first_restart_in_state,
+        max_retry_duration,
+    } = restart_schedule(
+        reachability_params,
+        target.is_dpu(),
+        wait_period,
+        last_reboot_requested.time,
+        entered_state_at,
+    );
 
     let time_elapsed_since_state_change = (current_time - entered_state_at).num_minutes();
-    // Let's stop at 15 cycles of reboot.
-    let max_retry_duration = Duration::minutes(wait_period.num_minutes() * 15);
 
     let should_try = if let Some(retry_count) = retry_count {
         retry_count < 15
@@ -7081,7 +7159,11 @@ async fn trigger_reboot_if_needed_with_policy(
                 }
             };
 
-            let power_down_host = allow_power_cycle && is_power_cycle_attempt(cycle);
+            let power_down_host = host_power_cycle_due(
+                cycle,
+                allow_power_cycle,
+                retry_count.is_none() && first_restart_in_state,
+            );
 
             let status = if power_down_host {
                 // PowerDown (or ACPowercycle for Lenovo)
@@ -7714,9 +7796,13 @@ fn ready_boot_config_state_from_stage(stage: HostBootConfigStage) -> ReadyBootCo
         HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
             ReadyBootConfigState::WaitingForBiosJob { bios_config_info }
         }
-        HostBootConfigStage::PollingBiosSetup { retry_count } => {
-            ReadyBootConfigState::PollingBiosSetup { retry_count }
-        }
+        HostBootConfigStage::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => ReadyBootConfigState::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        },
         HostBootConfigStage::SetBootOrder {
             set_boot_order_info,
         } => ReadyBootConfigState::SetBootOrder {
@@ -8284,7 +8370,10 @@ async fn handle_ready_boot_config(
             )
             .await
         }
-        ReadyBootConfigState::PollingBiosSetup { retry_count } => {
+        ReadyBootConfigState::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
             handle_ready_boot_config_stage(
                 ctx,
@@ -8293,7 +8382,10 @@ async fn handle_ready_boot_config(
                 &bmc,
                 desired,
                 post_lock_verification_retry_count,
-                HostBootConfigStage::PollingBiosSetup { retry_count },
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
             )
             .await
         }
@@ -8842,9 +8934,13 @@ async fn handle_host_init_boot_config_stage(
                 HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
                     MachineState::WaitingForBiosJob { bios_config_info }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    MachineState::PollingBiosSetup { retry_count }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => MachineState::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => MachineState::SetBootOrder {
@@ -9406,7 +9502,10 @@ impl StateHandler for HostMachineStateHandler {
                     )
                     .await
                 }
-                MachineState::PollingBiosSetup { retry_count } => {
+                MachineState::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => {
                     let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
                     handle_host_init_boot_config_stage(
                         ctx,
@@ -9415,6 +9514,7 @@ impl StateHandler for HostMachineStateHandler {
                         &bmc,
                         HostBootConfigStage::PollingBiosSetup {
                             retry_count: *retry_count,
+                            bios_applied_at: *bios_applied_at,
                         },
                     )
                     .await
@@ -15275,9 +15375,13 @@ async fn handle_instance_host_boot_config_stage(
                 HostBootConfigStage::WaitingForBiosJob { bios_config_info } => {
                     HostPlatformConfigurationState::WaitingForBiosJob { bios_config_info }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    HostPlatformConfigurationState::PollingBiosSetup { retry_count }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => HostPlatformConfigurationState::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => HostPlatformConfigurationState::SetBootOrder {
@@ -15615,14 +15719,20 @@ async fn handle_instance_host_platform_config(
             )
             .await;
         }
-        HostPlatformConfigurationState::PollingBiosSetup { retry_count } => {
+        HostPlatformConfigurationState::PollingBiosSetup {
+            retry_count,
+            bios_applied_at,
+        } => {
             let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
             return handle_instance_host_boot_config_stage(
                 ctx,
                 mh_snapshot,
                 reachability_params,
                 &bmc,
-                HostBootConfigStage::PollingBiosSetup { retry_count },
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                },
             )
             .await;
         }
@@ -16909,7 +17019,10 @@ mod tests {
             ReadyBootConfigState::UnlockHost {
                 unlock_host_state: UnlockHostState::RebootHost,
             },
-            ReadyBootConfigState::PollingBiosSetup { retry_count: 0 },
+            ReadyBootConfigState::PollingBiosSetup {
+                retry_count: 0,
+                bios_applied_at: None,
+            },
             set_boot_order(SetBootOrderState::WaitForSetBootOrderJobCompletion),
             ReadyBootConfigState::LockHost {
                 post_lock_action: Some(ReadyBootConfigPostLockAction::Convergence {
@@ -17135,6 +17248,193 @@ mod tests {
                 should_reenable_boss_lockdown(cleanup_context, disable_lockdown)
             },
         );
+    }
+
+    #[test]
+    fn only_dpus_use_the_configured_first_restart_delay() {
+        let reachability_params = |dpu_first_restart_delay| ReachabilityParams {
+            dpu_wait_time: Duration::zero(),
+            power_down_wait: Duration::zero(),
+            failure_retry_time: Duration::zero(),
+            scout_reporting_timeout: Duration::zero(),
+            waiting_for_measurements_timeout: Duration::zero(),
+            uefi_boot_wait: Duration::zero(),
+            dpu_first_restart_delay,
+        };
+        check_values(
+            [
+                Check {
+                    scenario: "DPUs keep five minutes by default",
+                    input: (None, true),
+                    expect: Duration::minutes(5),
+                },
+                Check {
+                    scenario: "DPUs wait the configured delay",
+                    input: (Some(Duration::minutes(15)), true),
+                    expect: Duration::minutes(15),
+                },
+                Check {
+                    scenario: "hosts keep five minutes",
+                    input: (Some(Duration::minutes(15)), false),
+                    expect: Duration::minutes(5),
+                },
+            ],
+            |(dpu_first_restart_delay, is_dpu)| {
+                reachability_params(dpu_first_restart_delay).first_restart_delay(is_dpu)
+            },
+        );
+    }
+
+    #[test]
+    fn first_restart_in_a_state_never_power_cycles_the_host() {
+        let entered_state_at =
+            chrono::DateTime::<Utc>::from_str("2024-01-30T11:26:18.261228950+00:00").unwrap();
+        let wait_period = Duration::minutes(5);
+        let first_restart_cycle = get_reboot_cycle(
+            entered_state_at + Duration::minutes(20),
+            entered_state_at,
+            wait_period,
+        )
+        .unwrap();
+        assert_eq!(first_restart_cycle, 4);
+        check_values(
+            [
+                Check {
+                    scenario: "a 20 minute first restart delay restarts instead of power cycling",
+                    input: (first_restart_cycle, true, true),
+                    expect: false,
+                },
+                Check {
+                    scenario: "a later restart on the fourth cycle power cycles",
+                    input: (first_restart_cycle, true, false),
+                    expect: true,
+                },
+                Check {
+                    scenario: "a later restart off the fourth cycle restarts",
+                    input: (5, true, false),
+                    expect: false,
+                },
+                Check {
+                    scenario: "power cycling stays off when not allowed",
+                    input: (8, false, false),
+                    expect: false,
+                },
+            ],
+            |(cycle, allow_power_cycle, first_restart_in_state)| {
+                host_power_cycle_due(cycle, allow_power_cycle, first_restart_in_state)
+            },
+        );
+    }
+
+    #[test]
+    fn first_dpu_restart_waits_for_the_configured_delay() {
+        let entered_state_at =
+            chrono::DateTime::<Utc>::from_str("2024-01-30T11:26:18.261228950+00:00").unwrap();
+        let reachability_params = |dpu_first_restart_delay| ReachabilityParams {
+            dpu_wait_time: Duration::zero(),
+            power_down_wait: Duration::zero(),
+            failure_retry_time: Duration::zero(),
+            scout_reporting_timeout: Duration::zero(),
+            waiting_for_measurements_timeout: Duration::zero(),
+            uefi_boot_wait: Duration::zero(),
+            dpu_first_restart_delay,
+        };
+        check_values(
+            [
+                Check {
+                    scenario: "a DPU restarted just before the state waits the configured delay",
+                    input: (Some(15), true, 5, -1),
+                    expect: (15, true, 90),
+                },
+                Check {
+                    scenario: "unset keeps the retry period after a recent restart",
+                    input: (None, true, 5, -1),
+                    expect: (4, true, 75),
+                },
+                Check {
+                    scenario: "hosts keep the retry period after a recent restart",
+                    input: (Some(15), false, 5, -1),
+                    expect: (4, true, 75),
+                },
+                Check {
+                    scenario: "a DPU with an old restart waits the configured delay",
+                    input: (Some(15), true, 5, -60),
+                    expect: (15, true, 90),
+                },
+                Check {
+                    scenario: "later restarts in the state use the retry period",
+                    input: (Some(15), true, 5, 15),
+                    expect: (20, false, 90),
+                },
+                Check {
+                    scenario: "the fifteen retry periods start after a long first restart delay",
+                    input: (Some(20), true, 1, -60),
+                    expect: (20, true, 35),
+                },
+                Check {
+                    scenario: "unset keeps fifteen retry periods",
+                    input: (None, true, 1, -60),
+                    expect: (5, true, 15),
+                },
+            ],
+            |(dpu_first_restart_delay, is_dpu, wait_minutes, last_reboot_minutes)| {
+                let schedule = restart_schedule(
+                    &reachability_params(dpu_first_restart_delay.map(Duration::minutes)),
+                    is_dpu,
+                    Duration::minutes(wait_minutes),
+                    entered_state_at + Duration::minutes(last_reboot_minutes),
+                    entered_state_at,
+                );
+                (
+                    (schedule.next_potential_reboot_time - entered_state_at).num_minutes(),
+                    schedule.first_restart_in_state,
+                    schedule.max_retry_duration.num_minutes(),
+                )
+            },
+        );
+    }
+
+    #[test]
+    fn a_long_first_dpu_restart_delay_still_leaves_fifteen_restarts() {
+        let entered_state_at =
+            chrono::DateTime::<Utc>::from_str("2024-01-30T11:26:18.261228950+00:00").unwrap();
+        let reachability_params = ReachabilityParams {
+            dpu_wait_time: Duration::zero(),
+            power_down_wait: Duration::zero(),
+            failure_retry_time: Duration::zero(),
+            scout_reporting_timeout: Duration::zero(),
+            waiting_for_measurements_timeout: Duration::zero(),
+            uefi_boot_wait: Duration::zero(),
+            dpu_first_restart_delay: Some(Duration::minutes(20)),
+        };
+        let cases: [(Duration, [i64; 2]); 2] = [
+            (Duration::minutes(1), [20 * 60 + 1, 21 * 60 + 2]),
+            (Duration::seconds(90), [20 * 60 + 1, 21 * 60 + 32]),
+        ];
+        for (wait_period, first_two_restarts) in cases {
+            let mut last_reboot_requested_at = entered_state_at - Duration::minutes(60);
+            let mut restarts = Vec::new();
+            let mut now = entered_state_at;
+            loop {
+                let schedule = restart_schedule(
+                    &reachability_params,
+                    true,
+                    wait_period,
+                    last_reboot_requested_at,
+                    entered_state_at,
+                );
+                if entered_state_at + schedule.max_retry_duration <= now {
+                    break;
+                }
+                if schedule.next_potential_reboot_time < now {
+                    restarts.push((now - entered_state_at).num_seconds());
+                    last_reboot_requested_at = now;
+                }
+                now += Duration::seconds(1);
+            }
+            assert_eq!(restarts.len(), 15, "{wait_period}");
+            assert_eq!(restarts[..2], first_two_restarts, "{wait_period}");
+        }
     }
 
     #[test]

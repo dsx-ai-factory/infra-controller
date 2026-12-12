@@ -19,10 +19,13 @@
 //! work they start, and PollingBiosSetup escalation.
 
 use bmc_backend::{BackendBmc, idrac_job};
-use bmc_platform::{OperationStatus, PlatformError, PowerState, ResetType, VendorJobId};
+use bmc_platform::{
+    BootProgress, BootProgressTypes, OperationStatus, PlatformError, PowerState, ResetType,
+    VendorJobId,
+};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use eyre::eyre;
 use model::machine::{
     BiosConfigInfo, BiosConfigState, ManagedHostState, ManagedHostStateSnapshot,
@@ -69,6 +72,55 @@ pub(super) enum PollingBiosSetupOutcome {
     Wait(String),
     EnterRecovery(BiosConfigInfo),
     Failed { failure: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BiosApplySettle {
+    Proceed,
+    TimedOut(String),
+    Wait(String),
+}
+
+fn bios_boot_reference(
+    bios_applied_at: Option<DateTime<Utc>>,
+    last_reboot_requested_at: Option<DateTime<Utc>>,
+    step_entered_at: DateTime<Utc>,
+) -> DateTime<Utc> {
+    let attempt_started_at = bios_applied_at.unwrap_or(step_entered_at);
+    match last_reboot_requested_at {
+        Some(rebooted_at) => rebooted_at.max(attempt_started_at),
+        None => attempt_started_at,
+    }
+}
+
+fn bios_apply_settle(
+    boot_progress: Result<Option<&BootProgress>, &PlatformError>,
+    booted_after: DateTime<Utc>,
+    step_entered_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+    settle_timeout: chrono::Duration,
+) -> BiosApplySettle {
+    let pending = match boot_progress {
+        Err(error) => format!("host BootProgress could not be read: {error}"),
+        Ok(None) => return BiosApplySettle::Proceed,
+        Ok(Some(boot_progress)) => match boot_progress.last_state {
+            None | Some(BootProgressTypes::Oem) => return BiosApplySettle::Proceed,
+            Some(state @ (BootProgressTypes::OsBootStarted | BootProgressTypes::OsRunning)) => {
+                match boot_progress.last_state_time.map(DateTime::<Utc>::from) {
+                    Some(time) if time <= booted_after => format!(
+                        "host BootProgress {state:?} dates from {time}, before this BIOS attempt"
+                    ),
+                    _ => return BiosApplySettle::Proceed,
+                }
+            }
+            Some(state) => format!("host BootProgress is {state:?}"),
+        },
+    };
+    if now - booted_after.max(step_entered_at) >= settle_timeout {
+        BiosApplySettle::TimedOut(pending)
+    } else {
+        BiosApplySettle::Wait(pending)
+    }
 }
 
 /// Outcome of entering HandleBiosJobFailure recovery, or failing once the budget is exhausted.
@@ -179,6 +231,7 @@ pub(super) async fn configure_host_bios(
         bios_job_id,
         bios_config_state,
         retry_count,
+        applied_at: Some(Utc::now()),
     }))
 }
 
@@ -233,6 +286,7 @@ pub(super) async fn advance_bios_config_job(
                         bios_job_id: info.bios_job_id,
                         bios_config_state: BiosConfigState::RebootHost,
                         retry_count: info.retry_count,
+                        applied_at: info.applied_at,
                     }))
                 }
                 OperationStatus::Running { .. } => Err(StateHandlerError::GenericError(eyre!(
@@ -249,6 +303,7 @@ pub(super) async fn advance_bios_config_job(
                 bios_job_id: info.bios_job_id,
                 bios_config_state: BiosConfigState::WaitForBiosJobCompletion,
                 retry_count: info.retry_count,
+                applied_at: info.applied_at,
             }))
         }
         BiosConfigState::WaitForBiosJobCompletion => {
@@ -338,6 +393,7 @@ pub(super) async fn advance_bios_config_job(
                             power_state: ExpectedPowerState::On,
                         },
                         retry_count: info.retry_count,
+                        applied_at: info.applied_at,
                     }))
                 }
                 ExpectedPowerState::On => {
@@ -409,6 +465,7 @@ fn try_bios_recovery_attempt(
             power_state: ExpectedPowerState::Off,
         },
         retry_count: retry_count + 1,
+        applied_at: None,
     }))
 }
 
@@ -441,11 +498,17 @@ pub(super) async fn vendor_job_status(
     bmc.operation_status(&idrac_job(job_id.clone())).await
 }
 
+async fn host_boot_progress(bmc: &BackendBmc) -> Result<Option<BootProgress>, PlatformError> {
+    let power = bmc.power()?;
+    Box::pin(power.boot_progress()).await
+}
+
 pub(super) async fn advance_polling_bios_setup(
     services: &MachineStateHandlerServices,
     bmc: &BackendBmc,
     mh_snapshot: &ManagedHostStateSnapshot,
     retry_count: u32,
+    bios_applied_at: Option<DateTime<Utc>>,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<PollingBiosSetupOutcome, StateHandlerError> {
     let machine_controller_config = &services.site_config.machine_state_controller;
@@ -453,6 +516,39 @@ pub(super) async fn advance_polling_bios_setup(
 
     match platform_config::in_effect(bmc, &services.site_config, boot_interface).await {
         Ok(true) => {
+            let host = &mh_snapshot.host_snapshot;
+            let step_entered_at = host.state.version.timestamp();
+            let rebooted_at = host
+                .status
+                .last_reboot_requested
+                .as_ref()
+                .map(|request| request.time);
+            let booted_after = bios_boot_reference(bios_applied_at, rebooted_at, step_entered_at);
+            let boot_progress = host_boot_progress(bmc).await;
+            match bios_apply_settle(
+                boot_progress.as_ref().map(Option::as_ref),
+                booted_after,
+                step_entered_at,
+                Utc::now(),
+                machine_controller_config.bios_apply_settle_timeout,
+            ) {
+                BiosApplySettle::Proceed => {}
+                BiosApplySettle::TimedOut(reason) => tracing::warn!(
+                    machine_id = %host.id,
+                    %reason,
+                    %booted_after,
+                    %step_entered_at,
+                    settle_timeout_minutes = machine_controller_config
+                        .bios_apply_settle_timeout
+                        .num_minutes(),
+                    "Host has not finished booting after the BIOS reboot within the settle timeout; finishing the BIOS step anyway"
+                ),
+                BiosApplySettle::Wait(reason) => {
+                    return Ok(PollingBiosSetupOutcome::Wait(format!(
+                        "BIOS settings are staged; waiting for the host to apply them and finish booting after {booted_after}: {reason}"
+                    )));
+                }
+            }
             tracing::info!("BIOS setup verified successfully");
             Ok(PollingBiosSetupOutcome::Verified)
         }
@@ -541,6 +637,10 @@ pub(super) async fn handle_bios_setup_failed_recovery(
 
 #[cfg(test)]
 mod tests {
+    use bmc_platform::UnreachableCause;
+    use carbide_test_support::value_scenarios;
+    use chrono::TimeZone;
+
     use super::*;
 
     #[test]
@@ -625,6 +725,161 @@ mod tests {
         assert_eq!(
             info.retry_count,
             machine_controller_config.max_bios_config_retries
+        );
+    }
+
+    fn at(hour: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 10, 24, hour, 0, 0).unwrap()
+    }
+
+    type ReadBootProgress = Result<Option<BootProgress>, PlatformError>;
+
+    fn progress(
+        last_state: Option<BootProgressTypes>,
+        last_state_time: Option<&str>,
+    ) -> ReadBootProgress {
+        Ok(Some(BootProgress {
+            last_state,
+            last_state_time: last_state_time
+                .map(|time| DateTime::parse_from_rfc3339(time).unwrap().into()),
+            oem_last_state: None,
+        }))
+    }
+
+    fn unreadable() -> ReadBootProgress {
+        Err(PlatformError::Unreachable {
+            cause: UnreachableCause::TimedOut,
+            message: "operation timed out".to_string(),
+        })
+    }
+
+    fn settle(
+        boot_progress: &ReadBootProgress,
+        booted_after: DateTime<Utc>,
+        step_entered_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> &'static str {
+        match bios_apply_settle(
+            boot_progress.as_ref().map(Option::as_ref),
+            booted_after,
+            step_entered_at,
+            now,
+            chrono::Duration::minutes(20),
+        ) {
+            BiosApplySettle::Proceed => "proceed",
+            BiosApplySettle::TimedOut(_) => "proceed after timeout",
+            BiosApplySettle::Wait(_) => "wait",
+        }
+    }
+
+    #[test]
+    fn bios_apply_settles_once_the_host_has_booted_after_the_reboot() {
+        let rebooted_at = at(1);
+        let minutes_after_reboot = |minutes| rebooted_at + chrono::Duration::minutes(minutes);
+        value_scenarios!(
+            run = |(boot_progress, minutes): (ReadBootProgress, i64)| {
+                settle(&boot_progress, rebooted_at, rebooted_at, minutes_after_reboot(minutes))
+            };
+            "a BMC without a standard BootProgress keeps today's behaviour" {
+                (Ok(None), 1) => "proceed",
+                (progress(None, None), 1) => "proceed",
+                (progress(Some(BootProgressTypes::Oem), None), 1) => "proceed",
+            }
+            "the host has booted since the reboot" {
+                (progress(Some(BootProgressTypes::OsRunning), None), 9) => "proceed",
+                (progress(Some(BootProgressTypes::OsBootStarted), Some("2026-10-24T01:08:00Z")), 9) => "proceed",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T01:08:00+00:00")), 30) => "proceed",
+            }
+            "the host is still applying the settings" {
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 4) => "wait",
+                (progress(Some(BootProgressTypes::None), None), 4) => "wait",
+                (progress(Some(BootProgressTypes::SetupEntered), None), 4) => "wait",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T00:55:00Z")), 4) => "wait",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T01:00:00Z")), 4) => "wait",
+                (unreadable(), 4) => "wait",
+            }
+            "the settle timeout bounds the wait" {
+                (progress(Some(BootProgressTypes::PciResourceConfigStarted), None), 20) => "proceed after timeout",
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T00:55:00Z")), 25) => "proceed after timeout",
+                (unreadable(), 21) => "proceed after timeout",
+            }
+        );
+    }
+
+    #[test]
+    fn bios_apply_settle_times_out_from_this_step_after_an_earlier_reboot() {
+        let rebooted_at = at(0);
+        let step_entered_at = at(1);
+        let minutes_into_step = |minutes| step_entered_at + chrono::Duration::minutes(minutes);
+        value_scenarios!(
+            run = |(boot_progress, minutes): (ReadBootProgress, i64)| {
+                settle(&boot_progress, rebooted_at, step_entered_at, minutes_into_step(minutes))
+            };
+            "the BIOS job completed without a reboot and the host is still booting" {
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 1) => "wait",
+                (unreadable(), 1) => "wait",
+            }
+            "the host has booted since that reboot" {
+                (progress(Some(BootProgressTypes::OsRunning), Some("2026-10-24T00:59:00Z")), 1) => "proceed",
+            }
+            "the settle timeout counts from this step" {
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 19) => "wait",
+                (progress(Some(BootProgressTypes::MemoryInitializationStarted), None), 20) => "proceed after timeout",
+            }
+        );
+    }
+
+    #[test]
+    fn the_boot_reference_is_the_current_bios_attempt() {
+        let applied_at = at(2);
+        let rebooted_for_attempt = applied_at + chrono::Duration::minutes(5);
+        let step_entered_at = at(3);
+        value_scenarios!(
+            run = |(applied, rebooted): (Option<DateTime<Utc>>, Option<DateTime<Utc>>)| {
+                bios_boot_reference(applied, rebooted, step_entered_at)
+            };
+            "a reboot recorded before this attempt does not count" {
+                (Some(applied_at), Some(at(1))) => applied_at,
+            }
+            "no reboot recorded" {
+                (Some(applied_at), None) => applied_at,
+            }
+            "the reboot NICo requested for this attempt" {
+                (Some(applied_at), Some(rebooted_for_attempt)) => rebooted_for_attempt,
+            }
+            "a step persisted before NICo recorded when it applied the settings" {
+                (None, Some(at(1))) => step_entered_at,
+                (None, None) => step_entered_at,
+            }
+        );
+    }
+
+    #[test]
+    fn bios_apply_settle_judges_boots_against_the_current_bios_attempt() {
+        let applied_at = at(1);
+        let rebooted_for_attempt = applied_at + chrono::Duration::minutes(3);
+        let step_entered_at = applied_at + chrono::Duration::minutes(10);
+        let now = step_entered_at + chrono::Duration::minutes(1);
+        value_scenarios!(
+            run = |(rebooted_at, os_running_at): (Option<DateTime<Utc>>, &str)| {
+                let reference = bios_boot_reference(Some(applied_at), rebooted_at, step_entered_at);
+                let os_running = progress(Some(BootProgressTypes::OsRunning), Some(os_running_at));
+                settle(&os_running, reference, step_entered_at, now)
+            };
+            "a boot from before this attempt, after an unrelated earlier reboot" {
+                (Some(at(0)), "2026-10-24T00:30:00Z") => "wait",
+            }
+            "a boot from before this attempt, with no reboot recorded" {
+                (None, "2026-10-24T00:30:00Z") => "wait",
+            }
+            "a boot during this attempt, before polling began" {
+                (Some(at(0)), "2026-10-24T01:05:00Z") => "proceed",
+                (None, "2026-10-24T01:05:00Z") => "proceed",
+            }
+            "a boot before the reboot NICo requested for this attempt" {
+                (Some(rebooted_for_attempt), "2026-10-24T01:02:00Z") => "wait",
+                (Some(rebooted_for_attempt), "2026-10-24T01:05:00Z") => "proceed",
+            }
         );
     }
 }

@@ -88,12 +88,14 @@ async fn handle_validation_boot_config_stage(
                         bios_config_info,
                     }
                 }
-                HostBootConfigStage::PollingBiosSetup { retry_count } => {
-                    MachineValidatingState::PollingBootBiosSetup {
-                        validation_id,
-                        retry_count,
-                    }
-                }
+                HostBootConfigStage::PollingBiosSetup {
+                    retry_count,
+                    bios_applied_at,
+                } => MachineValidatingState::PollingBootBiosSetup {
+                    validation_id,
+                    retry_count,
+                    bios_applied_at,
+                },
                 HostBootConfigStage::SetBootOrder {
                     set_boot_order_info,
                 } => MachineValidatingState::RepairBootConfig {
@@ -555,6 +557,7 @@ pub(crate) async fn handle_machine_validation_state(
         MachineValidatingState::PollingBootBiosSetup {
             validation_id,
             retry_count,
+            bios_applied_at,
         } => {
             handle_validation_boot_config_stage(
                 ctx,
@@ -563,6 +566,7 @@ pub(crate) async fn handle_machine_validation_state(
                 *validation_id,
                 HostBootConfigStage::PollingBiosSetup {
                     retry_count: *retry_count,
+                    bios_applied_at: *bios_applied_at,
                 },
             )
             .await

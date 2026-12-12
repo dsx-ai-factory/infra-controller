@@ -32,6 +32,25 @@ async fn test_machine_state_history(pool: sqlx::PgPool) -> Result<(), Box<dyn st
 
     let dpu_machine_id_string = dpu_machine_id.to_string();
 
+    let host = db::machine::find_one(
+        &env.pool,
+        &host_machine_id,
+        model::machine::machine_search_config::MachineSearchConfig {
+            include_history: true,
+            ..Default::default()
+        },
+    )
+    .await?
+    .unwrap();
+    let bios_applied_at = json_history(&host.history)?
+        .iter()
+        .find_map(|entry| {
+            entry["machine_state"]["bios_config_info"]["applied_at"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .expect("HostInit records when it applied the BIOS settings");
+
     let expected_initial_states_json = serde_json::json!([
         {"state": "created"},
         {"state": "configureastra", "configure_astra_state": {"state": "enablenics"}},
@@ -54,8 +73,8 @@ async fn test_machine_state_history(pool: sqlx::PgPool) -> Result<(), Box<dyn st
         {"state": "dpuinit", "dpu_states": {"states": {&dpu_machine_id_string: {"dpustate": "waitingfornetworkconfig"}}}},
         {"state": "hostinit", "machine_state": {"state": "enableipmioverlan"}},
         {"state": "hostinit", "machine_state": {"state": "waitingforplatformconfiguration", "retry_count": 0}},
-        {"state": "hostinit", "machine_state": {"state": "waitingforbiosjob", "bios_config_info": {"bios_config_state": {"state": "reboothost"}, "retry_count": 0}}},
-        {"state": "hostinit", "machine_state": {"state": "pollingbiossetup", "retry_count": 0}},
+        {"state": "hostinit", "machine_state": {"state": "waitingforbiosjob", "bios_config_info": {"applied_at": &bios_applied_at, "bios_config_state": {"state": "reboothost"}, "retry_count": 0}}},
+        {"state": "hostinit", "machine_state": {"state": "pollingbiossetup", "bios_applied_at": &bios_applied_at, "retry_count": 0}},
         {"state": "hostinit", "machine_state": {"state": "setbootorder", "set_boot_order_info": {"retry_count": 0, "set_boot_order_state": {"state": "setbootorder"}}}},
         {"state": "hostinit", "machine_state": {"state": "setbootorder", "set_boot_order_info": {"retry_count": 0, "set_boot_order_state": {"state": "checkbootorder"}}}},
         {"state": "hostinit", "machine_state": {"state": "measuring", "measuring_state": "waitingformeasurements"}},

@@ -628,10 +628,10 @@ stateDiagram-v2
     HI_WaitingForBiosJob --> HI_WBJ_HandleBiosJobFailure : BIOS job failed
     HI_WaitingForBiosJob --> Failed : Retry budget exhausted (BiosSetupFailed)
     HI_WBJ_HandleBiosJobFailure --> HI_WaitingForPlatformConfiguration : Power off + BMC reset + power on
-    HI_PollingBiosSetup --> HI_PollingBiosSetup : Wait for BIOS setup
-    HI_PollingBiosSetup --> HI_WBJ_HandleBiosJobFailure : Stuck > 15 min, retry budget left
-    HI_PollingBiosSetup --> Failed : Stuck > 15 min, retry budget exhausted (BiosSetupFailed)
-    HI_PollingBiosSetup --> HI_SBO_SetBootOrder : BIOS is setup
+    HI_PollingBiosSetup --> HI_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after this BIOS attempt
+    HI_PollingBiosSetup --> HI_WBJ_HandleBiosJobFailure : BIOS not setup > 15 min, retry budget left
+    HI_PollingBiosSetup --> Failed : BIOS not setup > 15 min, retry budget exhausted (BiosSetupFailed)
+    HI_PollingBiosSetup --> HI_SBO_SetBootOrder : BIOS is setup AND (host booted OR documented compatibility fallback OR settle timeout)
 
     HI_SBO_SetBootOrder --> hi_sbo_if_zero_dpu
     hi_sbo_if_zero_dpu --> HI_SBO_WaitForSetBootOrderJobCompletion : No DPU
@@ -678,6 +678,8 @@ stateDiagram-v2
     HI_Discovered --> Ready : Boot gate passed, NIC check completed or not required
     Ready --> HI_USS_UnlockHost : Need setup BIOS password
 ```
+
+`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after this BIOS attempt, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
 
 ## BOM Validation State Details (BomValidating)
 
@@ -994,10 +996,10 @@ stateDiagram-v2
     A_HPC_WaitingForBiosJob --> A_HPC_WBJ_HandleBiosJobFailure : BIOS job failed
     A_HPC_WaitingForBiosJob --> A_Failed : Retry budget exhausted (BiosSetupFailed)
     A_HPC_WBJ_HandleBiosJobFailure --> A_HPC_ConfigureBios : Power off + BMC reset + power on
-    A_HPC_PollingBiosSetup --> A_HPC_PollingBiosSetup : Wait for BIOS setup
-    A_HPC_PollingBiosSetup --> A_HPC_WBJ_HandleBiosJobFailure : Stuck > 15 min, retry budget left
-    A_HPC_PollingBiosSetup --> A_Failed : Stuck > 15 min, retry budget exhausted (BiosSetupFailed)
-    A_HPC_PollingBiosSetup --> A_HPC_SBO_SetBootOrder : BIOS is setup
+    A_HPC_PollingBiosSetup --> A_HPC_PollingBiosSetup : Wait for BIOS setup, then for the host to boot after this BIOS attempt
+    A_HPC_PollingBiosSetup --> A_HPC_WBJ_HandleBiosJobFailure : BIOS not setup > 15 min, retry budget left
+    A_HPC_PollingBiosSetup --> A_Failed : BIOS not setup > 15 min, retry budget exhausted (BiosSetupFailed)
+    A_HPC_PollingBiosSetup --> A_HPC_SBO_SetBootOrder : BIOS is setup AND (host booted OR documented compatibility fallback OR settle timeout)
     A_HPC_SBO_SetBootOrder --> A_HPC_SBO_WaitForSetBootOrderJobScheduled : Set boot order job scheduled
     A_HPC_SBO_WaitForSetBootOrderJobScheduled --> A_HPC_SBO_RebootHost : Job scheduled
     A_HPC_SBO_RebootHost --> A_HPC_SBO_WaitForSetBootOrderJobCompletion : Reboot
@@ -1009,6 +1011,8 @@ stateDiagram-v2
     A_Failed --> A_Failed : Wait (stuck, manual action needed)
     A_Failed --> A_HPC_SBO_SetBootOrder : BiosSetupFailed AND is_bios_setup ok
 ```
+
+`PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after this BIOS attempt, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
 
 In `Assigned/WaitingForNetworkReconfig`, cleanup is complete when every DPU acknowledges the Admin network configuration, no Service VPC interfaces remain, and the extension-service, DPA, host-health, and InfiniBand checks pass. For some unobservable InfiniBand ports, the controller instead sets an `IbCleanupPending` health alert and releases the Instance while `IbFabricMonitor` removes the UFM memberships, as described in [Force-Delete and Cleanup](../../manuals/networking/infiniband_partitioning.md#force-delete-and-cleanup). While a force deletion is pending, the host waits until a later `AdminForceDeleteMachine` request moves it to `ForceDeletion`. After cleanup completes and no force deletion is pending, the controller requests a host `ForceRestart` through the BMC (a power-on if the host is Off) and deletes the Instance. If the BMC is unreachable or the request fails, the Instance remains and the controller retries on a later iteration.
 
