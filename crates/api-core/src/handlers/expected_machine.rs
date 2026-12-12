@@ -1100,39 +1100,20 @@ pub(crate) async fn get_all_unexpected_machines(
     Ok(tonic::Response::new(list))
 }
 
-/// Deletes every expected machine row.
+/// Deletes every expected machine row unless a BMC MAC has actual inventory.
 pub(crate) async fn delete_all(
     api: &Api,
     request: tonic::Request<()>,
 ) -> Result<tonic::Response<()>, tonic::Status> {
     log_request_data(&request);
-    clear_inventory(api, false).await
-}
-
-/// Clears expected inventory with the admin caller's explicit guard setting.
-pub(crate) async fn delete_all_with_options(
-    api: &Api,
-    request: tonic::Request<rpc::DeleteAllExpectedMachinesRequest>,
-) -> Result<tonic::Response<()>, tonic::Status> {
-    log_request_data(&request);
-    clear_inventory(api, request.into_inner().allow_delete_with_actual_inventory).await
-}
-
-/// For guarded erase, locks the inventory so the check and delete use the same rows.
-async fn clear_inventory(
-    api: &Api,
-    allow_delete: bool,
-) -> Result<tonic::Response<()>, tonic::Status> {
     let mut txn = api.txn_begin().await?;
-    if !allow_delete {
-        let macs = db::expected_machine::find_all_for_replace(&mut txn)
-            .await
-            .map_err(CarbideError::from)?
-            .into_iter()
-            .map(|machine| machine.bmc_mac_address)
-            .collect::<Vec<_>>();
-        check_removal(&mut txn, &macs).await?;
-    }
+    let macs = db::expected_machine::find_all_for_replace(&mut txn)
+        .await
+        .map_err(CarbideError::from)?
+        .into_iter()
+        .map(|machine| machine.bmc_mac_address)
+        .collect::<Vec<_>>();
+    check_removal(&mut txn, &macs).await?;
     db::expected_machine::clear(&mut txn).await?;
 
     txn.commit().await?;

@@ -683,18 +683,13 @@ service Forge {
   // It returns FailedPrecondition if a machine owns an interface with an
   // omitted MAC or an explored endpoint is at an address currently assigned
   // to an interface with that MAC.
+  // An empty list removes all expected machines, subject to the same guard.
   rpc ReplaceAllExpectedMachines(ExpectedMachineList) returns (google.protobuf.Empty);
   // Delete all expected machines in the site. Core checks any BMC MACs in the
   // set once when handling the request. It returns FailedPrecondition if a
   // machine owns an interface with a checked MAC or an explored endpoint is
   // at an address currently assigned to an interface with that MAC.
   rpc DeleteAllExpectedMachines(google.protobuf.Empty) returns (google.protobuf.Empty);
-  // Delete all expected machines in the site. Unless the request skips the
-  // guard, Core checks any BMC MACs in the set once when handling the request.
-  // It returns FailedPrecondition if a machine owns an interface with a
-  // checked MAC or an explored endpoint is at an address currently assigned
-  // to an interface with that MAC.
-  rpc DeleteAllExpectedMachinesWithOptions(DeleteAllExpectedMachinesRequest) returns (google.protobuf.Empty);
   // Expected machines connected to Explored Endpoints and Machines
   rpc GetAllExpectedMachinesLinked(google.protobuf.Empty) returns (LinkedExpectedMachineList);
   // Explored host BMC endpoints whose MAC is not listed in any of
@@ -8391,7 +8386,7 @@ message ExpectedMachineRequest {
   // interface with this BMC MAC or an explored endpoint at an address
   // currently assigned to an interface with this MAC.
   // Internal RBAC allows the admin CLI and Site Agent roles to call this
-  // RPC. Either role can set the flag. REST does not send it.
+  // RPC. REST sets the flag only for a Provider Admin of the Site.
   bool allow_delete_with_actual_inventory = 3;
 }
 
@@ -8401,16 +8396,8 @@ message ExpectedMachineList {
   // machine-owned interfaces or explored endpoints at addresses currently
   // assigned to interfaces with those MACs.
   // Internal RBAC allows the admin CLI and Site Agent roles to call this
-  // RPC. Either role can set the flag. REST does not send it.
+  // RPC. REST sets the flag only for a Provider Admin of the Site.
   bool allow_delete_with_actual_inventory = 2;
-}
-
-message DeleteAllExpectedMachinesRequest {
-  // Skip checking BMC MACs for machine-owned interfaces or explored endpoints
-  // at addresses currently assigned to interfaces with those MACs.
-  // Internal RBAC allows only the admin CLI role to call this RPC.
-  // REST uses DeleteAllExpectedMachines instead.
-  bool allow_delete_with_actual_inventory = 1;
 }
 
 message LinkedExpectedMachineList {

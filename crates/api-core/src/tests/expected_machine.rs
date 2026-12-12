@@ -746,9 +746,8 @@ async fn expected_machine_removal_checks_actual_inventory(
     #[derive(Clone, Copy, Debug)]
     enum Removal {
         DeleteById,
-        ReplaceAll,
-        LegacyErase,
-        EraseWithOptions,
+        ReplaceAllWithEmptyList,
+        Erase,
     }
 
     let env = create_test_env(pool).await;
@@ -802,12 +801,10 @@ async fn expected_machine_removal_checks_actual_inventory(
     for removal in [
         // ID selection must check the stored MAC, even when no MAC is supplied.
         Removal::DeleteById,
-        // Replacement must reject a request omitting the live MAC and the unlinked neighbor.
-        Removal::ReplaceAll,
-        // Legacy erase must reject the whole operation.
-        Removal::LegacyErase,
-        // The options RPC must also refuse erase unless the override is explicitly set.
-        Removal::EraseWithOptions,
+        // Empty replacement erases the whole inventory only with an explicit override.
+        Removal::ReplaceAllWithEmptyList,
+        // Plain erase must reject the whole operation.
+        Removal::Erase,
     ] {
         restore().await?;
         let before = snapshot().await?;
@@ -822,7 +819,7 @@ async fn expected_machine_removal_checks_actual_inventory(
                     }))
                     .await
             }
-            Removal::ReplaceAll => {
+            Removal::ReplaceAllWithEmptyList => {
                 env.api
                     .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
                         expected_machines: Vec::new(),
@@ -830,16 +827,7 @@ async fn expected_machine_removal_checks_actual_inventory(
                     }))
                     .await
             }
-            Removal::EraseWithOptions => {
-                env.api
-                    .delete_all_expected_machines_with_options(tonic::Request::new(
-                        rpc::forge::DeleteAllExpectedMachinesRequest {
-                            allow_delete_with_actual_inventory,
-                        },
-                    ))
-                    .await
-            }
-            Removal::LegacyErase => {
+            Removal::Erase => {
                 env.api
                     .delete_all_expected_machines(tonic::Request::new(()))
                     .await
@@ -856,8 +844,8 @@ async fn expected_machine_removal_checks_actual_inventory(
         );
         assert_eq!(snapshot().await?, before, "{removal:?}");
 
-        // Only the options RPC can explicitly override erase.
-        if matches!(removal, Removal::LegacyErase) {
+        // An override for erase requires an empty replacement.
+        if matches!(removal, Removal::Erase) {
             continue;
         }
         remove(true).await?;

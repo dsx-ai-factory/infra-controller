@@ -734,9 +734,8 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 		{name: "pending creation conflicts with replacement", run: func(t *testing.T) {
 			testExpectedMachinePendingOverlap(t, "replace all")
 		}},
-		// Omitting a live MAC returns 412 and preserves the entire prior set.
-		{name: "actual inventory prevents replacement", run: func(t *testing.T) {
-			testExpectedMachineActualInventoryPrecondition(t, "replace all")
+		{name: "actual inventory guard and override", run: func(t *testing.T) {
+			testExpectedMachineRemovalOptions(t, "replace all", http.StatusOK)
 		}},
 		{name: "Core failure rolls back replacement", run: testReplaceAllExpectedMachinesRollsBackOnCoreFailure},
 		{name: "retained machine loopback intent", run: testReplaceAllExpectedMachinesLoopbacks},

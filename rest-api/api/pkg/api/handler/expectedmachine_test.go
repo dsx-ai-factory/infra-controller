@@ -2589,11 +2589,10 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 			},
 			expectedStatus: http.StatusForbidden,
 		},
-		// A Core refusal keeps the requested row and identifies its BMC MAC.
 		{
-			name: "actual inventory prevents delete",
+			name: "actual inventory guard and override",
 			run: func(t *testing.T) {
-				testExpectedMachineActualInventoryPrecondition(t, "single delete")
+				testExpectedMachineRemovalOptions(t, "single delete", http.StatusNoContent)
 			},
 		},
 	}

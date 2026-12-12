@@ -111,11 +111,11 @@ async fn expected_machine_actual_inventory_override_reaches_core() {
             "ReplaceAllExpectedMachines",
             true,
         ),
-        // Only forceful erase uses the options RPC.
+        // Erase with the override is an empty replacement.
         (
             "erase",
             vec!["--confirm", FLAG],
-            "DeleteAllExpectedMachinesWithOptions",
+            "ReplaceAllExpectedMachines",
             true,
         ),
     ] {
@@ -131,15 +131,12 @@ async fn expected_machine_actual_inventory_override_reaches_core() {
                     .decode::<forge::ExpectedMachineRequest>()
                     .allow_delete_with_actual_inventory
             }
-            "replace-all" => {
-                request
-                    .decode::<forge::ExpectedMachineList>()
-                    .allow_delete_with_actual_inventory
-            }
-            "erase" => {
-                request
-                    .decode::<forge::DeleteAllExpectedMachinesRequest>()
-                    .allow_delete_with_actual_inventory
+            "replace-all" | "erase" => {
+                let replacement = request.decode::<forge::ExpectedMachineList>();
+                if command == "erase" {
+                    assert!(replacement.expected_machines.is_empty());
+                }
+                replacement.allow_delete_with_actual_inventory
             }
             _ => unreachable!(),
         };
@@ -1537,9 +1534,7 @@ async fn mock_request(
         "DeleteAllExpectedMachines" | "DeleteAllExpectedSwitches" | "DeleteAllExpectedRacks" => {
             grpc_reply(Vec::new(), Code::Ok)
         }
-        "DeleteAllExpectedMachinesWithOptions" | "ReplaceAllExpectedMachines" => {
-            grpc_reply(Vec::new(), Code::Ok)
-        }
+        "ReplaceAllExpectedMachines" => grpc_reply(Vec::new(), Code::Ok),
         "UpdateExpectedMachine" | "UpdateExpectedPowerShelf" | "UpdateExpectedSwitch" => {
             grpc_reply(Vec::new(), legacy_code)
         }

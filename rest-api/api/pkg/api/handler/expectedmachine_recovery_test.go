@@ -38,6 +38,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
+	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -616,9 +617,8 @@ func TestDeleteAllExpectedMachinesHandler_Handle(t *testing.T) {
 		{name: "pending creation conflicts with complete Site deletion", run: func(t *testing.T) {
 			testExpectedMachinePendingOverlap(t, "delete all")
 		}},
-		// A live MAC must prevent erasing even unrelated expected rows.
-		{name: "actual inventory prevents erase", run: func(t *testing.T) {
-			testExpectedMachineActualInventoryPrecondition(t, "delete all")
+		{name: "actual inventory guard and override", run: func(t *testing.T) {
+			testExpectedMachineRemovalOptions(t, "delete all", http.StatusNoContent)
 		}},
 	}
 	for _, test := range tests {
@@ -626,12 +626,62 @@ func TestDeleteAllExpectedMachinesHandler_Handle(t *testing.T) {
 	}
 }
 
-// testExpectedMachineActualInventoryPrecondition exercises the workflow error
-// boundary so each REST mutation preserves the blocked MAC and rolls back local writes.
-func testExpectedMachineActualInventoryPrecondition(t *testing.T, mutation string) {
+type expectedMachineRemovalCase struct {
+	name            string
+	queryValue      string
+	tenant          bool
+	foreignProvider bool
+	override        bool
+	wantStatus      int
+}
+
+func testExpectedMachineRemovalOptions(t *testing.T, mutation string, successStatus int) {
+	t.Helper()
+	for _, tc := range []expectedMachineRemovalCase{
+		// An omitted flag leaves the Core removal guard enabled.
+		{name: "omitted override preserves blocked inventory", wantStatus: http.StatusPreconditionFailed},
+		// Explicit false has the same behavior as omission.
+		{name: "explicit false preserves blocked inventory", queryValue: "false", wantStatus: http.StatusPreconditionFailed},
+		// Tenant access does not grant the override.
+		{name: "tenant admin cannot override", queryValue: "true", tenant: true, wantStatus: http.StatusForbidden},
+		// Provider Admin access does not extend to a Site owned by another provider.
+		{name: "provider admin of another provider cannot override", queryValue: "true", foreignProvider: true, wantStatus: http.StatusForbidden},
+		// The owning Provider Admin can send the override to Core.
+		{name: "provider admin can override", queryValue: "true", override: true, wantStatus: successStatus},
+		// The query binder rejects malformed booleans before dispatch.
+		{name: "invalid override is rejected", queryValue: "invalid", wantStatus: http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkExpectedMachineRemovalOptions(t, mutation, tc)
+		})
+	}
+}
+
+func checkExpectedMachineRemovalOptions(t *testing.T, mutation string, tc expectedMachineRemovalCase) {
 	t.Helper()
 	f := newExpectedMachineAPIRecoveryFixture(t)
-	const org = "test-org"
+	org, user := "test-org", f.user
+	if tc.tenant {
+		org = "test-tenant-org"
+		tenant := &cdbm.Tenant{ID: uuid.New(), Name: "test-tenant", Org: org}
+		_, err := f.session.DB.NewInsert().Model(tenant).Exec(f.ctx)
+		require.NoError(t, err)
+		account := &cdbm.TenantAccount{
+			ID: uuid.New(), AccountNumber: "test-tenant-account", TenantID: &tenant.ID, TenantOrg: org,
+			InfrastructureProviderID: f.site.InfrastructureProviderID, Status: cdbm.TenantAccountStatusReady,
+			Config: cdbm.TenantAccountConfig{TargetedInstanceCreation: true}, CreatedBy: f.user.ID,
+		}
+		_, err = f.session.DB.NewInsert().Model(account).Exec(f.ctx)
+		require.NoError(t, err)
+		user = &cdbm.User{ID: uuid.New(), OrgData: cdbm.OrgData{org: cdbm.Org{Name: org, Roles: []string{authz.TenantAdminRole}}}}
+	} else if tc.foreignProvider {
+		org = "test-other-provider-org"
+		_, err := cdbm.NewInfrastructureProviderDAO(f.session).Create(f.ctx, nil, cdbm.InfrastructureProviderCreateInput{
+			Name: "test-other-provider", Org: org, CreatedBy: f.user.ID,
+		})
+		require.NoError(t, err)
+		user = &cdbm.User{ID: uuid.New(), OrgData: cdbm.OrgData{org: cdbm.Org{Name: org, Roles: []string{authz.ProviderAdminRole}}}}
+	}
 	const mac = "00:11:22:33:44:55"
 	dao := cdbm.NewExpectedMachineDAO(f.session)
 	live, err := dao.Create(f.ctx, nil, cdbm.ExpectedMachineCreateInput{
@@ -639,7 +689,7 @@ func testExpectedMachineActualInventoryPrecondition(t *testing.T, mutation strin
 		ChassisSerialNumber: "live-inventory", CreatedBy: f.user.ID,
 	})
 	require.NoError(t, err)
-	_, err = dao.Create(f.ctx, nil, cdbm.ExpectedMachineCreateInput{
+	unlinked, err := dao.Create(f.ctx, nil, cdbm.ExpectedMachineCreateInput{
 		ExpectedMachineID: uuid.New(), SiteID: f.site.ID, BmcMacAddress: "00:11:22:33:44:56",
 		ChassisSerialNumber: "unlinked-inventory", CreatedBy: f.user.ID,
 	})
@@ -669,36 +719,67 @@ func testExpectedMachineActualInventoryPrecondition(t *testing.T, mutation strin
 	default:
 		t.Fatalf("unknown mutation %q", mutation)
 	}
-	run := &tmocks.WorkflowRun{}
-	if mutation == "single delete" {
-		run.On("GetID").Return("delete-expected-machine-test").Once()
+	if tc.queryValue != "" {
+		separator := "?"
+		if strings.Contains(path, "?") {
+			separator = "&"
+		}
+		path += separator + "allowDeleteWithActualInventory=" + tc.queryValue
 	}
-	run.On("Get", mock.Anything, mock.Anything).
-		Return(swe.WrapErr(status.Error(codes.FailedPrecondition, "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: "+mac))).Once()
-	f.client.On("ExecuteWorkflow", mock.Anything, mock.Anything, workflow, mock.Anything).Run(func(args mock.Arguments) {
-		// REST never asks Core to bypass the removal guard.
-		switch mutation {
-		case "single delete":
-			request := args.Get(3).(*corev1.ExpectedMachineRequest)
-			require.False(t, request.GetAllowDeleteWithActualInventory())
-		case "replace all":
+	wantWorkflow := tc.override || tc.wantStatus == http.StatusPreconditionFailed
+	run := &tmocks.WorkflowRun{}
+	if wantWorkflow {
+		if mutation == "single delete" {
+			run.On("GetID").Return("delete-expected-machine-test").Once()
+		}
+		var workflowErr error
+		if tc.wantStatus == http.StatusPreconditionFailed {
+			workflowErr = swe.WrapErr(status.Error(codes.FailedPrecondition, "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: "+mac))
+		}
+		run.On("Get", mock.Anything, mock.Anything).Return(workflowErr).Once()
+		f.client.On("ExecuteWorkflow", mock.Anything, mock.Anything, workflow, mock.Anything).Run(func(args mock.Arguments) {
+			if mutation == "single delete" {
+				request := args.Get(3).(*corev1.ExpectedMachineRequest)
+				require.Equal(t, live.ID.String(), request.GetId().GetValue())
+				require.Equal(t, tc.override, request.GetAllowDeleteWithActualInventory())
+				return
+			}
 			request := args.Get(3).(grpcproxy.Request)
+			if mutation == "delete all" && !tc.override {
+				require.Equal(t, corev1.Forge_DeleteAllExpectedMachines_FullMethodName, request.FullMethod)
+				require.JSONEq(t, `{}`, string(request.RequestJSON))
+				return
+			}
 			require.Equal(t, corev1.Forge_ReplaceAllExpectedMachines_FullMethodName, request.FullMethod)
+			if !tc.override {
+				require.JSONEq(t, `{}`, string(request.RequestJSON))
+			}
 			var replacement corev1.ExpectedMachineList
 			require.NoError(t, protojson.Unmarshal(request.RequestJSON, &replacement))
-			require.False(t, replacement.GetAllowDeleteWithActualInventory())
-		case "delete all":
-			request := args.Get(3).(grpcproxy.Request)
-			require.Equal(t, corev1.Forge_DeleteAllExpectedMachines_FullMethodName, request.FullMethod)
-		}
-	}).Return(run, nil).Once()
+			require.Empty(t, replacement.GetExpectedMachines())
+			require.Equal(t, tc.override, replacement.GetAllowDeleteWithActualInventory())
+		}).Return(run, nil).Once()
+	}
 
-	rec := invokeExpectedInventoryMutationHandler(t, f.user, org, method, path, body, id, handle)
-	require.Equal(t, http.StatusPreconditionFailed, rec.Code, rec.Body.String())
-	require.Contains(t, rec.Body.String(), mac)
+	rec := invokeExpectedInventoryMutationHandler(t, user, org, method, path, body, id, handle)
+	require.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+	if tc.wantStatus == http.StatusPreconditionFailed {
+		require.Contains(t, rec.Body.String(), mac)
+	}
 	var after []cdbm.ExpectedMachine
 	require.NoError(t, f.session.DB.NewSelect().Model(&after).Where("site_id = ?", f.site.ID).Order("id").Scan(f.ctx))
-	require.Equal(t, before, after)
+	switch {
+	case !tc.override:
+		require.Equal(t, before, after)
+	case mutation == "single delete":
+		require.Len(t, after, 1)
+		require.Equal(t, unlinked.ID, after[0].ID)
+	default:
+		require.Empty(t, after)
+	}
+	if !wantWorkflow {
+		require.Empty(t, f.client.Calls)
+	}
 	f.client.AssertExpectations(t)
 	run.AssertExpectations(t)
 }

@@ -553,15 +553,22 @@ func (a *ExpectedMachineAPIService) CreateExpectedMachineExecute(r ApiCreateExpe
 }
 
 type ApiDeleteAllExpectedMachineRequest struct {
-	ctx        context.Context
-	ApiService *ExpectedMachineAPIService
-	siteId     *string
-	org        string
+	ctx                            context.Context
+	ApiService                     *ExpectedMachineAPIService
+	siteId                         *string
+	org                            string
+	allowDeleteWithActualInventory *bool
 }
 
 // ID of the Site whose Expected Machines should be deleted
 func (r ApiDeleteAllExpectedMachineRequest) SiteId(siteId string) ApiDeleteAllExpectedMachineRequest {
 	r.siteId = &siteId
+	return r
+}
+
+// Skip the expected-machine removal guard. Requires Provider Admin access for the Site. This option does not delete machines or explored endpoints and does not bypass other validation.
+func (r ApiDeleteAllExpectedMachineRequest) AllowDeleteWithActualInventory(allowDeleteWithActualInventory bool) ApiDeleteAllExpectedMachineRequest {
+	r.allowDeleteWithActualInventory = &allowDeleteWithActualInventory
 	return r
 }
 
@@ -614,6 +621,13 @@ func (a *ExpectedMachineAPIService) DeleteAllExpectedMachineExecute(r ApiDeleteA
 	}
 
 	parameterAddToHeaderOrQuery(localVarQueryParams, "siteId", r.siteId, "form", "")
+	if r.allowDeleteWithActualInventory != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "allowDeleteWithActualInventory", r.allowDeleteWithActualInventory, "form", "")
+	} else {
+		var defaultValue bool = false
+		parameterAddToHeaderOrQuery(localVarQueryParams, "allowDeleteWithActualInventory", defaultValue, "form", "")
+		r.allowDeleteWithActualInventory = &defaultValue
+	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
 
@@ -703,10 +717,17 @@ func (a *ExpectedMachineAPIService) DeleteAllExpectedMachineExecute(r ApiDeleteA
 }
 
 type ApiDeleteExpectedMachineRequest struct {
-	ctx               context.Context
-	ApiService        *ExpectedMachineAPIService
-	org               string
-	expectedMachineId string
+	ctx                            context.Context
+	ApiService                     *ExpectedMachineAPIService
+	org                            string
+	expectedMachineId              string
+	allowDeleteWithActualInventory *bool
+}
+
+// Skip the expected-machine removal guard. Requires Provider Admin access for the Site. This option does not delete machines or explored endpoints and does not bypass other validation.
+func (r ApiDeleteExpectedMachineRequest) AllowDeleteWithActualInventory(allowDeleteWithActualInventory bool) ApiDeleteExpectedMachineRequest {
+	r.allowDeleteWithActualInventory = &allowDeleteWithActualInventory
+	return r
 }
 
 func (r ApiDeleteExpectedMachineRequest) Execute() (*http.Response, error) {
@@ -759,6 +780,13 @@ func (a *ExpectedMachineAPIService) DeleteExpectedMachineExecute(r ApiDeleteExpe
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
 
+	if r.allowDeleteWithActualInventory != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "allowDeleteWithActualInventory", r.allowDeleteWithActualInventory, "form", "")
+	} else {
+		var defaultValue bool = false
+		parameterAddToHeaderOrQuery(localVarQueryParams, "allowDeleteWithActualInventory", defaultValue, "form", "")
+		r.allowDeleteWithActualInventory = &defaultValue
+	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
 
@@ -1580,14 +1608,21 @@ func (a *ExpectedMachineAPIService) GetExpectedMachineExecute(r ApiGetExpectedMa
 }
 
 type ApiReplaceAllExpectedMachineRequest struct {
-	ctx                 context.Context
-	ApiService          *ExpectedMachineAPIService
-	org                 string
-	expectedMachineList *ExpectedMachineList
+	ctx                            context.Context
+	ApiService                     *ExpectedMachineAPIService
+	org                            string
+	expectedMachineList            *ExpectedMachineList
+	allowDeleteWithActualInventory *bool
 }
 
 func (r ApiReplaceAllExpectedMachineRequest) ExpectedMachineList(expectedMachineList ExpectedMachineList) ApiReplaceAllExpectedMachineRequest {
 	r.expectedMachineList = &expectedMachineList
+	return r
+}
+
+// Skip the expected-machine removal guard. Requires Provider Admin access for the Site. This option does not delete machines or explored endpoints and does not bypass other validation.
+func (r ApiReplaceAllExpectedMachineRequest) AllowDeleteWithActualInventory(allowDeleteWithActualInventory bool) ApiReplaceAllExpectedMachineRequest {
+	r.allowDeleteWithActualInventory = &allowDeleteWithActualInventory
 	return r
 }
 
@@ -1644,6 +1679,13 @@ func (a *ExpectedMachineAPIService) ReplaceAllExpectedMachineExecute(r ApiReplac
 		return localVarReturnValue, nil, reportError("expectedMachineList is required and must be specified")
 	}
 
+	if r.allowDeleteWithActualInventory != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "allowDeleteWithActualInventory", r.allowDeleteWithActualInventory, "form", "")
+	} else {
+		var defaultValue bool = false
+		parameterAddToHeaderOrQuery(localVarQueryParams, "allowDeleteWithActualInventory", defaultValue, "form", "")
+		r.allowDeleteWithActualInventory = &defaultValue
+	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{"application/json"}
 

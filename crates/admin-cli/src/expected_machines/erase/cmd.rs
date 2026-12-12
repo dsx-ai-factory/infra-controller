@@ -16,7 +16,7 @@
  */
 
 use color_eyre::eyre::WrapErr;
-use rpc::forge::DeleteAllExpectedMachinesRequest;
+use rpc::forge::ExpectedMachineList;
 
 use crate::rpc::ApiClient;
 
@@ -24,8 +24,9 @@ pub(super) async fn erase(api_client: &ApiClient, allow_delete: bool) -> color_e
     if allow_delete {
         api_client
             .0
-            .delete_all_expected_machines_with_options(DeleteAllExpectedMachinesRequest {
-                allow_delete_with_actual_inventory: allow_delete,
+            .replace_all_expected_machines(ExpectedMachineList {
+                expected_machines: Vec::new(),
+                allow_delete_with_actual_inventory: true,
             })
             .await
             .wrap_err("erase expected machines with the actual inventory override")?;

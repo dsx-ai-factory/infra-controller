@@ -257,7 +257,6 @@ const (
 	Forge_GetAllExpectedMachines_FullMethodName                             = "/forge.Forge/GetAllExpectedMachines"
 	Forge_ReplaceAllExpectedMachines_FullMethodName                         = "/forge.Forge/ReplaceAllExpectedMachines"
 	Forge_DeleteAllExpectedMachines_FullMethodName                          = "/forge.Forge/DeleteAllExpectedMachines"
-	Forge_DeleteAllExpectedMachinesWithOptions_FullMethodName               = "/forge.Forge/DeleteAllExpectedMachinesWithOptions"
 	Forge_GetAllExpectedMachinesLinked_FullMethodName                       = "/forge.Forge/GetAllExpectedMachinesLinked"
 	Forge_GetAllUnexpectedMachines_FullMethodName                           = "/forge.Forge/GetAllUnexpectedMachines"
 	Forge_CreateExpectedMachines_FullMethodName                             = "/forge.Forge/CreateExpectedMachines"
@@ -1173,18 +1172,13 @@ type ForgeClient interface {
 	// It returns FailedPrecondition if a machine owns an interface with an
 	// omitted MAC or an explored endpoint is at an address currently assigned
 	// to an interface with that MAC.
+	// An empty list removes all expected machines, subject to the same guard.
 	ReplaceAllExpectedMachines(ctx context.Context, in *ExpectedMachineList, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Delete all expected machines in the site. Core checks any BMC MACs in the
 	// set once when handling the request. It returns FailedPrecondition if a
 	// machine owns an interface with a checked MAC or an explored endpoint is
 	// at an address currently assigned to an interface with that MAC.
 	DeleteAllExpectedMachines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Delete all expected machines in the site. Unless the request skips the
-	// guard, Core checks any BMC MACs in the set once when handling the request.
-	// It returns FailedPrecondition if a machine owns an interface with a
-	// checked MAC or an explored endpoint is at an address currently assigned
-	// to an interface with that MAC.
-	DeleteAllExpectedMachinesWithOptions(ctx context.Context, in *DeleteAllExpectedMachinesRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Expected machines connected to Explored Endpoints and Machines
 	GetAllExpectedMachinesLinked(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*LinkedExpectedMachineList, error)
 	// Explored host BMC endpoints whose MAC is not listed in any of
@@ -4278,16 +4272,6 @@ func (c *forgeClient) DeleteAllExpectedMachines(ctx context.Context, in *emptypb
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, Forge_DeleteAllExpectedMachines_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *forgeClient) DeleteAllExpectedMachinesWithOptions(ctx context.Context, in *DeleteAllExpectedMachinesRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(emptypb.Empty)
-	err := c.cc.Invoke(ctx, Forge_DeleteAllExpectedMachinesWithOptions_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -8234,18 +8218,13 @@ type ForgeServer interface {
 	// It returns FailedPrecondition if a machine owns an interface with an
 	// omitted MAC or an explored endpoint is at an address currently assigned
 	// to an interface with that MAC.
+	// An empty list removes all expected machines, subject to the same guard.
 	ReplaceAllExpectedMachines(context.Context, *ExpectedMachineList) (*emptypb.Empty, error)
 	// Delete all expected machines in the site. Core checks any BMC MACs in the
 	// set once when handling the request. It returns FailedPrecondition if a
 	// machine owns an interface with a checked MAC or an explored endpoint is
 	// at an address currently assigned to an interface with that MAC.
 	DeleteAllExpectedMachines(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
-	// Delete all expected machines in the site. Unless the request skips the
-	// guard, Core checks any BMC MACs in the set once when handling the request.
-	// It returns FailedPrecondition if a machine owns an interface with a
-	// checked MAC or an explored endpoint is at an address currently assigned
-	// to an interface with that MAC.
-	DeleteAllExpectedMachinesWithOptions(context.Context, *DeleteAllExpectedMachinesRequest) (*emptypb.Empty, error)
 	// Expected machines connected to Explored Endpoints and Machines
 	GetAllExpectedMachinesLinked(context.Context, *emptypb.Empty) (*LinkedExpectedMachineList, error)
 	// Explored host BMC endpoints whose MAC is not listed in any of
@@ -9689,9 +9668,6 @@ func (UnimplementedForgeServer) ReplaceAllExpectedMachines(context.Context, *Exp
 }
 func (UnimplementedForgeServer) DeleteAllExpectedMachines(context.Context, *emptypb.Empty) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteAllExpectedMachines not implemented")
-}
-func (UnimplementedForgeServer) DeleteAllExpectedMachinesWithOptions(context.Context, *DeleteAllExpectedMachinesRequest) (*emptypb.Empty, error) {
-	return nil, status.Error(codes.Unimplemented, "method DeleteAllExpectedMachinesWithOptions not implemented")
 }
 func (UnimplementedForgeServer) GetAllExpectedMachinesLinked(context.Context, *emptypb.Empty) (*LinkedExpectedMachineList, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetAllExpectedMachinesLinked not implemented")
@@ -14922,24 +14898,6 @@ func _Forge_DeleteAllExpectedMachines_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).DeleteAllExpectedMachines(ctx, req.(*emptypb.Empty))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Forge_DeleteAllExpectedMachinesWithOptions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(DeleteAllExpectedMachinesRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(ForgeServer).DeleteAllExpectedMachinesWithOptions(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Forge_DeleteAllExpectedMachinesWithOptions_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(ForgeServer).DeleteAllExpectedMachinesWithOptions(ctx, req.(*DeleteAllExpectedMachinesRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -21919,10 +21877,6 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "DeleteAllExpectedMachines",
 			Handler:    _Forge_DeleteAllExpectedMachines_Handler,
-		},
-		{
-			MethodName: "DeleteAllExpectedMachinesWithOptions",
-			Handler:    _Forge_DeleteAllExpectedMachinesWithOptions_Handler,
 		},
 		{
 			MethodName: "GetAllExpectedMachinesLinked",
