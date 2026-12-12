@@ -1319,6 +1319,11 @@ async fn instance_reboot_rpc_queues_and_controller_accepts_without_scout(pool: s
 async fn instance_reboot_restores_checkpoint_after_preparation_failure(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let segment = env.create_vpc_and_tenant_segment().await;
+    let host = create_managed_host(&env).await;
+    let instance = create_instance(&env, &host, false, segment).await;
+    let initial = machine(&env, *host.id).await;
+    assert!(initial.status.hardware_dispatch.is_none());
+    let bmc = initial.status.bmc_info;
     for (scenario, prior_attempt, successful_reads) in [
         // The first attempt stays unsent, so the next iteration can still execute it.
         ("first attempt", false, Some(0)),
@@ -1326,14 +1331,61 @@ async fn instance_reboot_restores_checkpoint_after_preparation_failure(pool: sql
         ("retry outer read", true, Some(0)),
         ("retry inner read", true, Some(1)),
         // Credential lookup is inside the IPMI transport, before the subprocess starts.
+        // Keep this case last: its saved Lenovo report changes later transport selection.
         ("retry IPMI credentials", true, None),
     ] {
-        let host = create_managed_host(&env).await;
-        let instance = create_instance(&env, &host, false, segment).await;
+        // Reuse avoids another provisioning cycle, but the host, allocation and BMC
+        // must stay intact. A pending request would reject the next admission.
+        let before = machine(&env, *host.id).await;
+        assert_eq!(
+            before.state.value,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready,
+            },
+            "{scenario}"
+        );
+        assert_eq!(before.status.bmc_info, bmc, "{scenario}");
+        assert!(
+            before
+                .status
+                .hardware_dispatch
+                .as_ref()
+                .is_none_or(|dispatch| !dispatch.is_pending()),
+            "{scenario}"
+        );
+        let allocation = db::instance::find_by_id(&env.pool, instance.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(allocation.machine_id, *host.id, "{scenario}");
+        assert!(allocation.deleted.is_none(), "{scenario}");
+        let case_actions = env.redfish_sim.timepoint();
         env.api
             .invoke_instance_power(request(instance.id))
             .await
             .unwrap();
+        let admitted = dispatch(&env, *host.id).await;
+        assert!(admitted.is_pending(), "{scenario}");
+        assert!(
+            before
+                .status
+                .hardware_dispatch
+                .as_ref()
+                .is_none_or(|previous| previous.token != admitted.token),
+            "{scenario}"
+        );
+        assert_eq!(
+            admitted.owner,
+            HardwareDispatchOwner::InstanceReboot {
+                machine_id: *host.id,
+                instance_id: instance.id,
+                bmc: bmc.clone(),
+                first_attempt_at: None,
+                last_attempt_at: None,
+                reconcile_after: None,
+            },
+            "{scenario}"
+        );
         let evidence = Arc::new(Evidence {
             ipmi: successful_reads.is_none().then(|| {
                 carbide_ipmi::tool(
@@ -1441,8 +1493,18 @@ async fn instance_reboot_restores_checkpoint_after_preparation_failure(pool: sql
             ]);
         }
         iterate(&env, &host, transport).await.unwrap();
-        assert!(!dispatch(&env, *host.id).await.is_pending(), "{scenario}");
+        let settled = dispatch(&env, *host.id).await;
+        assert!(!settled.is_pending(), "{scenario}");
+        assert_eq!(settled.token, admitted.token, "{scenario}");
+        if prior_attempt {
+            assert_eq!(settled.owner, pending.owner, "{scenario}");
+        }
         assert_eq!(evidence.calls.load(Ordering::SeqCst), 1, "{scenario}");
+        assert_eq!(
+            env.redfish_sim.actions_since(&case_actions).all_hosts(),
+            vec![RedfishSimAction::Power(SystemPowerControl::ForceRestart)],
+            "{scenario}"
+        );
     }
 }
 
