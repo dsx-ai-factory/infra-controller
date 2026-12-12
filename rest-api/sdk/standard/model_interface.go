@@ -51,6 +51,8 @@ type Interface struct {
 	VirtualFunctionId NullableInt32 `json:"virtualFunctionId"`
 	// MAC address of the Interface
 	MacAddress NullableString `json:"macAddress"`
+	// ID of the DPU that serves the Interface, as resolved by the Site Controller. Null until resolved, for host in-band Interfaces, and when the configured device does not resolve to a DPU. While an Interface update is pending, the last resolved value is kept.
+	DpuMachineId NullableString `json:"dpuMachineId,omitempty"`
 	// A list of IPv4 or IPv6 addresses
 	IpAddresses []string `json:"ipAddresses"`
 	// Reported IPv4 or IPv6 prefixes in CIDR notation, ordered IPv4 before IPv6. This list is independent of `ipAddresses`; SLAAC can report an IPv6 prefix without a fixed host address. Match prefixes and addresses by address family, not list position. Empty when no prefixes are available.
@@ -479,6 +481,49 @@ func (o *Interface) SetMacAddress(v string) {
 	o.MacAddress.Set(&v)
 }
 
+// GetDpuMachineId returns the DpuMachineId field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *Interface) GetDpuMachineId() string {
+	if o == nil || IsNil(o.DpuMachineId.Get()) {
+		var ret string
+		return ret
+	}
+	return *o.DpuMachineId.Get()
+}
+
+// GetDpuMachineIdOk returns a tuple with the DpuMachineId field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *Interface) GetDpuMachineIdOk() (*string, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.DpuMachineId.Get(), o.DpuMachineId.IsSet()
+}
+
+// HasDpuMachineId returns a boolean if a field has been set.
+func (o *Interface) HasDpuMachineId() bool {
+	if o != nil && o.DpuMachineId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetDpuMachineId gets a reference to the given NullableString and assigns it to the DpuMachineId field.
+func (o *Interface) SetDpuMachineId(v string) {
+	o.DpuMachineId.Set(&v)
+}
+
+// SetDpuMachineIdNil sets the value for DpuMachineId to be an explicit nil
+func (o *Interface) SetDpuMachineIdNil() {
+	o.DpuMachineId.Set(nil)
+}
+
+// UnsetDpuMachineId ensures that no value is present for DpuMachineId, not even an explicit nil
+func (o *Interface) UnsetDpuMachineId() {
+	o.DpuMachineId.Unset()
+}
+
 // GetIpAddresses returns the IpAddresses field value
 // If the value is explicit nil, the zero value for []string will be returned
 func (o *Interface) GetIpAddresses() []string {
@@ -691,6 +736,9 @@ func (o Interface) ToMap() (map[string]interface{}, error) {
 	toSerialize["deviceInstance"] = o.DeviceInstance.Get()
 	toSerialize["virtualFunctionId"] = o.VirtualFunctionId.Get()
 	toSerialize["macAddress"] = o.MacAddress.Get()
+	if o.DpuMachineId.IsSet() {
+		toSerialize["dpuMachineId"] = o.DpuMachineId.Get()
+	}
 	toSerialize["ipAddresses"] = o.IpAddresses
 	if !IsNil(o.IpPrefixes) {
 		toSerialize["ipPrefixes"] = o.IpPrefixes
