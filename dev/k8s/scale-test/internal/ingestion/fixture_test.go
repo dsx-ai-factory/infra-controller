@@ -1282,6 +1282,7 @@ func frozenFixture(t *testing.T) (*fixtureRun, *fixtureSite) {
 	}
 	return f, site
 }
+
 func TestFixtureCurrentWriteEvidence(t *testing.T) {
 	for _, mode := range []string{"valid", "rest-error", "foreign-type", "foreign-label", "expected-unlinked", "association", "quota-race", "teardown-orphan", "teardown-foreign-type", "teardown-replacement", "teardown-late-replacement", "teardown-resume", "cleanup-valid", "cleanup-earlier-run", "cleanup-rest-error", "cleanup-dpu-error", "cleanup-foreign-label", "cleanup-rest-id"} {
 		t.Run(mode, func(t *testing.T) {
@@ -1744,4 +1745,27 @@ func TestPollMachinesWaitsOutFailedSweep(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A create waits for a failed read. The resource appears during the wait, so
+// the runner must look it up again and reuse it instead of creating a second one.
+func TestFixtureCreateLooksUpAgainAfterFailedSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f, s, _ := fixtureRig(t)
+		f.end = time.Now().Add(10 * time.Minute)
+		f.in.t.s.restEpoch, f.in.epoch = s.process, s.process
+		row := map[string]any{"id": instanceUUID(810), "siteId": f.in.t.s.Fixture.SiteID, "tenantId": f.tenant, "name": "fixture-vpc", "status": "Ready"}
+		s.publish = row
+		f.in.health.Store(&instanceHealth{at: time.Now().Add(-time.Minute)})
+		s.instanceSite.mode = "sweep-failed"
+		time.AfterFunc(45*time.Second, func() {
+			s.mu.Lock()
+			s.instanceSite.mode = ""
+			s.rows["vpc"] = []map[string]any{row}
+			s.mu.Unlock()
+		})
+		if _, err := f.ensure("vpc", map[string]any{"name": "fixture-vpc", "siteId": f.in.t.s.Fixture.SiteID}, "Ready"); err != nil || s.writes != 0 {
+			t.Fatalf("create after a failed read: writes=%d err=%v", s.writes, err)
+		}
+	})
 }

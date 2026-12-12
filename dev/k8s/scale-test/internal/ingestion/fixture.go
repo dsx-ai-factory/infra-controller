@@ -5,6 +5,7 @@ package ingestion
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -228,8 +229,31 @@ func (f *fixtureRun) mutate(method, path string, body map[string]any, provider b
 	if !time.Now().Before(f.end) {
 		return out, instanceIssue("fixture setup or teardown deadline passed")
 	}
-	if err := f.beforeWrite(); err != nil {
-		return out, err
+	for {
+		out, err := f.mutateOnce(method, path, body, provider, count, before, guards...)
+		// A held-back create goes back to ensure, which looks the resource up again.
+		if !notSentPending(out, err) || f.creates(before) {
+			return out, err
+		}
+		ctx, cancel := context.WithDeadline(f.in.ctx, f.end)
+		waited := waitInstance(ctx, f.in.t.cfg.Probe.PollSeconds, f.in.healthStop)
+		cancel()
+		if waited != nil {
+			return out, errors.Join(waited, err)
+		}
+		if !time.Now().Before(f.end) {
+			return out, instanceIssue("fixture setup or teardown deadline passed")
+		}
+	}
+}
+
+// mutateOnce sends one fixture write. It returns a not-sent pending error when
+// a REST read failed before the write was sent.
+func (f *fixtureRun) mutateOnce(method, path string, body map[string]any, provider bool, count int, before any, guards ...func() error) (writer.Outcome, error) {
+	var out writer.Outcome
+	create := f.creates(before)
+	if waited, err := f.beforeWriteAt(); err != nil || waited && create {
+		return out, cmp.Or(err, errHeldCreate)
 	}
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -250,8 +274,20 @@ func (f *fixtureRun) mutate(method, path string, body map[string]any, provider b
 				return out, err
 			}
 		}
-		if err := f.in.safety(f.end); err != nil {
+		waited, err := f.in.waitSafeAt(f.end)
+		if err != nil {
 			return out, err
+		}
+		// A create must not be sent after a wait without a new lookup, so it
+		// goes back to ensure. Other writes read fresh data and go on.
+		if waited && create {
+			return out, errHeldCreate
+		}
+		if waited {
+			if err = f.beforeWrite(); err != nil {
+				return out, err
+			}
+			continue
 		}
 		for _, guard := range guards {
 			if err := guard(); err != nil {
@@ -259,7 +295,10 @@ func (f *fixtureRun) mutate(method, path string, body map[string]any, provider b
 			}
 		}
 		err = f.in.dispatchEvidence()
-		if pass == 0 && errors.Is(err, errSafetyStop) {
+		if isPending(err) && create {
+			return out, err
+		}
+		if (pass == 0 && errors.Is(err, errSafetyStop)) || isPending(err) {
 			continue
 		}
 		if err != nil {
@@ -294,6 +333,37 @@ func (f *fixtureRun) mutate(method, path string, body map[string]any, provider b
 var fixturePaths = map[string]string{"account": "tenant/account", "type": "instance/type", "compute": "allocation", "ipallocation": "allocation", "ipblock": "ipblock", "vpc": "vpc", "subnet": "subnet", "os": "operating-system"}
 
 func (f *fixtureRun) ensure(kind string, body map[string]any, status ...string) (map[string]any, error) {
+	for {
+		row, err := f.ensureOnce(kind, body, status...)
+		var held heldCreate
+		if !errors.As(err, &held) {
+			return row, err
+		}
+		// The safety check already waited for a good read, so look up again now.
+		if errors.Is(held.error, errHeldCreate) {
+			continue
+		}
+		ctx, cancel := context.WithDeadline(f.in.ctx, f.end)
+		waited := waitInstance(ctx, f.in.t.cfg.Probe.PollSeconds, f.in.healthStop)
+		cancel()
+		if waited != nil {
+			return nil, errors.Join(waited, held.error)
+		}
+	}
+}
+
+// heldCreate is a create that a failed sweep held back. Nothing was sent.
+type heldCreate struct{ error }
+
+var errHeldCreate = instanceObservationError(fmt.Errorf("the create waited for a failed REST read and must look up the resource again: %w", &probe.Error{Kind: probe.NoCompleteSweep}))
+
+func (e heldCreate) Unwrap() error { return e.error }
+
+func (f *fixtureRun) creates(before any) bool { return before == nil && !f.in.rc.DryRun }
+
+// ensureOnce looks the resource up and creates or updates it once. It returns
+// heldCreate when the create was not sent, so ensure can look it up again.
+func (f *fixtureRun) ensureOnce(kind string, body map[string]any, status ...string) (map[string]any, error) {
 	rows, err := f.lookup(kind)
 	if err != nil {
 		return nil, err
@@ -311,6 +381,9 @@ func (f *fixtureRun) ensure(kind string, body map[string]any, status ...string) 
 	owned := false
 	if len(rows) == 0 {
 		receipt, err = f.mutate(http.MethodPost, fixturePaths[kind], body, provider, -1, nil)
+		if notSentPending(receipt, err) {
+			return nil, heldCreate{err}
+		}
 		if err != nil {
 			return nil, f.readUncertain(kind, receipt, err)
 		}

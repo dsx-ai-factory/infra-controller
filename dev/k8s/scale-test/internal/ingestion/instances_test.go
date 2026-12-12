@@ -454,6 +454,9 @@ func TestInstanceCommands(t *testing.T) {
 		{"first-401", 5, 100, "first-401", false, result.Unresolved, false},
 		{"prior-pending-401", 5, 100, "first-401", false, result.Unresolved, true},
 		{"health-stop", 20, 100, "health-stop", false, result.Unresolved, true},
+		{"sweep-failed-recovers", 20, 100, "sweep-failed-recovers", false, result.Passed, false},
+		{"sweep-failed-forever", 20, 100, "sweep-failed-forever", false, result.Unresolved, true},
+		{"sweep-failed-at-dispatch", 20, 100, "sweep-failed-at-dispatch", false, result.Passed, false},
 		{"long-sweep", 100, 100, "long-sweep", false, result.Passed, false},
 		{"selector-drift", 20, 100, "selector-drift", false, result.Unresolved, true},
 		{"wrong-receipt", 20, 100, "wrong-receipt", false, result.Unresolved, true},
@@ -530,6 +533,20 @@ func TestInstanceCommands(t *testing.T) {
 					})
 				}
 				switch tc.mode {
+				case "sweep-failed-recovers", "sweep-failed-forever":
+					failed := false
+					f.action = func() {
+						if f.created > 0 && !failed {
+							failed, f.mode = true, "sweep-failed"
+							if tc.mode == "sweep-failed-recovers" {
+								time.AfterFunc(150*time.Second, func() {
+									f.mu.Lock()
+									f.mode = ""
+									f.mu.Unlock()
+								})
+							}
+						}
+					}
 				case "health-stop":
 					store, _ := test.deps.Store(c.Context())
 					f.action = func() {
@@ -624,6 +641,23 @@ func TestInstanceCommands(t *testing.T) {
 				if tc.mode == "long-sweep" {
 					time.Sleep(3 * time.Millisecond)
 				}
+				var heldBack bool
+				if tc.mode == "sweep-failed-at-dispatch" {
+					// A sweep fails after the first create intent. The 15s health
+					// check sees it before the dispatch check runs.
+					r.j.AfterSync = func(e any) {
+						if i, ok := e.(journal.Intent); ok && i.Kind == "create" && !heldBack {
+							heldBack = true
+							f.mu.Lock()
+							f.mode = "sweep-failed"
+							f.mu.Unlock()
+							time.Sleep(16 * time.Second)
+							f.mu.Lock()
+							f.mode = ""
+							f.mu.Unlock()
+						}
+					}
+				}
 				started := time.Now()
 				out, err := runInstance(test, r, c, tc.dry)
 				if tc.mode == "label-absent" && ((time.Since(started) < 210*time.Second || time.Since(started) > 211*time.Second) || !strings.Contains(strings.Join(out.Reasons, " "), "window ended unsettled")) {
@@ -636,7 +670,7 @@ func TestInstanceCommands(t *testing.T) {
 					t.Fatalf("paced writes=%d refreshes=%d verdict=%s reasons=%v", f.labelAttempts, f.labelRefreshes, out.Verdict, out.Reasons)
 				}
 				if out.Verdict != tc.want || r.j.Unsettled() != tc.pending {
-					t.Fatalf("verdict=%s pending=%t error=%v", out.Verdict, r.j.Unsettled(), err)
+					t.Fatalf("verdict=%s pending=%t error=%v reasons=%v", out.Verdict, r.j.Unsettled(), err, out.Reasons)
 				}
 				if out.Verdict == result.Passed || out.Verdict == result.Go {
 					if err != nil {
@@ -644,6 +678,12 @@ func TestInstanceCommands(t *testing.T) {
 					}
 				}
 				posts := strings.Count("\n"+strings.Join(f.requests, "\n"), "\nPOST ")
+				if tc.mode == "sweep-failed-recovers" && (posts != 2 || time.Since(started) < 150*time.Second) || tc.mode == "sweep-failed-forever" && (posts != 2 || !strings.Contains(strings.Join(out.Reasons, " "), "total changed during paging")) {
+					t.Fatalf("failed sweep: posts=%d after %s reasons=%v", posts, time.Since(started), out.Reasons)
+				}
+				if raw, _ := os.ReadFile(r.j.Path()); tc.mode == "sweep-failed-at-dispatch" && (!heldBack || posts != 2 || !strings.Contains(string(raw), journal.NotDispatched)) {
+					t.Fatalf("held-back write was not retried: posts=%d reasons=%v", posts, out.Reasons)
+				}
 				if tc.mode == "machine-lag" && posts != 2 {
 					t.Fatalf("Machine lag interrupted healthy batches: posts=%d reasons=%v", posts, out.Reasons)
 				}
@@ -2268,4 +2308,21 @@ func TestOccupiedHost(t *testing.T) {
 			t.Fatalf("occupied host mismatch: %+v", tc)
 		}
 	}
+}
+
+// A pod change during a failed read must stop the run at once, not wait.
+func TestSafetyStopsOnPodChangeDuringFailedSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := instanceFixture(6)
+		in := pendingRefreshRun(t, f, 2*time.Minute)
+		in.store, in.epoch = &instanceMetrics{}, f.process
+		in.cp = capture(in.ctx, in.t.deps.Pods, in.t.cfg.ControlPlane, true).Pods
+		in.mat = capture(in.ctx, in.t.deps.Pods, []config.PodSelector{{Namespace: in.t.cfg.Namespace, LabelSelector: in.t.s.Mat.Selector}}).Pods
+		f.mode = "sweep-failed"
+		in.t.deps.Pods.(*fakePods).set("core", "replacement")
+		start := time.Now()
+		if err := in.waitSafe(); !errors.As(err, new(*instanceSafetyFailure)) || time.Since(start) != 0 {
+			t.Fatalf("pod change was hidden by the failed sweep: %v", err)
+		}
+	})
 }

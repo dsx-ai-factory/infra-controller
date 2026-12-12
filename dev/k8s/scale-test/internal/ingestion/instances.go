@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"net/http"
 	"slices"
@@ -79,8 +80,9 @@ type instanceBaseline struct {
 	nativeEpoch, restEpoch float64
 }
 type instanceHealth struct {
-	at  time.Time
-	err error
+	at      time.Time
+	err     error
+	pending error
 }
 
 type instanceRun struct {
@@ -254,7 +256,7 @@ func (t *InstanceTest) run(rc run.RunCtx, w *writer.Writer) (out result.Outcome,
 		in.cp, in.mat, in.pools, in.epoch = b.cp, b.mat, b.pools, b.nativeEpoch
 		t.s.restEpoch = b.restEpoch
 	}
-	if err = in.safety(); err != nil {
+	if err = in.waitSafe(); err != nil {
 		return out, err
 	}
 	if t.s.Fixture.Name != "" {
@@ -409,7 +411,7 @@ func (t *InstanceTest) run(rc run.RunCtx, w *writer.Writer) (out result.Outcome,
 			case <-healthCtx.Done():
 				return
 			case <-tick.C:
-				if e := in.safety(); e != nil {
+				if e := in.safety(); e != nil && !isPending(e) {
 					healthError <- e
 					close(in.healthStop)
 					return
@@ -536,15 +538,20 @@ func (in *instanceRun) safety(until ...time.Time) (err error) {
 	defer in.safetyMu.Unlock()
 	var health instanceHealth
 	if previous := in.health.Load(); previous != nil {
-		if previous.err != nil || time.Since(previous.at) < 15*time.Second {
+		if previous.err != nil || previous.pending == nil && time.Since(previous.at) < 15*time.Second {
 			return previous.err
 		}
 		health.at = previous.at
 	}
 	defer func() {
-		health.err = err
-		if err == nil {
+		switch {
+		case err == nil:
 			health.at = time.Now()
+		case isPending(err):
+			// A failed sweep is not cached and does not count as a healthy check.
+			health.pending = err
+		default:
+			health.err = err
 		}
 		in.health.Store(&health)
 	}()
@@ -564,12 +571,18 @@ func (in *instanceRun) safety(until ...time.Time) (err error) {
 	if in.t.s.sidecar == nil && (cfg.Rest == nil || cfg.RestSite == nil || cfg.Rest.LastAttemptError != nil || cfg.RestSite.LastAttemptError != nil || cfg.RestSite.Result != probeapi.SiteMatchMatch) {
 		return instanceIssue("probe REST configuration failed")
 	}
+	// A failed sweep must not hide a later hard failure, so the checks go on.
+	var pending error
 	if in.t.s.sidecar != nil && !in.fixturePhase && !in.fixtureRESTClosed {
 		rest, e := in.t.s.sidecar.Config(ctx, probe.ConfigFilter{InstanceType: &in.t.s.Instance.InstanceTypeID})
 		if e != nil {
-			return instanceObservationError(e)
+			e = instanceObservationError(e)
+		} else {
+			e = instanceAllocation(rest, in.t.s)
 		}
-		if e = instanceAllocation(rest, in.t.s); e != nil {
+		if isPending(e) {
+			pending = e
+		} else if e != nil {
 			return e
 		}
 	}
@@ -584,13 +597,19 @@ func (in *instanceRun) safety(until ...time.Time) (err error) {
 			}
 		}
 		page, e := reader.Units(ctx, spec.filter, nil, probe.Page{Limit: new(uint32(1))})
+		if isPending(e) {
+			pending = cmp.Or(pending, instanceObservationError(e))
+			continue
+		}
 		if e != nil {
 			return instanceObservationError(e)
 		}
 		if in.fixturePhase && spec.filter.Source != nil && epoch == 0 {
 			continue
 		}
-		if e = sourceMeta(page.SweepInfo, spec.family, epoch, float64(in.t.s.Observation.IntervalSeconds)); e != nil {
+		if e = sourceMeta(page.SweepInfo, spec.family, epoch, float64(in.t.s.Observation.IntervalSeconds)); isPending(e) {
+			pending = cmp.Or(pending, e)
+		} else if e != nil {
 			return e
 		}
 	}
@@ -624,7 +643,7 @@ func (in *instanceRun) safety(until ...time.Time) (err error) {
 			return &instanceSafetyFailure{Cause: "control-plane or MAT pod identity, readiness or restart count changed", Before: set.baseline, After: now.Pods}
 		}
 	}
-	return nil
+	return pending
 }
 
 func (in *instanceRun) calibrate(until time.Time) (err error) {
@@ -695,6 +714,42 @@ func (in *instanceRun) calibrate(until time.Time) (err error) {
 }
 
 const errSafetyStop = instanceIssue("safety stop")
+
+// waitSafe runs safety and waits out a failed sweep until the run or caller
+// deadline. No write goes out while it waits.
+func (in *instanceRun) waitSafe(until ...time.Time) error {
+	_, err := in.waitSafeAt(until...)
+	return err
+}
+
+// waitSafeAt is waitSafe that also reports whether it waited. After a wait the
+// source evidence can be too old for a write.
+func (in *instanceRun) waitSafeAt(until ...time.Time) (bool, error) {
+	end := in.end
+	if len(until) > 0 {
+		end = minTime(end, until[0])
+	}
+	ctx, cancel := context.WithDeadline(in.ctx, end)
+	defer cancel()
+	var pending error
+	for waited := false; ; waited = true {
+		err := in.safety(end)
+		if !isPending(err) {
+			// A read cut off by the deadline keeps the failed read as the reason.
+			if err != nil && pending != nil && !time.Now().Before(end) {
+				err = errors.Join(err, pending)
+			}
+			return waited, err
+		}
+		if pending == nil {
+			slog.Warn("a REST read failed, writes wait for a good read", "until", end.UTC().Format(time.RFC3339), "error", err.Error())
+		}
+		pending = err
+		if e := waitInstance(ctx, in.t.cfg.Probe.PollSeconds, in.healthStop); e != nil {
+			return waited, errors.Join(e, err)
+		}
+	}
+}
 
 func waitInstance(ctx context.Context, seconds uint64, stopped ...<-chan struct{}) error {
 	var stop <-chan struct{}
@@ -784,7 +839,7 @@ func (in *instanceRun) planNames() error {
 
 func (in *instanceRun) send(kind, method, path string, body any, count int, hosts ...string) (writer.Outcome, error) {
 	var out writer.Outcome
-	if err := in.safety(); err != nil {
+	if err := in.waitSafe(); err != nil {
 		return out, err
 	}
 	check := func() error {
@@ -816,7 +871,20 @@ func (in *instanceRun) send(kind, method, path string, body any, count int, host
 			_, adding := labels[instanceLabel]
 			err := in.settleLabel(in.plan.Cohort[host], op, !adding, time.Now())
 			if errors.Is(err, errLabelAbsent) && !retried {
-				if err = errors.Join(in.t.rest.authorize(in.ctx, true), in.safety()); err != nil {
+				// A long wait can leave the write evidence too old for the retry.
+				// Past the cutoff the writer refuses the retry itself, so do not wait.
+				if !time.Now().Before(call.RetryCutoff) {
+					retried = true
+					return false, nil
+				}
+				waited, err := in.waitSafeAt(call.RetryCutoff)
+				if err == nil && waited {
+					err = in.refreshForWrite()
+				}
+				if err == nil {
+					err = in.t.rest.authorize(in.ctx, true)
+				}
+				if err != nil {
 					return false, err
 				}
 				retried = true
@@ -830,24 +898,21 @@ func (in *instanceRun) send(kind, method, path string, body any, count int, host
 			return out, err
 		}
 	}
-	if err = in.refreshForWrite(); err != nil {
-		return out, err
-	}
-	if !in.rc.DryRun {
-		if err = in.t.rest.authorize(in.ctx, kind == "labels"); err != nil {
+	for {
+		if err = in.prepareWrite(kind, check); err != nil {
 			return out, err
 		}
+		if in.rc.DryRun {
+			return writer.Plan(in.ctx, in.w, call)
+		}
+		out, err = in.write(call, func(ctx context.Context) writer.Attempt { return in.t.rest.attempt(ctx, method, path, raw, count) })
+		if !notSentPending(out, err) {
+			break
+		}
+		// The journal never reuses a key, so the retry is a new op.
+		in.sequence++
+		call.Key = fmt.Sprintf("%s/%s/%s/%d", in.t.cfg.RunID, kind, path, in.sequence)
 	}
-	if err = in.safety(); err != nil {
-		return out, err
-	}
-	if err = check(); err != nil {
-		return out, err
-	}
-	if in.rc.DryRun {
-		return writer.Plan(in.ctx, in.w, call)
-	}
-	out, err = in.write(call, func(ctx context.Context) writer.Attempt { return in.t.rest.attempt(ctx, method, path, raw, count) })
 	if kind == "labels" && (err != nil || out.Kind == writer.Unclear) {
 		if err == nil {
 			err = instanceIssue("label remains unclear after retry")
@@ -866,11 +931,48 @@ func (in *instanceRun) send(kind, method, path string, body any, count int, host
 	return out, err
 }
 
+// prepareWrite refreshes the evidence and the token and waits out a failed
+// sweep. The background check can mark a sweep failed after waitSafe, so the
+// whole sequence runs again in that case.
+func (in *instanceRun) prepareWrite(kind string, check func() error) error {
+	for {
+		if err := in.refreshForWrite(); err != nil {
+			return err
+		}
+		if !in.rc.DryRun {
+			if err := in.t.rest.authorize(in.ctx, kind == "labels"); err != nil {
+				return err
+			}
+		}
+		waited, err := in.waitSafeAt()
+		if err != nil {
+			return err
+		}
+		if waited {
+			continue
+		}
+		if err := check(); !isPending(err) {
+			return err
+		}
+	}
+}
+
+// notSentPending reports a write that did not go out because a sweep failed.
+// An error without a writer op comes from the checks before the write.
+func notSentPending(out writer.Outcome, err error) bool {
+	var op *writer.OpError
+	return isPending(err) && out.Kind == 0 && (!errors.As(err, &op) || !op.Dispatched)
+}
+
 func (in *instanceRun) dispatchEvidence() error {
+	// Pending comes first, so the caller waits and reads fresh evidence.
+	health := in.health.Load()
+	if health != nil && health.err == nil && health.pending != nil {
+		return health.pending
+	}
 	if time.Since(in.latest.oldestSource(in.fixtureRESTClosed)).Seconds() > 2*float64(in.t.s.Observation.IntervalSeconds) {
 		return instanceIssue("source evidence expired before dispatch")
 	}
-	health := in.health.Load()
 	if health == nil || health.err != nil || time.Since(health.at) >= 15*time.Second {
 		return errSafetyStop
 	}
