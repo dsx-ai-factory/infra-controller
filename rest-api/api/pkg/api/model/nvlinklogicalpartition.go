@@ -26,6 +26,8 @@ type APINVLinkLogicalPartitionCreateRequest struct {
 	Name string `json:"name"`
 	// Description is the description of the NVLinkLogicalPartition
 	Description *string `json:"description"`
+	// Labels is a set of user-defined key-value pairs
+	Labels map[string]string `json:"labels"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 }
@@ -44,7 +46,7 @@ func (anlpcr *APINVLinkLogicalPartitionCreateRequest) Validate() error {
 	if err != nil {
 		return err
 	}
-	return nil
+	return util.ValidateLabels(anlpcr.Labels)
 }
 
 // ToProto builds the workflow request that asks a Site to create the
@@ -69,16 +71,22 @@ type APINVLinkLogicalPartitionUpdateRequest struct {
 	Name *string `json:"name"`
 	// Description is the description of the NVLinkLogicalPartition
 	Description *string `json:"description"`
+	// Labels replaces the existing labels; an empty map clears them.
+	Labels map[string]string `json:"labels"`
 }
 
 // Validate ensure the values passed in request are acceptable
 func (anlpur *APINVLinkLogicalPartitionUpdateRequest) Validate() error {
-	return validation.ValidateStruct(anlpur,
+	err := validation.ValidateStruct(anlpur,
 		validation.Field(&anlpur.Name,
 			validation.When(anlpur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(anlpur.Name != nil, validation.By(util.ValidateNameCharacters)),
 			validation.When(anlpur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
 	)
+	if err != nil {
+		return err
+	}
+	return util.ValidateLabels(anlpur.Labels)
 }
 
 // ToProto builds the workflow request that asks a Site to update the
@@ -108,6 +116,8 @@ type APINVLinkLogicalPartition struct {
 	Name string `json:"name"`
 	// Description is the description of the NVLinkLogicalPartition
 	Description *string `json:"description"`
+	// Labels is a set of user-defined key-value pairs
+	Labels APILabels `json:"labels"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 	// Site is the summary of the Site
@@ -138,6 +148,7 @@ func NewAPINVLinkLogicalPartition(dbnlp *cdbm.NVLinkLogicalPartition, dbvpcs []c
 		ID:          dbnlp.ID.String(),
 		Name:        dbnlp.Name,
 		Description: dbnlp.Description,
+		Labels:      APILabels(dbnlp.Labels),
 		SiteID:      dbnlp.SiteID.String(),
 		TenantID:    dbnlp.TenantID.String(),
 		Status:      dbnlp.Status,

@@ -29,8 +29,13 @@ func TestAPINVLinkLogicalPartitionCreateRequest_Validate(t *testing.T) {
 		},
 		{
 			desc:      "ok when all fields are provided",
-			obj:       APINVLinkLogicalPartitionCreateRequest{Name: "test", Description: cutil.GetPtr("test"), SiteID: uuid.New().String()},
+			obj:       APINVLinkLogicalPartitionCreateRequest{Name: "test", Description: cutil.GetPtr("test"), SiteID: uuid.New().String(), Labels: map[string]string{"workload": "training", "key-only": ""}},
 			expectErr: false,
+		},
+		{
+			desc:      "rejects invalid labels",
+			obj:       APINVLinkLogicalPartitionCreateRequest{Name: "test", SiteID: uuid.New().String(), Labels: map[string]string{"": "training"}},
+			expectErr: true,
 		},
 		{
 			desc:      "error when required fields are not provided",
@@ -53,8 +58,8 @@ func TestAPINVLinkLogicalPartitionCreateRequest_ToProto(t *testing.T) {
 	id := uuid.New()
 	t.Run("sources canonical fields from entity's ToProto", func(t *testing.T) {
 		desc := "primary"
-		nvllp := &cdbm.NVLinkLogicalPartition{ID: id, Name: "nvllp-a", Org: "org-1", Description: &desc}
-		req := APINVLinkLogicalPartitionCreateRequest{Name: "nvllp-a", SiteID: uuid.New().String(), Description: &desc}
+		nvllp := &cdbm.NVLinkLogicalPartition{ID: id, Name: "nvllp-a", Org: "org-1", Description: &desc, Labels: cdbm.Labels{"workload": "training", "key-only": ""}}
+		req := APINVLinkLogicalPartitionCreateRequest{Name: "nvllp-a", SiteID: uuid.New().String(), Description: &desc, Labels: map[string]string{"workload": "training", "key-only": ""}}
 		got := req.ToProto(nvllp)
 		require.NotNil(t, got)
 		require.NotNil(t, got.Id)
@@ -64,6 +69,9 @@ func TestAPINVLinkLogicalPartitionCreateRequest_ToProto(t *testing.T) {
 		require.NotNil(t, got.Config.Metadata)
 		assert.Equal(t, "nvllp-a", got.Config.Metadata.Name)
 		assert.Equal(t, "primary", got.Config.Metadata.Description)
+		var labels cdbm.Labels
+		labels.FromProto(got.Config.Metadata.Labels)
+		assert.Equal(t, nvllp.Labels, labels)
 	})
 
 	t.Run("omits description when entity has none", func(t *testing.T) {
@@ -118,6 +126,21 @@ func TestAPINVLinkLogicalPartitionUpdateRequest_Validate(t *testing.T) {
 			obj:       APINVLinkLogicalPartitionUpdateRequest{Name: cutil.GetPtr("updatedname"), Description: cutil.GetPtr("updated")},
 			expectErr: false,
 		},
+		{
+			desc:      "labels only",
+			obj:       APINVLinkLogicalPartitionUpdateRequest{Labels: map[string]string{"workload": ""}},
+			expectErr: false,
+		},
+		{
+			desc:      "clear labels",
+			obj:       APINVLinkLogicalPartitionUpdateRequest{Labels: map[string]string{}},
+			expectErr: false,
+		},
+		{
+			desc:      "invalid labels",
+			obj:       APINVLinkLogicalPartitionUpdateRequest{Labels: map[string]string{"": "training"}},
+			expectErr: true,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -156,6 +179,7 @@ func TestAPINVLinkLogicalPartitionNew(t *testing.T) {
 	dbNLP := &cdbm.NVLinkLogicalPartition{
 		ID:          uuid.New(),
 		Name:        "test-nvl-partition",
+		Labels:      cdbm.Labels{"workload": "training", "key-only": ""},
 		Description: cutil.GetPtr("test"),
 		SiteID:      uuid.New(),
 		TenantID:    uuid.New(),
@@ -191,6 +215,7 @@ func TestAPINVLinkLogicalPartitionNew(t *testing.T) {
 		t.Run(tc.desc, func(t *testing.T) {
 			got := NewAPINVLinkLogicalPartition(tc.dbNLP, tc.dbVpcs, tc.dbNLPInterfaces, tc.dbSds)
 			assert.Equal(t, tc.dbNLP.ID.String(), got.ID)
+			assert.EqualValues(t, tc.dbNLP.Labels, got.Labels)
 			assert.Equal(t, tc.dbVpcs[0].Name, got.Vpcs[0].Name)
 		})
 	}

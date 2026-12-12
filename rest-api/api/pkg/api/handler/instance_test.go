@@ -1300,10 +1300,10 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, osPhoneHome)
 
 	// create a default NVLink Logical Partition
-	nvllpDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-default", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllpDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-default", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllpDefault)
 
-	nvllpNotDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-not-default", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllpNotDefault := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-not-default", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllpNotDefault)
 
 	vpc1 := testInstanceBuildVPC(t, dbSession, "test-vpc-1", ip, tn1, st1, cutil.GetPtr(uuid.New()), nil, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllpDefault.ID), cdbm.VpcStatusReady, tnu1)
@@ -1651,10 +1651,10 @@ func TestCreateInstanceHandler_Handle(t *testing.T) {
 	vpcPrefixExhaustedUsage := vpcPrefixExhaustedUsageMap[vpcPrefixExhausted.ID]
 
 	// NvLink Logical Partition
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
 
 	e := echo.New()
@@ -5944,10 +5944,10 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	// Add NVLink GPU capability to Machine
 	nvlinkGPUCapability := common.TestBuildMachineCapability(t, dbSession, &mc5.ID, nil, cdbm.MachineCapabilityTypeGPU, "NVIDIA GB200", nil, nil, cutil.GetPtr("NVIDIA"), cutil.GetPtr(4), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeNVLink), nil)
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st3, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
 
 	defaultVPC := testInstanceBuildVPC(t, dbSession, "nvlink-default-vpc", ip, tn1, st3, nil, nil, cutil.GetPtr(cdbm.VpcFNN), &nvllp1.ID, cdbm.VpcStatusReady, tnu1)
@@ -6428,7 +6428,7 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 	instRebootAllChildren := testInstanceBuildInstance(t, dbSession, "test-instance-reboot-all-children", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mcRebootAllChildren.ID), &os2.ID, os2.IpxeScript, cdbm.InstanceStatusReady)
 	rebootEthIfc := testInstanceBuildInstanceInterface(t, dbSession, instRebootAllChildren.ID, &subnet1.ID, nil, nil, cdbm.InterfaceStatusReady)
 	rebootIBIfc := testInstanceBuildIBInterface(t, dbSession, instRebootAllChildren, st1, ibp1, 0, true, nil, cutil.GetPtr(cdbm.InfiniBandInterfaceStatusReady), false)
-	nvllpSt1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-reboot-st1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllpSt1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-reboot-st1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st1, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	rebootNvlIfc := testInstanceBuildInstanceNVLinkInterface(t, dbSession, st1.ID, instRebootAllChildren.ID, nvllpSt1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
 	rebootDesd := common.TestBuildDpuExtensionServiceDeployment(t, dbSession, des1, instRebootAllChildren.ID, "1.0.0", cdbm.DpuExtensionServiceDeploymentStatusRunning, tnu1)
 	_ = testInstanceBuildSSHKeyGroupInstanceAssociation(t, dbSession, skg1.ID, st1.ID, instRebootAllChildren.ID)

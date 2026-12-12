@@ -24,6 +24,8 @@ var _ MappedNullable = &NVLinkLogicalPartitionUpdateRequest{}
 type NVLinkLogicalPartitionUpdateRequest struct {
 	// Updated name for the NVLink Logical Partition
 	Name NullableString `json:"name,omitempty"`
+	// Update labels of the NVLink Logical Partition. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+	Labels map[string]string `json:"labels,omitempty"`
 	// Updated description for the NVLink Logical Partition
 	Description NullableString `json:"description,omitempty"`
 }
@@ -88,6 +90,38 @@ func (o *NVLinkLogicalPartitionUpdateRequest) UnsetName() {
 	o.Name.Unset()
 }
 
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *NVLinkLogicalPartitionUpdateRequest) GetLabels() map[string]string {
+	if o == nil {
+		var ret map[string]string
+		return ret
+	}
+	return o.Labels
+}
+
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// and a boolean to check if the value has been set.
+func (o *NVLinkLogicalPartitionUpdateRequest) GetLabelsOk() (map[string]string, bool) {
+	if o == nil || IsNil(o.Labels) {
+		return map[string]string{}, false
+	}
+	return o.Labels, true
+}
+
+// HasLabels returns a boolean if a field has been set.
+func (o *NVLinkLogicalPartitionUpdateRequest) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+func (o *NVLinkLogicalPartitionUpdateRequest) SetLabels(v map[string]string) {
+	o.Labels = v
+}
+
 // GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *NVLinkLogicalPartitionUpdateRequest) GetDescription() string {
 	if o == nil || IsNil(o.Description.Get()) {
@@ -143,6 +177,9 @@ func (o NVLinkLogicalPartitionUpdateRequest) ToMap() (map[string]interface{}, er
 	toSerialize := map[string]interface{}{}
 	if o.Name.IsSet() {
 		toSerialize["name"] = o.Name.Get()
+	}
+	if o.Labels != nil {
+		toSerialize["labels"] = o.Labels
 	}
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()

@@ -73,7 +73,7 @@ func TestNVLinkInterfaceSQLDAO_GetByID(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 	nvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, cutil.GetPtr("Nvidia GB200"), 0, nil, cutil.GetPtr(NVLinkInterfaceStatusReady), tnu.ID)
 
 	// OTEL Spanner configuration
@@ -241,8 +241,8 @@ func TestNVLinkInterface_GetAll(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, i2)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn1.Org, tn1.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu1.ID)
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition2", nil, tn2.Org, tn2.ID, st2.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu2.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn1.Org, tn1.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu1.ID)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition2", nil, nil, tn2.Org, tn2.ID, st2.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu2.ID)
 
 	totalCount := 30
 	nvlinkInterfaces := []NVLinkInterface{}
@@ -571,7 +571,7 @@ func TestNVLinkInterfaceSQLDAO_Create(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 
 	nvli := &NVLinkInterface{
 		SiteID:                   st.ID,
@@ -666,7 +666,7 @@ func testSetupNVLinkBindings(t *testing.T) (*db.Session, func(*testing.T, string
 		SiteID: site.ID, VpcID: vpc.ID, Status: InstanceStatusPending, CreatedBy: user.ID,
 	})
 	require.NoError(t, err)
-	partition := testBuildNVLinkLogicalPartition(t, session, nil, "partition", nil, tenant.Org, tenant.ID, site.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), user.ID)
+	partition := testBuildNVLinkLogicalPartition(t, session, nil, "partition", nil, nil, tenant.Org, tenant.ID, site.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), user.ID)
 	dao := NewNVLinkInterfaceDAO(session)
 	return session, func(t *testing.T, status string) *NVLinkInterface {
 		t.Helper()
@@ -748,7 +748,7 @@ func TestNVLinkInterfaceSQLDAO_UpdateMultiple(t *testing.T) {
 	)
 	assert.Nil(t, err)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 
 	// Create multiple NVLinkInterfaces for batch update testing
 	nvli1 := testBuildNVLinkInterface(t, dbSession, nil, st.ID, instance.ID, nvllp.ID, nil, cutil.GetPtr("Nvidia GB200"), 0, cutil.GetPtr("guid1"), cutil.GetPtr(NVLinkInterfaceStatusReady), tnu.ID)
@@ -894,7 +894,7 @@ func TestNVLinkInterfaceSQLDAO_Clear(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 	nvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, cutil.GetPtr("Nvidia GB200"), 1, cutil.GetPtr("guid"), cutil.GetPtr(NVLinkInterfaceStatusReady), tnu.ID)
 	deletedNvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, nil, 2, nil, cutil.GetPtr(NVLinkInterfaceStatusDeleting), tnu.ID)
 	require.NoError(t, NewNVLinkInterfaceDAO(dbSession).Delete(ctx, nil, deletedNvli.ID))
@@ -1029,7 +1029,7 @@ func TestNVLinkInterfaceSQLDAO_Delete(t *testing.T) {
 	assert.Nil(t, err)
 	assert.NotNil(t, i1)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 	nvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, cutil.GetPtr("Nvidia GB200"), 0, cutil.GetPtr("guid"), cutil.GetPtr(NVLinkInterfaceStatusReady), tnu.ID)
 
 	// OTEL Spanner configuration
@@ -1117,7 +1117,7 @@ func TestNVLinkInterfaceSQLDAO_CreateMultiple(t *testing.T) {
 	)
 	assert.Nil(t, err)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 
 	nvlisd := NewNVLinkInterfaceDAO(dbSession)
 
@@ -1273,8 +1273,8 @@ func TestNVLinkInterfaceSQLDAO_DeleteAllBySiteID(t *testing.T) {
 	inst1 := buildInstanceForSite(st1, "host1.com", "mcType1")
 	inst2 := buildInstanceForSite(st2, "host2.com", "mcType2")
 
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, nil, "nvllp-site-1", nil, tn.Org, tn.ID, st1.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, nil, "nvllp-site-2", nil, tn.Org, tn.ID, st2.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, nil, "nvllp-site-1", nil, nil, tn.Org, tn.ID, st1.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, nil, "nvllp-site-2", nil, nil, tn.Org, tn.ID, st2.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 
 	// Two interfaces in the target site, one in another site that should remain.
 	nvli1a := testBuildNVLinkInterface(t, dbSession, nil, st1.ID, inst1.ID, nvllp1.ID, nil, cutil.GetPtr("Nvidia GB200"), 0, cutil.GetPtr("guid-1a"), cutil.GetPtr(NVLinkInterfaceStatusReady), tnu.ID)

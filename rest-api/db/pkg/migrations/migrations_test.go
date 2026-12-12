@@ -76,6 +76,7 @@ func TestLabelsMigrations(t *testing.T) {
 	}{
 		{table: "vpc_prefix", columns: "name TEXT NOT NULL, status TEXT NOT NULL", migration: "20261117190500", index: "vpc_prefix_tsv_idx"},
 		{table: "ip_block", columns: "name TEXT NOT NULL, description TEXT, status TEXT NOT NULL", migration: "20261202204100", index: "ipblock_tsv_idx"},
+		{table: "nvlink_logical_partition", columns: "name TEXT NOT NULL, description TEXT, status TEXT NOT NULL", migration: "20261211191600", index: "nvlink_logical_partition_tsv_idx"},
 	}
 
 	for _, tc := range tests {
