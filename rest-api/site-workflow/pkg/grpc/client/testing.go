@@ -146,13 +146,20 @@ func incrementMAC(mac net.HardwareAddr) {
 // MockCoreGrpcService is a mock implementation of Core gRPC protobuf Service
 type MockCoreGrpcServiceClient struct {
 	corev1.ForgeClient
-	BuildCapabilities                 []corev1.BuildCapability
-	DeleteDpuExtensionServiceFunc     func(context.Context, *corev1.DeleteDpuExtensionServiceRequest) (*corev1.DeleteDpuExtensionServiceResponse, error)
-	FindDpuExtensionServicesByIdsFunc func(context.Context, *corev1.DpuExtensionServicesByIdsRequest) (*corev1.DpuExtensionServiceList, error)
+	BuildCapabilities []corev1.BuildCapability
+	// VersionFunc overrides Version when a test needs to observe its request or call order.
+	VersionFunc func(context.Context, *corev1.VersionRequest) (*corev1.BuildInfo, error)
+	// GetNetworkSecurityGroupPropagationStatusFunc supplies a response after ID-count validation.
+	GetNetworkSecurityGroupPropagationStatusFunc func(context.Context, *corev1.GetNetworkSecurityGroupPropagationStatusRequest) (*corev1.GetNetworkSecurityGroupPropagationStatusResponse, error)
+	DeleteDpuExtensionServiceFunc                func(context.Context, *corev1.DeleteDpuExtensionServiceRequest) (*corev1.DeleteDpuExtensionServiceResponse, error)
+	FindDpuExtensionServicesByIdsFunc            func(context.Context, *corev1.DpuExtensionServicesByIdsRequest) (*corev1.DpuExtensionServiceList, error)
 }
 
 /* Version mock methods */
 func (mcgsc *MockCoreGrpcServiceClient) Version(ctx context.Context, in *corev1.VersionRequest, opts ...grpc.CallOption) (*corev1.BuildInfo, error) {
+	if mcgsc.VersionFunc != nil {
+		return mcgsc.VersionFunc(ctx, in)
+	}
 	versionErr, ok := ctx.Value(mockSitePrefixVersionErrorKey).(error)
 	if ok {
 		return nil, versionErr
@@ -1086,6 +1093,19 @@ func (mcgsc *MockCoreGrpcServiceClient) GetNetworkSecurityGroupAttachments(ctx c
 }
 
 func (mcgsc *MockCoreGrpcServiceClient) GetNetworkSecurityGroupPropagationStatus(ctx context.Context, in *corev1.GetNetworkSecurityGroupPropagationStatusRequest, opts ...grpc.CallOption) (*corev1.GetNetworkSecurityGroupPropagationStatusResponse, error) {
+	// Core applies its ID limit to the combined selectors, including enrichment
+	// requests from inventory. Unconfigured mocks retain their existing capacity.
+	idCount := len(in.GetInstanceIds()) + len(in.GetVpcIds())
+	maxFindByIDs, hasMaxFindByIDs := ctx.Value(mockSitePrefixMaxFindByIDsKey).(uint32)
+	if hasMaxFindByIDs && uint64(idCount) > uint64(maxFindByIDs) {
+		return nil, status.Errorf(codes.InvalidArgument, "no more than %d IDs combined can be submitted", maxFindByIDs)
+	}
+	if idCount == 0 {
+		return nil, status.Error(codes.InvalidArgument, "at least one VPC ID or instance ID must be provided")
+	}
+	if mcgsc.GetNetworkSecurityGroupPropagationStatusFunc != nil {
+		return mcgsc.GetNetworkSecurityGroupPropagationStatusFunc(ctx, in)
+	}
 	out := &corev1.GetNetworkSecurityGroupPropagationStatusResponse{}
 	return out, nil
 }
