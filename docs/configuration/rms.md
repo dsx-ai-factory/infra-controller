@@ -185,6 +185,37 @@ for shipped defaults and transition details.
 Each rack that uses an RMS-backed operation must have a `rack_profile_id` matching a key under
 `[rack_profiles]`.
 
+### Where Profiles Are Defined
+
+`nico-api` loads two TOML files at startup and merges the second over the first,
+followed by `CARBIDE_API_` environment overrides:
+
+| File | Helm source | Contents |
+| --- | --- | --- |
+| Global (`--config-path`) | Generated from the `nico-api` chart; a custom `configFiles.nicoApiConfig` replaces it entirely | Shipped defaults, including the qualified `[rack_profiles]` entries |
+| Site (`--site-config-path`) | `siteConfig.nicoApiSiteConfig` | Site-specific values, including profile additions and overrides |
+
+Profiles merge per key. Put a new profile or an override in
+`siteConfig.nicoApiSiteConfig` rather than replacing the global file, so the
+shipped profiles keep receiving chart updates. A site entry for an existing
+profile ID overrides only the fields it sets; for example, the block
+below changes only the compute count and leaves every other field as shipped.
+Enable `siteConfig.enabled` for the chart to render and mount the site
+configuration. A profile override is shared by all racks using that profile ID;
+check their hardware requirements before changing vendor or count settings.
+
+```toml
+# siteConfig.nicoApiSiteConfig
+[rack_profiles.GB200_NVL72R1_C2G4_NVIDIA.rack_capabilities.compute]
+count = 18
+```
+
+The key must equal the ID Core derives for the rack's Expected Rack Group. See
+[Rack profile selection](../provisioning/expected-inventory.md#rack-profile-selection)
+for the derivation. `nico-api` reads these files at startup, so restart it
+after changing them; Helm normally does this when the rendered ConfigMap
+changes. `nico-admin-cli rack profile list` shows the effective profiles.
+
 ### `firmware_object` — Rack Firmware Manifest Source
 
 Declares where NICo fetches the rack's standardized firmware manifest during rack ingestion
