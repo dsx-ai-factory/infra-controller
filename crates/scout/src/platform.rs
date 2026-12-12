@@ -29,6 +29,7 @@ use rpc::forge_agent_control_response::MachineValidation;
 use smbioslib::{SMBiosSystemInformation, table_load_from_device};
 
 use crate::cfg::Options;
+use crate::deprovision::NicOptionRom;
 use crate::discovery::DiscoveryKind;
 use crate::service::{CloudInitOutcome, get_cloud_init_outcome, get_log_str};
 use crate::{CarbideClientResult, deprovision, machine_validation, tpm};
@@ -51,10 +52,12 @@ pub(super) trait ScoutPlatform: Send + Sync {
         &self,
         tpm_path: &str,
         kind: DiscoveryKind,
+        option_rom: NicOptionRom,
     ) -> CarbideClientResult<()>;
     async fn cleanup(
         &self,
         machine_id: &MachineId,
+        option_rom: NicOptionRom,
         instrumentation: &Instrumentation,
     ) -> CarbideClientResult<MachineCleanupInfo>;
     async fn validate(
@@ -108,16 +111,18 @@ impl ScoutPlatform for LinuxScout {
         &self,
         tpm_path: &str,
         kind: DiscoveryKind,
+        option_rom: NicOptionRom,
     ) -> CarbideClientResult<()> {
-        deprovision::prepare_discovery(tpm_path, kind).await
+        deprovision::prepare_discovery(tpm_path, kind, option_rom).await
     }
 
     async fn cleanup(
         &self,
         machine_id: &MachineId,
+        option_rom: NicOptionRom,
         instrumentation: &Instrumentation,
     ) -> CarbideClientResult<MachineCleanupInfo> {
-        deprovision::do_cleanup(machine_id, instrumentation).await
+        deprovision::do_cleanup(machine_id, option_rom, instrumentation).await
     }
 
     async fn validate(

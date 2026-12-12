@@ -7027,9 +7027,16 @@ message ForgeAgentControlResponse {
   }
 
   message Reset {
+    // After resetting the host's non-DPU InfiniBand cards, also disable their
+    // UEFI expansion ROM so they stop offering network boot ahead of the DPU.
+    // Omitted or false leaves the ROM at the value the reset restores.
+    bool disable_host_nic_option_rom = 1;
   }
 
   message Discovery {
+    // As in Reset. Scout reads it only for ordinary discovery; rediscovery
+    // after a NIC firmware update does not reset the cards, so ignores it.
+    bool disable_host_nic_option_rom = 1;
   }
 
   message Rebuild {

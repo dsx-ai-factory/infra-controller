@@ -178,7 +178,7 @@ mod tests {
             // Initial ingestion keeps its existing measured-boot retry behavior.
             Action::discovery(),
             // Post-flash discovery must not clear its newly prepared TPM again on redelivery.
-            Action::Rediscovery(rpc::forge_agent_control_response::Discovery {}),
+            Action::Rediscovery(rpc::forge_agent_control_response::Discovery::default()),
         ] {
             let mut state = DiscoveryAction::default();
             let calls = RefCell::default();
@@ -238,7 +238,7 @@ mod tests {
             (Action::discovery(), Action::noop(), Action::discovery()),
             // Replacing post-flash discovery with ordinary discovery must prepare its IB configuration.
             (
-                Action::Rediscovery(rpc::forge_agent_control_response::Discovery {}),
+                Action::Rediscovery(rpc::forge_agent_control_response::Discovery::default()),
                 Action::discovery(),
                 Action::discovery(),
             ),

@@ -46,6 +46,7 @@ use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::cfg::{AutoDetect, Command, MlxAction, Mode, Options};
+use crate::deprovision::NicOptionRom;
 use crate::platform::{LinuxScout, ScoutPlatform};
 use crate::{
     CarbideClientError, CarbideClientResult, IN_QEMU_VM, MAX_FIRMWARE_UPGRADE_STATUS_FIELD_SIZE,
@@ -616,7 +617,7 @@ async fn handle_action(
     device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
-        fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => {
+        fac::Action::Discovery(ref request) | fac::Action::Rediscovery(ref request) => {
             // Discovery prep must not scrub storage. NVMe/HDD cleanup is owned by RESET so
             // cleanup status is reported to the API and retried through the cleanup state.
             let registration = if service_discovery.is_some() {
@@ -646,7 +647,11 @@ async fn handle_action(
             service_discovery
                 .unwrap_or(&mut standalone)
                 .run(
-                    platform.prepare_discovery(&config.tpm_path, kind),
+                    platform.prepare_discovery(
+                        &config.tpm_path,
+                        kind,
+                        NicOptionRom::requested(request.disable_host_nic_option_rom),
+                    ),
                     registration.run(
                         platform,
                         &config.api,
@@ -659,11 +664,14 @@ async fn handle_action(
                 )
                 .await?;
         }
-        fac::Action::Reset(_) => {
+        fac::Action::Reset(request) => {
             tracing::info!("full deprovision starts.");
             if platform.is_host() {
                 tracing::info!("Machine cleanup starting, we are running on a host.");
-                let info = platform.cleanup(machine_id, instrumentation).await?;
+                let option_rom = NicOptionRom::requested(request.disable_host_nic_option_rom);
+                let info = platform
+                    .cleanup(machine_id, option_rom, instrumentation)
+                    .await?;
                 client::create_forge_client(config)
                     .await?
                     .cleanup_machine_completed(tonic::Request::new(info))
@@ -1772,7 +1780,8 @@ mod tests {
 
     use super::*;
 
-    /// Scout's action dispatcher passes the discovery kind through the platform seam.
+    /// Scout's action dispatcher passes the discovery kind and Core's option ROM
+    /// choice through the platform seam.
     /// Stop after preparation so this wiring proof needs neither hardware nor a Core server.
     #[tokio::test]
     async fn discovery_dispatch_preserves_the_requested_preparation() {
@@ -1781,7 +1790,7 @@ mod tests {
         use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
         use carbide_uuid::machine_validation::MachineValidationId;
 
-        struct DiscoveryPlatform(Mutex<Vec<discovery::DiscoveryKind>>);
+        struct DiscoveryPlatform(Mutex<Vec<(discovery::DiscoveryKind, NicOptionRom)>>);
 
         #[async_trait::async_trait]
         impl ScoutPlatform for DiscoveryPlatform {
@@ -1821,8 +1830,9 @@ mod tests {
                 &self,
                 _: &str,
                 kind: discovery::DiscoveryKind,
+                option_rom: NicOptionRom,
             ) -> CarbideClientResult<()> {
-                self.0.lock().unwrap().push(kind);
+                self.0.lock().unwrap().push((kind, option_rom));
                 Err(CarbideClientError::GenericError(
                     "preparation test stop".into(),
                 ))
@@ -1831,6 +1841,7 @@ mod tests {
             async fn cleanup(
                 &self,
                 _: &MachineId,
+                _: NicOptionRom,
                 _: &Instrumentation,
             ) -> CarbideClientResult<rpc_forge::MachineCleanupInfo> {
                 unreachable!("discovery must not run RESET cleanup")
@@ -1854,11 +1865,24 @@ mod tests {
             .unwrap();
         for (action, expected) in [
             // Ordinary discovery must retain the original platform preparation.
-            (Action::discovery(), discovery::DiscoveryKind::Initial),
+            (
+                Action::discovery(),
+                (discovery::DiscoveryKind::Initial, NicOptionRom::Keep),
+            ),
+            // Core's request to disable the option ROM must reach preparation.
+            (
+                Action::Discovery(fac::Discovery {
+                    disable_host_nic_option_rom: true,
+                }),
+                (discovery::DiscoveryKind::Initial, NicOptionRom::Disable),
+            ),
             // Post-flash discovery must reach the parameter-preserving preparation.
             (
-                Action::Rediscovery(fac::Discovery {}),
-                discovery::DiscoveryKind::AfterFirmwareUpdate,
+                Action::Rediscovery(fac::Discovery::default()),
+                (
+                    discovery::DiscoveryKind::AfterFirmwareUpdate,
+                    NicOptionRom::Keep,
+                ),
             ),
         ] {
             let platform = DiscoveryPlatform(Mutex::default());

@@ -1068,7 +1068,7 @@ impl forge_agent_control_response::Action {
     }
 
     pub fn reset() -> Self {
-        Self::Reset(forge_agent_control_response::Reset {})
+        Self::Reset(forge_agent_control_response::Reset::default())
     }
 
     pub fn retry() -> Self {
@@ -1080,7 +1080,7 @@ impl forge_agent_control_response::Action {
     }
 
     pub fn discovery() -> Self {
-        Self::Discovery(forge_agent_control_response::Discovery {})
+        Self::Discovery(forge_agent_control_response::Discovery::default())
     }
 
     pub fn log_error() -> Self {
