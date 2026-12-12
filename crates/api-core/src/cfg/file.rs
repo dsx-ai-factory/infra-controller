@@ -2216,6 +2216,22 @@ pub struct DpfConfig {
     /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
     #[serde(default)]
     pub dhcp_on_all_static_vfs: bool,
+    /// Extends the topology-free static inventory of BF3, BF3 GB200 and generic BF4 deployments
+    /// from VF0 through VF13 to VF0 through VF15, giving VF14 and VF15 both an HBN and a DHCP
+    /// endpoint. VFs at or above `dpu_config.num_of_vfs` are still omitted.
+    ///
+    /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. Requires
+    /// `dhcp_on_all_static_vfs`, so every claimed static VF serves DHCP; startup rejects the
+    /// setting without it. When true, each claimed VF adds one HBN interface, two
+    /// ServiceInterfaces and two SFs: NICo counts 37 endpoints for BF3 or 38 for generic BF4
+    /// with the default 16-VF inventory and rejects a smaller `pf_total_sf_reserved` at startup;
+    /// use 48 to leave room for SFs that DPF and DPU services use without NICo counting them.
+    /// Each claimed VF also lowers the number of service-VPC slots that fit HBN's 32-interface
+    /// limit by one. Enabling or disabling it on a site with ingested DPUs is an inventory
+    /// transition that requires controlled cleanup and DPU re-ingestion. Ignored when intercept
+    /// bridging is configured, which can already select VF14 and VF15, and for BF4 Astra.
+    #[serde(default)]
+    pub static_vfs_through_vf15: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
     /// DPUDeployment-owned DPUService revisions whose upgrade policy enables NodeEffect.
     ///
@@ -2294,6 +2310,7 @@ impl Default for DpfConfig {
             deployment_scoped_service_interfaces: false,
             pf_total_sf_reserved: default_dpf_pf_total_sf_reserved(),
             dhcp_on_all_static_vfs: false,
+            static_vfs_through_vf15: false,
             dpu_service_sync_enabled: default_to_true(),
             docker_image_pull_secret: None,
             dpu_agent_bootstrap_ca: DpfDpuAgentBootstrapCa::default(),
