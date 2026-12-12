@@ -97,3 +97,5 @@ NICo communicates with host BMCs and DPU BMCs exclusively via Redfish. The BMC m
 | IPv6 | Support the IPv6 protocol; used for BMC communication. |
 
 For a complete list of Redfish endpoints and required response fields, refer to the [Redfish Endpoints Reference](../../architecture/redfish/endpoints_reference.md) page.
+
+To validate a new BMC's Redfish operations against NICo's compiled drivers before site ingestion, refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate). To configure NICo's BMC driver backend and site-local driver overrides, refer to [BMC Drivers Configuration](../../configuration/bmc-drivers.md).

@@ -85,6 +85,8 @@ navigation:
           contents:
             - page: Redfish Workflow
               path: architecture/redfish_workflow.md
+            - page: BMC Driver Platform
+              path: architecture/redfish/bmc_driver_platform.md
             - page: Redfish Endpoints Reference
               path: architecture/redfish/endpoints_reference.md
         - page: Reliable State Handling
@@ -194,6 +196,8 @@ navigation:
           slug: flow-component-managers
         - page: RMS Configuration
           path: configuration/rms.md
+        - page: BMC Drivers Configuration
+          path: configuration/bmc-drivers.md
 
     - section: Operations (Day 2)
       contents:

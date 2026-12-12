@@ -11,6 +11,12 @@ Field importance levels:
 
 > For the manually-maintained tracker with full vendor coverage and response payload examples, see the [DSX OEM Redfish APIs spreadsheet](https://docs.google.com/spreadsheets/d/1iUz1mDv3pcylVgiawx8VBx9G-9vVKAzkMyeQAeGbc0U/edit?gid=0#gid=0).
 
+<Note>
+
+Code references mentioning `libredfish` on this page describe the deprecated legacy client path. Stateful Redfish operations in NICo are moving to the `nv-redfish`-based capability drivers under `crates/bmc-drivers/`. Refer to [BMC Driver Platform](bmc_driver_platform.md) for the active architecture and [BMC Drivers Configuration](../../configuration/bmc-drivers.md) for enabling `bmc_backend = "drivers"`.
+
+</Note>
+
 ---
 
 ## Service Root
