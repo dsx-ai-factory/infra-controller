@@ -6,23 +6,25 @@
 use async_trait::async_trait;
 use bmc_platform::{
     BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    matches_http_ipv4_device_path,
 };
 use mac_address::MacAddress;
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
 
 use crate::boot_order::standard::StandardBootOrder;
-use crate::boot_order::support::{
-    RedfishBootOrderExt as _, boot_order, listed_options, matches_http_ipv4_device_path, reference,
-    uefi_device_path,
-};
+use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order, listed_options, reference};
 
 /// LP30 uses enabled HTTP IPv4 boot options selected by NIC MAC.
 pub(crate) struct LpxBootOrder;
 
+/// LP30 requires a device path and rejects disabled entries; the other vendors'
+/// display-name fallbacks and eligibility rules do not apply here.
 fn is_http_option_for<B: Bmc>(option: &BootOption<B>, mac: MacAddress) -> bool {
     option.enabled() != Some(false)
-        && uefi_device_path(option).is_some_and(|path| matches_http_ipv4_device_path(path, mac))
+        && option
+            .uefi_device_path()
+            .is_some_and(|path| matches_http_ipv4_device_path(path.inner(), mac))
 }
 
 #[async_trait]
@@ -92,7 +94,9 @@ mod tests {
     const OPTIONS: &str = "/redfish/v1/Systems/System_0/BootOptions";
     const HTTP_PATH: &str = "PciRoot(0x21)/MAC(147830116447,0x1)/IPv4(0.0.0.0)/Uri()";
 
-    async fn fixture() -> FixtureBmc {
+    /// Serve one disk and one configurable HTTP option so selection policy can
+    /// be checked without changing the Settings write fixture.
+    async fn fixture(enabled: bool, device_path: Option<&str>) -> FixtureBmc {
         let http = format!("{OPTIONS}/0009");
         let disk = format!("{OPTIONS}/0003");
         Fixture::new("NVIDIA", "LP30", "System_0", "BMC_0")
@@ -116,8 +120,8 @@ mod tests {
                 &http,
                 json!({
                     "@odata.id": http, "Id": "0009", "Name": "HTTP",
-                    "BootOptionReference": "Boot0009", "BootOptionEnabled": true,
-                    "DisplayName": "UEFI HTTPv4 (MAC:147830116447)", "UefiDevicePath": HTTP_PATH
+                    "BootOptionReference": "Boot0009", "BootOptionEnabled": enabled,
+                    "DisplayName": "UEFI HTTPv4 (MAC:147830116447)", "UefiDevicePath": device_path
                 }),
             )
             .document(
@@ -131,9 +135,11 @@ mod tests {
             .await
     }
 
+    /// LP30 stages the HTTP reference ahead of the disk through Settings, keeping
+    /// resource Ids out of the boot-order write.
     #[tokio::test]
     async fn lpx_http_boot_stages_the_option_reference_first() {
-        let bmc = fixture().await;
+        let bmc = fixture(true, Some(HTTP_PATH)).await;
         let cx = bmc.cx().await;
         let selector = BootInterfaceSelector::Mac("14:78:30:11:64:47".parse().unwrap());
         assert!(
@@ -152,5 +158,30 @@ mod tests {
             body(&writes[0]),
             json!({"Boot": {"BootOrder": ["Boot0009", "Boot0003"]}})
         );
+    }
+
+    /// Sharing path parsing must not make disabled or name-only options eligible
+    /// for LP30 or stage a boot-order write for them.
+    #[tokio::test]
+    async fn lpx_http_boot_rejects_disabled_and_name_only_options() {
+        for (scenario, enabled, device_path) in [
+            // A matching path cannot override LP30's disabled-option rejection.
+            ("disabled HTTP option", false, Some(HTTP_PATH)),
+            // A recognizable display name is not a substitute for a device path.
+            ("name-only HTTP option", true, None),
+        ] {
+            let bmc = fixture(enabled, device_path).await;
+            let cx = bmc.cx().await;
+            let selector =
+                BootInterfaceSelector::Mac("14:78:30:11:64:47".parse().expect("valid MAC"));
+            assert!(
+                matches!(
+                    LpxBootOrder.configure(&cx, &selector).await,
+                    Err(PlatformError::MissingBootOption { .. })
+                ),
+                "{scenario}"
+            );
+            assert!(bmc.writes().is_empty(), "{scenario}: no Settings write");
+        }
     }
 }
