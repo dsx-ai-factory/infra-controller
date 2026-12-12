@@ -96,6 +96,7 @@ fn script_setup_with_read_timeout(
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: Some("1234".to_string()),
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_script(
                         "1234",
                         script.to_str().unwrap(),

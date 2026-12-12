@@ -17051,6 +17051,7 @@ mod tests {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new(r"^CX7_[0-9]+$").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_filename(
                         target_version,
                         "/opt/carbide/firmware/cx7.bin",

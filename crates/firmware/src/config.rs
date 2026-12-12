@@ -243,8 +243,10 @@ impl FirmwareConfig {
         let cfg: Firmware = toml::from_str(config_str.as_str())?;
         let key = vendor_model_to_key(cfg.vendor, &cfg.model);
 
-        let Some(cur_model) = map.get_mut(&key) else {
+        // Merge into a copy, so that a rejected file leaves the catalog unchanged.
+        let Some(mut cur_model) = map.get(&key).cloned() else {
             // We haven't seen this model before, so use this as given.
+            validate_preingest_minimums(&key, &cfg.components)?;
             map.insert(key, cfg);
             return Ok(());
         };
@@ -270,6 +272,9 @@ impl FirmwareConfig {
                     cur_component.preingest_upgrade_when_below =
                         new_component.preingest_upgrade_when_below;
                 }
+                if new_component.version_format.is_some() {
+                    cur_component.version_format = new_component.version_format;
+                }
                 if new_component.known_firmware.iter().any(|x| x.default) {
                     // The newer one lists a default, remove default from the old.
                     cur_component.known_firmware = cur_component
@@ -290,6 +295,8 @@ impl FirmwareConfig {
                 cur_model.components.insert(new_type, new_component);
             }
         }
+        validate_preingest_minimums(&key, &cur_model.components)?;
+        map.insert(key, cur_model);
         Ok(())
     }
 
@@ -297,6 +304,33 @@ impl FirmwareConfig {
     pub(crate) fn add_test_override(&mut self, ovrd: String) {
         self.test_overrides.push(ovrd);
     }
+}
+
+// A minimum outside the component's version format compares with no reported
+// version, so it would never start an update.
+pub fn validate_preingest_minimums(
+    key: &str,
+    components: &HashMap<FirmwareComponentType, FirmwareComponent>,
+) -> eyre::Result<()> {
+    for (component_type, component) in components {
+        if let (Some(version_format), Some(minimum)) = (
+            component.version_format,
+            &component.preingest_upgrade_when_below,
+        ) && component.compare_versions(minimum, minimum).is_none()
+        {
+            tracing::error!(
+                model = %key,
+                %component_type,
+                preingest_upgrade_when_below = %minimum,
+                ?version_format,
+                "The preingestion minimum does not match the component's version format",
+            );
+            return Err(eyre::eyre!(
+                "preingest_upgrade_when_below does not match version_format"
+            ));
+        }
+    }
+    Ok(())
 }
 
 // Runtime DB configs overlay the already-built catalog. Metadata entries remain
@@ -371,6 +405,9 @@ fn merge_component_override(
     if override_component.preingest_upgrade_when_below.is_some() {
         cur_component.preingest_upgrade_when_below =
             override_component.preingest_upgrade_when_below;
+    }
+    if override_component.version_format.is_some() {
+        cur_component.version_format = override_component.version_format;
     }
     if override_component
         .known_firmware
