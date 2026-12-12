@@ -25,6 +25,13 @@
 //! Scans retain member URIs and numeric IDs temporarily, process one entry body at
 //! a time, and persist only the highest entry's identity. Failed scans preserve
 //! the saved anchor, but records already accepted by a sink can replay on retry.
+//!
+//! A partial discovery pass keeps cached services it could not reach and accepts
+//! the services it did find. A pass that failed on a retryable error leaves
+//! discovery due so the next poll retries; a route the BMC does not serve is
+//! skipped until the normal refresh interval. Services are removed only after a
+//! complete pass. Endpoints that do not serve Redfish logs skip discovery
+//! entirely.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -34,10 +41,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use nv_redfish::ServiceRoot;
 use nv_redfish::core::{Bmc, EntityTypeRef, FilterQuery, ODataETag, ODataId, ReferenceLeaf};
 use nv_redfish::log_service::LogService;
 use nv_redfish::schema::log_entry::LogEntry;
+use nv_redfish::{Error as RedfishError, ServiceRoot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -64,7 +71,9 @@ pub struct LogsCollectorConfig {
     /// Checkpoint path for this endpoint. Its parent directory must exist.
     pub state_file_path: PathBuf,
 
-    /// Interval between discovery refreshes; anchor checks run on every poll.
+    /// Interval between discovery refreshes; anchor checks run on every poll. A
+    /// pass that fails on a retryable error retries on the next poll; routes the
+    /// endpoint does not serve wait for the next interval.
     pub service_refresh_interval: Duration,
 
     /// Destination for collected records. `None` still advances collection state.
@@ -168,10 +177,59 @@ struct ServiceRef {
     filtered_count_is_unreliable: bool,
 }
 
+/// One discovery pass. `complete` is false when any navigation request failed,
+/// so services the pass could not reach must survive until a complete pass.
+/// `retry_next_poll` is set only for retryable failures; permanent route errors
+/// are skipped but still count as a finished pass so discovery is not repeated
+/// on every poll.
+struct Discovery {
+    services: Vec<ServiceRef>,
+    complete: bool,
+    retry_next_poll: bool,
+}
+
 struct LogsCollectorState {
     discovered_services: Vec<ServiceRef>,
-    last_service_refresh: Instant,
+
+    /// When the last discovery pass finished without a retryable failure; `None`
+    /// means discovery is due, including after a pass that must retry on the
+    /// next poll.
+    last_service_refresh: Option<Instant>,
+
     persistent: PersistentState,
+}
+
+impl LogsCollectorState {
+    /// A complete pass replaces the cached list so removed services stop
+    /// collecting. A partial pass accepts what it found and retains cached
+    /// services it could not reach. Only a retryable failure leaves discovery
+    /// due for the next poll; skipped routes wait for the normal interval.
+    fn apply_discovery(&mut self, discovery: Discovery) {
+        if discovery.complete {
+            self.discovered_services = discovery.services;
+            self.last_service_refresh = Some(Instant::now());
+            return;
+        }
+
+        let found: HashSet<_> = discovery
+            .services
+            .iter()
+            .map(|service| service.id.clone())
+            .collect();
+
+        let retained = self
+            .discovered_services
+            .iter()
+            .filter(|service| !found.contains(&service.id))
+            .cloned();
+
+        self.discovered_services = discovery.services.into_iter().chain(retained).collect();
+        self.last_service_refresh = if discovery.retry_next_poll {
+            None
+        } else {
+            Some(Instant::now())
+        };
+    }
 }
 
 /// Collects retained logs from a single BMC endpoint and checkpoints each service.
@@ -317,81 +375,195 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         service_is_excluded(&self.exclude_services, service_id)
     }
 
-    async fn discover_log_services(&self) -> Result<Vec<ServiceRef>, HealthError> {
+    async fn discover_log_services(&self) -> Result<Discovery, HealthError> {
         let service_root = ServiceRoot::new(self.bmc.clone()).await?;
 
         let mut services = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut excluded_count = 0usize;
+        let mut complete = true;
+        let mut retry_next_poll = false;
 
-        let consider = |service: LogService<B>,
-                        services: &mut Vec<ServiceRef>,
-                        seen_ids: &mut HashSet<ODataId>,
-                        excluded_count: &mut usize| {
-            let raw = service.raw();
+        if let Some(manager_collection) = log_navigation(
+            service_root.managers().await,
+            "managers",
+            &mut complete,
+            &mut retry_next_poll,
+        )
+        .flatten()
+        {
+            let managers = log_navigation(
+                manager_collection.members().await,
+                "manager members",
+                &mut complete,
+                &mut retry_next_poll,
+            );
 
-            if self.is_excluded(&raw.odata_id.to_string()) {
-                *excluded_count += 1;
-                return;
-            }
-
-            if seen_ids.insert(raw.odata_id.clone())
-                && let Some(entries) = &raw.entries
-            {
-                services.push(ServiceRef {
-                    id: raw.odata_id.clone(),
-                    entries: entries.id().clone(),
-                    filtered_count_is_unreliable: service.filtered_entries_count_is_unreliable(),
-                });
-            }
-        };
-
-        if let Ok(Some(manager_collection)) = service_root.managers().await {
-            for manager in manager_collection.members().await.iter().flatten() {
-                if let Ok(Some(log_services)) = manager.log_services().await {
-                    for service in log_services {
-                        consider(service, &mut services, &mut seen_ids, &mut excluded_count);
-                    }
-                }
+            for manager in managers.into_iter().flatten() {
+                self.consider_log_services(
+                    manager.log_services().await,
+                    &mut services,
+                    &mut seen_ids,
+                    &mut excluded_count,
+                    &mut complete,
+                    &mut retry_next_poll,
+                );
             }
         }
 
-        if let Ok(Some(chassis_collection)) = service_root.chassis().await {
-            for chassis in chassis_collection.members().await.iter().flatten() {
-                if let Ok(Some(log_services)) = chassis.log_services().await {
-                    for service in log_services {
-                        consider(service, &mut services, &mut seen_ids, &mut excluded_count);
-                    }
-                }
+        if let Some(chassis_collection) = log_navigation(
+            service_root.chassis().await,
+            "chassis",
+            &mut complete,
+            &mut retry_next_poll,
+        )
+        .flatten()
+        {
+            let chassis_members = log_navigation(
+                chassis_collection.members().await,
+                "chassis members",
+                &mut complete,
+                &mut retry_next_poll,
+            );
+
+            for chassis in chassis_members.into_iter().flatten() {
+                self.consider_log_services(
+                    chassis.log_services().await,
+                    &mut services,
+                    &mut seen_ids,
+                    &mut excluded_count,
+                    &mut complete,
+                    &mut retry_next_poll,
+                );
             }
         }
 
-        if let Ok(Some(system_collection)) = service_root.systems().await {
-            for system in system_collection.members().await.iter().flatten() {
-                if let Ok(Some(log_services)) = system.log_services().await {
-                    for service in log_services {
-                        consider(service, &mut services, &mut seen_ids, &mut excluded_count);
-                    }
-                }
+        // Power shelves have no ComputerSystems; asking can 404 on every pass.
+        if self.endpoint.serves_systems()
+            && let Some(system_collection) = log_navigation(
+                service_root.systems().await,
+                "systems",
+                &mut complete,
+                &mut retry_next_poll,
+            )
+            .flatten()
+        {
+            let system_members = log_navigation(
+                system_collection.members().await,
+                "system members",
+                &mut complete,
+                &mut retry_next_poll,
+            );
+
+            for system in system_members.into_iter().flatten() {
+                self.consider_log_services(
+                    system.log_services().await,
+                    &mut services,
+                    &mut seen_ids,
+                    &mut excluded_count,
+                    &mut complete,
+                    &mut retry_next_poll,
+                );
             }
         }
 
-        tracing::info!(
-            service_count = services.len(),
-            excluded_service_count = excluded_count,
-            rack_id = self.event_context.rack_id().map(tracing::field::display),
-            "Discovered distinct log services"
-        );
+        if complete {
+            tracing::info!(
+                service_count = services.len(),
+                excluded_service_count = excluded_count,
+                rack_id = self.event_context.rack_id().map(tracing::field::display),
+                "Discovered distinct log services"
+            );
+        } else if retry_next_poll {
+            tracing::warn!(
+                discovered_service_count = services.len(),
+                excluded_service_count = excluded_count,
+                rack_id = self.event_context.rack_id().map(tracing::field::display),
+                "Log service discovery incomplete; retaining cached services and retrying next poll"
+            );
+        } else {
+            tracing::warn!(
+                discovered_service_count = services.len(),
+                excluded_service_count = excluded_count,
+                rack_id = self.event_context.rack_id().map(tracing::field::display),
+                "Log service discovery skipped routes this endpoint does not serve; retaining cached services"
+            );
+        }
 
-        Ok(services)
+        Ok(Discovery {
+            services,
+            complete,
+            retry_next_poll,
+        })
+    }
+
+    /// Records log services from one entity, marking the pass incomplete when
+    /// its log-service collection could not be read.
+    fn consider_log_services(
+        &self,
+        log_services: Result<Option<Vec<LogService<B>>>, RedfishError<B>>,
+        services: &mut Vec<ServiceRef>,
+        seen_ids: &mut HashSet<ODataId>,
+        excluded_count: &mut usize,
+        complete: &mut bool,
+        retry_next_poll: &mut bool,
+    ) {
+        match log_services {
+            Ok(Some(log_services)) => {
+                for service in log_services {
+                    self.consider_service(service, services, seen_ids, excluded_count);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                note_navigation_error(&error, "log services", complete, retry_next_poll);
+            }
+        }
+    }
+
+    fn consider_service(
+        &self,
+        service: LogService<B>,
+        services: &mut Vec<ServiceRef>,
+        seen_ids: &mut HashSet<ODataId>,
+        excluded_count: &mut usize,
+    ) {
+        let raw = service.raw();
+
+        if self.is_excluded(&raw.odata_id.to_string()) {
+            *excluded_count += 1;
+            return;
+        }
+
+        if seen_ids.insert(raw.odata_id.clone())
+            && let Some(entries) = &raw.entries
+        {
+            services.push(ServiceRef {
+                id: raw.odata_id.clone(),
+                entries: entries.id().clone(),
+                filtered_count_is_unreliable: service.filtered_entries_count_is_unreliable(),
+            });
+        }
     }
 
     async fn run_collection_iteration(&mut self) -> Result<IterationResult, HealthError> {
-        let needs_refresh = self
-            .state
-            .as_ref()
-            .map(|s| s.last_service_refresh.elapsed() > self.service_refresh_interval)
-            .unwrap_or(true);
+        // Discovery results are only used to collect logs, so an endpoint that
+        // does not serve them has nothing to gain from discovery. Running it
+        // anyway would repeat the work and, on failure, retry on every poll for
+        // an endpoint whose logs can never be collected.
+        if !self.endpoint.supports_periodic_logs() {
+            return Ok(IterationResult {
+                refresh_triggered: false,
+                entity_count: Some(0),
+                fetch_failures: 0,
+            });
+        }
+
+        let needs_refresh = self.state.as_ref().is_none_or(|state| {
+            state
+                .last_service_refresh
+                .is_none_or(|last| last.elapsed() > self.service_refresh_interval)
+        });
 
         let mut refresh_triggered = false;
 
@@ -402,25 +574,40 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             );
 
             match self.discover_log_services().await {
-                Ok(services) => {
-                    tracing::info!(
-                        service_count = services.len(),
-                        rack_id = self.event_context.rack_id().map(tracing::field::display),
-                        "Log service discovery complete"
-                    );
+                Ok(discovery) => {
+                    let complete = discovery.complete;
+                    let retry_next_poll = discovery.retry_next_poll;
 
-                    if let Some(state) = &mut self.state {
-                        state.discovered_services = services;
-                        state.last_service_refresh = Instant::now();
-                    } else {
+                    if self.state.is_none() {
                         let persistent = self.load_persistent_state().await?;
 
                         self.state = Some(LogsCollectorState {
-                            discovered_services: services,
-                            last_service_refresh: Instant::now(),
+                            discovered_services: Vec::new(),
+                            last_service_refresh: None,
                             persistent,
                         });
                     }
+
+                    // A partial pass retains cached services, so report the
+                    // merged list rather than the services this pass found.
+                    let service_count = {
+                        let state = self
+                            .state
+                            .as_mut()
+                            .expect("log collector state initialized above");
+
+                        state.apply_discovery(discovery);
+
+                        state.discovered_services.len()
+                    };
+
+                    tracing::info!(
+                        service_count,
+                        complete,
+                        retry_next_poll,
+                        rack_id = self.event_context.rack_id().map(tracing::field::display),
+                        "Log service discovery applied"
+                    );
 
                     refresh_triggered = true;
                 }
@@ -449,10 +636,6 @@ impl<B: Bmc + 'static> LogsCollector<B> {
     }
 
     async fn collect_logs_from_services(&mut self) -> Result<(usize, usize), HealthError> {
-        if !self.endpoint.supports_periodic_logs() {
-            return Ok((0, 0));
-        }
-
         let Some(state) = self.state.as_ref() else {
             return Ok((0, 0));
         };
@@ -788,6 +971,62 @@ impl<B: Bmc + 'static> LogsCollector<B> {
     }
 }
 
+/// Returns a navigation result when the request succeeded, marking the pass
+/// incomplete when it failed. An absent collection is a complete result.
+fn log_navigation<T, B: Bmc>(
+    result: Result<T, RedfishError<B>>,
+    label: &'static str,
+    complete: &mut bool,
+    retry_next_poll: &mut bool,
+) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            note_navigation_error(&error, label, complete, retry_next_poll);
+            None
+        }
+    }
+}
+
+/// Records a failed discovery request. A retryable failure leaves discovery due
+/// for the next poll; a route the endpoint does not serve is skipped until the
+/// normal refresh interval, since retrying the same request cannot succeed.
+fn note_navigation_error<B: Bmc>(
+    error: &RedfishError<B>,
+    label: &'static str,
+    complete: &mut bool,
+    retry_next_poll: &mut bool,
+) {
+    *complete = false;
+
+    if route_not_served(error) {
+        tracing::warn!(
+            label,
+            error = ?error,
+            "Log service discovery skipped a route this endpoint does not serve"
+        );
+    } else {
+        *retry_next_poll = true;
+        tracing::warn!(label, error = ?error, "Log service discovery request failed");
+    }
+}
+
+/// Returns true when the request failed because the endpoint does not serve the
+/// route, so retrying the same request cannot help. A 404 can also mean an
+/// advertised link is broken: that is a BMC defect, but the next pass still gets
+/// the same answer, so it is reported once per pass instead of every poll.
+fn route_not_served<B: Bmc>(error: &RedfishError<B>) -> bool {
+    let status = match error {
+        RedfishError::Bmc(error) => log_response_status(error),
+        _ => None,
+    };
+
+    matches!(
+        status,
+        Some(http::StatusCode::NOT_FOUND | http::StatusCode::NOT_IMPLEMENTED)
+    )
+}
+
 fn log_response_status(error: &(dyn std::error::Error + 'static)) -> Option<http::StatusCode> {
     std::iter::successors(Some(error), |error| error.source()).find_map(|error| {
         match error.downcast_ref::<nv_redfish::bmc_http::reqwest::BmcError>() {
@@ -978,7 +1217,7 @@ mod tests {
 
     use super::*;
     use crate::endpoint::test_support::{mac, test_endpoint};
-    use crate::endpoint::{EndpointMetadata, PowerShelfData};
+    use crate::endpoint::{EndpointMetadata, PowerShelfData, SwitchData, SwitchEndpointRole};
     use crate::sink::LogSeverity;
 
     const JOURNAL_BMC: &str = "/redfish/v1/Managers/BMC_0/LogServices/Journal";
@@ -1038,6 +1277,9 @@ mod tests {
         entries: Vec<Value>,
         reads: usize,
         filtered_reads: usize,
+        root_reads: usize,
+        managers_reads: usize,
+        systems_reads: usize,
         fail: Option<&'static str>,
         ignore_filter: bool,
         empty_first: bool,
@@ -1158,20 +1400,47 @@ mod tests {
         }
 
         let response = match uri.path() {
-            "/redfish/v1" => Json(json!({
-                "@odata.id": "/redfish/v1", "Id": "Root", "Name": "Root",
-                "Vendor": source.vendor,
-                "Links": {"Sessions": {"@odata.id": "/sessions"}},
-                "Managers": {
+            "/redfish/v1" => {
+                source.root_reads += 1;
+
+                Json(json!({
+                    "@odata.id": "/redfish/v1", "Id": "Root", "Name": "Root",
+                    "Vendor": source.vendor,
+                    "Links": {"Sessions": {"@odata.id": "/sessions"}},
+                    "Managers": {"@odata.id": "/managers"},
+                    "Systems": {"@odata.id": "/systems"},
+                }))
+                .into_response()
+            }
+            "/managers" => {
+                source.managers_reads += 1;
+
+                match source.fail {
+                    Some("managers") => {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Some("managers_missing") => {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    _ => {}
+                }
+
+                Json(json!({
                     "@odata.id": "/managers",
                     "@odata.type": "#ManagerCollection.ManagerCollection", "Name": "Managers",
                     "Members": [{
                         "@odata.id": "/manager", "Id": "BMC", "Name": "BMC",
                         "LogServices": {"@odata.id": "/services"},
                     }],
-                },
-            }))
-            .into_response(),
+                }))
+                .into_response()
+            }
+            "/systems" => {
+                // Power shelves have no ComputerSystems; a non-shelf endpoint
+                // that advertises Systems but does not serve it is a BMC defect.
+                source.systems_reads += 1;
+                StatusCode::NOT_FOUND.into_response()
+            }
             "/services" => Json(json!({
                 "@odata.id": "/services",
                 "@odata.type": "#LogServiceCollection.LogServiceCollection", "Name": "Logs",
@@ -1266,6 +1535,17 @@ mod tests {
 
     impl Rig {
         fn new(skip_initial_history: bool) -> Self {
+            Self::with_metadata(
+                skip_initial_history,
+                Some(EndpointMetadata::PowerShelf(PowerShelfData {
+                    id: None,
+                    serial: None,
+                    nvlink_domain_uuid: None,
+                })),
+            )
+        }
+
+        fn with_metadata(skip_initial_history: bool, metadata: Option<EndpointMetadata>) -> Self {
             let source = Arc::new(Mutex::new(Source::default()));
 
             // Use the production HTTP transport so status classification matches SDK errors.
@@ -1294,11 +1574,7 @@ mod tests {
             endpoint.addr.ip = address.ip();
             endpoint.addr.port = Some(address.port());
 
-            endpoint.metadata = Some(EndpointMetadata::PowerShelf(PowerShelfData {
-                id: None,
-                serial: None,
-                nvlink_domain_uuid: None,
-            }));
+            endpoint.metadata = metadata;
 
             let directory = tempfile::tempdir().unwrap();
             let sink = Arc::new(Sink::default());
@@ -1375,6 +1651,15 @@ mod tests {
                 "{scenario}"
             );
         }
+
+        /// Makes the next poll refresh log service discovery.
+        fn expire_discovery(&mut self) {
+            self.collector
+                .state
+                .as_mut()
+                .expect("collect at least once before expiring discovery")
+                .last_service_refresh = None;
+        }
     }
 
     impl Drop for Rig {
@@ -1385,6 +1670,249 @@ mod tests {
 
     fn entry(id: impl std::fmt::Display, body: &str) -> Value {
         json!({"@odata.id":format!("/entries/{id}"), "Id":id.to_string(), "Name":"Entry", "EntryType":"Event", "Message":body})
+    }
+
+    fn service_ref(id: &str) -> ServiceRef {
+        ServiceRef {
+            id: ODataId::from(id.to_string()),
+            entries: ODataId::from(format!("{id}/entries")),
+            filtered_count_is_unreliable: false,
+        }
+    }
+
+    fn switch_metadata(role: SwitchEndpointRole) -> Option<EndpointMetadata> {
+        Some(EndpointMetadata::Switch(SwitchData {
+            id: None,
+            serial: None,
+            log_checkpoint_identity: None,
+            slot_number: None,
+            tray_index: None,
+            nvlink_domain_uuid: None,
+            endpoint_role: role,
+            is_primary: false,
+            nmxc_enabled: false,
+            nmxt_enabled: false,
+        }))
+    }
+
+    #[test]
+    fn partial_discovery_merges_cached_services_and_complete_discovery_replaces() {
+        let mut state = LogsCollectorState {
+            discovered_services: vec![service_ref("/a"), service_ref("/b")],
+            last_service_refresh: Some(Instant::now()),
+            persistent: PersistentState::default(),
+        };
+
+        // A retryable failure replaces the services it found, adds new ones,
+        // retains cached services it could not reach, and stays due.
+        state.apply_discovery(Discovery {
+            services: vec![service_ref("/b"), service_ref("/c")],
+            complete: false,
+            retry_next_poll: true,
+        });
+
+        assert_eq!(
+            state
+                .discovered_services
+                .iter()
+                .map(|service| service.id.to_string())
+                .collect::<Vec<_>>(),
+            ["/b", "/c", "/a"]
+        );
+        assert!(state.last_service_refresh.is_none());
+
+        // A skipped route also retains cached services but waits for the next
+        // interval instead of retrying on every poll.
+        state.apply_discovery(Discovery {
+            services: vec![],
+            complete: false,
+            retry_next_poll: false,
+        });
+
+        assert_eq!(
+            state
+                .discovered_services
+                .iter()
+                .map(|service| service.id.to_string())
+                .collect::<Vec<_>>(),
+            ["/b", "/c", "/a"]
+        );
+        assert!(state.last_service_refresh.is_some());
+
+        // Only a complete pass drops services that are no longer discovered.
+        state.apply_discovery(Discovery {
+            services: vec![service_ref("/c")],
+            complete: true,
+            retry_next_poll: false,
+        });
+
+        assert_eq!(
+            state
+                .discovered_services
+                .iter()
+                .map(|service| service.id.to_string())
+                .collect::<Vec<_>>(),
+            ["/c"]
+        );
+        assert!(state.last_service_refresh.is_some());
+    }
+
+    #[tokio::test]
+    async fn incomplete_discovery_retains_cached_services_and_retries() {
+        let mut rig = Rig::new(false);
+
+        rig.collect(&[(1, "baseline")], Some(1), &["baseline"])
+            .await;
+
+        // Fail the Managers collection while the cached service and its Entries
+        // URLs remain readable.
+        rig.expire_discovery();
+        rig.source.lock().unwrap().fail = Some("managers");
+
+        let result = rig
+            .collect(
+                &[(1, "baseline"), (2, "during failure")],
+                Some(2),
+                &["during failure"],
+            )
+            .await;
+
+        assert!(result.refresh_triggered);
+
+        {
+            let state = rig.collector.state.as_ref().unwrap();
+            assert_eq!(
+                state.discovered_services.len(),
+                1,
+                "cached service retained"
+            );
+            assert!(
+                state.last_service_refresh.is_none(),
+                "incomplete discovery stays due"
+            );
+        }
+
+        // The next poll retries discovery without waiting out the interval.
+        rig.source.lock().unwrap().fail = None;
+
+        let result = rig
+            .collect(&[(1, "baseline"), (2, "during failure")], Some(2), &[])
+            .await;
+
+        assert!(result.refresh_triggered);
+
+        let state = rig.collector.state.as_ref().unwrap();
+        assert_eq!(state.discovered_services.len(), 1);
+        assert!(
+            state.last_service_refresh.is_some(),
+            "complete discovery resets the interval"
+        );
+    }
+
+    #[tokio::test]
+    async fn unserved_discovery_route_is_not_retried() {
+        let mut rig = Rig::new(false);
+
+        rig.collect(&[(1, "baseline")], Some(1), &["baseline"])
+            .await;
+
+        // A 404 will not succeed on the next poll. The pass keeps cached
+        // services but waits for the normal refresh interval.
+        rig.expire_discovery();
+        rig.source.lock().unwrap().fail = Some("managers_missing");
+
+        let result = rig
+            .collect(
+                &[(1, "baseline"), (2, "during failure")],
+                Some(2),
+                &["during failure"],
+            )
+            .await;
+
+        assert!(result.refresh_triggered);
+
+        {
+            let state = rig.collector.state.as_ref().unwrap();
+            assert_eq!(
+                state.discovered_services.len(),
+                1,
+                "cached service retained"
+            );
+            assert!(
+                state.last_service_refresh.is_some(),
+                "unserved route waits for the refresh interval"
+            );
+        }
+        assert_eq!(rig.source.lock().unwrap().managers_reads, 2);
+
+        let result = rig
+            .collect(&[(1, "baseline"), (2, "during failure")], Some(2), &[])
+            .await;
+
+        assert!(!result.refresh_triggered, "discovery is not due yet");
+        assert_eq!(
+            rig.source.lock().unwrap().managers_reads,
+            2,
+            "unserved route is not requested again"
+        );
+    }
+
+    #[tokio::test]
+    async fn power_shelf_skips_systems_discovery() {
+        let mut rig = Rig::new(false);
+
+        rig.collect(&[(1, "baseline")], Some(1), &["baseline"])
+            .await;
+
+        assert_eq!(
+            rig.source.lock().unwrap().systems_reads,
+            0,
+            "power shelves have no ComputerSystems"
+        );
+        assert!(
+            rig.collector
+                .state
+                .as_ref()
+                .unwrap()
+                .last_service_refresh
+                .is_some(),
+            "discovery completes without asking for Systems"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_shelf_endpoint_still_requests_systems() {
+        let mut rig = Rig::with_metadata(false, switch_metadata(SwitchEndpointRole::Bmc));
+
+        // The fixture advertises Systems but does not serve it. A non-shelf
+        // endpoint asks for it once, skips the 404, and does not retry.
+        rig.collect(&[(1, "baseline")], Some(1), &["baseline"])
+            .await;
+
+        assert_eq!(rig.source.lock().unwrap().systems_reads, 1);
+
+        let state = rig.collector.state.as_ref().unwrap();
+        assert_eq!(state.discovered_services.len(), 1);
+        assert!(state.last_service_refresh.is_some());
+
+        let result = rig.collect(&[(1, "baseline")], Some(1), &[]).await;
+
+        assert!(!result.refresh_triggered, "unserved route is not retried");
+    }
+
+    #[tokio::test]
+    async fn endpoint_without_log_support_skips_discovery() {
+        let mut rig = Rig::with_metadata(false, None);
+
+        let result = rig.collector.run_iteration().await.unwrap();
+
+        assert!(!result.refresh_triggered);
+        assert!(rig.collector.state.is_none());
+        assert_eq!(
+            rig.source.lock().unwrap().root_reads,
+            0,
+            "discovery never reaches the BMC"
+        );
     }
 
     #[tokio::test]
