@@ -3813,7 +3813,7 @@ impl PreingestionManagerStatic {
                     PlatformFirmwareComponent::Unknown
                 },
                 apply_immediately: true,
-                timeout: Duration::from_secs(120),
+                timeout: self.config.multipart_upload_timeout,
             };
             (
                 FirmwareUploadMethod::Multipart,
