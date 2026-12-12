@@ -320,6 +320,9 @@ type APIInterface struct {
 	IsPhysical bool `json:"isPhysical"`
 	// MacAddress is the MAC address of the Interface
 	MacAddress *string `json:"macAddress"`
+	// DpuMachineID is the ID of the DPU that serves the Interface, as resolved by the Site Controller.
+	// Nil until resolved; kept at the last resolved value while an Interface update is pending
+	DpuMachineID *string `json:"dpuMachineId"`
 	// IPAddresses is the list of IP addresses assigned to the Interface
 	IPAddresses []string `json:"ipAddresses"`
 	// IPPrefixes lists reported IPv4 or IPv6 CIDRs, independently of IPAddresses.
@@ -344,6 +347,7 @@ func NewAPIInterface(dbis *cdbm.Interface) *APIInterface {
 		InstanceID:         dbis.InstanceID.String(),
 		IsPhysical:         dbis.IsPhysical,
 		MacAddress:         dbis.MacAddress,
+		DpuMachineID:       dbis.DpuMachineID,
 		IPAddresses:        append([]string{}, dbis.IPAddresses...),
 		IPPrefixes:         append([]string{}, dbis.IPPrefixes...),
 		RequestedIpAddress: dbis.RequestedIpAddress,
