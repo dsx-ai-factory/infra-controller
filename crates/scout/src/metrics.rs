@@ -1505,18 +1505,18 @@ mod tests {
                 },
                 Check {
                     scenario: "reset",
-                    input: fac::Action::Reset(fac::Reset {}),
+                    input: fac::Action::Reset(fac::Reset::default()),
                     expect: ScoutAction::Reset,
                 },
                 Check {
                     scenario: "discovery",
-                    input: fac::Action::Discovery(fac::Discovery {}),
+                    input: fac::Action::Discovery(fac::Discovery::default()),
                     expect: ScoutAction::Discovery,
                 },
                 // Registration after a flash contributes to the existing discovery count.
                 Check {
                     scenario: "post-flash discovery",
-                    input: fac::Action::Rediscovery(fac::Discovery {}),
+                    input: fac::Action::Rediscovery(fac::Discovery::default()),
                     expect: ScoutAction::Discovery,
                 },
                 Check {

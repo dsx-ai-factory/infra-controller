@@ -418,7 +418,7 @@ mod tests {
         // Prove this reader recognizes ordinary discovery before checking that
         // the new actions cannot accidentally request it.
         let ordinary = ForgeAgentControlResponse::build_and_fill_legacy_fields(
-            fac::Action::Discovery(fac::Discovery {}),
+            fac::Action::Discovery(fac::Discovery::default()),
         )
         .unwrap();
         assert!(
@@ -432,7 +432,7 @@ mod tests {
             // An inventory refresh asks only for a whole-host NIC observation.
             fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
             // Post-flash registration must preserve the current IB settings.
-            fac::Action::Rediscovery(fac::Discovery {}),
+            fac::Action::Rediscovery(fac::Discovery::default()),
         ] {
             let response =
                 ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();

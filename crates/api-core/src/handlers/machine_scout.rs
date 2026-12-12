@@ -411,7 +411,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                     || !host_machine.id.machine_type().is_host()
                 {
                     (
-                        host_discovery_action(&mut txn, &host_machine, state_version_changed)
+                        host_discovery_action(api, &mut txn, &host_machine, state_version_changed)
                             .await?,
                         Some(txn),
                     )
@@ -428,7 +428,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                     },
                 ..
             } => (
-                host_discovery_action(&mut txn, &host_machine, state_version_changed).await?,
+                host_discovery_action(api, &mut txn, &host_machine, state_version_changed).await?,
                 Some(txn),
             ),
             // If the API is configured with attestation_enabled, and
@@ -463,7 +463,14 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                     tracing::info!("Cleanup is already done");
                     (Action::noop(), Some(txn))
                 } else {
-                    (Action::reset(), Some(txn))
+                    let disable_host_nic_option_rom =
+                        disable_host_nic_option_rom(api, &mut txn, &host_machine).await?;
+                    (
+                        Action::Reset(fac::Reset {
+                            disable_host_nic_option_rom,
+                        }),
+                        Some(txn),
+                    )
                 }
             }
             ManagedHostState::BomValidating {
@@ -478,7 +485,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                     < machine.current_version().timestamp()
                 {
                     (
-                        host_discovery_action(&mut txn, &host_machine, state_version_changed)
+                        host_discovery_action(api, &mut txn, &host_machine, state_version_changed)
                             .await?,
                         Some(txn),
                     )
@@ -765,6 +772,7 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
 /// Discovery after a firmware update must preserve the host's InfiniBand configuration.
 /// The caller's contact update holds the host row through the choice of Scout action.
 async fn host_discovery_action(
+    api: &Api,
     txn: &mut db::Transaction<'_>,
     host: &HostMachine,
     state_version_changed: bool,
@@ -788,11 +796,80 @@ async fn host_discovery_action(
     let stage = super::nic_firmware_operation::initial::enrolled_stage(txn, host.id).await?;
     Ok(
         if matches!(stage, Some(InitialNicFirmwareStage::Requalifying { .. })) {
-            fac::Action::Rediscovery(fac::Discovery {})
+            fac::Action::Rediscovery(fac::Discovery::default())
         } else {
-            fac::Action::discovery()
+            fac::Action::Discovery(fac::Discovery {
+                disable_host_nic_option_rom: disable_host_nic_option_rom(api, txn, host).await?,
+            })
         },
     )
+}
+
+/// BMC driver rules for GB300 trays whose host NICs keep their expansion ROM.
+const NIC_OPTION_ROM_EXEMPT_RULES: [&str; 2] = ["supermicro-gb300", "lenovo-gb300"];
+
+/// Whether Scout should disable the UEFI expansion ROM on the host's non-DPU
+/// InfiniBand cards after resetting them. The host's platform comes from its
+/// BMC exploration report, which exists before the first discovery. A host
+/// whose platform cannot be identified keeps the ROM, since it may be exempt.
+async fn disable_host_nic_option_rom(
+    api: &Api,
+    txn: &mut db::Transaction<'_>,
+    host: &HostMachine,
+) -> Result<bool, CarbideError> {
+    if !api.runtime_config.disable_host_nic_option_rom {
+        return Ok(false);
+    }
+    let Some(bmc_ip) = host.status.bmc_info.ip else {
+        tracing::warn!(machine_id = %host.id, "Keeping host NIC option ROM: no BMC address");
+        return Ok(false);
+    };
+    let endpoint = db::explored_endpoints::find_by_ips(&mut *txn, vec![bmc_ip])
+        .await?
+        .into_iter()
+        .next();
+    // A report without the service root cannot tell vendors apart.
+    let Some(endpoint) = endpoint.filter(|endpoint| endpoint.report.service_root.is_some()) else {
+        tracing::warn!(
+            machine_id = %host.id,
+            %bmc_ip,
+            "Keeping host NIC option ROM: platform not identified by site exploration",
+        );
+        return Ok(false);
+    };
+    let identity = bmc_runtime::platform_identity(&endpoint.report);
+    // Only boot time depends on the ROM, so invalid rules must not block discovery.
+    let rules = match api.runtime_config.driver_rules() {
+        Ok(rules) => rules,
+        Err(error) => {
+            tracing::warn!(
+                machine_id = %host.id,
+                %error,
+                "Keeping host NIC option ROM: BMC driver rules are invalid",
+            );
+            return Ok(false);
+        }
+    };
+    // Test each exempt rule's own matchers rather than the driver selection, so
+    // an override that wins every capability cannot hide a GB300 tray.
+    let exempt = rules
+        .rules()
+        .iter()
+        .filter(|rule| NIC_OPTION_ROM_EXEMPT_RULES.contains(&rule.id.as_str()))
+        .find(|rule| {
+            rule.matchers
+                .iter()
+                .all(|matcher| matcher.matches(&identity))
+        });
+    if let Some(rule) = exempt {
+        tracing::info!(
+            machine_id = %host.id,
+            rule = %rule.id,
+            "Keeping host NIC option ROM on exempt platform",
+        );
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// Records reboot duration metric for a machine if applicable

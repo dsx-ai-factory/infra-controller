@@ -953,14 +953,40 @@ async fn all_hdd_cleanup(instrumentation: &Instrumentation) -> Result<(), Carbid
 //     Ok(())
 // }
 
+/// Whether host IB preparation also disables each card's UEFI expansion ROM.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NicOptionRom {
+    /// Leave the ROM at the value `mlxconfig reset` restores.
+    #[default]
+    Keep,
+    /// Stop the card offering UEFI network boot ahead of the DPU.
+    Disable,
+}
+
+impl NicOptionRom {
+    /// The choice Core sent with a Discovery or Reset action.
+    pub(crate) fn requested(disable: bool) -> Self {
+        if disable { Self::Disable } else { Self::Keep }
+    }
+}
+
+/// The expansion ROM switch for the CPU architecture that boots this host.
+const EXP_ROM_UEFI_DISABLE: &str = if cfg!(target_arch = "aarch64") {
+    "EXP_ROM_UEFI_ARM_ENABLE=0"
+} else {
+    "EXP_ROM_UEFI_x86_ENABLE=0"
+};
+
 // Reset non-DPU IB devices to IB mode, then keep their links visible to UFM
-// regardless of host driver state. Enumeration and every command share the
-// supervisor's host claim so firmware work cannot start between these steps.
-async fn reset_ib_devices() -> Result<(), CarbideClientError> {
+// regardless of host driver state, and optionally disable their expansion ROM.
+// Enumeration and every command share the supervisor's host claim so firmware
+// work cannot start between these steps.
+async fn reset_ib_devices(option_rom: NicOptionRom) -> Result<(), CarbideClientError> {
     let config = SupervisorConfig::from_env()
         .map_err(|error| CarbideClientError::GenericError(error.to_string()))?;
     reset_ib_devices_with(
         &config,
+        option_rom,
         || {
             discovery_ibs()
                 .map_err(|error| {
@@ -998,6 +1024,7 @@ fn p1_is_unsupported(error: &MlxRunnerError) -> bool {
 /// boundaries let tests prove refusal before enumeration and command settlement.
 async fn reset_ib_devices_with(
     config: &SupervisorConfig,
+    option_rom: NicOptionRom,
     discover: impl FnOnce() -> Result<Vec<String>, CarbideClientError>,
     mut run_mlxconfig: impl AsyncFnMut(&str, &[&str]) -> Result<(), MlxRunnerError>,
 ) -> Result<(), CarbideClientError> {
@@ -1055,6 +1082,34 @@ async fn reset_ib_devices_with(
                     );
                 }
             }
+
+            if option_rom == NicOptionRom::Disable {
+                match run_mlxconfig(slot, &["set", EXP_ROM_UEFI_DISABLE]).await {
+                    Ok(()) => {
+                        tracing::info!(
+                            device = %slot,
+                            setting = EXP_ROM_UEFI_DISABLE,
+                            "Disabled UEFI expansion ROM on IB device",
+                        );
+                    }
+                    Err(error) => {
+                        access.observe_error(&error);
+                        if matches!(error, MlxRunnerError::ProcessUnsettled { .. }) {
+                            return Err(CarbideClientError::GenericError(format!(
+                                "could not confirm {EXP_ROM_UEFI_DISABLE} completed on IB device {slot}: {error}"
+                            )));
+                        }
+                        // Only boot time depends on the ROM, so a settled rejection,
+                        // including a card without the setting, must not stop discovery.
+                        tracing::warn!(
+                            device = %slot,
+                            setting = EXP_ROM_UEFI_DISABLE,
+                            %error,
+                            "Failed to disable UEFI expansion ROM on IB device",
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1093,6 +1148,7 @@ async fn run_ib_mlxconfig(slot: &str, args: &[&str]) -> Result<(), MlxRunnerErro
 
 pub(crate) async fn do_cleanup(
     machine_id: &MachineId,
+    option_rom: NicOptionRom,
     instrumentation: &Instrumentation,
 ) -> CarbideClientResult<rpc::MachineCleanupInfo> {
     let mut cleanup_result = rpc::MachineCleanupInfo {
@@ -1194,7 +1250,7 @@ pub(crate) async fn do_cleanup(
     //     }
     // }
 
-    match reset_ib_devices().await {
+    match reset_ib_devices(option_rom).await {
         Ok(_) => {
             cleanup_result.ib = Some(rpc::machine_cleanup_info::CleanupStepResult {
                 result: rpc::machine_cleanup_info::CleanupResult::Ok as _,
@@ -1219,12 +1275,18 @@ pub(crate) async fn do_cleanup(
 pub(crate) async fn prepare_discovery(
     tpm_path: &str,
     kind: crate::discovery::DiscoveryKind,
+    option_rom: NicOptionRom,
 ) -> Result<(), CarbideClientError> {
     if !platform::is_host() {
         tracing::info!("No cleanup needed on DPU.");
         return Ok(());
     }
-    prepare_host_discovery(kind, || crate::tpm::clear_tpm(tpm_path), reset_ib_devices).await
+    prepare_host_discovery(
+        kind,
+        || crate::tpm::clear_tpm(tpm_path),
+        async || reset_ib_devices(option_rom).await,
+    )
+    .await
 }
 
 async fn prepare_host_discovery(
@@ -1314,6 +1376,7 @@ mod tests {
 
         let error = reset_ib_devices_with(
             &config,
+            NicOptionRom::Keep,
             || panic!("IB enumeration must not run while another owner holds the claim"),
             async |_: &str, _: &[&str]| {
                 panic!("mlxconfig must not run while another owner holds the claim")
@@ -1331,6 +1394,7 @@ mod tests {
         let mut commands = Vec::new();
         reset_ib_devices_with(
             &config,
+            NicOptionRom::Keep,
             || {
                 assert!(has_unresolved_firmware_claim(&config).unwrap());
                 discovered = true;
@@ -1426,6 +1490,7 @@ mod tests {
             let mut commands = Vec::new();
             let result = reset_ib_devices_with(
                 &config,
+                NicOptionRom::Keep,
                 || {
                     original_claim = Some(fs::read(&marker).unwrap());
                     Ok(vec!["0000:01:00.0".to_string(), "0000:02:00.0".to_string()])
@@ -1540,6 +1605,7 @@ mod tests {
             let mut commands = Vec::new();
             let result = reset_ib_devices_with(
                 &config,
+                NicOptionRom::Keep,
                 || Ok(vec!["first".to_string(), "second".to_string()]),
                 async |slot: &str, args: &[&str]| {
                     let command = format!("{slot} {}", args.join(" "));
@@ -1574,6 +1640,99 @@ mod tests {
             );
             assert!(
                 !has_unresolved_firmware_claim(&config).unwrap(),
+                "{}",
+                case.scenario
+            );
+        }
+    }
+
+    /// Disabling the ROM follows each card's link settings. A settled rejection
+    /// only costs boot time, so preparation continues and releases the claim;
+    /// an unknown outcome stops and keeps hardware access blocked.
+    #[tokio::test]
+    async fn ib_reset_disables_option_rom_after_link_settings() {
+        let rom = format!("set {EXP_ROM_UEFI_DISABLE}");
+        let all_commands = [
+            "first reset".to_string(),
+            "second reset".to_string(),
+            "first set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "first set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("first {rom}"),
+            "second set KEEP_IB_LINK_UP_P1=1".to_string(),
+            "second set KEEP_IB_LINK_UP_P2=1".to_string(),
+            format!("second {rom}"),
+        ];
+        struct Case {
+            scenario: &'static str,
+            rom_error: Option<fn() -> MlxRunnerError>,
+            expected_command_count: usize,
+            retains_claim: bool,
+        }
+        let cases = [
+            Case {
+                scenario: "every card accepts",
+                rom_error: None,
+                expected_command_count: 8,
+                retains_claim: false,
+            },
+            Case {
+                scenario: "settled rejection continues to the next card",
+                rom_error: Some(|| MlxRunnerError::CommandExecution {
+                    command: "mlxconfig set".to_string(),
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: "-E- The Device doesn't support EXP_ROM_UEFI parameter".to_string(),
+                }),
+                expected_command_count: 8,
+                retains_claim: false,
+            },
+            Case {
+                scenario: "unknown completion stops and retains",
+                rom_error: Some(|| MlxRunnerError::ProcessUnsettled {
+                    command: "mlxconfig set".to_string(),
+                    source: io::Error::other("wait failed"),
+                }),
+                expected_command_count: 5,
+                retains_claim: true,
+            },
+        ];
+        for case in cases {
+            let (_root, config) = ib_reset_fixture();
+            let mut commands = Vec::new();
+            let result = reset_ib_devices_with(
+                &config,
+                NicOptionRom::Disable,
+                || Ok(vec!["first".to_string(), "second".to_string()]),
+                async |slot: &str, args: &[&str]| {
+                    commands.push(format!("{slot} {}", args.join(" ")));
+                    if slot == "first"
+                        && args == ["set", EXP_ROM_UEFI_DISABLE]
+                        && let Some(error) = case.rom_error
+                    {
+                        return Err(error());
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), case.retains_claim, "{}", case.scenario);
+            if case.retains_claim {
+                let error = result.unwrap_err().to_string();
+                assert!(
+                    error.contains(EXP_ROM_UEFI_DISABLE),
+                    "{}: {error}",
+                    case.scenario
+                );
+            }
+            assert_eq!(
+                commands,
+                all_commands[..case.expected_command_count],
+                "{}",
+                case.scenario
+            );
+            assert_eq!(
+                has_unresolved_firmware_claim(&config).unwrap(),
+                case.retains_claim,
                 "{}",
                 case.scenario
             );
