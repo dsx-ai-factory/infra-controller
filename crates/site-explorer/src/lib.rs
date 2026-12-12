@@ -1125,9 +1125,32 @@ impl SiteExplorer {
         // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
         // once we create a managed host and add it to the state machine.
         let identify_machines_to_ingest_start = Instant::now();
+        // Probing can finish preingestion after the earlier index was loaded.
+        // Share this fresh read with inventory creation instead of decoding the
+        // switch and power shelf reports again unless a periodic pass refreshes them.
+        let mut completed_endpoints =
+            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+                .await?;
+        let mut inventory_endpoints = Some(
+            completed_endpoints
+                .extract_if(.., |endpoint| {
+                    endpoint.report.is_power_shelf() || endpoint.report.is_switch()
+                })
+                .filter(|endpoint| {
+                    endpoint.report.endpoint_type == EndpointType::Bmc
+                        && (expected_endpoint_index
+                            .matched_expected_power_shelf(&endpoint.address)
+                            .is_some()
+                            || expected_endpoint_index
+                                .matched_expected_switch(&endpoint.address)
+                                .is_some())
+                })
+                .collect::<Vec<_>>(),
+        );
         let (explored_dpus, explored_hosts, already_ingested_bmc_ips) = self
             .identify_machines_to_ingest(
                 metrics,
+                completed_endpoints,
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
                 &refreshed_this_run,
@@ -1253,6 +1276,7 @@ impl SiteExplorer {
                 &expected_endpoint_index,
                 &already_ingested_bmc_ips,
                 suppressions.suppressed_bmc_macs(),
+                &mut inventory_endpoints,
             )
             .await;
 
@@ -1290,8 +1314,10 @@ impl SiteExplorer {
                 metrics,
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
+                inventory_endpoints.as_deref(),
             )
             .await?;
+        drop(inventory_endpoints);
 
         // Audit after everything has been explored, identified, and created.
         let audit_exploration_results_start = Instant::now();
@@ -1352,15 +1378,17 @@ impl SiteExplorer {
             .collect())
     }
 
-    /// identify_machines_to_ingest returns two maps and a set.
+    /// Identifies machines from the completed reports read after probing,
+    /// with switch and power-shelf reports already separated by the caller.
     /// The first map returned identifies all of the DPUs that site explorer will try to ingest.
-    /// The latter identifies all of the hosts the the site explorer will try to ingest.
+    /// The second map identifies all of the hosts that site explorer will try to ingest.
     /// Both map from machine BMC IP address to the corresponding explored endpoint.
     /// The set holds the BMC IPs that already belong to an ingested machine, so
     /// `create_machines` can skip existing hosts without reading it again.
     async fn identify_machines_to_ingest(
         &self,
         metrics: &mut SiteExplorationMetrics,
+        explored_endpoints: Vec<ExploredEndpoint>,
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
         refreshed_this_run: &HashSet<IpAddr>,
@@ -1369,13 +1397,6 @@ impl SiteExplorer {
         HashMap<IpAddr, ExploredEndpoint>,
         HashSet<IpAddr>,
     )> {
-        // TODO: We reload the endpoint list even though we just regenerated it
-        // Could optimize this by keeping it in memory. But since the manipulations
-        // are quite complicated in the previous step, this makes things much easier
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
-                .await?;
-
         // Ingested BMC IPs are read once for the whole loop and for `create_machines`
         // rather than per endpoint. The iteration work lock makes site-explorer the
         // only writer that ingests machines, so the snapshot stays exact until
@@ -1399,14 +1420,6 @@ impl SiteExplorer {
             }
 
             if ep.report.endpoint_type != EndpointType::Bmc {
-                continue;
-            }
-
-            if ep.report.is_power_shelf() {
-                continue;
-            }
-
-            if ep.report.is_switch() {
                 continue;
             }
 

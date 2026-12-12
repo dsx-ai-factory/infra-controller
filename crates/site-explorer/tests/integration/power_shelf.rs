@@ -16,13 +16,13 @@
  */
 
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
-use carbide_instrument::testing::capture_logs_async;
+use carbide_instrument::testing::{capture_logs_async, capture_logs_on_current_thread};
 use carbide_site_explorer::PowerShelfCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_test_harness::prelude::*;
+use carbide_uuid::power_shelf::{PowerShelfIdSource, PowerShelfType};
 use config_version::ConfigVersion;
 use db::{ObjectColumnFilter, TransactionVending as _};
 use mac_address::MacAddress;
@@ -34,6 +34,7 @@ use model::site_explorer::{
 use rpc::forge::DhcpDiscovery;
 
 use crate::env::Env;
+use crate::machine_fixtures::discover_bmc;
 
 trait EnvExt {
     fn new_power_shelf(
@@ -329,7 +330,7 @@ async fn test_site_explorer_power_shelf_discovery_with_static_ip(
     Ok(())
 }
 
-/// Creation rejects duplicate inventory and candidates whose endpoint was deleted.
+/// Creation uses the current report and rejects duplicate inventory or deleted endpoints.
 #[sqlx_test]
 async fn power_shelf_creation_rechecks_inventory_and_endpoint(
     pool: PgPool,
@@ -337,7 +338,7 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
     let env = Env::new(pool).await;
 
     let bmc_mac: MacAddress = "B8:3F:D2:90:97:E0".parse().unwrap();
-    let bmc_ip: IpAddr = "192.168.1.200".parse().unwrap();
+    let bmc_ip = discover_bmc(env.api(), env.underlay_segment, bmc_mac, "NVIDIA/OOB").await;
 
     // Seed an `expected_power_shelves` record so the foreign key on
     // power_shelves.bmc_mac_address (which references
@@ -376,7 +377,10 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
     let report = EndpointExplorationReport {
         endpoint_type: EndpointType::Bmc,
         vendor: Some(bmc_vendor::BMCVendor::Nvidia),
-        chassis: vec![Chassis::default()],
+        chassis: vec![Chassis {
+            id: "powershelf".to_string(),
+            ..Default::default()
+        }],
         ..Default::default()
     };
     let mut txn = env.pool.txn_begin().await?;
@@ -388,6 +392,16 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
         .pop()
         .expect("completed power shelf endpoint");
 
+    // Report identity can change after candidate selection, even while
+    // preingestion remains complete. Creation must use the persisted report.
+    let refreshed_report = EndpointExplorationReport {
+        chassis: vec![Chassis {
+            id: "powershelf".to_string(),
+            model: Some("RefreshedShelf".to_string()),
+            ..Default::default()
+        }],
+        ..report
+    };
     let expected_first = model::expected_power_shelf::ExpectedPowerShelf {
         expected_power_shelf_id: None,
         bmc_mac_address: bmc_mac,
@@ -403,17 +417,66 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
         rack_id: None,
         bmc_retain_credentials: None,
     };
-    let (created, logs) = capture_logs_async(power_shelf_creator.create_power_shelf(
-        explored_endpoint.clone(),
-        &expected_first,
-        &env.pool,
-    ))
-    .await;
-    assert!(created?, "first discovery must create a power_shelves row");
-    assert!(
-        logs.iter().any(|log| log.message == "Creating power shelf"),
-        "first discovery must log that it is creating the power shelf"
-    );
+    let cases = [
+        (
+            "unknown endpoint with power shelf chassis",
+            EndpointExplorationReport {
+                endpoint_type: EndpointType::Unknown,
+                ..refreshed_report.clone()
+            },
+            false,
+        ),
+        (
+            "BMC with identity but no power shelf classification",
+            EndpointExplorationReport {
+                chassis: vec![Chassis {
+                    id: "chassis".to_string(),
+                    ..refreshed_report.chassis[0].clone()
+                }],
+                ..refreshed_report.clone()
+            },
+            false,
+        ),
+        ("eligible power shelf BMC", refreshed_report, true),
+    ];
+    for (scenario, report, expected_created) in cases {
+        let endpoint = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool)
+            .await?
+            .pop()
+            .unwrap();
+        let mut txn = env.pool.txn_begin().await?;
+        assert_eq!(
+            db::explored_endpoints::try_update(
+                bmc_ip,
+                endpoint.report_version,
+                &report,
+                false,
+                txn.as_mut(),
+            )
+            .await?,
+            db::ConditionalWrite::Applied(())
+        );
+        txn.commit().await?;
+        let (created, logs) = capture_logs_async(power_shelf_creator.create_power_shelf(
+            bmc_ip,
+            &expected_first,
+            &env.pool,
+        ))
+        .await;
+        assert_eq!(created?, expected_created, "{scenario}");
+        assert_eq!(
+            logs.iter().any(|log| log.message == "Creating power shelf"),
+            expected_created,
+            "{scenario}"
+        );
+        assert_eq!(
+            db::power_shelf::find_by_bmc_mac_address(&env.pool, bmc_mac)
+                .await?
+                .is_some(),
+            expected_created,
+            "{scenario}"
+        );
+    }
 
     let after_first = db::power_shelf::find_by(
         &env.pool,
@@ -422,6 +485,16 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
     .await?;
     assert_eq!(after_first.len(), 1);
     let original_id = after_first[0].id;
+    assert_eq!(
+        original_id,
+        model::power_shelf::power_shelf_id::from_hardware_info(
+            "PS-name-v1",
+            "NVIDIA",
+            "RefreshedShelf",
+            PowerShelfIdSource::ProductBoardChassisSerial,
+            PowerShelfType::Rack,
+        )?
+    );
 
     // Second discovery for the same BMC MAC but a different name (which is
     // what currently feeds `PowerShelfId` generation). Without the BMC MAC
@@ -435,7 +508,7 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
         ..expected_first
     };
     let (created, logs) = capture_logs_async(power_shelf_creator.create_power_shelf(
-        explored_endpoint.clone(),
+        explored_endpoint.address,
         &expected_second,
         &env.pool,
     ))
@@ -470,7 +543,7 @@ async fn power_shelf_creation_rechecks_inventory_and_endpoint(
 
     assert!(
         !power_shelf_creator
-            .create_power_shelf(explored_endpoint, &expected_second, &env.pool)
+            .create_power_shelf(explored_endpoint.address, &expected_second, &env.pool)
             .await?,
         "a candidate retained before deletion must not recreate the shelf"
     );
@@ -760,6 +833,7 @@ async fn test_site_explorer_power_shelf_disabled(
                 ..Default::default()
             }],
             chassis: vec![Chassis {
+                id: "powershelf".to_string(),
                 model: Some("PowerShelf-2000".to_string()),
                 ..Default::default()
             }],
@@ -776,7 +850,19 @@ async fn test_site_explorer_power_shelf_disabled(
     );
     let test_meter = &env.test_harness.test_meter;
 
-    explorer.run_single_iteration().await.unwrap();
+    let (capture_guard, read_logs) = capture_logs_on_current_thread();
+    let result = explorer.run_single_iteration().await;
+    drop(capture_guard);
+    let logs = read_logs();
+    result?;
+    let skipped = logs
+        .iter()
+        .find(|log| {
+            log.message
+                .contains("create_power_shelves=false; skipping PowerShelf creation")
+        })
+        .expect("the disabled creation branch sees the completed power shelf report");
+    assert_eq!(skipped.field("power_shelf_count"), Some("1"));
 
     // Check that no power shelves were created
     assert_eq!(
@@ -928,6 +1014,7 @@ async fn test_power_shelf_state_history_error_handling(
             ..Default::default()
         }],
         chassis: vec![Chassis {
+            id: "powershelf".to_string(),
             model: Some("TestModel".to_string()),
             ..Default::default()
         }],
@@ -947,10 +1034,6 @@ async fn test_power_shelf_state_history_error_handling(
     db::explored_endpoints::insert(bmc_ip, &exploration_report, false, &mut txn).await?;
     db::explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
     txn.commit().await?;
-    let explored_endpoint = db::explored_endpoints::find_all_by_ip(bmc_ip, &env.pool)
-        .await?
-        .pop()
-        .expect("completed power shelf endpoint");
 
     let explorer_config = SiteExplorerConfig {
         enabled: Arc::new(true.into()),
@@ -968,7 +1051,7 @@ async fn test_power_shelf_state_history_error_handling(
     // Create the power shelf using the power shelf creator
     assert!(
         power_shelf_creator
-            .create_power_shelf(explored_endpoint.clone(), &expected_power_shelf, &env.pool,)
+            .create_power_shelf(bmc_ip, &expected_power_shelf, &env.pool)
             .await?
     );
 
