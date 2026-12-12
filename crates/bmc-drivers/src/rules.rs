@@ -168,7 +168,7 @@ fn built_ins() -> Vec<Rule> {
         Rule::new("nvidia-gbx00-wiwynn", [Match::vendor("Wiwynn")])
             .drivers([
                 NvidiaGbx00BootOrder,
-                NvidiaOpenBmcPower,
+                NvidiaGbx00Power,
                 NvidiaOpenBmcFirmware,
                 NvidiaOpenBmcAccounts,
                 NvidiaHgxAttestation,
@@ -215,7 +215,7 @@ fn built_ins() -> Vec<Rule> {
         )
         .drivers([
             NvidiaGbx00BootOrder,
-            NvidiaOpenBmcPower,
+            NvidiaGbx00Power,
             NvidiaOpenBmcFirmware,
             NvidiaOpenBmcAccounts,
             NvidiaHgxAttestation,

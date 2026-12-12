@@ -64,7 +64,7 @@ use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode,
 };
 use itertools::Itertools;
-use libredfish::{Redfish, RedfishError};
+use libredfish::Redfish;
 use mac_address::MacAddress;
 use machine_validation::{handle_machine_validation_requested, handle_machine_validation_state};
 use measured_boot::records::MeasurementMachineState;
@@ -134,7 +134,7 @@ use crate::platform_config::{self, DpuSettings};
 use crate::redfish::{
     PowerControlError, did_dpu_finish_booting, host_power_control,
     host_power_control_with_location, poll_idrac_job, power_state, power_state_name,
-    reboot_requested_mode, reset_bmc, set_power,
+    reboot_requested_mode, reset_bmc, restarted_since, set_power,
 };
 use crate::uefi_password::{set_dpu_uefi_password, set_host_uefi_password};
 use crate::{
@@ -3433,17 +3433,13 @@ async fn handle_restart_verification(
     {
         let verification_attempts = last_reboot.verification_attempts.unwrap_or(0);
 
-        let host_redfish_client = match ctx
-            .services
-            .create_redfish_client_from_machine(&mh_snapshot.host_snapshot)
-            .await
-        {
-            Ok(client) => client,
+        let host_bmc = match ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await {
+            Ok(bmc) => bmc,
             Err(err) => {
                 tracing::debug!(
                     machine_id = %mh_snapshot.host_snapshot.id,
                     error = %err,
-                    "Failed to create Redfish client for host during force-restart verification",
+                    "Failed to connect to the host's BMC during force-restart verification",
                 );
                 ctx.pending_db_writes
                     .push(MachineWriteOp::UpdateRestartVerificationStatus {
@@ -3456,25 +3452,24 @@ async fn handle_restart_verification(
             }
         };
 
-        let restart_found =
-            match check_restart_in_logs(host_redfish_client.as_ref(), last_reboot.time).await {
-                Ok(found) => found,
-                Err(err) => {
-                    tracing::debug!(
-                        machine_id = %mh_snapshot.host_snapshot.id,
-                        error = %err,
-                        "Failed to fetch BMC logs for host during force-restart verification",
-                    );
-                    ctx.pending_db_writes
-                        .push(MachineWriteOp::UpdateRestartVerificationStatus {
-                            machine_id: mh_snapshot.host_snapshot.id.into(),
-                            current_reboot: *last_reboot,
-                            verified: None,
-                            attempts: 0,
-                        });
-                    return Ok(None); // Skip verification, continue with state transition
-                }
-            };
+        let restart_found = match restarted_since(&host_bmc, last_reboot.time).await {
+            Ok(restarted) => restarted.is_some(),
+            Err(err) => {
+                tracing::debug!(
+                    machine_id = %mh_snapshot.host_snapshot.id,
+                    error = %err,
+                    "Failed to fetch BMC logs for host during force-restart verification",
+                );
+                ctx.pending_db_writes
+                    .push(MachineWriteOp::UpdateRestartVerificationStatus {
+                        machine_id: mh_snapshot.host_snapshot.id.into(),
+                        current_reboot: *last_reboot,
+                        verified: None,
+                        attempts: 0,
+                    });
+                return Ok(None); // Skip verification, continue with state transition
+            }
+        };
 
         if restart_found {
             ctx.pending_db_writes
@@ -3489,8 +3484,7 @@ async fn handle_restart_verification(
         }
 
         if verification_attempts >= MAX_VERIFICATION_ATTEMPTS {
-            let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-            set_power(&bmc, ResetType::ForceRestart)
+            set_power(&host_bmc, ResetType::ForceRestart)
                 .await
                 .map_err(|e| platform_error("restart host", e))?;
 
@@ -3571,17 +3565,13 @@ async fn handle_restart_verification(
         {
             let verification_attempts = last_reboot.verification_attempts.unwrap_or(0);
 
-            let dpu_redfish_client = match ctx
-                .services
-                .create_redfish_client_from_machine(dpu)
-                .await
-            {
-                Ok(client) => client,
+            let dpu_bmc = match ctx.services.connect_bmc(dpu).await {
+                Ok(bmc) => bmc,
                 Err(err) => {
                     tracing::debug!(
                         machine_id = %dpu.id,
                         error = %err,
-                        "Failed to create Redfish client for DPU during force-restart verification",
+                        "Failed to connect to the DPU's BMC during force-restart verification",
                     );
                     dpu_verification_updated = true;
                     ctx.pending_db_writes
@@ -3595,29 +3585,27 @@ async fn handle_restart_verification(
                 }
             };
 
-            let restart_found =
-                match check_restart_in_logs(dpu_redfish_client.as_ref(), last_reboot.time).await {
-                    Ok(found) => found,
-                    Err(err) => {
-                        tracing::debug!(
-                            machine_id = %dpu.id,
-                            error = %err,
-                            "Failed to fetch BMC logs for DPU during force-restart verification",
-                        );
+            let restart_found = match restarted_since(&dpu_bmc, last_reboot.time).await {
+                Ok(restarted) => restarted.is_some(),
+                Err(err) => {
+                    tracing::debug!(
+                        machine_id = %dpu.id,
+                        error = %err,
+                        "Failed to fetch BMC logs for DPU during force-restart verification",
+                    );
 
-                        dpu_verification_updated = true;
-                        ctx.pending_db_writes.push(
-                            MachineWriteOp::UpdateRestartVerificationStatus {
-                                machine_id: dpu.id.into(),
-                                current_reboot: last_reboot,
-                                verified: None,
-                                attempts: 0,
-                            },
-                        );
+                    dpu_verification_updated = true;
+                    ctx.pending_db_writes
+                        .push(MachineWriteOp::UpdateRestartVerificationStatus {
+                            machine_id: dpu.id.into(),
+                            current_reboot: last_reboot,
+                            verified: None,
+                            attempts: 0,
+                        });
 
-                        continue; // Skip verification, continue with state transition
-                    }
-                };
+                    continue; // Skip verification, continue with state transition
+                }
+            };
 
             if restart_found {
                 dpu_verification_updated = true;
@@ -3693,47 +3681,6 @@ async fn handle_restart_verification(
     } else {
         Ok(None)
     }
-}
-
-pub async fn check_restart_in_logs(
-    redfish_client: &dyn Redfish,
-    restart_time: DateTime<Utc>,
-) -> Result<bool, RedfishError> {
-    lazy_static::lazy_static! {
-        // Vendor specific messages
-        static ref SPECIFIC_RESET_KEYWORDS: HashSet<&'static str> = HashSet::from([
-            "Server reset.",                                       // HPE
-            "Server power restored.",                              // HPE
-            "The server is restarted by chassis control command.", // Lenovo
-            "DPU Warm Reset",                                      // Bluefield
-            "BMC IP Address Deleted",                              // Bluefield
-            "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.", // GB200
-        ]);
-
-        // Generic reset keywords
-        static ref GENERIC_RESET_KEYWORDS: Vec<&'static str> =
-            vec!["reset", "reboot", "restart", "power", "start"];
-    }
-
-    let logs = redfish_client.get_bmc_event_log(Some(restart_time)).await?;
-
-    for log in &logs {
-        tracing::debug!("BMC log message: {}", log.message);
-    }
-
-    let restart_found = logs.iter().any(|log| {
-        // First check exact matches
-        if SPECIFIC_RESET_KEYWORDS.contains(log.message.as_str()) {
-            return true;
-        }
-        // Then generic keywords
-        let lowercase_message = log.message.to_lowercase();
-        GENERIC_RESET_KEYWORDS
-            .iter()
-            .any(|keyword| lowercase_message.contains(keyword))
-    });
-
-    Ok(restart_found)
 }
 
 // Function to wait for some time in state machine.

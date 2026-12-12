@@ -28,8 +28,8 @@ use nv_redfish::resource::ResetType;
 use nv_redfish::schema::computer_system::{BootSource, BootSourceOverrideEnabled, BootUpdate};
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 
-use super::{BMC_RESET, UEFI_PASSWORD};
-use crate::checks::apply::{BIOS, CONSOLE};
+use super::{BMC_RESET, NTP, UEFI_PASSWORD};
+use crate::checks::apply::{BIOS, CONSOLE, RESTART_LOGGED};
 use crate::checks::context::CheckCx;
 use crate::checks::errors::{describe, failed};
 use crate::checks::model::{Check, CheckId, Needs, Outcome, Sequenced, Step};
@@ -72,6 +72,7 @@ pub(super) fn setup() -> Vec<Sequenced> {
         Sequenced::new(HOST_RSHIM).after(&[NIC_MODE]),
         Sequenced::new(CONSOLE),
         Sequenced::new(UEFI_PASSWORD).after(&[BIOS]),
+        Sequenced::new(RESTART_LOGGED).after(&[NTP]),
     ]
 }
 

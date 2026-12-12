@@ -3,17 +3,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use bmc_platform::{BootProgress, BootProgressTypes, OpCx, PlatformError, Power};
 use nv_redfish::core::{ActionError, Bmc};
 
 use crate::power::standard::StandardPower;
+use crate::power::support::{RestartLog, restart_logged_since};
 
 /// BlueField DPUs report a running Arm OS through an OEM boot state.
 pub(crate) struct BlueFieldPower;
 
 /// The OEM boot state of a BlueField whose Arm OS is running.
 const OEM_OS_IS_RUNNING: &str = "OsIsRunning";
+
+/// The event log messages a BlueField BMC writes when the DPU restarts.
+const RESTART_MESSAGES: &[&str] = &["DPU Warm Reset", "BMC IP Address Deleted"];
 
 #[async_trait]
 impl<B: Bmc> Power<B> for BlueFieldPower
@@ -26,6 +32,14 @@ where
 
     async fn boot_progress(&self, cx: &OpCx<'_, B>) -> Result<Option<BootProgress>, PlatformError> {
         boot_progress(&StandardPower, cx).await
+    }
+
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        restart_logged_since(cx, RestartLog::System("EventLog"), RESTART_MESSAGES, since).await
     }
 }
 

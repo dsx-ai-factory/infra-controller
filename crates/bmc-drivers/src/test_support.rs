@@ -217,6 +217,11 @@ impl FixtureBmc {
         OpCx::new(self.bmc.as_ref(), &self.root, &self.identity)
     }
 
+    /// Every request issued since the last call.
+    pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
+        self.client.take_requests()
+    }
+
     /// Every request other than `GET` issued since the last call.
     pub(crate) fn writes(&self) -> Vec<RecordedRequest> {
         self.client
@@ -238,6 +243,14 @@ pub(crate) fn path(request: &RecordedRequest) -> &str {
         .uri
         .strip_prefix("https://bmc.test")
         .unwrap_or(&request.uri)
+}
+
+/// The value of query parameter `key` in the request URI.
+pub(crate) fn query(request: &RecordedRequest, key: &str) -> Option<String> {
+    Url::parse(&request.uri)
+        .ok()?
+        .query_pairs()
+        .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
 }
 
 pub(crate) fn assert_bios_writes_covered(
