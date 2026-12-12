@@ -5833,6 +5833,12 @@ enum MachineHardwareInfoUpdateType {
 
 message ManagedHostNetworkConfigRequest {
   common.MachineId dpu_machine_id = 1;
+  // Whether the caller supports complete VPC route-target import/export lists
+  // resolved by Core, including replacement of generated and automatic targets.
+  // Omission and false both indicate that the caller does not support it.
+  // Core ignores this declaration until routing support lands in
+  // https://github.com/dsx-ai-factory/infra-controller/issues/8558.
+  bool supports_vpc_route_targets = 2;
 }
 
 message ManagedHostNetworkConfigResponse {

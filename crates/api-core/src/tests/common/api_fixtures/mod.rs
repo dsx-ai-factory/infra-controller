@@ -2508,6 +2508,7 @@ pub(in crate::tests) async fn network_configured_with_lldp(
             .get_managed_host_network_config(Request::new(
                 rpc::forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(*dpu_machine_id),
+                    ..Default::default()
                 },
             ))
             .await
@@ -2590,6 +2591,7 @@ async fn report_network_status(
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(*dpu_machine_id),
+                ..Default::default()
             },
         ))
         .await

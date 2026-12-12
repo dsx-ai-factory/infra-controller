@@ -152,6 +152,7 @@ async fn render(
 ) -> Result<forge::ManagedHostNetworkConfigResponse, tonic::Status> {
     api.get_managed_host_network_config(Request::new(forge::ManagedHostNetworkConfigRequest {
         dpu_machine_id: Some(dpu),
+        ..Default::default()
     }))
     .await
     .map(tonic::Response::into_inner)

@@ -668,6 +668,7 @@ impl LifecycleFixture {
             .api
             .get_managed_host_network_config(Request::new(rpc::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_id),
+                ..Default::default()
             }))
             .await?
             .into_inner();
@@ -4210,6 +4211,7 @@ async fn stale_network_config_get_cannot_reallocate_a_reclaimed_service_loopback
     let stale_get = TestTaskHandle::new(tokio::spawn(async move {
         api.get_managed_host_network_config(Request::new(rpc::ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(dpu_id),
+            ..Default::default()
         }))
         .await
     }));

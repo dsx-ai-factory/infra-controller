@@ -698,6 +698,7 @@ async fn idle_hosts_skip_fanout_and_later_assignment_receives_the_prefix(pool: s
         .api
         .get_managed_host_network_config(Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(host.dpu_ids[0]),
+            ..Default::default()
         }))
         .await
         .unwrap()

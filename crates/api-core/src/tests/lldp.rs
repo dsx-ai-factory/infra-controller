@@ -336,6 +336,7 @@ async fn accepted_lldp_fingerprint(
         .get_managed_host_network_config(tonic::Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_machine_id),
+                ..Default::default()
             },
         ))
         .await

@@ -1505,6 +1505,7 @@ async fn reset_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::P
                 .get_managed_host_network_config(Request::new(
                     rpc::forge::ManagedHostNetworkConfigRequest {
                         dpu_machine_id: Some(*dpu_id),
+                        ..Default::default()
                     },
                 ))
                 .await

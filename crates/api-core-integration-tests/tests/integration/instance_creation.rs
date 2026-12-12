@@ -285,6 +285,7 @@ async fn test_instance_dns_resolution(_: PgPoolOptions, options: PgConnectOption
         .get_managed_host_network_config(tonic::Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(mh.first_dpu().id),
+                ..Default::default()
             },
         ))
         .await
@@ -351,6 +352,7 @@ async fn test_instance_null_hostname(_: PgPoolOptions, options: PgConnectOptions
         .get_managed_host_network_config(tonic::Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(mh.first_dpu().id),
+                ..Default::default()
             },
         ))
         .await

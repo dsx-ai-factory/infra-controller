@@ -259,6 +259,7 @@ async fn network_config_output(config: ManagedHostNetworkConfigResponse) -> Stri
                                     ManagedHostNetworkConfigRequest::decode(body.slice(5..))
                                         .expect("network configuration request decodes");
                                 assert_eq!(request.dpu_machine_id, Some(DPU_ID.parse().unwrap()));
+                                assert!(!request.supports_vpc_route_targets);
                                 config.encode_to_vec()
                             }
                             path => panic!("unexpected Core request: {path}"),

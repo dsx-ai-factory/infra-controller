@@ -961,6 +961,7 @@ async fn test_machine_dhcp_with_api_for_instance_physical_virtual(
         .api
         .get_managed_host_network_config(tonic::Request::new(ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(mh.dpu().id),
+            ..Default::default()
         }))
         .await
         .unwrap()

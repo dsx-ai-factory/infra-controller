@@ -227,6 +227,7 @@ async fn test_upgrade_check(db_pool: PgPool) -> Result<(), eyre::Report> {
         .get_managed_host_network_config(tonic::Request::new(
             rpc::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_machine_id),
+                ..Default::default()
             },
         ))
         .await?
@@ -524,6 +525,7 @@ async fn test_dpu_agent_version_staleness(db_pool: PgPool) -> Result<(), eyre::R
         .get_managed_host_network_config(tonic::Request::new(
             rpc::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(mh.first_dpu().id),
+                ..Default::default()
             },
         ))
         .await?

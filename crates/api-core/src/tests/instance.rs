@@ -2413,6 +2413,7 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
                 .get_managed_host_network_config(Request::new(
                     rpc::forge::ManagedHostNetworkConfigRequest {
                         dpu_machine_id: Some(*dpu_id),
+                        ..Default::default()
                     },
                 ))
                 .await
@@ -2465,6 +2466,7 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
                 .get_managed_host_network_config(Request::new(
                     rpc::forge::ManagedHostNetworkConfigRequest {
                         dpu_machine_id: Some(dpu_id),
+                        ..Default::default()
                     },
                 ))
                 .await
@@ -3210,6 +3212,7 @@ async fn test_slaac_vpc_allocation_preserves_prefix_without_ipv6_address(pool: P
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu().id),
+                ..Default::default()
             },
         ))
         .await
@@ -3419,6 +3422,7 @@ async fn test_slaac_vpc_allocation_preserves_prefix_without_ipv6_address(pool: P
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dual_stack_host.dpu().id),
+                ..Default::default()
             },
         ))
         .await
@@ -4378,6 +4382,7 @@ async fn assert_ipv6_only_resolution(
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu().id),
+                ..Default::default()
             },
         ))
         .await
@@ -4525,6 +4530,7 @@ async fn assert_dual_stack_resolution(
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu().id),
+                ..Default::default()
             },
         ))
         .await
@@ -7190,6 +7196,7 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(host.dpu().id),
+                ..Default::default()
             },
         ))
         .await?
@@ -10008,6 +10015,7 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
             .get_managed_host_network_config(Request::new(
                 rpc::forge::ManagedHostNetworkConfigRequest {
                     dpu_machine_id: Some(*dpu_id),
+                    ..Default::default()
                 },
             ))
             .await
@@ -10298,6 +10306,7 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(dpu_id),
+                ..Default::default()
             },
         ))
         .await
@@ -10403,6 +10412,7 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(service_dpu_id),
+                ..Default::default()
             },
         ))
         .await
@@ -13022,6 +13032,7 @@ async fn test_update_existing_networked_attachment_preserves_service_interfaces(
         .get_managed_host_network_config(Request::new(
             rpc::forge::ManagedHostNetworkConfigRequest {
                 dpu_machine_id: Some(managed_host.dpu_ids[0]),
+                ..Default::default()
             },
         ))
         .await?

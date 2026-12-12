@@ -30637,10 +30637,16 @@ func (x *MachineHardwareInfo) GetGpus() []*Gpu {
 }
 
 type ManagedHostNetworkConfigRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	DpuMachineId  *MachineId             `protobuf:"bytes,1,opt,name=dpu_machine_id,json=dpuMachineId,proto3" json:"dpu_machine_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	DpuMachineId *MachineId             `protobuf:"bytes,1,opt,name=dpu_machine_id,json=dpuMachineId,proto3" json:"dpu_machine_id,omitempty"`
+	// Whether the caller supports complete VPC route-target import/export lists
+	// resolved by Core, including replacement of generated and automatic targets.
+	// Omission and false both indicate that the caller does not support it.
+	// Core ignores this declaration until routing support lands in
+	// https://github.com/dsx-ai-factory/infra-controller/issues/8558.
+	SupportsVpcRouteTargets bool `protobuf:"varint,2,opt,name=supports_vpc_route_targets,json=supportsVpcRouteTargets,proto3" json:"supports_vpc_route_targets,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *ManagedHostNetworkConfigRequest) Reset() {
@@ -30678,6 +30684,13 @@ func (x *ManagedHostNetworkConfigRequest) GetDpuMachineId() *MachineId {
 		return x.DpuMachineId
 	}
 	return nil
+}
+
+func (x *ManagedHostNetworkConfigRequest) GetSupportsVpcRouteTargets() bool {
+	if x != nil {
+		return x.SupportsVpcRouteTargets
+	}
+	return false
 }
 
 type ManagedHostNetworkConfigResponse struct {
@@ -86841,9 +86854,10 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\vupdate_type\x18\x03 \x01(\x0e2$.forge.MachineHardwareInfoUpdateTypeR\n" +
 	"updateType\"A\n" +
 	"\x13MachineHardwareInfo\x12*\n" +
-	"\x04gpus\x18\x01 \x03(\v2\x16.machine_discovery.GpuR\x04gpus\"Z\n" +
+	"\x04gpus\x18\x01 \x03(\v2\x16.machine_discovery.GpuR\x04gpus\"\x97\x01\n" +
 	"\x1fManagedHostNetworkConfigRequest\x127\n" +
-	"\x0edpu_machine_id\x18\x01 \x01(\v2\x11.common.MachineIdR\fdpuMachineId\"\x8f\x1a\n" +
+	"\x0edpu_machine_id\x18\x01 \x01(\v2\x11.common.MachineIdR\fdpuMachineId\x12;\n" +
+	"\x1asupports_vpc_route_targets\x18\x02 \x01(\bR\x17supportsVpcRouteTargets\"\x8f\x1a\n" +
 	" ManagedHostNetworkConfigResponse\x12\x10\n" +
 	"\x03asn\x18\x02 \x01(\rR\x03asn\x12!\n" +
 	"\fdhcp_servers\x18\x03 \x03(\tR\vdhcpServers\x12\x1d\n" +

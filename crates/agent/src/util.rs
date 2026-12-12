@@ -302,13 +302,14 @@ pub async fn get_sitename(client: &mut CarbideClientT) -> Result<Option<String>,
     Ok(sn)
 }
 
-// Use grpc call GetPeriodicDpuConfig and return the retrieved info
+/// `get_periodic_dpu_config` fetches Core's configuration through `GetManagedHostNetworkConfig`.
 pub async fn get_periodic_dpu_config(
     client: &mut CarbideClientT,
     dpu_machine_id: &MachineId,
 ) -> Result<rpc::forge::ManagedHostNetworkConfigResponse, eyre::Error> {
     let request = tonic::Request::new(ManagedHostNetworkConfigRequest {
         dpu_machine_id: Some(DpuMachineId::try_from(*dpu_machine_id)?),
+        ..Default::default()
     });
 
     let resp = match client.get_managed_host_network_config(request).await {

@@ -263,6 +263,7 @@ async fn authenticated_callers(pool: sqlx::PgPool) {
         let mut client = ForgeClient::new(channel);
         let message = ManagedHostNetworkConfigRequest {
             dpu_machine_id: Some(requested_dpu),
+            ..Default::default()
         };
         let mut request = Request::new(message.clone());
         if let Some(token) = bearer {
