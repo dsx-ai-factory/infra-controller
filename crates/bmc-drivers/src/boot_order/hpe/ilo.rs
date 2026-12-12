@@ -6,20 +6,19 @@
 use async_trait::async_trait;
 use bmc_platform::{
     BiosAttributePattern, BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome,
-    FixedBiosSettings, OpCx, PlatformError,
+    FixedBiosSettings, HpeBootOrder, OpCx, PlatformError, hpe_http_boot_option_matches,
 };
 use mac_address::MacAddress;
 use nv_redfish::computer_system::ComputerSystemUpdate;
-use nv_redfish::core::Bmc;
+use nv_redfish::core::{Bmc, NavProperty};
 use nv_redfish::oem::hpe::server_boot_settings::HpeServerBootSettingsUpdate;
-use nv_redfish::schema::computer_system::{BootSource, BootUpdate};
+use nv_redfish::schema::computer_system::{
+    BootSource, BootUpdate, ComputerSystem as ComputerSystemSchema,
+};
 use serde_json::json;
 
 use crate::boot_order::standard::StandardBootOrder;
-use crate::boot_order::support::{
-    RedfishBootOrderExt as _, boot_order, display_name, matches_http_ipv4_device_path, reference,
-    uefi_device_path,
-};
+use crate::boot_order::support::RedfishBootOrderExt as _;
 use crate::resources::{RedfishResourcesExt as _, attribute_map};
 
 /// HPE iLO boot behavior.
@@ -68,10 +67,13 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
         cx: &OpCx<'_, B>,
         selector: &BootInterfaceSelector,
     ) -> Result<BootOrderStatus, PlatformError> {
-        let http_option = http_option(cx, selector).await?;
-        let order = boot_order(cx.system().await?);
+        let (eligible, order) = http_inventory(cx, selector).await?;
         Ok(BootOrderStatus {
-            boot_interface_first: order.first() == Some(&http_option),
+            boot_interface_first: order
+                .entries
+                .as_ref()
+                .and_then(|order| order.first())
+                .is_some_and(|first| eligible.contains(first)),
             disk_enabled: None,
             other_network_options_disabled: None,
         })
@@ -85,25 +87,33 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
         cx: &OpCx<'_, B>,
         selector: &BootInterfaceSelector,
     ) -> Result<DriverOutcome, PlatformError> {
-        let http_option = http_option(cx, selector).await?;
-        let mut order = boot_order(cx.system().await?);
+        let (eligible, HpeBootOrder { entries, etag }) = http_inventory(cx, selector).await?;
+        let mut order = entries.unwrap_or_default();
+        // Collection order is not boot priority. Ignore unlisted duplicates
+        // and promote the earliest eligible persistent reference.
         let position = order
             .iter()
-            .position(|entry| *entry == http_option)
+            .position(|entry| eligible.contains(entry))
             .ok_or_else(|| PlatformError::MissingBootOption {
-                description: format!("BootOrder entry {http_option}"),
+                description: format!("HTTP IPv4 BootOrder entry among {}", eligible.join(", ")),
             })?;
         order.swap(0, position);
         let update = ComputerSystemUpdate::builder()
             .with_boot(BootUpdate::builder().with_boot_order(order).build())
             .build();
         match cx
-            .system()
-            .await?
-            .update(&update)
+            .service_root()
+            .compat()
+            // iLO can send an error body with HTTP 200. A typed response lets
+            // the transport distinguish that reply from an updated System.
+            .update::<_, NavProperty<ComputerSystemSchema>>(
+                &cx.system().await?.raw().odata_id,
+                etag.as_ref(),
+                &update,
+            )
             .await
             .map(DriverOutcome::from)
-            .map_err(|error| cx.map_redfish_error(error))
+            .map_err(|error| cx.map_redfish_error(error.into()))
         {
             Err(PlatformError::Bmc {
                 message_id,
@@ -123,44 +133,35 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
 
 const UNABLE_TO_MODIFY_DURING_POST: &str = "UnableToModifyDuringSystemPOST";
 
-/// The reference of the selected interface's enabled HTTP IPv4 boot option.
-///
-/// OCP display names need not include a MAC, so a non-empty `UefiDevicePath`
-/// is authoritative and never overridden by `DisplayName`. When no device path
-/// is reported, `DisplayName` is matched on tokenized `HTTP`, `IPv4`, and MAC
-/// words.
-async fn http_option<B: Bmc>(
+/// Read eligible HTTP references and the individual System's persistent order.
+/// Several inventory entries can describe the same NIC; keep them until the
+/// caller can select the one firmware actually lists in BootOrder.
+async fn http_inventory<B: Bmc>(
     cx: &OpCx<'_, B>,
     selector: &BootInterfaceSelector,
-) -> Result<String, PlatformError> {
+) -> Result<(Vec<String>, HpeBootOrder), PlatformError> {
     let raw_mac = cx.boot_interface_mac(selector).await?;
     let Ok(mac) = raw_mac.parse::<MacAddress>() else {
         return Err(PlatformError::MissingBootOption {
             description: format!("HTTP IPv4 {}", raw_mac.to_uppercase()),
         });
     };
-    let mac_text = mac.to_string();
-    cx.boot_options()
+    let eligible: Vec<_> = cx
+        .boot_options()
         .await?
         .iter()
-        .find(|option| {
-            if option.enabled() == Some(false) {
-                return false;
-            }
-            if let Some(path) = uefi_device_path(option) {
-                matches_http_ipv4_device_path(path, mac)
-            } else {
-                let mut words =
-                    display_name(option).split(|c: char| !c.is_ascii_alphanumeric() && c != ':');
-                words.clone().any(|w| w.eq_ignore_ascii_case("HTTP"))
-                    && words.clone().any(|w| w.eq_ignore_ascii_case("IPv4"))
-                    && words.any(|w| w.eq_ignore_ascii_case(&mac_text))
-            }
-        })
-        .map(|option| reference(option).to_string())
-        .ok_or_else(|| PlatformError::MissingBootOption {
-            description: format!("HTTP IPv4 {mac_text}"),
-        })
+        .filter(|option| hpe_http_boot_option_matches(option, mac))
+        .filter_map(|option| option.raw().boot_option_reference.clone())
+        .collect();
+    if eligible.is_empty() {
+        return Err(PlatformError::MissingBootOption {
+            description: format!("HTTP IPv4 {mac}"),
+        });
+    }
+    let order = HpeBootOrder::read(cx.service_root(), &cx.system().await?.raw().odata_id)
+        .await
+        .map_err(|error| cx.map_redfish_error(error))?;
+    Ok((eligible, order))
 }
 
 /// Moves every persistent boot entry naming `category` to the front.
@@ -214,76 +215,225 @@ fn category_first(order: &[String], category: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use axum::http::{Method, StatusCode};
+    use bmc_mock::test_support::{record_writes, serve_https};
+    use nv_redfish::ServiceRoot;
+    use nv_redfish::bmc_http::reqwest::{Client, ClientParams};
+    use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
     use serde_json::json;
 
     use super::*;
     use crate::test_support::{Fixture, body, path};
 
-    /// iLO 5 v2.72 answers `If-Match: *` with 412, so the boot order goes
-    /// with the system's own ETag.
-    #[tokio::test]
-    async fn the_boot_order_is_written_with_the_system_etag() {
-        const SYSTEM: &str = "/redfish/v1/Systems/1";
+    const SYSTEM: &str = "/redfish/v1/Systems/1";
+
+    /// Supply duplicate HTTP options and a stale expanded System so tests
+    /// cannot accidentally use collection order as persistent priority.
+    fn http_fixture(order: &[&str], etag: Option<&str>) -> Fixture {
         const BOOT_OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
         let option = |id: &str, name: &str| {
             json!({"@odata.id": format!("{BOOT_OPTIONS}/{id}"), "Id": id, "Name": id,
                    "BootOptionReference": format!("Boot{id}"), "DisplayName": name})
         };
-        let bmc = Fixture::new("HPE", "", "1", "1")
+        // The stale expanded snapshot disagrees with both positive and negative status cases.
+        let expanded_order = if order.first() == Some(&"Boot0002") {
+            ["Boot0001", "Boot0004", "Boot0002"]
+        } else {
+            ["Boot0004", "Boot0002", "Boot0001"]
+        };
+        Fixture::new("HPE", "", "1", "1")
             .document(
                 SYSTEM,
-                json!({"@odata.id": SYSTEM, "@odata.etag": "W/\"B01D9781\"", "Id": "1",
+                json!({"@odata.id": SYSTEM, "@odata.etag": etag, "Id": "1",
                        "Name": "Computer System",
-                       "Boot": {"BootOrder": ["Boot0001", "Boot0002"],
+                       "Boot": {"BootOrder": order,
                                 "BootOptions": {"@odata.id": BOOT_OPTIONS}}}),
+            )
+            // The expanded member is stale in both priority and revision.
+            .document(
+                "/redfish/v1/Systems",
+                json!({"@odata.id": "/redfish/v1/Systems", "Name": "Systems",
+                    "@odata.type": "#ComputerSystemCollection.ComputerSystemCollection",
+                    "Members": [{"@odata.id": SYSTEM, "Id": "1", "Name": "System",
+                        "@odata.etag": "W/\"old\"",
+                        "Boot": {"BootOrder": expanded_order,
+                            "BootOptions": {"@odata.id": BOOT_OPTIONS}}}]}),
             )
             .document(
                 BOOT_OPTIONS,
                 json!({"@odata.id": BOOT_OPTIONS, "Name": "Boot Options",
                        "@odata.type": "#BootOptionCollection.BootOptionCollection",
-                       "Members": [{"@odata.id": format!("{BOOT_OPTIONS}/0001")},
+                       "Members": [{"@odata.id": format!("{BOOT_OPTIONS}/0003")},
+                                   {"@odata.id": format!("{BOOT_OPTIONS}/0004")},
+                                   {"@odata.id": format!("{BOOT_OPTIONS}/0001")},
                                    {"@odata.id": format!("{BOOT_OPTIONS}/0002")}]}),
+            )
+            // 0003 is unlisted; 0004 is listed below 0002. Neither may hide 0002.
+            .document(
+                &format!("{BOOT_OPTIONS}/0003"),
+                option("0003", "HTTP IPv4 Network Adapter - B8:3F:D2:D7:F7:4A"),
+            )
+            .document(
+                &format!("{BOOT_OPTIONS}/0004"),
+                option("0004", "HTTP IPv4 Network Adapter - B8:3F:D2:D7:F7:4A"),
             )
             .document(
                 &format!("{BOOT_OPTIONS}/0001"),
                 option("0001", "Embedded RAID"),
             )
-            .document(
-                &format!("{BOOT_OPTIONS}/0002"),
-                option("0002", "HTTP IPv4 Network Adapter - B8:3F:D2:D7:F7:4A"),
-            )
-            .build()
-            .await;
-        let cx = bmc.cx().await;
-        IloBootOrder
-            .configure(
-                &cx,
-                &BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4A".parse().expect("MAC")),
-            )
-            .await
-            .expect("configure succeeds");
-        let writes: Vec<_> = bmc
-            .writes()
-            .iter()
-            .map(|request| {
-                (
-                    path(request).to_string(),
-                    request.headers["if-match"]
-                        .to_str()
-                        .expect("ASCII")
-                        .to_string(),
-                    body(request),
-                )
+            .document(&format!("{BOOT_OPTIONS}/0002"), {
+                // Empty and absent paths both permit the legacy name fallback.
+                let mut entry = option("0002", "HTTP IPv4 Network Adapter - B8:3F:D2:D7:F7:4A");
+                entry["UefiDevicePath"] = json!("");
+                entry
             })
-            .collect();
-        assert_eq!(
-            writes,
-            [(
-                SYSTEM.to_string(),
-                "W/\"B01D9781\"".to_string(),
-                json!({"Boot": {"BootOrder": ["Boot0002", "Boot0001"]}}),
-            )]
+    }
+
+    /// iLO uses the individual System's order and revision, including when a
+    /// listed duplicate is already first. Firmware without an ETag remains
+    /// writable; neither path may select an unlisted collection duplicate.
+    #[tokio::test]
+    async fn persistent_priority_and_revision_control_http_boot() {
+        for (order, etag, ready, expected_order) in [
+            // Swap the earliest listed match, not the first collection match.
+            (
+                ["Boot0001", "Boot0002", "Boot0004"],
+                Some("W/\"B01D9781\""),
+                false,
+                ["Boot0002", "Boot0001", "Boot0004"],
+            ),
+            // An unlisted duplicate must not hide a ready entry; no ETag is legal.
+            (
+                ["Boot0002", "Boot0001", "Boot0004"],
+                None,
+                true,
+                ["Boot0002", "Boot0001", "Boot0004"],
+            ),
+        ] {
+            let bmc = http_fixture(&order, etag).build().await;
+            let cx = bmc.cx().await;
+            let selector = BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4A".parse().expect("MAC"));
+            assert_eq!(
+                IloBootOrder
+                    .status(&cx, &selector)
+                    .await
+                    .expect("boot status")
+                    .boot_interface_first,
+                ready,
+                "{order:?}"
+            );
+            IloBootOrder
+                .configure(&cx, &selector)
+                .await
+                .expect("configure succeeds");
+            let writes = bmc.writes();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(path(&writes[0]), SYSTEM);
+            assert_eq!(
+                body(&writes[0]),
+                json!({"Boot": {"BootOrder": expected_order}})
+            );
+            // The compatibility client uses a wildcard when both revision reads lack a tag.
+            assert_eq!(writes[0].headers["if-match"], etag.unwrap_or("*"));
+        }
+    }
+
+    /// A matching inventory entry is not permission to insert a new reference
+    /// into iLO's persistent order. Diagnose the missing listed entry without writing.
+    #[tokio::test]
+    async fn unlisted_http_options_do_not_write_the_boot_order() {
+        let bmc = http_fixture(&["Boot0001"], None).build().await;
+        let cx = bmc.cx().await;
+        let selector = BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4A".parse().expect("MAC"));
+        let result = IloBootOrder.configure(&cx, &selector).await;
+        assert!(
+            matches!(result, Err(PlatformError::MissingBootOption { ref description })
+            if description == "HTTP IPv4 BootOrder entry among Boot0003, Boot0004, Boot0002"),
+            "{result:?}"
         );
+        assert!(bmc.writes().is_empty());
+    }
+
+    /// iLO's HTTP 200 replies can still reject a write. Exercise the production
+    /// decoder, retaining its success message and the driver's existing POST exception.
+    #[tokio::test]
+    async fn http_write_replies_preserve_ilo_error_semantics() {
+        for (status, message_id, completes) in [
+            // A rejected write is not a successfully decoded arbitrary JSON entity.
+            (
+                StatusCode::OK,
+                "iLO.2.0.InvalidOperationForSystemState",
+                false,
+            ),
+            // Firmware's explicit success message is accepted by the compatibility layer.
+            (StatusCode::OK, "Base.1.0.Success", true),
+            // IPv4 tolerates this POST refusal; later status checks verify the order.
+            (
+                StatusCode::BAD_REQUEST,
+                "iLO.2.0.UnableToModifyDuringSystemPOST",
+                true,
+            ),
+            // The POST exception must not suppress an unrelated rejected write.
+            (
+                StatusCode::PRECONDITION_FAILED,
+                "Base.1.0.PreconditionFailed",
+                false,
+            ),
+        ] {
+            let (router, identity) = http_fixture(
+                &["Boot0001", "Boot0002"],
+                Some("W/\"revision\""),
+            )
+            .respond(
+                Method::PATCH,
+                SYSTEM,
+                status,
+                Some(json!({
+                    "error": {"code": "iLO.0.10.ExtendedInfo", "message": "See ExtendedInfo",
+                        "@Message.ExtendedInfo": [{"MessageId": message_id}]}
+                })),
+            )
+            .into_router();
+            let (router, writes) = record_writes(router);
+            let (mut server, url) = serve_https("ilo-boot-write-reply", router);
+            let client = Client::with_params(
+                ClientParams::new()
+                    .accept_invalid_certs(true)
+                    .timeout(Duration::from_secs(5)),
+            )
+            .expect("test HTTP client");
+            let bmc = Arc::new(HttpBmc::new(
+                client,
+                url,
+                BmcCredentials::new("root".into(), "password".into()),
+                CacheSettings::with_capacity(0),
+            ));
+            let root = ServiceRoot::new(bmc.clone()).await.expect("service root");
+            let cx = OpCx::new(bmc.as_ref(), &root, &identity);
+            let selector = BootInterfaceSelector::Mac("B8:3F:D2:D7:F7:4A".parse().expect("MAC"));
+            let result = IloBootOrder.configure(&cx, &selector).await;
+            server.stop().await.expect("join mock server");
+            assert_eq!(
+                writes.lock().expect("recorded writes").len(),
+                1,
+                "{message_id}"
+            );
+            if completes {
+                assert!(
+                    matches!(result, Ok(DriverOutcome::Complete)),
+                    "{message_id}: {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(PlatformError::Bmc { message_id: Some(ref actual), .. })
+                    if actual == message_id),
+                    "{message_id}: {result:?}"
+                );
+            }
+        }
     }
 
     /// Disabled options are skipped, a non-empty `UefiDevicePath` is
@@ -292,10 +442,10 @@ mod tests {
     /// device path.
     #[tokio::test]
     async fn http_option_skips_disabled_and_trusts_uefi_device_path() {
-        const SYSTEM: &str = "/redfish/v1/Systems/1";
         const BOOT_OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
         let mac = "B8:3F:D2:D7:F7:4A";
-        let path_ok = "PciRoot(0x1)/MAC(B83FD2D7F74A)/IPv4(0.0.0.0)/Dns(192.0.2.53)/Uri()";
+        let path_ok =
+            "PciRoot(0x1)/Pci(0x1,0x0)/MAC(b83fd2d7f74a)/IPv4(0.0.0.0)/Dns(192.0.2.53)/Uri()";
         let path_pxe = "PciRoot(0x1)/MAC(B83FD2D7F74A,0x1)/IPv4(0.0.0.0)";
         let path_mixed = format!("{path_ok},MAC(020000000002)/IPv4(0.0.0.0)");
         let bmc = Fixture::new("HPE", "", "1", "1")
@@ -315,11 +465,21 @@ mod tests {
                     "@odata.id": BOOT_OPTIONS, "Name": "Boot Options",
                     "@odata.type": "#BootOptionCollection.BootOptionCollection",
                     "Members": [
+                        {"@odata.id": format!("{BOOT_OPTIONS}/0005")},
                         {"@odata.id": format!("{BOOT_OPTIONS}/0001")},
                         {"@odata.id": format!("{BOOT_OPTIONS}/0002")},
                         {"@odata.id": format!("{BOOT_OPTIONS}/0003")},
                         {"@odata.id": format!("{BOOT_OPTIONS}/0004")},
                     ],
+                }),
+            )
+            // A matching resource Id is not a declared firmware reference.
+            .document(
+                &format!("{BOOT_OPTIONS}/0005"),
+                json!({
+                    "@odata.id": format!("{BOOT_OPTIONS}/0005"), "Id": "Boot0001", "Name": "0005",
+                    "BootOptionReference": null, "BootOptionEnabled": true,
+                    "DisplayName": format!("HTTP IPv4 - {mac}"), "UefiDevicePath": path_ok
                 }),
             )
             // Disabled option with matching path must be skipped.
@@ -361,7 +521,6 @@ mod tests {
                 json!({
                     "@odata.id": format!("{BOOT_OPTIONS}/0004"), "Id": "0004", "Name": "0004",
                     "BootOptionReference": "Boot0004",
-                    "BootOptionEnabled": true,
                     "DisplayName": "OCP 3.0 Port 1",
                     "UefiDevicePath": path_ok,
                 }),
@@ -372,10 +531,11 @@ mod tests {
         let selector = BootInterfaceSelector::Mac(mac.parse().expect("MAC"));
 
         assert_eq!(
-            http_option(&cx, &selector)
+            http_inventory(&cx, &selector)
                 .await
-                .expect("HTTP option found"),
-            "Boot0004"
+                .expect("HTTP option found")
+                .0,
+            ["Boot0004"]
         );
     }
 

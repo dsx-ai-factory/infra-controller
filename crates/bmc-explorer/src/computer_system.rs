@@ -28,7 +28,7 @@ use model::site_explorer::{
 };
 use nv_redfish::computer_system::boot_option::UefiDevicePath as BootOptionUefiDevicePath;
 use nv_redfish::computer_system::{
-    Bios, BootOption, ComputerSystem, SecureBoot, SecureBootCurrentBootType,
+    Bios, BootOption, BootOptionReference, ComputerSystem, SecureBoot, SecureBootCurrentBootType,
 };
 use nv_redfish::ethernet_interface::{EthernetInterface, UefiDevicePath as EthUefiDevicePath};
 use nv_redfish::oem::nvidia::NvidiaComputerSystem;
@@ -70,6 +70,10 @@ pub(crate) struct ExploredComputerSystem<B: Bmc> {
     pub(crate) system: ComputerSystem<B>,
     pub(crate) bios: Option<Bios<B>>,
     pub(crate) boot_options: Option<Vec<BootOption<B>>>,
+    /// HPE inventory uses the individual System, even without a selected NIC.
+    /// `None` means not requested; `Some(Err)` retains a failed read instead of
+    /// silently falling back to the expanded System's possibly stale order.
+    pub(super) hpe_order: Option<Result<bmc_platform::HpeBootOrder, nv_redfish::Error<B>>>,
     ethernet_interfaces: Vec<EthernetInterface<B>>,
     oem_nvidia_bluefield: Option<NvidiaComputerSystem<B>>,
     secure_boot: Option<SecureBoot<B>>,
@@ -140,6 +144,7 @@ impl<B: Bmc> ExploredComputerSystem<B> {
             system,
             bios,
             boot_options,
+            hpe_order: None,
             ethernet_interfaces,
             oem_nvidia_bluefield,
             processors,
@@ -327,22 +332,47 @@ impl<B: Bmc> ExploredComputerSystem<B> {
         }
 
         let boot_order = self.boot_options.as_ref().and_then(|boot_options| {
-            self.system.boot_order().map(|order| ModelBootOrder {
-                boot_order: order
-                    .iter()
-                    .filter_map(|boot_ref| {
-                        boot_options
-                            .iter()
-                            .find(|opt| opt.boot_reference() == *boot_ref)
-                            .map(|opt| ModelBootOption {
-                                id: opt.raw().id.clone(),
-                                display_name: opt
-                                    .display_name()
-                                    .map(|v| v.to_string())
-                                    .unwrap_or("".into()),
-                                uefi_device_path: opt.uefi_device_path().map(|v| v.to_string()),
-                                boot_option_enabled: opt.enabled(),
-                            })
+            let order = self.persistent_order()?;
+            let options = if matches!(
+                hw_type,
+                Some(hw::HwType::Gb200 | hw::HwType::DgxGb300 | hw::HwType::SupermicroGb300)
+            ) {
+                // Inventory and setup must resolve the same Id/description
+                // aliases; otherwise the report can silently lose its first entry.
+                let order = order.iter().map(ToString::to_string).collect::<Vec<_>>();
+                bmc_platform::gbx00_ordered_boot_options(&order, boot_options).ok()?
+            } else {
+                let options = order.iter().map(|boot_ref| {
+                    boot_options.iter().find(|opt| {
+                        if self.hpe_order.is_some() {
+                            !boot_ref.inner().is_empty()
+                                && opt.raw().boot_option_reference.as_deref()
+                                    == Some(*boot_ref.inner())
+                        } else {
+                            opt.boot_reference() == *boot_ref
+                        }
+                    })
+                });
+                // This field holds resolved options, not raw references. Like
+                // GBx00 above, iLO needs every entry to resolve, including the
+                // tail. Setup independently compares the actual first reference.
+                if self.hpe_order.is_some() {
+                    options.collect::<Option<Vec<_>>>()?
+                } else {
+                    options.flatten().collect()
+                }
+            };
+            Some(ModelBootOrder {
+                boot_order: options
+                    .into_iter()
+                    .map(|opt| ModelBootOption {
+                        id: opt.raw().id.clone(),
+                        display_name: opt
+                            .display_name()
+                            .map(|v| v.to_string())
+                            .unwrap_or("".into()),
+                        uefi_device_path: opt.uefi_device_path().map(|v| v.to_string()),
+                        boot_option_enabled: opt.enabled(),
                     })
                     .collect(),
             })
@@ -399,6 +429,21 @@ impl<B: Bmc> ExploredComputerSystem<B> {
         Ok(Some(SecureBootStatus {
             is_enabled: enabled && current_boot == SecureBootCurrentBootType::Enabled,
         }))
+    }
+
+    /// Use the same iLO observation for setup status and inventory. When no
+    /// separate snapshot was needed, preserve the collection's original view.
+    pub(super) fn persistent_order(&self) -> Option<Vec<BootOptionReference<&str>>> {
+        match &self.hpe_order {
+            Some(Err(_)) => None,
+            Some(Ok(order)) => order.entries.as_ref().map(|entries| {
+                entries
+                    .iter()
+                    .map(|r| BootOptionReference::new(r.as_str()))
+                    .collect()
+            }),
+            None => self.system.boot_order(),
+        }
     }
 
     pub(crate) fn boot_order_first_option(&self) -> Option<&BootOption<B>> {
