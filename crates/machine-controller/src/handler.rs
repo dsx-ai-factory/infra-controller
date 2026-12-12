@@ -13889,7 +13889,12 @@ impl HostUpgradeState {
         };
 
         let current_versions = endpoint.find_all_versions(&fw_info, *firmware_type);
-        if current_versions.is_empty() {
+        // Entries the BMC lists without a version have not reported the new
+        // firmware yet (some BMCs blank them for a while after an upgrade), so
+        // they keep the host waiting like a version that does not match.
+        let unreported_versions =
+            endpoint.matching_inventories_without_version(&fw_info, *firmware_type);
+        if current_versions.is_empty() && unreported_versions == 0 {
             tracing::error!(%machine_id, "Could no longer find current versions");
             return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
                 HostReprovisionState::CheckingFirmwareRepeatV2 {
@@ -13900,13 +13905,15 @@ impl HostUpgradeState {
             )));
         };
 
-        let versions_match_final_version = current_versions.iter().all(|v| *v == final_version);
+        let versions_match_final_version =
+            unreported_versions == 0 && current_versions.iter().all(|v| *v == final_version);
         if !versions_match_final_version {
             tracing::warn!(
                 %machine_id,
                 bmc_ip_address = %endpoint.address,
                 %final_version,
                 current_versions = ?current_versions,
+                unreported_versions,
                 "Not all firmware versions match"
             );
         }
@@ -13928,7 +13935,12 @@ impl HostUpgradeState {
             {
                 if *reset_retry_count >= MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES {
                     let reason = format!(
-                        "firmware version did not converge after completed update for {firmware_type}: expected {final_version}, found {current_versions:?} after {reset_retry_count} reset retries"
+                        "firmware version did not converge after completed update for {firmware_type}: expected {final_version}, found {current_versions:?}{} after {reset_retry_count} reset retries",
+                        if unreported_versions > 0 {
+                            format!(" and {unreported_versions} without a version")
+                        } else {
+                            String::new()
+                        }
                     );
                     tracing::warn!(
                         %machine_id,

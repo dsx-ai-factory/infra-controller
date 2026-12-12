@@ -171,6 +171,74 @@ async fn new_firmware_reported_wait_retries_reset_after_timeout(pool: PgPool) {
     assert_eq!(*reset_retry_count, 1);
 }
 
+/// Right after an upgrade some BMCs list a component with a blank version until
+/// they read it again. Blank is not an answer: the host keeps waiting for the new
+/// version (and resets again once the wait runs out) instead of moving on as if the
+/// component were no longer listed.
+#[sqlx_test]
+async fn new_firmware_reported_wait_treats_blank_versions_as_not_reported(pool: PgPool) {
+    let TestContext { mut env, mh } = TestContext::init(pool).await;
+    mh.put_in_new_firmware_reported_wait(chrono::Utc::now().timestamp() - 31 * 60, 0)
+        .await;
+
+    let bmc_ip = mh
+        .host
+        .machine()
+        .await
+        .status
+        .bmc_info
+        .ip_addr()
+        .expect("fixture host should have a BMC address");
+    let mut txn = env.test_harness.db_txn().await;
+    let mut endpoint = db::explored_endpoints::find_by_ips(txn.as_mut(), vec![bmc_ip])
+        .await
+        .unwrap()
+        .pop()
+        .expect("host Site Explorer report should exist");
+    let mut blanked = 0;
+    for inventory in endpoint
+        .report
+        .service
+        .iter_mut()
+        .flat_map(|service| service.inventories.iter_mut())
+        .filter(|inventory| inventory.version.as_deref() == Some("1.12.0"))
+    {
+        inventory.version = Some("    ".to_string());
+        blanked += 1;
+    }
+    assert!(blanked > 0, "fixture should report UEFI 1.12.0");
+    assert_eq!(
+        db::explored_endpoints::try_update(
+            endpoint.address,
+            endpoint.report_version,
+            &endpoint.report,
+            endpoint.waiting_for_explorer_refresh,
+            txn.as_mut(),
+        )
+        .await
+        .unwrap(),
+        db::ConditionalWrite::Applied(()),
+    );
+    txn.commit().await.unwrap();
+
+    env.run_single_iteration().await;
+
+    let machine = mh.host.machine().await;
+    let ManagedHostState::HostReprovision {
+        reprovision_state, ..
+    } = machine.current_state()
+    else {
+        panic!("Not in HostReprovision");
+    };
+    let HostReprovisionState::NewFirmwareReportedWait {
+        reset_retry_count, ..
+    } = reprovision_state
+    else {
+        panic!("expected NewFirmwareReportedWait, got {reprovision_state:?}");
+    };
+    assert_eq!(*reset_retry_count, 1);
+}
+
 #[sqlx_test]
 async fn new_firmware_reported_wait_fails_after_reset_retry_limit(pool: PgPool) {
     let TestContext { mut env, mh } = TestContext::init(pool).await;
