@@ -927,6 +927,16 @@ impl MachineStateHandler {
 
         if mh_snapshot.host_snapshot.decommission_requested
             && mh_snapshot.instance.is_none()
+            // Firmware may still be running or restoring lockdown. Only its
+            // safely restored failure can yield to decommission before completion.
+            && !matches!(
+                &mh_state,
+                ManagedHostState::NicFirmwareUpdating { operation }
+                    if !matches!(
+                        operation.phase,
+                        model::machine::nic_firmware::NicFirmwarePhase::Failed { .. }
+                    )
+            )
             && !matches!(
                 mh_state,
                 ManagedHostState::ForceDeletion | ManagedHostState::Decommissioning { .. }

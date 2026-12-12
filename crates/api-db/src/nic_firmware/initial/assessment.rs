@@ -194,6 +194,31 @@ where
     if changes.is_empty() {
         return Ok(Check::Current(current));
     }
+    // A verified update can retain an older writer's evidence. Another
+    // identical flash cannot resolve that history, so keep the obligation visible.
+    if let Some(InitialNicFirmwareStage::Requalifying { submitted, .. }) =
+        &baseline.initial_preparation
+        && cards.iter().any(|card| {
+            let device = &devices[card.device_index];
+            card.versions_match
+                && baseline.cards.iter().any(|approved| {
+                    approved.matches_hardware(device)
+                        && submitted.contains(&approved.selector)
+                        && approved.firmware == card.resolution.entry.firmware
+                        && approved.image.sha256 == card.resolution.entry.image.sha256
+                })
+                && baseline
+                    .writes
+                    .iter()
+                    .any(|write| write.affects_observed(device, &card.resolution.entry.firmware))
+        })
+    {
+        return Ok(wait(
+            pending,
+            "verified NIC firmware still has unresolved write evidence; reconciliation is required",
+            None,
+        ));
+    }
     let Some(options) = options else {
         return Ok(wait(
             pending,

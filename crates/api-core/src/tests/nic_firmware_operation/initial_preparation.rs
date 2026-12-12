@@ -690,26 +690,36 @@ async fn initial_preparation_without_updates_needs_no_update_slot(pool: sqlx::Pg
     .unwrap();
     txn.commit().await.unwrap();
     let mut site_version = None;
-    for (scenario, policy, devices) in [
+    for (scenario, policy, devices, historical_write) in [
         // A profile's existence alone does not select any firmware for this host.
-        ("no selected policy", Policy::None, None),
+        ("no selected policy", Policy::None, None, false),
+        // Re-ingestion preserves an unselected legacy write through boot configuration.
+        (
+            "unselected historical write with pending boot verification",
+            Policy::None,
+            None,
+            true,
+        ),
         // A site selection has nothing to update on a host with no eligible NICs.
         (
             "site policy with empty inventory",
             Policy::Site,
             Some(Vec::new()),
+            false,
         ),
         // The public API accepts a machine profile before its empty inventory arrives.
         (
             "machine profile with empty inventory",
             Policy::Machine,
             Some(Vec::new()),
+            false,
         ),
         // A selected NIC already at the requested version needs no update slot.
         (
             "selected version is current",
             Policy::Site,
             Some(vec![device(&target)]),
+            false,
         ),
     ] {
         let mut txn = env.db_txn().await;
@@ -766,6 +776,41 @@ async fn initial_preparation_without_updates_needs_no_update_slot(pool: sqlx::Pg
             saved_baseline(&env, id).await.initial_preparation,
             Some(InitialNicFirmwareStage::Discovery),
         );
+        let retained_history = if historical_write {
+            // A reset can preserve this approval and legacy write while initial
+            // discovery creates Discovery. No selected policy makes it due here.
+            let prior = fixtures::verified_card("previous-card", "ConnectX-7");
+            let mut txn = env.db_txn().await;
+            db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+                baseline.cards.push(prior);
+                baseline.record_cx7_write();
+            })
+            .await
+            .unwrap();
+            let desired = db::machine_desired_boot_interface::get(&mut txn, &id)
+                .await
+                .unwrap()
+                .expect("ingestion selects the host boot interface");
+            let pending = db::machine_desired_boot_interface::force_reconcile(
+                txn.as_mut(),
+                &id,
+                &desired.value,
+                model::machine_boot_interface::BootInterfaceSelectionAuthority::Existing,
+            )
+            .await
+            .unwrap()
+            .desired;
+            txn.commit().await.unwrap();
+            let before = saved_baseline(&env, id).await;
+            assert_eq!(
+                before.initial_preparation,
+                Some(InitialNicFirmwareStage::Discovery)
+            );
+            assert_eq!(before.writes.len(), 1);
+            Some((before, pending))
+        } else {
+            None
+        };
         host.host().reboot_completed().await;
         if let Some(devices) = devices.as_ref() {
             env.run_machine_state_controller_iteration_until_state_condition(&id, 5, |m| {
@@ -824,6 +869,43 @@ async fn initial_preparation_without_updates_needs_no_update_slot(pool: sqlx::Pg
             assert_eq!(report.observed_at, observed_at, "{scenario}");
             assert!(report.received_at.is_some(), "{scenario}");
         }
+        if let Some((before, pending)) = &retained_history {
+            env.run_machine_state_controller_iteration_until_state_condition(&id, 10, |m| {
+                matches!(m.current_state(), ManagedHostState::BootConfiguring { .. })
+            })
+            .await;
+            let during_boot = saved_baseline(&env, id).await;
+            assert_eq!(during_boot.cards, before.cards, "{scenario}");
+            assert_eq!(during_boot.writes, before.writes, "{scenario}");
+            assert_eq!(
+                during_boot.initial_preparation,
+                Some(InitialNicFirmwareStage::Checked { cards: Vec::new() }),
+                "{scenario}: a historical write must not become an ingestion obligation"
+            );
+            // Resume the final boot step rather than replaying vendor setup. The
+            // attached DPU must report the current network configuration before
+            // the real boot verification can complete this generation.
+            host.network_configured(&env).await;
+            let mut txn = env.db_txn().await;
+            db::machine::update_state(
+                &mut txn,
+                &id,
+                &ManagedHostState::BootConfiguring {
+                    desired_version: pending.version,
+                    desired_boot_interface: pending.value.clone(),
+                    post_lock_verification_retry_count: 0,
+                    boot_config_state: model::machine::ReadyBootConfigState::LockHost {
+                        post_lock_action: None,
+                        recovery: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            env.redfish_sim.set_is_bios_setup(true);
+            env.redfish_sim.set_is_boot_order_setup(true);
+        }
         env.run_machine_state_controller_iteration_until_state_matches(
             &id,
             10,
@@ -849,6 +931,22 @@ async fn initial_preparation_without_updates_needs_no_update_slot(pool: sqlx::Pg
         let saved = db::nic_firmware::baseline::find(&env.pool, id)
             .await
             .unwrap();
+        if let Some((mut before, pending)) = retained_history {
+            before.initial_preparation = None;
+            assert_eq!(
+                saved,
+                Some(before),
+                "{scenario}: ingestion must preserve the unselected history without a readiness hold"
+            );
+            let boot = machine(&env, id)
+                .await
+                .status
+                .boot_interface_status_observation
+                .expect("boot verification must be persisted before Ready");
+            assert_eq!(boot.config_version, pending.version, "{scenario}");
+            assert!(!boot.assumed, "{scenario}");
+            continue;
+        }
         if devices.as_ref().is_none_or(Vec::is_empty) {
             assert!(saved.is_none(), "{scenario}");
         }

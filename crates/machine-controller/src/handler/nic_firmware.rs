@@ -76,7 +76,13 @@ pub(super) async fn handle(
     });
     let stop_reason = machine_failure_reason
         .clone()
-        .or_else(|| ownership_failure(snapshot, &operation.purpose));
+        .or_else(|| ownership_failure(snapshot, &operation.purpose))
+        .or_else(|| {
+            snapshot.host_snapshot.decommission_requested.then(|| {
+                "decommission requested; no further NIC firmware targets will be started"
+                    .to_string()
+            })
+        });
     if let Some(reason) = stop_reason {
         let recovering = matches!(
             operation.phase,
