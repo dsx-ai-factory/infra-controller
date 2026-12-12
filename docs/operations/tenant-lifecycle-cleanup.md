@@ -341,7 +341,45 @@ or not reported, NICo performs the following additional storage cleanup:
 When a BOSS controller reports zero drives, NICo skips BOSS secure erase and
 volume creation. Scout host cleanup and post-cleanup validation still run.
 
-If the Redfish job fails, NICo retries the job path and, if required, power-cycles the host as part of the recovery loop.
+NICo retries a failed submission on each controller iteration in the submit
+sub-state. Submission errors appear in `Reason` and do not start power
+recovery or consume the job recovery budget.
+
+After five minutes in the current polling sub-state, a failed job, a job
+needing intervention, or an error reading its status can trigger power
+recovery. NICo powers the host off if it isn't already off, resets the BMC,
+then powers the host on if it isn't already on and returns to submission.
+NICo allows four recoveries per operation: the recovery count starts at
+zero, and a count of three still allows recovery.
+
+Once recovery is exhausted and that grace period has elapsed, NICo clears
+the job ID and returns to submission without power recovery if it classifies
+the job as failed or the status read returns HTTP 404. This classification
+includes jobs that completed with errors or failed during scheduling, even
+if the raw Redfish state is not `Failed`. For other status read errors or a
+job needing intervention, NICo keeps the ID and continues polling. The
+drivers backend can report a Dell job as needing intervention where the
+legacy backend reports it as running. Neither backend discards the job in
+that case.
+
+Check the `Reason` field in
+`nico-admin-cli -a <core-api-url> managed-host show <machine-id>`. When
+recovery is exhausted, polling errors and waits report that recovery attempts
+are used up and manual intervention is needed, with the underlying detail.
+This includes waits on a newly submitted job. A submission error reports the
+submit operation and the underlying error. If connecting to the BMC fails
+before submission, NICo sends no storage request; a transport error during
+the storage request does not establish whether the BMC received it.
+
+Repair the BMC using your site's approved procedure, then check `Reason`
+again. If the failure persists, contact your site's hardware support team.
+
+Check Redfish job status if a job exists. A successful submission without a
+vendor job ID leaves NICo in the polling sub-state with a missing-job-ID
+error; NICo does not submit again from that state. Do not create `VD_0` by
+hand: let NICo submit volume creation and verify the resulting job. An empty
+volume collection does not resume erase. Erase advances after the
+decommission job completes or through the existing pre-job zero-drive skip.
 
 ### InfiniBand Cleanup
 
@@ -419,9 +457,9 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
 | `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining Service VPC interfaces on the instance, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
-| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, or skipping the erase because the controller reports zero drives. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
+| `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, skipping the erase because the controller reports zero drives, or handling a decommission submission or job failure. | Check iDRAC lockdown state, Redfish job status if a job exists, and BOSS controller reachability. See [Dell BOSS Cleanup](#dell-boss-cleanup). |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |
-| `WaitingForCleanup/CreateBossVolume` | NICo is recreating the Dell BOSS virtual disk. | Check Redfish job status and confirm the recreated volume is `VD_0`. |
+| `WaitingForCleanup/CreateBossVolume` | NICo is recreating the Dell BOSS virtual disk or handling a volume creation submission or job failure. | Check Redfish job status if a job exists and confirm the recreated volume is `VD_0`. See [Dell BOSS Cleanup](#dell-boss-cleanup). |
 | `BomValidating/UpdatingInventory` | Cleanup completed and NICo is validating inventory. | Check BMC reachability, inventory collection, firmware update status, and blocking health reports. |
 | `Failed` with `NVMECleanFailed` | Storage cleanup failed. | Keep the host out of allocation, inspect the cleanup error message, remediate the storage issue, and rerun the approved cleanup recovery path. |
 

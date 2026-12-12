@@ -2868,6 +2868,9 @@ pub enum SetBootOrderState {
     CheckBootOrder,
 }
 
+/// Last iteration eligible for automated BOSS job recovery (the initial iteration is zero).
+pub const MAX_BOSS_JOB_RECOVERY_ITERATION: u32 = 3;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub struct SecureEraseBossContext {
@@ -3854,7 +3857,23 @@ pub fn state_sla(
             }
             _ => StateSla::with_sla(slas::ASSIGNED, time_in_state),
         },
-        ManagedHostState::WaitingForCleanup { .. } => {
+        ManagedHostState::WaitingForCleanup { cleanup_state, .. } => {
+            let iteration = match cleanup_state {
+                CleanupState::SecureEraseBoss {
+                    secure_erase_boss_context,
+                } => secure_erase_boss_context.iteration,
+                CleanupState::CreateBossVolume {
+                    create_boss_volume_context,
+                } => create_boss_volume_context.iteration,
+                _ => None,
+            };
+            if iteration.unwrap_or_default() > MAX_BOSS_JOB_RECOVERY_ITERATION {
+                // Resubmission and polling reset the age but do not restore the budget.
+                return StateSla {
+                    sla: Some(std::time::Duration::ZERO),
+                    time_in_state_above_sla: true,
+                };
+            }
             StateSla::with_sla(slas::WAITING_FOR_CLEANUP, time_in_state)
         }
         ManagedHostState::Created => StateSla::with_sla(slas::CREATED, time_in_state),
@@ -6169,12 +6188,39 @@ mod tests {
             ])
         };
         let seconds = |value| Some(std::time::Duration::from_secs(value));
-        // ConfigVersion::invalid() makes breached rows deterministic; the sole
-        // ConfigVersion::initial() row is the below-SLA countercheck.
+        // Use an old version for elapsed-time breaches and a fresh one for
+        // counterchecks that must not depend on an expired timer.
         let stale = |state| Inputs {
             state,
             state_version: ConfigVersion::invalid(),
             aggregate_health: health_report_with_alerts(vec![]),
+        };
+        let fresh = |state| Inputs {
+            state,
+            state_version: ConfigVersion::initial(),
+            aggregate_health: health_report_with_alerts(vec![]),
+        };
+        let erase = |iteration| ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::SecureEraseBoss {
+                secure_erase_boss_context: SecureEraseBossContext {
+                    boss_controller_id: "BOSS.1".to_string(),
+                    secure_erase_jid: None,
+                    iteration: Some(iteration),
+                    secure_erase_boss_state: SecureEraseBossState::SecureEraseBoss,
+                },
+            },
+            cleanup_context: CleanupContext::Deprovision,
+        };
+        let create = |iteration| ManagedHostState::WaitingForCleanup {
+            cleanup_state: CleanupState::CreateBossVolume {
+                create_boss_volume_context: CreateBossVolumeContext {
+                    boss_controller_id: "BOSS.1".to_string(),
+                    create_boss_volume_jid: Some("JID_boss".to_string()),
+                    iteration: Some(iteration),
+                    create_boss_volume_state: CreateBossVolumeState::WaitForJobScheduled,
+                },
+            },
+            cleanup_context: CleanupContext::Deprovision,
         };
 
         check_values(
@@ -6365,6 +6411,26 @@ mod tests {
                         cleanup_state: CleanupState::Init,
                         cleanup_context: CleanupContext::Deprovision,
                     }),
+                    expect: (seconds(1_800), true),
+                },
+                Check {
+                    scenario: "resubmitting erase does not clear an exhausted recovery budget",
+                    input: fresh(erase(MAX_BOSS_JOB_RECOVERY_ITERATION + 1)),
+                    expect: (seconds(0), true),
+                },
+                Check {
+                    scenario: "polling a new create job does not clear an exhausted recovery budget",
+                    input: fresh(create(MAX_BOSS_JOB_RECOVERY_ITERATION + 1)),
+                    expect: (seconds(0), true),
+                },
+                Check {
+                    scenario: "the last eligible recovery iteration still allows a fresh state",
+                    input: fresh(erase(MAX_BOSS_JOB_RECOVERY_ITERATION)),
+                    expect: (seconds(1_800), false),
+                },
+                Check {
+                    scenario: "a host with recovery left can still breach the elapsed-time SLA",
+                    input: stale(erase(MAX_BOSS_JOB_RECOVERY_ITERATION)),
                     expect: (seconds(1_800), true),
                 },
                 Check {
