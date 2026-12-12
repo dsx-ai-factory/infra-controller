@@ -1072,7 +1072,7 @@ Tenant access is bounded by the access tier of the Tenant's default routing prof
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the caller organization
-	@param profileName Use the lowercase REST name for a built-in profile or the exact configured name for a custom profile. URL-encode reserved characters.
+	@param profileName Lowercase REST name for a built-in profile or the exact configured name for a custom profile. URL-encode reserved characters.
 	@return ApiGetSiteRoutingProfileDefinitionRequest
 */
 func (a *SiteAPIService) GetSiteRoutingProfileDefinition(ctx context.Context, org string, profileName string) ApiGetSiteRoutingProfileDefinitionRequest {

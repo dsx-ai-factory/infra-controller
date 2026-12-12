@@ -192,74 +192,15 @@ This restriction exists because FNN VPC behavior depends on the tenant's permitt
 
 ### Process for Changing a Tenant's Routing Profile
 
-Changing a Tenant's default routing profile can be done via either the gRPC admin-cli or the REST API. The following is a safe operational sequence for changing a Tenant's routing profile:
+A Tenant's default routing profile can be changed via either the REST API (preferred route) or the [`nico-admin-cli`](#using-the-admin-cli). Follow this sequence for either method:
 
-1. Confirm the Tenant's current default routing profile
+1. Confirm the tenant's current default routing profile.
 2. Confirm that the destination routing profile is already defined in `fnn.routing_profiles` on the API server.
 3. Verify that the tenant has no active FNN VPCs.
 4. Update the tenant's `routing_profile_type`.
-5. Create new VPCs for that tenant using the updated profile policy.
+5. Verify that the tenant's default routing profile was successfully updated.
 
 If the tenant has active FNN VPCs, those VPCs must be deleted before the tenant profile can be changed. Non-FNN VPCs can remain active.
-
-### Using the admin-cli
-
-The gRPC admin-cli supports tenant profile updates through the `tenant update` command.
-
-The tenant organization ID is required as a positional argument:
-
-```bash
-nico-admin-cli tenant update <tenant-org> -p <profile>
-```
-
-**Examples**
-
-```bash
-nico-admin-cli tenant update example-org -p EXTERNAL
-nico-admin-cli tenant update example-org -p INTERNAL
-nico-admin-cli tenant update example-org -p PRIVILEGED_INTERNAL
-nico-admin-cli tenant update example-org -p MAINTENANCE
-```
-
-The `-p` flag accepts any string. The supplied value must exactly match a key defined in `fnn.routing_profiles` in the API server configuration. The API validates the name and returns `NOT_FOUND` if the profile does not exist in the configuration.
-
-As an alternative to checking the site configuration file, use the gRPC admin-cli to view the configured routing profiles and their names:
-
-```bash
-nico-admin-cli routing-profile show
-```
-
-Use one of the returned names as the `-p` value.
-
-Through REST, a `PROVIDER_ADMIN` or `PROVIDER_VIEWER` whose Provider owns the Site can list the same definitions with `GET /v2/org/{org}/nico/site/routing-profile?siteId=<site-id>` or retrieve one with `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. The optional `internal` and `minimumAccessTier` query parameters filter the list. A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site can also use these endpoints for profiles whose access tier is numerically greater than or equal to that of the Tenant's default profile. The list omits other profiles. Retrieving one by name, or setting `minimumAccessTier` below the default's tier, fails with HTTP 403. Use a returned `name` as `defaultRoutingProfile` in the [REST update](#using-the-rest-api).
-
-This is the recommended workflow for changing a tenant's routing profile using the admin-cli:
-
-1. Review the current tenant record:
-
-   `nico-admin-cli tenant show <tenant-org>`
-
-2. Confirm the existence of the desired new routing profile within the list of configured profiles:
-
-   `nico-admin-cli routing-profile show`
-
-3. Confirm that the tenant has no active FNN VPCs.
-
-4. Apply the update:
-
-   ```bash
-   nico-admin-cli tenant update <tenant-org> -p INTERNAL
-   ```
-
-The CLI also supports an optional version-match flag:
-
-```bash
-nico-admin-cli tenant update <tenant-org> -p INTERNAL -v <current-version>
-```
-
-This flag is optional. It is not a verbosity setting, but is used for optimistic concurrency checking and causes the update to be rejected if the tenant record has changed since it was last reviewed.
-
-If the tenant still has active FNN VPCs, the command will fail. In this case, the existing FNN VPCs must be removed before the tenant routing profile can be changed.
 
 ### Using the REST API
 
@@ -305,20 +246,24 @@ This is the recommended workflow for changing a Tenant's routing profile using t
    Authorization: Bearer <access-token>
    ```
 
-   In the response, `defaultRoutingProfile` is the Tenant's current default, and `permittedRoutingProfiles` lists the names of the profiles the Tenant may select at the Site. If the Tenant has effective TargetedInstanceCreation there, the list contains the default and every profile whose access tier is equal to or numerically higher than the default's; otherwise, it contains only the default. A Provider receives the same list, which describes the Tenant's choices rather than the profiles the Provider may assign.
+   In the response, `defaultRoutingProfile` is the Tenant's current default, and `permittedRoutingProfiles` lists the names of the profiles the Tenant may select at the Site. If the Tenant has effective TargetedInstanceCreation there, the list contains the default and every profile whose access tier is equal to or numerically higher than the default's; otherwise, it contains only the default. A Provider receives the same list, which describes the Tenant's choices rather than the profiles the Provider may assign. If the default is empty, a `PROVIDER_ADMIN` must set the initial profile through the Tenant ID endpoint before tenant self-service can be used.
 
 2. Confirm that the desired routing profile is defined at the Site and that the caller may assign it:
 
    - A `PROVIDER_ADMIN` can assign any routing profile defined at the Site.
    - A `TENANT_ADMIN` can change its own default only if its Tenant has effective TargetedInstanceCreation at the Site, and the desired profile must appear in the `permittedRoutingProfiles` returned in step 1. Otherwise, the update fails with HTTP 403.
 
-   To see full profile definitions rather than only their names, send the following request in the caller's own org. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` whose Provider owns the Site receives every profile. A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site sends it in the Tenant's org, such as `example-tenant`, and receives only profiles whose access tier is equal to or numerically higher than that of its default:
+   To see full profile definitions rather than only their names, send the following request in the caller's own org. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` whose Provider owns the Site receives every profile. A `TENANT_ADMIN` whose Tenant has effective TargetedInstanceCreation at the Site sends the request to the Tenant's org, such as `example-tenant`, and receives only profiles whose access tier is equal to or numerically higher than that of its default:
 
    ```http
    GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08 HTTP/1.1
    Host: api.example.com
    Authorization: Bearer <access-token>
    ```
+
+   By default this request will return only 20 results at a time. Users can append the query parameters `pageSize=<value>` and `pageNumber=<value>` to the URL to control how many results are returned and which page of results they see. Ex: `GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08&pageSize=50&pageNumber=2`.
+
+   Users may add the optional `internal` and `minimumAccessTier` query parameters to filter the list. Providers can also access a single routing profile definition at `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. Retrieving one by name, or setting `minimumAccessTier` below the default's tier, fails with HTTP 403 for Tenant users.
 
 3. Confirm that the Tenant has no active FNN VPCs.
 
@@ -351,6 +296,67 @@ This is the recommended workflow for changing a Tenant's routing profile using t
      "defaultRoutingProfile": "external"
    }
    ```
+
+5. Verify the update by repeating step 1.
+
+### Using the admin-cli
+
+The gRPC admin-cli supports tenant profile updates through the `tenant update` command.
+
+The tenant organization ID is required as a positional argument:
+
+```bash
+nico-admin-cli tenant update <tenant-org> -p <profile>
+```
+
+**Examples**
+
+```bash
+nico-admin-cli tenant update example-org -p EXTERNAL
+nico-admin-cli tenant update example-org -p INTERNAL
+nico-admin-cli tenant update example-org -p PRIVILEGED_INTERNAL
+nico-admin-cli tenant update example-org -p MAINTENANCE
+```
+
+The `-p` flag accepts any string. The supplied value must exactly match a key defined in `fnn.routing_profiles` in the API server configuration. The API validates the name and returns `NOT_FOUND` if the profile does not exist in the configuration.
+
+As an alternative to checking the site configuration file, use the gRPC admin-cli to view the configured routing profiles and their names:
+
+```bash
+nico-admin-cli routing-profile show
+```
+
+Use one of the returned names as the `-p` value.
+
+This is the recommended workflow for changing a tenant's routing profile using the admin-cli:
+
+1. Review the current tenant record:
+
+   `nico-admin-cli tenant show <tenant-org>`
+
+2. Confirm the existence of the desired new routing profile within the list of configured profiles:
+
+   `nico-admin-cli routing-profile show`
+
+3. Confirm that the tenant has no active FNN VPCs.
+
+4. Apply the update:
+
+   ```bash
+   nico-admin-cli tenant update <tenant-org> -p INTERNAL
+   ```
+
+5. Verify the update by repeating step 1.
+
+The CLI also supports an optional version-match flag:
+
+```bash
+nico-admin-cli tenant update <tenant-org> -p INTERNAL -v <current-version>
+```
+
+This flag is optional. It is not a verbosity setting, but is used for optimistic concurrency checking and causes the update to be rejected if the tenant record has changed since it was last reviewed.
+
+If the tenant still has active FNN VPCs, the command will fail. In this case, the existing FNN VPCs must be removed before the tenant routing profile can be changed.
 
 ### Operational implication
 

@@ -4322,7 +4322,7 @@ paths:
       - name: profileName
         in: path
         required: true
-        description: Use the lowercase REST name for a built-in profile or the exact configured name for a custom profile. URL-encode reserved characters.
+        description: Lowercase REST name for a built-in profile or the exact configured name for a custom profile. URL-encode reserved characters.
         schema:
           type: string
           minLength: 1
