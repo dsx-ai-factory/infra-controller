@@ -77,7 +77,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"machine-capability":        1,
 		"audit":                     2,
 		"network-security-group":    5,
-		"machine-validation":        11,
+		"machine-validation":        15,
 		"dpu-extension-service":     7,
 		"sku":                       5,
 		"task":                      3,
@@ -288,6 +288,11 @@ func TestNewAPIRoutes(t *testing.T) {
 			siteMachineValidationPath := "/org/:orgName/" + cfg.GetAPIName() + "/site/:siteID/machine-validation/machine/:machineID"
 			assertRouteExists(t, got, http.MethodGet, siteMachineValidationPath+"/runs")
 			assertRouteExists(t, got, http.MethodGet, siteMachineValidationPath+"/results")
+
+			machineValidationTestRevisionPath := "/org/:orgName/" + cfg.GetAPIName() + "/site/:siteID/machine-validation/test/:id/version/:version"
+			for _, action := range []string{"verify", "approve-full-host", "enable", "disable"} {
+				assertRouteExists(t, got, http.MethodPost, machineValidationTestRevisionPath+"/"+action)
+			}
 
 			expectedMachineBatchPath := "/org/:orgName/" + cfg.GetAPIName() + "/expected-machine/batch"
 			assertRouteExists(t, got, http.MethodPost, expectedMachineBatchPath)

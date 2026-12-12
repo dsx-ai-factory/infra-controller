@@ -95,6 +95,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	case strings.HasPrefix(commandName, "machine ") && parameter == "chassisId":
 		descriptor.ResourceType = "machine-chassis"
 		descriptor.ParentParameter = "machineId"
+	case strings.HasPrefix(commandName, "machine validation test ") && (parameter == "testId" || parameter == "version"):
+		descriptor.FreeFormReason = "Machine validation test revisions have no published list API; enter the testID and version returned by machine validation test create"
 	}
 
 	if descriptor.ResourceType == "rule" || descriptor.ResourceType == "task-run" || descriptor.ResourceType == "domain" {
