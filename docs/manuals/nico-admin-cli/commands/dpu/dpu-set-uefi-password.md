@@ -11,7 +11,7 @@ the device (via Redfish)
 
 ```text
 nico-admin-cli dpu set-uefi-password <-q|--query>
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -23,24 +23,6 @@ Set DPU UEFI password directly on the device (via Redfish)
 `-q, --query <QUERY>`
 
 ID, IPv4, MAC or hostname of the machine to query
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

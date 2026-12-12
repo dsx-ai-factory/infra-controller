@@ -4,6 +4,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -47,8 +48,39 @@ func TestAPIDpuExtensionServiceObservabilityConfigPrometheus_Validate(t *testing
 	}
 }
 
+// TestAPIDpuExtensionServiceCreateRequest_Validate verifies valid service definitions pass and invalid fields return validation errors so unsupported requests can be rejected.
 func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 	validUUID := uuid.New().String()
+
+	// Keep the chart data valid so these cases isolate service type and deployment type.
+	for _, tc := range []struct {
+		name           string
+		serviceType    string
+		deploymentType *string
+		data           string
+	}{
+		// Pod services have no DPF service-facing interface configuration.
+		{name: "Pod rejects service VPC interfaces", serviceType: DpuExtensionServiceTypeKubernetesPod,
+			data: "apiVersion: v1\nkind: Pod\nmetadata:\n  name: test\nspec:\n  containers:\n  - name: test\n    image: test:latest"},
+		// Baseline services deploy without an instance attachment carrying service VPC IDs.
+		{name: "baseline rejects service VPC interfaces", serviceType: DpuExtensionServiceTypeDpfHelmChart,
+			deploymentType: cutil.GetPtr(cdbm.DpuExtensionServiceDeploymentTypeBaseline),
+			data:           `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Supply a supported address family so the unsupported service configuration drives rejection.
+			request := APIDpuExtensionServiceCreateRequest{
+				Name: "service-vpc", ServiceType: tc.serviceType, DeploymentType: tc.deploymentType,
+				SiteID: validUUID, Data: tc.data,
+				ServiceVpcInterfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}},
+			}
+
+			// Verify the interface field owns the validation failure.
+			var fields validation.Errors
+			require.ErrorAs(t, request.Validate(), &fields)
+			require.Contains(t, fields, "serviceVpcInterfaces")
+		})
+	}
 
 	tests := []struct {
 		desc                    string
@@ -57,6 +89,37 @@ func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 		expectedValidationField string
 		expectedValidationError string
 	}{
+		// Keep the Helm request valid apart from its family to prove create invokes element validation.
+		{
+			desc: "error when service VPC address family is unsupported",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:                 "test-service",
+				ServiceType:          DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:            cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:               validUUID,
+				Data:                 `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`,
+				ServiceVpcInterfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: "DualStack"}}, // Exercise a family outside the supported enum.
+			},
+			expectErr:               true,
+			expectedValidationField: "serviceVpcInterfaces",
+		},
+		// Supply valid families on a valid Helm request so create must enforce the list limit.
+		{
+			desc: "error when service VPC interface count exceeds the limit",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`,
+				ServiceVpcInterfaces: APIServiceVpcInterfaceRequirements{ // Exceed the list limit while keeping both elements valid.
+					{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4},
+					{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6},
+				},
+			},
+			expectErr:               true,
+			expectedValidationField: "serviceVpcInterfaces",
+		},
 		{
 			desc: "ok when only required fields are provided",
 			obj: APIDpuExtensionServiceCreateRequest{
@@ -755,7 +818,10 @@ func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			// Validate the complete request so nested interface rules run through the DTO.
 			err := tc.obj.Validate()
+
+			// Attribute invalid fields explicitly so unrelated errors cannot satisfy the rejection cases.
 			assert.Equal(t, tc.expectErr, err != nil)
 			if tc.expectedValidationField != "" {
 				var fieldErrors validation.Errors
@@ -772,12 +838,35 @@ func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 	}
 }
 
+// TestAPIDpuExtensionServiceUpdateRequest_Validate verifies valid updates pass and invalid supplied fields return validation errors so malformed replacements can be rejected.
 func TestAPIDpuExtensionServiceUpdateRequest_Validate(t *testing.T) {
 	tests := []struct {
-		desc      string
-		obj       APIDpuExtensionServiceUpdateRequest
-		expectErr bool
+		desc                    string
+		obj                     APIDpuExtensionServiceUpdateRequest
+		expectErr               bool
+		expectedValidationField string
 	}{
+		// Omit unrelated PATCH fields so an invalid family isolates update's nested element validation.
+		{
+			desc: "error when service VPC address family is unsupported",
+			obj: APIDpuExtensionServiceUpdateRequest{
+				ServiceVpcInterfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: "DualStack"}}, // Exercise a family outside the supported enum.
+			},
+			expectErr:               true,
+			expectedValidationField: "serviceVpcInterfaces",
+		},
+		// Keep both families valid so update must enforce the complete replacement list's count limit.
+		{
+			desc: "error when service VPC interface count exceeds the limit",
+			obj: APIDpuExtensionServiceUpdateRequest{
+				ServiceVpcInterfaces: APIServiceVpcInterfaceRequirements{ // Exceed the list limit while keeping both elements valid.
+					{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4},
+					{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6},
+				},
+			},
+			expectErr:               true,
+			expectedValidationField: "serviceVpcInterfaces",
+		},
 		{
 			desc: "ok when name is updated",
 			obj: APIDpuExtensionServiceUpdateRequest{
@@ -921,8 +1010,16 @@ func TestAPIDpuExtensionServiceUpdateRequest_Validate(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
+			// Validate the complete request so nested interface rules run through the DTO.
 			err := tc.obj.Validate()
+
+			// Attribute invalid fields explicitly so unrelated errors cannot satisfy the rejection cases.
 			assert.Equal(t, tc.expectErr, err != nil)
+			if tc.expectedValidationField != "" {
+				var fieldErrors validation.Errors
+				require.ErrorAs(t, err, &fieldErrors)
+				require.Contains(t, fieldErrors, tc.expectedValidationField)
+			}
 			if err != nil {
 				fmt.Println(err.Error())
 			}
@@ -1079,7 +1176,7 @@ func TestNewAPIDpuExtensionService(t *testing.T) {
 			assert.Equal(t, tc.dbdes.VersionInfo.HasCredentials, ades.VersionInfo.HasCredentials)
 			assert.Equal(t, tc.dbdes.VersionInfo.Created, ades.VersionInfo.Created)
 			assert.Equal(t, tc.dbdes.VersionInfo.Observability.GetConfigs()[0].GetPrometheus().Endpoint, ades.VersionInfo.Observability.Configs[0].Prometheus.Endpoint)
-			assert.Equal(t, tc.dbdes.ActiveVersions, ades.ActiveVersions)
+			assert.Equal(t, append([]string{}, tc.dbdes.ActiveVersions...), ades.ActiveVersions)
 			assert.Equal(t, tc.dbdes.Status, ades.Status)
 			assert.Equal(t, tc.dbdes.Created, ades.Created)
 			assert.Equal(t, tc.dbdes.Updated, ades.Updated)
@@ -1117,6 +1214,7 @@ func TestAPIDpuExtensionServiceCredentials_ToProto(t *testing.T) {
 
 // TestAPIDpuExtensionServiceCreateRequest_ToProto verifies placement survives the
 // REST-to-Core boundary so baseline publication cannot become attachment-based deployment.
+// Service VPC requirements must also retain their address family when sent to Core.
 func TestAPIDpuExtensionServiceCreateRequest_ToProto(t *testing.T) {
 	t.Run("populated request maps fields through", func(t *testing.T) {
 		desc := "primary"
@@ -1158,17 +1256,25 @@ func TestAPIDpuExtensionServiceCreateRequest_ToProto(t *testing.T) {
 		assert.Nil(t, req.Observability)
 	})
 	t.Run("DpfHelmChart maps to the DPF service type", func(t *testing.T) {
+		// Supply IPv4 requirements with valid Helm placement and chart data to isolate interface conversion.
 		descr := APIDpuExtensionServiceCreateRequest{
-			Name:        "svc-d",
-			ServiceType: DpuExtensionServiceTypeDpfHelmChart,
-			DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
-			SiteID:      uuid.NewString(),
-			Data:        `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","deployInCluster":false,"security":{"privileged":false,"spiffe":{}}}`,
+			ServiceVpcInterfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}, // Exercise the demand-driven service network.
+			Name:                 "svc-d",
+			ServiceType:          DpuExtensionServiceTypeDpfHelmChart,
+			DpuTarget:            cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+			SiteID:               uuid.NewString(),
+			Data:                 `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","deployInCluster":false,"security":{"privileged":false,"spiffe":{}}}`,
 		}
+
+		// Validate the complete declaration before converting it to the Core request.
 		require.NoError(t, descr.Validate())
 		req := descr.ToProto("svc-id-5", "org-1")
+
+		// Preserve the Helm definition, interface family, and DPU target in the proto request.
 		assert.Equal(t, corev1.DpuExtensionServiceType_DPF_HELM_CHART, req.ServiceType)
 		assert.Equal(t, descr.Data, req.Data)
+		require.Len(t, req.ServiceVpcInterfaces, 1)
+		assert.Equal(t, corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4, req.ServiceVpcInterfaces[0].AddressFamily)
 		require.NotNil(t, req.DpuTarget)
 		assert.Equal(t, corev1.DpuExtensionServiceDpuTarget_DPU_EXTENSION_SERVICE_DPU_TARGET_ALL_ACTIVE, *req.DpuTarget)
 	})
@@ -1206,7 +1312,42 @@ func TestAPIDpuExtensionServiceCreateRequest_ToProto(t *testing.T) {
 
 }
 
+// TestAPIDpuExtensionServiceUpdateRequest_ToProto proves omission and explicit removal remain distinct so Core can enforce complete service network updates.
 func TestAPIDpuExtensionServiceUpdateRequest_ToProto(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		body        string
+		wantPresent bool
+		wantFamily  corev1.ServiceVpcAddressFamily
+	}{
+		// The handler fills omitted requirements from the stored service before calling Core.
+		{name: "omitted interfaces", body: `{}`},
+		// JSON null follows the same omission contract as other optional PATCH fields.
+		{name: "null interfaces", body: `{"serviceVpcInterfaces":null}`},
+		// An explicit empty list must reach Core as a present wrapper to remove the network.
+		{name: "remove interfaces", body: `{"serviceVpcInterfaces":[]}`, wantPresent: true},
+		// A populated replacement must retain its address family inside the update wrapper.
+		{name: "IPv6 interfaces", body: `{"serviceVpcInterfaces":[{"addressFamily":"IPv6"}]}`, wantPresent: true,
+			wantFamily: corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Decode the HTTP representation so nil versus empty slice presence is exercised.
+			var request APIDpuExtensionServiceUpdateRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.body), &request))
+			require.NoError(t, request.Validate())
+
+			// Convert the complete replacement without supplying omitted requirements.
+			got := request.ToProto("service-id")
+			require.Equal(t, tc.wantPresent, got.ServiceVpcInterfaces != nil)
+			if tc.wantFamily != corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_UNSPECIFIED {
+				require.Len(t, got.ServiceVpcInterfaces.Interfaces, 1)
+				assert.Equal(t, tc.wantFamily, got.ServiceVpcInterfaces.Interfaces[0].AddressFamily)
+			} else if tc.wantPresent {
+				assert.Empty(t, got.ServiceVpcInterfaces.Interfaces)
+			}
+		})
+	}
+
 	t.Run("populated request maps fields through", func(t *testing.T) {
 		name := "svc-b"
 		data := "kind: Pod V2"
@@ -1236,15 +1377,101 @@ func TestAPIDpuExtensionServiceUpdateRequest_ToProto(t *testing.T) {
 
 // TestNewAPIDpuExtensionServiceSummary verifies nested service summaries expose
 // baseline placement so instance-facing responses do not hide deployment policy.
+// It also verifies service VPC address families survive conversion, nil requirements become an empty response list, and literal JSON field names remain stable.
 func TestNewAPIDpuExtensionServiceSummary(t *testing.T) {
-	// Construct a persisted baseline registration, which has no instance target.
-	stored := &cdbm.DpuExtensionService{
-		ID: uuid.New(), Name: "baseline-summary", ServiceType: DpuExtensionServiceTypeDpfHelmChart,
-		DeploymentType: cdbm.DpuExtensionServiceDeploymentTypeBaseline,
-	}
-	got := NewAPIDpuExtensionServiceSummary(stored)
+	for _, tc := range []struct {
+		name           string
+		deploymentType string
+		dpuTarget      *string
+		interfaces     cdbm.ServiceVpcInterfaceRequirements
+		want           APIServiceVpcInterfaceRequirements
+		wantJSON       string
+	}{
+		// Baseline placement has no host target and must expose the absence of a service network.
+		{name: "baseline without a service network", deploymentType: cdbm.DpuExtensionServiceDeploymentTypeBaseline,
+			want: APIServiceVpcInterfaceRequirements{}, wantJSON: `[]`},
+		// Instance-facing summaries must retain the required family of a demand-driven service.
+		{name: "demand-driven service network", deploymentType: cdbm.DpuExtensionServiceDeploymentTypeDemandDriven,
+			dpuTarget:  cutil.GetPtr(cdbm.DpuExtensionServiceDpuTargetAll),
+			interfaces: cdbm.ServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}},
+			want:       APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}, wantJSON: `[{"addressFamily":"IPv6"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Supply placement and requirements independently so their mappings cannot substitute for each other.
+			stored := &cdbm.DpuExtensionService{
+				ID: uuid.New(), Name: "service-summary", ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DeploymentType: tc.deploymentType, DpuTarget: tc.dpuTarget, ServiceVpcInterfaces: tc.interfaces,
+			}
+			got := NewAPIDpuExtensionServiceSummary(stored)
 
-	// The summary must carry placement alongside service type and target absence.
-	assert.Equal(t, cdbm.DpuExtensionServiceDeploymentTypeBaseline, got.DeploymentType)
-	assert.Nil(t, got.DpuTarget)
+			// Preserve both the deployment policy and the interface requirements in nested responses.
+			assert.Equal(t, tc.deploymentType, got.DeploymentType)
+			assert.Equal(t, tc.dpuTarget, got.DpuTarget)
+			assert.Equal(t, tc.want, got.ServiceVpcInterfaces)
+
+			// Literal JSON keys catch matching mistakes in response and consumer field tags.
+			encoded, err := json.Marshal(got)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(encoded, &fields))
+			assert.JSONEq(t, tc.wantJSON, string(fields["serviceVpcInterfaces"]))
+		})
+	}
+}
+
+// TestAPIServiceVpcInterfaceRequirements_Validate verifies unsupported families and extra interfaces fail validation so invalid service network declarations are rejected.
+func TestAPIServiceVpcInterfaceRequirements_Validate(t *testing.T) {
+	cases := []struct {
+		name       string
+		interfaces APIServiceVpcInterfaceRequirements
+		wantError  bool
+	}{
+		// IPv4 remains an explicit family rather than the protobuf unspecified default.
+		{name: "IPv4", interfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}}},
+		// IPv6 has a distinct Core enum and must also be accepted.
+		{name: "IPv6", interfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6}}},
+		// A missing family cannot identify the IP configuration Core must allocate.
+		{name: "missing family", interfaces: APIServiceVpcInterfaceRequirements{{}}, wantError: true},
+		// Unknown values must fail validation instead of becoming the unspecified enum.
+		{name: "unknown family", interfaces: APIServiceVpcInterfaceRequirements{{AddressFamily: "DualStack"}}, wantError: true},
+		// Core supports only one service-facing interface per service definition.
+		{name: "multiple interfaces", interfaces: APIServiceVpcInterfaceRequirements{
+			{AddressFamily: cdbm.ServiceVpcAddressFamilyIPv4}, {AddressFamily: cdbm.ServiceVpcAddressFamilyIPv6},
+		}, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Validate the complete list so element validation and the count limit both run.
+			err := tc.interfaces.Validate()
+
+			// Reject only the unsupported declaration selected by this case.
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestNewAPIDpuExtensionServiceObservability(t *testing.T) {
+	tests := []struct {
+		name string
+		in   *cdbm.DpuExtensionServiceObservability
+	}{
+		{name: "nil input returns nil", in: nil},
+		{name: "nil inner proto initializes empty configs slice", in: &cdbm.DpuExtensionServiceObservability{}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := NewAPIDpuExtensionServiceObservability(tc.in)
+			if tc.in == nil {
+				assert.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, []APIDpuExtensionServiceObservabilityConfig{}, got.Configs)
+		})
+	}
 }

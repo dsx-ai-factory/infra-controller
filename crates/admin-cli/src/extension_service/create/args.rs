@@ -27,7 +27,7 @@ use crate::errors::{CarbideCliError, CarbideCliResult};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    long_about = "Create an extension service. A demand-driven DPF Helm chart requires dpf.enabled = true in the Core site configuration. Core returns FAILED_PRECONDITION if DPF is disabled."
+    long_about = "Create an extension service. A DOCA Platform Framework (DPF) Helm chart service requires DPF to be enabled in the Core site configuration (`enabled = true` in the `[dpf]` table, the default). Core returns FAILED_PRECONDITION if DPF is disabled."
 )]
 #[command(after_long_help = "\
 EXAMPLES:
@@ -81,7 +81,7 @@ pub(crate) struct Args {
         long,
         value_enum,
         help = "Declare one service interface for a demand-driven DPF Helm chart. Omit for no service network",
-        long_help = "Declare one service interface for a demand-driven DPF Helm chart. Omit for no service network. A new IPv4 registration stays in Creating until at least one supported DPF deployment lists ipv4 in service_vpc_enabled_address_families. Before enabling IPv4, install and qualify the DHCP CNI runtime and IPv4 NetworkAttachmentDefinition (NAD). Core accepts IPv6 declarations and holds them in Creating while IPv6 registration reconciliation is unavailable. Instance activation also requires family enablement on every target DPU's deployment. Core admits new IPv4 service VPC attachments when their activation prerequisites are satisfied and rejects new IPv6 attachments with FAILED_PRECONDITION. Admitted attachments can remain Pending when current service endpoint observations are missing."
+        long_help = "Declare one service interface for a DPF Helm chart. Omit for no service network. A new registration stays in Creating until at least one supported DPF deployment lists the family in its `service_vpc_enabled_address_families` setting. Attaching the service to an instance also requires the family on every target DPU's deployment. Before you enable a family, install and verify its Container Network Interface (CNI) runtime and NetworkAttachmentDefinition (NAD). IPv4 uses the DHCP CNI plugin, and IPv6 uses `nico-service-vpc-ipam`. Verify attachments on a test (canary) instance before you attach other workloads. Enabling a family admits attachments on every DPU of that deployment, so restrict who can change attachments until verification completes. Core does not check the CNI runtime or NAD. Attaching the service also requires conditions that Core checks, for example a physical host interface on a VPC network for each target DPU, FNN virtualization for the selected VPC and those host VPCs, and an eligible prefix for the family in the selected VPC. An admitted attachment can remain Pending until Core observes its service interfaces."
     )]
     service_vpc_family: Option<ServiceVpcAddressFamily>,
 

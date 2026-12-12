@@ -79,6 +79,7 @@ pub mod network_monitor;
 pub mod nvue; // pub so that integration tests can read nvue::PATH
 mod ovs;
 mod periodic_config_fetcher;
+mod runtime;
 mod service_network;
 mod supplemental_config;
 mod sysfs;
@@ -248,6 +249,67 @@ fn contains_unsupported_pem_begin_marker(contents: &[u8]) -> bool {
         search_offset = begin_offset + PEM_BEGIN_MARKER.len();
     }
     false
+}
+
+/// Atomically replaces the host IPAM executable so CNI never runs a partially copied binary.
+///
+/// # Arguments
+/// * `source` - Executable packaged in the agent image; a failed read preserves the installed copy.
+/// * `directory` - Mounted host CNI directory where the fixed executable name is installed.
+fn install_service_vpc_ipam(source: &Path, directory: &Path) -> eyre::Result<()> {
+    // Copy into the destination filesystem so rename can replace the executable atomically.
+    let mut executable = std::fs::File::open(source)
+        .wrap_err_with(|| format!("opening service-VPC IPAM executable {}", source.display()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).wrap_err_with(|| {
+        format!(
+            "creating temporary service-VPC IPAM executable in {}",
+            directory.display()
+        )
+    })?;
+    std::io::copy(&mut executable, &mut temporary).wrap_err_with(|| {
+        format!(
+            "copying service-VPC IPAM executable {} into {}",
+            source.display(),
+            directory.display()
+        )
+    })?;
+    temporary
+        .as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o755))
+        .wrap_err_with(|| {
+            format!(
+                "setting service-VPC IPAM executable permissions in {}",
+                directory.display()
+            )
+        })?;
+    temporary.as_file().sync_all().wrap_err_with(|| {
+        format!(
+            "syncing temporary service-VPC IPAM executable in {}",
+            directory.display()
+        )
+    })?;
+
+    // Retain the installed executable through drain and DEL; Core owns address reclamation.
+    // Close the writable file before rename to prevent ETXTBSY during concurrent CNI execution.
+    temporary
+        .into_temp_path()
+        .persist(directory.join("nico-service-vpc-ipam"))
+        .map_err(|error| error.error)
+        .wrap_err_with(|| {
+            format!(
+                "installing service-VPC IPAM executable in {}",
+                directory.display()
+            )
+        })?;
+    std::fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .wrap_err_with(|| {
+            format!(
+                "syncing service-VPC IPAM directory {} after executable publication",
+                directory.display()
+            )
+        })?;
+    Ok(())
 }
 
 fn install_bootstrap_ca(contents: &[u8], output_path: &Path) -> eyre::Result<()> {
@@ -451,12 +513,18 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                 tracing::warn!("Upgrades disabled. Dev only");
             }
 
+            // Share accepted responses so IPAM cannot retain a withdrawn endpoint reservation.
+            let network_config = Arc::new(arc_swap::ArcSwapOption::default());
             let local_api = {
+                let network_config = network_config.clone();
                 let minter = node_jwt_minter.clone();
                 let socket_path = agent.forge_system.local_api_socket.clone();
                 async move {
                     loop {
-                        if let Err(error) = local_api::serve(minter.clone(), &socket_path).await {
+                        if let Err(error) =
+                            local_api::serve(minter.clone(), &socket_path, network_config.clone())
+                                .await
+                        {
                             tracing::warn!(target: "node_auth", %error, "node-auth: agent local API server failed; retrying");
                         }
                         tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -485,6 +553,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
                     carbide_client_config,
                     agent,
                     *options,
+                    network_config,
                 ) => result.wrap_err("main_loop error exit"),
                 () = local_api => unreachable!("the agent local API retry loop cannot finish"),
             };
@@ -514,6 +583,18 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
         // Init-container entry point: provision the CA + snapshot hardware to the shared volume.
         // Output path is fixed (HW_CACHE_PATH) so the main container can always find it.
         Some(AgentCommand::InitContainer(options)) => {
+            // Publish the executable before the main agent starts serving reservations.
+            if let Some(directory) = options.service_vpc_cni_bin_dir.clone() {
+                // Keep copying and fsync on a blocking thread while preserving init-container ordering.
+                tokio::task::spawn_blocking(move || {
+                    install_service_vpc_ipam(
+                        Path::new("/usr/bin/nico-service-vpc-ipam"),
+                        &directory,
+                    )
+                })
+                .await
+                .wrap_err("joining service-VPC IPAM installation task")??;
+            }
             provision_bootstrap_ca(&options, &agent.forge_system.root_ca).await?;
             enumerate_and_save_hardware().await?;
             util::save_host_nameservers()?;
@@ -599,12 +680,15 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
             let forge_api_server = agent.forge_system.api_server.clone();
             let periodic_config_fetcher = periodic_config_fetcher::PeriodicConfigFetcher::new(
                 periodic_config_fetcher::PeriodicConfigFetcherConfig {
+                    network_config: Arc::default(),
                     config_fetch_interval: Duration::from_secs(
                         agent.period.network_config_fetch_secs,
                     ),
                     machine_id,
-                    forge_api: forge_api_server.clone(),
-                    carbide_client_config: Arc::clone(&carbide_client_config),
+                    source: Arc::new(periodic_config_fetcher::LinuxConfigSource {
+                        forge_api: forge_api_server.clone(),
+                        carbide_client_config: Arc::clone(&carbide_client_config),
+                    }),
                 },
                 crate::instrumentation::get_event_instrumentation(),
             )

@@ -56,8 +56,12 @@ spec:
           env:
             - name: CONFIG_FILE_PATH
               value: /app/config.yaml
+            {{- $reservedEnv := list "CONFIG_FILE_PATH" }}
+            {{- if .Values.caBundle }}
+            {{- $reservedEnv = append $reservedEnv "SSL_CERT_FILE" }}
+            {{- end }}
             {{- range $k, $v := .Values.extraEnv }}
-            {{- if has $k (list "CONFIG_FILE_PATH" "SSL_CERT_FILE") }}
+            {{- if has $k $reservedEnv }}
             {{- fail (printf "extraEnv must not override chart-managed variable %s" $k) }}
             {{- end }}
             - name: {{ $k }}

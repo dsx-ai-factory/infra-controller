@@ -54,20 +54,36 @@ pub(crate) enum CmdReport {
         about = "Create a new report with a given config.",
         visible_alias = "c"
     )]
+    #[command(
+        long_about = "Create a measurement report. In JSON and YAML, --extended adds value_id, report_id, and the creation timestamp (ts) to each report value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Create(Create),
 
     #[clap(about = "Delete a report by ID.", visible_alias = "d")]
+    #[command(
+        long_about = "Delete a report by ID. In JSON and YAML, --extended adds value_id, report_id, and the creation timestamp (ts) to each report value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Delete(Delete),
 
     #[clap(
         about = "Promote a specific journal entry to an active bundle",
         visible_alias = "p"
     )]
+    #[command(
+        long_about = "Promote a report to an active bundle. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Promote(Promote),
 
     #[clap(
         about = "Mark a specific journal entry as a revoked bundle.",
         visible_alias = "r"
+    )]
+    #[command(
+        long_about = "Use a report to create a revoked bundle. In JSON and YAML, --extended adds value_id, bundle_id, and the creation timestamp (ts) to each bundle value.",
+        defer = crate::cfg::cli_options::show_extended
     )]
     Revoke(Revoke),
 
@@ -209,12 +225,24 @@ Show all reports for a machine:
 ")]
 pub(crate) enum ShowFor {
     #[clap(about = "Show a report ID.")]
+    #[command(
+        long_about = "Show a report by ID. In JSON and YAML, --extended adds value_id, report_id, and the creation timestamp (ts) to each report value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Id(ShowForId),
 
     #[clap(about = "Show reports for a machine.")]
+    #[command(
+        long_about = "Show reports for a machine. In JSON and YAML, --extended adds value_id, report_id, and the creation timestamp (ts) to each report value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Machine(ShowForMachine),
 
     #[clap(about = "Show all reports.")]
+    #[command(
+        long_about = "Show all reports. In JSON and YAML, --extended adds value_id, report_id, and the creation timestamp (ts) to each report value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     All(ShowForAll),
 }
 

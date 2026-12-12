@@ -288,6 +288,16 @@ fn narrower_identity_outranks_broader_rules() {
             ],
         },
         Case {
+            scenario: "LP30 uses LPX drivers without DPU assumptions",
+            identity: identity("NVIDIA", Some("LP30")),
+            expect: vec![
+                (Bios, driver(NvidiaLpxBios)),
+                (BootOrder, driver(NvidiaLpxBootOrder)),
+                (Dpu, Unsupported),
+                (SuperNic, Unsupported),
+            ],
+        },
+        Case {
             scenario: "DGX Viking",
             identity: viking(),
             expect: vec![
@@ -307,6 +317,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Dpu, driver(NvidiaBlueField2Dpu)),
                 (Power, driver(NvidiaBlueFieldPower)),
+                (Firmware, driver(NvidiaBlueFieldFirmware)),
             ],
         },
         Case {
@@ -315,6 +326,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Dpu, driver(NvidiaBlueField4Dpu)),
                 (Power, driver(NvidiaBlueField4Power)),
+                (Firmware, driver(NvidiaBlueFieldFirmware)),
                 (Bios, driver(NvidiaBlueField4Bios)),
                 (BootOrder, driver(NvidiaBlueFieldBootOrder)),
             ],
@@ -365,6 +377,7 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (Lockdown, driver(LenovoGb300Lockdown)),
                 (Bios, driver(LenovoGb300Bios)),
+                (Firmware, driver(LenovoGb300Firmware)),
                 (Attestation, driver(NvidiaHgxAttestation)),
             ],
         },

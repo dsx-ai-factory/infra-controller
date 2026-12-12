@@ -75,7 +75,8 @@ Even if a site has legacy objects that use `ETHERNET_VIRTUALIZER`, production op
 
 At a minimum, the API server should define every routing profile type that may be assigned to a tenant or used by a VPC.
 
-A representative TOML example is shown below:
+The following TOML shows the profile structure. The empty lists add no profile-specific route targets.
+For a worked service VIP policy, refer to [NICo service VIP reachability](#nico-service-vip-reachability).
 
 ```toml
 [fnn]
@@ -136,6 +137,89 @@ leak_tenant_host_routes_to_underlay = false
 ```
 
 The exact route-target values, leak settings, and `access_tier` values are site-specific, but the profile names must exist and must match the API values exactly. The `access_tier` values must be assigned consistently across all profiles to reflect the intended access hierarchy.
+
+## NICo Service VIP Reachability
+
+In an FNN deployment, the service VIP route target (RT) identifies the EVPN routes to the NICo control-plane service endpoints. The conventional number
+is `50100`, but the full target is `<controller-routes-asn>:<number>`. For example, `64513:50100` is `{ asn = 64513, vni = 50100 }` in Core API server
+TOML. The controller-side export policy defines this ASN. It can differ from the Core `datacenter_asn`. The `vni` field supplies the route target
+number and does not allocate a VXLAN VNI.
+
+### Advertise the VIP Routes
+
+In the site controller DPU reference design, the DPUs export IPv4 `/32` VIP routes within `forgeServiceVipPrefix` into EVPN with the service VIP
+RT. If the site controller nodes have no DPUs, configure the ToR switches that learn the VIP routes to export them with that target instead.
+For IPv6 service VIPs, configure and verify IPv6 route advertisement and return routing in your fabric.
+
+Configure each network-device VRF that needs to reach the VIPs, such as the fabric's managed-host Secure Management Network (SMN) VRF, to import
+the same full RT. Configure these imports on the network devices.
+
+### Configure Route Targets on Managed-Host DPUs
+
+In the Core API server TOML, choose the import scope:
+
+- **Site-wide:** Use `fnn.additional_route_target_imports` if every FNN VPC VRF on managed-host DPUs needs access, including an enabled admin VPC,
+  and the site does not require tenant prefix reuse. This adds to each VRF's other imports regardless of its routing profile.
+- **Per profile:** Omit the VIP RT from the site-wide list if only selected VRFs need access or if the site requires tenant prefix reuse. Add it to
+  `fnn.routing_profiles.<name>.route_target_imports` for each applicable tenant profile. For an enabled FNN admin VPC, use
+  `fnn.admin_vpc.routing_profile.route_target_imports`.
+
+Keep `fnn.additional_route_target_imports` empty on sites that use tenant prefix reuse. VPCs that reuse a tenant prefix must also have empty
+import and export route-target lists in their effective routing profiles. A policy that violates these requirements can prevent Core from
+starting if overlapping tenant prefixes already exist.
+
+To import the example VIP RT site-wide, use the following setting in the
+existing `[fnn]` table. If the list already exists, append the entry to it.
+
+```toml
+[fnn]
+additional_route_target_imports = [{ asn = 64513, vni = 50100 }]
+```
+
+Managed-host DPUs export admin and tenant routes for the return path. The `route_targets_on_exports` setting in each admin or tenant profile adds
+tags to those routes. Configure the controller-side VRF on the DPU or ToR to import the tags used by the admin and tenant networks that need
+NICo services. In the site controller DPU reference design, the admin import is built in. Add the tenant tags to `fnn.routeTargetsToImport` in
+the DPU site YAML.
+
+The controller-side VRF also needs a return path to the managed-host SMN and any other management networks that use NICo services. When the
+fabric carries those prefixes in EVPN, configure each management VRF to export its prefixes under the agreed target, then import that target in
+the controller-side VRF. The site controller DPU reference design imports the managed-host BMC target from `datacenterAsn` and
+`fnn.commonManagedNodeBmcRouteTarget`, conventionally `<datacenter-asn>:900`. On ToR-based sites, configure the equivalent import on the ToR.
+
+For example, with datacenter ASN `64512`, the following excerpts show profile-scoped VIP imports and separate internal tenant and admin export tags.
+Merge the entries into the existing tables and retain any other required tags. If you import the VIP RT site-wide, keep the return-path exports but
+omit the duplicate VIP import from the profiles.
+
+```toml
+[fnn.routing_profiles.INTERNAL]
+route_target_imports = [{ asn = 64513, vni = 50100 }]
+route_targets_on_exports = [{ asn = 64512, vni = 50200 }]
+
+[fnn.admin_vpc.routing_profile]
+route_target_imports = [{ asn = 64513, vni = 50100 }]
+route_targets_on_exports = [{ asn = 64512, vni = 50400 }]
+```
+
+An omitted or empty import or export list in the server TOML adds no entries from that field. An explicit per-VPC import or export list replaces
+the corresponding profile list, including when the override is empty. If a VPC needs the VIP route, retain the VIP RT in its import override
+unless the site-wide list supplies it. If the return path relies on an export tag from the profile, retain that tag in the export override and
+verify that the controller-side VRF imports it.
+
+### Use a Site-Specific VIP Route Target
+
+Reserve a dedicated service VIP route target. Choose a full `<asn>:<number>` pair that no other fabric policy or native VPC target uses. In the site
+controller DPU reference design, choose a number distinct from `fnn.commonAdminNetworkTarget` and `fnn.commonManagedNodeBmcRouteTarget`. The DPU
+template builds all three fixed import keys from `datacenterAsn`. If you change the ASN or number, coordinate the change to the controller-side
+export and every VRF import, including Core and the network devices.
+For the [site-controller DPU reference design](https://github.com/dsx-ai-factory/infra-controller/blob/main/scripts/control-plane-dpu/README.md#step-1--prepare-the-site-config),
+set `siteControllerRoutesAsn` and `fnn.commonSiteControllerRouteTarget` in the DPU site YAML. If `siteControllerRoutesAsn` differs from `datacenterAsn`,
+add the full controller RT to `fnn.routeTargetsToImport` in that YAML as well, because the built-in controller import uses `datacenterAsn`. For a ToR-based
+deployment, configure the new export on the ToR instead. For example, changing `64513:50100` to `64513:45100` requires `vni = 45100` in every Core entry
+that imports the VIP routes. In the DPU site YAML for this example, set `fnn.commonSiteControllerRouteTarget` to `45100` and add two keys to the
+`fnn.routeTargetsToImport` map. Use `64513:45100: {}` for the controller routes and `64512:50200: {}` for the internal tenant return path.
+Choose a target whose ASN and number do not both exceed `65535`.
+
+Verify that the intended VRFs learn the VIP routes and can reach the services, and that the controller-side VRF learns the routes needed for replies.
 
 ## How Tenant Routing Profiles Affect VPC Creation
 
@@ -258,6 +342,29 @@ If the tenant still has active FNN VPCs, the command will fail. In this case, th
 
 This means the tenant routing profile should be treated as a planning decision rather than a casual runtime toggle. It is possible to change while non-FNN VPCs remain active, but only when the tenant has no active FNN VPCs.
 
+## Conditional Export Route Targets
+
+Use `route_targets_on_exports_by_prefix` to add targets to selected routes already eligible for export from an FNN VPC. For example, tag only the IPv4 default route for a receiving gateway VRF:
+
+```toml
+[fnn.routing_profiles.EXTERNAL]
+route_targets_on_exports_by_prefix = [
+    { prefix = "0.0.0.0/0", match_type = "exact", route_targets = [{ asn = 64512, vni = 50000 }] },
+]
+```
+
+The native VPC target, unconditional `route_targets_on_exports`, and any common internal target remain part of the export policy. Every matching rule adds its targets cumulatively. Nonmatching routes keep their existing export attributes, and existing outbound suppression remains in effect. Configure receiving VRFs separately.
+
+The matching default is `ge`, so omitting `match_type` on `0.0.0.0/0` selects every eligible IPv4 prefix. Use `exact` to select only the default route. Both families support `le` with an optional inclusive `max_prefix_length`. Matches remain contained in the configured prefix and never include covering supernets. Each rule requires a nonempty `route_targets` array. Each effective profile accepts at most 256 prefix and route-target pairs across both families. Repeated configured pairs also count. Refer to the [complete configuration contract](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#conditional-export-targets) for validation, normalization, matching limits, final DPU size checks, and symbolic `vni_self` resolution.
+
+Site TOML and stored override JSON use arrays for this property. Core gRPC per-VPC overrides use an optional `PrefixRouteTargets` message: omission inherits, a present message replaces the inherited list with its `values`, and a present empty message clears it. In ProtoJSON, the clearing value is `{}` or `{"values": []}`. Conditional export targets do not authorize host announcements or originate missing routes. Existing host-announcement admission still applies, including the IPv4 `anycast_site_prefixes` fallback when the effective VPC profile has no IPv4 `allowed_anycast_prefixes`. The fallback takes precedence over an interface profile. IPv6 has no site-prefix fallback. Matching fallback-admitted routes can receive conditional export targets. A profile with nonempty rules cannot take part in exact tenant `VpcPrefix` reuse between VPCs, as described in [tenant prefix overlap checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#tenant-prefix-overlap-checks).
+
+Conditional rules add to the NVUE configuration that the DPU agent renders. On DPU OS deployments, the agent writes the NVUE startup file (the default `--hbn-config-mode=container-exec`), and the complete NVUE YAML, after supplemental merging, must fit within 10 MiB (10,485,760 bytes). Individually valid profiles can exceed this limit when combined with other VPCs or configuration. The agent rejects an oversized document with the error "NVUE configuration exceeds maximum size" before it changes any NVUE file, so any previously active NVUE configuration remains in place. One exception applies while the DPU uses the admin network (for example, after an instance is released). If the existing startup file is larger than 1 MiB (1,048,576 bytes), the agent replaces it without size checks or comparison with the old file, and the replacement can exceed 10 MiB. A tenant update does not use this exception and reads the existing startup file for comparison under the same 10 MiB limit. After a replacement larger than 10 MiB, tenant NVUE updates fail even when the proposed YAML fits within the limit, and the oversized admin startup file remains in place. DPF deployments submit configuration through the NVUE REST API (`--hbn-config-mode=nvue-rest`) and do not apply this byte-size check. In every deployment, the 256-pair limit per effective profile still applies, and NVUE can still reject a submitted configuration.
+
+Restart Core after changing site configuration. VPC override changes use normal DPU reconciliation. Upgrade Core and every affected DPU agent before enabling the property, because older binaries can ignore added protobuf fields. The REST API does not expose this property. A REST update that sends a `routingProfileOverrides` object, including `{}`, replaces the VPC's complete override definition without this property, so a conditional export override set through Core gRPC is removed and the VPC inherits the named profile's rules. Before downgrading, remove this property from configured profiles and replace persisted override definitions with the property omitted, preserving other needed overrides. Setting it to `[]` clears rules but retains the JSON field. Removing tags can withdraw the receiving VRF's reachability.
+
+Behavior depends on the Host-Based Networking (HBN), NVUE, and FRRouting (FRR) versions deployed on your DPUs. Before relying on this property, verify both families, cumulative overlapping and multiple targets, native and unconditional RT preservation, nonmatching exports, VPC scoping, rule changes and removal, and retained suppression against received advertisements. Record the tested HBN, NVUE, and FRR versions.
+
 ## Troubleshooting Example: External Routing Profile Not Found
 
 Consider the following example error returned during VPC creation:
@@ -348,7 +455,7 @@ There are several common causes, and distinguishing between them requires compar
 
 ### How to Resolve This Issue
 
-Contact the team that manages the network infrastructure. Provide the VPC's effective `route_target_imports` and `route_targets_on_exports`, including per-VPC overrides, its native RT, and `fnn.common_internal_route_target` when configured. See the [full export policy](vpc_network_virtualization.md#export-route-targets-and-return-path-reachability). Compare these values against the expected network deployment:
+Contact the team that manages the network infrastructure. Provide the VPC's effective `route_target_imports`, `route_targets_on_exports`, and `route_targets_on_exports_by_prefix`, including per-VPC overrides, its native RT, and `fnn.common_internal_route_target` when configured. The [full export policy](vpc_network_virtualization.md#export-route-targets-and-return-path-reachability) lists every route-target a VPC exports. Compare these values against the expected network deployment:
 
 - Is this profile expected to import a specific route-target that carries a default route? If so, is that entry present and correct?
 - Is this deployment relying on network injection via the VPC's native route-target? If so, is the network advertising the expected route?

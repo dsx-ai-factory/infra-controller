@@ -506,10 +506,10 @@ downgrade, and keep the ingestion target consistent with the recovery plan.
 
 When no site-specific rule or `ruleId` applies, Flow uses this built-in rule:
 
-| Stage | Component type | Status polling | Activity attempts |
+| Stage | Component type | Status polling | Maximum activity attempts |
 |---|---|---|---|
-| 1 | Compute | Every 2 minutes, with a 60-minute polling budget | 2 |
-| 2 | NVSwitch | Every 2 minutes, with a 60-minute polling budget | 2 |
+| 1 | Compute | Every 2 minutes, with a 2-hour polling budget | 5 |
+| 2 | NVSwitch | Every 2 minutes, with a 2-hour polling budget | 5 |
 
 The polling budget applies to each firmware action batch and starts after its
 update submission succeeds. Activity retries do not restart that clock. This is
@@ -575,6 +575,21 @@ Power shelves are not present in the built-in firmware rule, so a power-shelf
 tray request needs an operation rule that contains a `PowerShelf` firmware
 step. For RMS updates, Core resolves an omitted version from the owning rack
 profile before state-controller or direct-backend dispatch.
+
+With state-controller dispatch, a firmware request posts shelf reprovisioning
+requests only when its rack maintenance also targets at least one compute tray
+or switch, as full-rack maintenance does. A shelf-only request skips the rack
+firmware stage before any shelf request is posted, so it neither updates the
+shelf nor records a skip, regardless of the flag below. Direct-backend dispatch
+does not use rack reprovisioning requests.
+
+When the rack controller posts a shelf request, the shelf acts on it only when
+`power_shelf_state_controller.rack_firmware_reprovisioning_enabled` is `true`
+(Helm value `powerShelfStateController.rackFirmwareReprovisioningEnabled`).
+The default is `false`: the shelf skips the rack request, and `FindPowerShelves`
+reports the skip in `status.rack_firmware_reprovisioning_skip`. Refer to the
+[rack state machine](../../architecture/state_machines/rackstatemachine.md) for
+how the skip is recorded and cleared.
 
 ## Monitor and cancel tasks
 
@@ -697,10 +712,10 @@ lower-level execution details.
 |---|---|
 | No work starts after the REST response | Read the returned task. It may be waiting at the readiness gate or for an earlier rule stage. |
 | Task fails after about 30 minutes | Inspect the error for component IDs blocked by the readiness gate. Confirm tenant state and the persisted component operation status. |
-| Stage times out | Check Core and backend status. The built-in firmware rule has a 60-minute polling budget per firmware action batch, starting after update submission succeeds. Activity retries do not reset it. A backend job can still be running when Flow times out. |
+| Stage times out | Check Core and backend status. The built-in firmware rule has a 2-hour polling budget per firmware action batch, starting after update submission succeeds. Activity retries do not reset it. A task whose workflow started before an upgrade keeps the budget recorded with it, and a custom rule uses its own `poll_timeout`. A backend job can still be running when Flow times out. |
 | Rack-scale update fails before dispatch with an omitted or empty `version` | Confirm that the failed Core firmware request targets one rack. Verify that the rack profile has a configured, reachable `firmware_object.url` that returns a JSON object. |
 | Rack-scale update rejects an explicit `version` | Confirm that `version` contains a valid SOT JSON object, serialized as a string, and that the selected firmware-download credential can access the referenced artifacts. |
-| Power-shelf request succeeds without updating a shelf | Confirm that the resolved operation rule contains a `PowerShelf` step. The built-in rule excludes power shelves. |
+| Power-shelf request succeeds without updating a shelf | Confirm that the resolved operation rule contains a `PowerShelf` step. The built-in rule excludes power shelves. A shelf-only request through the state controller does not update shelves. If `FindPowerShelves` reports `status.rack_firmware_reprovisioning_skip`, enable `rack_firmware_reprovisioning_enabled`. Before submitting a new rack request, inspect the backend job and component inventory; a retry can resubmit compute or switch firmware work. |
 | Firmware was flashed but is not active | Determine whether the platform requires an AC cycle. The built-in firmware rule does not include one. |
 | Retry begins from an uncertain state | Inspect per-component status and inventory first. A Flow task failure or cancellation does not roll hardware back. |
 

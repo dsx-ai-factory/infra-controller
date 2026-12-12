@@ -6,7 +6,7 @@
 //! A BMC serving fixed Redfish documents, for driver tests shaped after
 //! recorded hardware rather than a whole simulated machine.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::Router;
@@ -15,7 +15,7 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bmc_mock::test_support::TestBmc;
 use bmc_mock::test_support::axum_http_client::{AxumRouterHttpClient, RecordedRequest};
-use bmc_platform::{ManagerIdentity, OpCx, PlatformIdentity, SystemIdentity};
+use bmc_platform::{FixedBiosSettings, ManagerIdentity, OpCx, PlatformIdentity, SystemIdentity};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use serde_json::{Value, json};
@@ -163,10 +163,17 @@ impl Fixture {
         self
     }
 
-    pub(crate) async fn build(self) -> FixtureBmc {
+    /// Expose the same documents over either in-process or real HTTP transport
+    /// so tests of reply decoding do not replace the production decoder.
+    pub(crate) fn into_router(self) -> (Router, PlatformIdentity) {
         let router = Router::new()
             .fallback(respond)
             .with_state(Arc::new(self.responses));
+        (router, self.identity)
+    }
+
+    pub(crate) async fn build(self) -> FixtureBmc {
+        let (router, identity) = self.into_router();
         let client = AxumRouterHttpClient::new(router);
         let bmc = Arc::new(HttpBmc::new(
             client.clone(),
@@ -181,7 +188,7 @@ impl Fixture {
             bmc,
             root,
             client,
-            identity: self.identity,
+            identity,
         }
     }
 }
@@ -231,6 +238,37 @@ pub(crate) fn path(request: &RecordedRequest) -> &str {
         .uri
         .strip_prefix("https://bmc.test")
         .unwrap_or(&request.uri)
+}
+
+pub(crate) fn assert_bios_writes_covered(
+    bmc: &FixtureBmc,
+    fixed: &FixedBiosSettings,
+    scenario: &str,
+) {
+    assert_writes_covered(&bmc.writes(), fixed, scenario);
+}
+
+pub(crate) fn assert_writes_covered(
+    writes: &[RecordedRequest],
+    fixed: &FixedBiosSettings,
+    scenario: &str,
+) {
+    let written: BTreeSet<String> = writes
+        .iter()
+        .filter(|request| path(request).contains("/Bios"))
+        .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+        .filter_map(|body| body.get("Attributes")?.as_object().cloned())
+        .flat_map(|attributes| attributes.into_iter().map(|(name, _)| name))
+        .collect();
+    assert!(
+        !written.is_empty(),
+        "{scenario}: no BIOS attribute is written"
+    );
+    let uncovered: Vec<&String> = written.iter().filter(|name| !fixed.covers(name)).collect();
+    assert!(
+        uncovered.is_empty(),
+        "{scenario}: {uncovered:?} are written but not fixed: {fixed:?}"
+    );
 }
 
 async fn respond(State(responses): State<Responses>, method: Method, uri: Uri) -> Response {

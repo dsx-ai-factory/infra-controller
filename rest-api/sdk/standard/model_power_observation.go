@@ -179,37 +179,6 @@ func (o PowerObservation) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerObservation) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"state",
-		"source",
-		"observed",
-		"error",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"state":    {},
-		"source":   {},
-		"observed": {},
-		"error":    {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varPowerObservation := _PowerObservation{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -222,6 +191,46 @@ func (o *PowerObservation) UnmarshalJSON(data []byte) (err error) {
 	*o = PowerObservation(varPowerObservation)
 
 	return err
+}
+
+func (o *PowerObservation) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerObservation")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["state"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "state")
+	}
+	if _, exists := allProperties["source"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "source")
+	}
+	if _, exists := allProperties["observed"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observed")
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
+	}
+
+	varPowerObservation := _PowerObservation{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerObservation)
+	if err != nil {
+		return err
+	}
+
+	*o = PowerObservation(varPowerObservation)
+	return nil
 }
 
 type NullablePowerObservation struct {

@@ -13,7 +13,7 @@ use nv_redfish::update_service::{
 use serde_json::json;
 
 use crate::firmware::standard::StandardFirmware;
-use crate::firmware::support::{RedfishFirmwareExt as _, require_multipart_push};
+use crate::firmware::support::RedfishFirmwareExt as _;
 
 /// Dell iDRAC: the image picks its own target and applies at once or on the
 /// next reset as the caller asks. Older iDRAC firmware that does not advertise
@@ -48,8 +48,7 @@ impl<B: Bmc> Firmware<B> for IdracFirmware {
         upload: FirmwareUpload,
     ) -> Result<DriverOutcome, PlatformError> {
         let parameters = update_parameters(upload.apply_immediately);
-        let service = cx.update_service().await?;
-        require_multipart_push(&service)?;
+        let service = cx.multipart_update_service().await?;
         cx.multipart_upload(&service, upload, &parameters, Vec::new())
             .await
     }

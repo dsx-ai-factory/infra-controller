@@ -26,8 +26,8 @@ var _ MappedNullable = &ExploredBootOption{}
 type ExploredBootOption struct {
 	DisplayName       string         `json:"displayName"`
 	Id                string         `json:"id"`
-	BootOptionEnabled NullableBool   `json:"bootOptionEnabled,omitempty"`
-	UefiDevicePath    NullableString `json:"uefiDevicePath,omitempty"`
+	BootOptionEnabled NullableBool   `json:"bootOptionEnabled"`
+	UefiDevicePath    NullableString `json:"uefiDevicePath"`
 }
 
 type _ExploredBootOption ExploredBootOption
@@ -36,10 +36,12 @@ type _ExploredBootOption ExploredBootOption
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredBootOption(displayName string, id string) *ExploredBootOption {
+func NewExploredBootOption(displayName string, id string, bootOptionEnabled NullableBool, uefiDevicePath NullableString) *ExploredBootOption {
 	this := ExploredBootOption{}
 	this.DisplayName = displayName
 	this.Id = id
+	this.BootOptionEnabled = bootOptionEnabled
+	this.UefiDevicePath = uefiDevicePath
 	return &this
 }
 
@@ -99,16 +101,18 @@ func (o *ExploredBootOption) SetId(v string) {
 	o.Id = v
 }
 
-// GetBootOptionEnabled returns the BootOptionEnabled field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBootOptionEnabled returns the BootOptionEnabled field value
+// If the value is explicit nil, the zero value for bool will be returned
 func (o *ExploredBootOption) GetBootOptionEnabled() bool {
-	if o == nil || IsNil(o.BootOptionEnabled.Get()) {
+	if o == nil || o.BootOptionEnabled.Get() == nil {
 		var ret bool
 		return ret
 	}
+
 	return *o.BootOptionEnabled.Get()
 }
 
-// GetBootOptionEnabledOk returns a tuple with the BootOptionEnabled field value if set, nil otherwise
+// GetBootOptionEnabledOk returns a tuple with the BootOptionEnabled field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredBootOption) GetBootOptionEnabledOk() (*bool, bool) {
@@ -118,40 +122,23 @@ func (o *ExploredBootOption) GetBootOptionEnabledOk() (*bool, bool) {
 	return o.BootOptionEnabled.Get(), o.BootOptionEnabled.IsSet()
 }
 
-// HasBootOptionEnabled returns a boolean if a field has been set.
-func (o *ExploredBootOption) HasBootOptionEnabled() bool {
-	if o != nil && o.BootOptionEnabled.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBootOptionEnabled gets a reference to the given NullableBool and assigns it to the BootOptionEnabled field.
+// SetBootOptionEnabled sets field value
 func (o *ExploredBootOption) SetBootOptionEnabled(v bool) {
 	o.BootOptionEnabled.Set(&v)
 }
 
-// SetBootOptionEnabledNil sets the value for BootOptionEnabled to be an explicit nil
-func (o *ExploredBootOption) SetBootOptionEnabledNil() {
-	o.BootOptionEnabled.Set(nil)
-}
-
-// UnsetBootOptionEnabled ensures that no value is present for BootOptionEnabled, not even an explicit nil
-func (o *ExploredBootOption) UnsetBootOptionEnabled() {
-	o.BootOptionEnabled.Unset()
-}
-
-// GetUefiDevicePath returns the UefiDevicePath field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetUefiDevicePath returns the UefiDevicePath field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredBootOption) GetUefiDevicePath() string {
-	if o == nil || IsNil(o.UefiDevicePath.Get()) {
+	if o == nil || o.UefiDevicePath.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.UefiDevicePath.Get()
 }
 
-// GetUefiDevicePathOk returns a tuple with the UefiDevicePath field value if set, nil otherwise
+// GetUefiDevicePathOk returns a tuple with the UefiDevicePath field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredBootOption) GetUefiDevicePathOk() (*string, bool) {
@@ -161,28 +148,9 @@ func (o *ExploredBootOption) GetUefiDevicePathOk() (*string, bool) {
 	return o.UefiDevicePath.Get(), o.UefiDevicePath.IsSet()
 }
 
-// HasUefiDevicePath returns a boolean if a field has been set.
-func (o *ExploredBootOption) HasUefiDevicePath() bool {
-	if o != nil && o.UefiDevicePath.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetUefiDevicePath gets a reference to the given NullableString and assigns it to the UefiDevicePath field.
+// SetUefiDevicePath sets field value
 func (o *ExploredBootOption) SetUefiDevicePath(v string) {
 	o.UefiDevicePath.Set(&v)
-}
-
-// SetUefiDevicePathNil sets the value for UefiDevicePath to be an explicit nil
-func (o *ExploredBootOption) SetUefiDevicePathNil() {
-	o.UefiDevicePath.Set(nil)
-}
-
-// UnsetUefiDevicePath ensures that no value is present for UefiDevicePath, not even an explicit nil
-func (o *ExploredBootOption) UnsetUefiDevicePath() {
-	o.UefiDevicePath.Unset()
 }
 
 func (o ExploredBootOption) MarshalJSON() ([]byte, error) {
@@ -197,38 +165,12 @@ func (o ExploredBootOption) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["displayName"] = o.DisplayName
 	toSerialize["id"] = o.Id
-	if o.BootOptionEnabled.IsSet() {
-		toSerialize["bootOptionEnabled"] = o.BootOptionEnabled.Get()
-	}
-	if o.UefiDevicePath.IsSet() {
-		toSerialize["uefiDevicePath"] = o.UefiDevicePath.Get()
-	}
+	toSerialize["bootOptionEnabled"] = o.BootOptionEnabled.Get()
+	toSerialize["uefiDevicePath"] = o.UefiDevicePath.Get()
 	return toSerialize, nil
 }
 
 func (o *ExploredBootOption) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"displayName",
-		"id",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExploredBootOption := _ExploredBootOption{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -241,6 +183,43 @@ func (o *ExploredBootOption) UnmarshalJSON(data []byte) (err error) {
 	*o = ExploredBootOption(varExploredBootOption)
 
 	return err
+}
+
+func (o *ExploredBootOption) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"displayName",
+		"id",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredBootOption")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["bootOptionEnabled"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "bootOptionEnabled")
+	}
+	if _, exists := allProperties["uefiDevicePath"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "uefiDevicePath")
+	}
+
+	varExploredBootOption := _ExploredBootOption{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredBootOption)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredBootOption(varExploredBootOption)
+	return nil
 }
 
 type NullableExploredBootOption struct {

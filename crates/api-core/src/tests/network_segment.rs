@@ -885,7 +885,9 @@ async fn network_segment_allocation_failures_use_api_instrumentation(
     let owner_type = model::resource_pool::OwnerType::NetworkSegment;
     let owner_id = "reserved-for-precedence-test";
     let mut txn = env.pool.txn_begin().await?;
-    db::resource_pool::allocate(vlan_pool, &mut txn, owner_type, owner_id, None).await?;
+    // The preceding failed request may still be rolling back its VLAN allocation.
+    // Reserve the known fixture value with a row-lock wait instead of SKIP LOCKED.
+    db::resource_pool::allocate_exact(vlan_pool, &mut txn, owner_type, owner_id, 1).await?;
     for query in [
         "DELETE FROM resource_pool WHERE name = $1",
         "DELETE FROM resource_pool_def WHERE name = $1",
@@ -1875,6 +1877,90 @@ async fn test_update_svi_ip_dual_stack_segment(
     Ok(())
 }
 
+/// Integrated startup retains the configured segment when best-effort SVI
+/// backfill fails. A second-prefix conflict must roll back the first prefix's
+/// SVI too; releasing only the conflicting park makes the next backfill succeed.
+#[crate::sqlx_test]
+async fn startup_svi_backfill_retries_after_parked_second_prefix_is_released(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let name = "parked-dual-stack-svi";
+    create_stretchable_segment_for_svi_test_with_vpc_type(
+        &mut txn,
+        name,
+        VpcVirtualizationType::Fnn,
+        vec![
+            NewNetworkPrefix {
+                prefix: "198.18.43.0/24".parse()?,
+                gateway: Some("198.18.43.1".parse()?),
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            },
+            NewNetworkPrefix {
+                prefix: "2001:db8:4043::/64".parse()?,
+                gateway: None,
+                dhcpv6_link_address: None,
+                num_reserved: 3,
+            },
+        ],
+    )
+    .await?;
+    let address = "2001:db8:4043::2".parse()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        address,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
+    txn.commit().await?;
+    let reservations =
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address)).await?;
+    let segment = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(segment.prefixes.len(), 2);
+    assert!(segment.prefixes[0].prefix.is_ipv4());
+
+    // The real startup backfill logs this per-segment error and continues.
+    // Reload both prefixes: an error alone would not prove the first write rolled back.
+    db_init::update_network_segments_svi_ip(&pool).await?;
+    let failed = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(failed.id, segment.id);
+    assert_eq!(failed.prefixes.len(), 2);
+    assert!(failed.prefixes.iter().all(|prefix| prefix.svi_ip.is_none()));
+    assert_eq!(
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address),).await?,
+        reservations
+    );
+
+    // A committed, explicitly scoped operator release permits an unchanged retry.
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::release_reserved(txn.as_mut(), Some(mac), Some(address),)
+            .await?,
+        [address]
+    );
+    txn.commit().await?;
+    db_init::update_network_segments_svi_ip(&pool).await?;
+    let recovered = db::network_segment::find_by_name(&pool, name).await?;
+    assert_eq!(recovered.id, segment.id);
+    assert_eq!(
+        recovered
+            .prefixes
+            .iter()
+            .map(|prefix| prefix.svi_ip)
+            .collect::<Vec<_>>(),
+        [Some("198.18.43.2".parse()?), Some(address)]
+    );
+    assert!(
+        db::machine_interface_address::find_reserved(&pool, Some(mac), Some(address),)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
 /// Verifies that startup SVI backfill repairs partially populated dual-stack
 /// segments instead of skipping them when one prefix already has an SVI IP.
 #[crate::sqlx_test]
@@ -1923,9 +2009,21 @@ async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segmen
     db::network_prefix::set_svi_ip(txn.as_mut(), ipv4_prefix.id, &ipv4_svi_ip).await?;
     txn.commit().await?;
 
-    // This used to skip the segment because any prefix already had an SVI.
-    // The desired behavior is to allocate SVI addresses for missing prefixes.
-    db_init::update_network_segments_svi_ip(&pool).await?;
+    // Ordinary DHCP contention must delay this one-shot repair, not make it
+    // return success with the IPv6 SVI still missing until another restart.
+    let mut allocator = pool.txn_begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *allocator)
+        .await?;
+    db::machine_interface::lock_network_segments_shared(&mut allocator, &[segment_id]).await?;
+    let backfill = db_init::update_network_segments_svi_ip(&pool);
+    tokio::pin!(backfill);
+    tokio::select! {
+        result = &mut backfill => panic!("startup did not wait for DHCP allocation: {result:?}"),
+        _ = common::postgres::wait_for_blocked_query(&pool, blocker_pid, "pg_advisory_xact_lock") => {}
+    }
+    allocator.commit().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut backfill).await??;
 
     let mut segments = db::network_segment::find_by(
         &mut PgPoolReader::from(pool.clone()),
@@ -2071,8 +2169,17 @@ async fn test_update_svi_ip_post_instance_allocation(
     )
     .await?;
 
-    // Leave 192.0.4.2 available for the first instance, so SVI allocation
-    // must use 192.0.4.3.
+    // A physical MAC reserves .2, but the first tenant instance may use the
+    // same number. The tenant SVI must skip that instance's allocation.
+    let parked = "192.0.4.2".parse::<IpAddr>()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        parked,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
     sqlx::query(query)
         .bind(segments[0].prefixes[0].id)
         .execute(&mut *txn)
@@ -2098,6 +2205,12 @@ async fn test_update_svi_ip_post_instance_allocation(
 
     // The first instance has committed 192.0.4.2 before SVI allocation.
     let mut txn = env.pool.txn_begin().await?;
+    assert_eq!(
+        db::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), Some(parked))
+            .await?
+            .len(),
+        1
+    );
     let addresses = db::instance_address::find_by_segment_id(txn.as_mut(), &segment_id).await?;
     assert_eq!(addresses.len(), 1);
     assert_eq!(addresses[0].instance_id, first_instance.id);
@@ -2181,6 +2294,11 @@ async fn test_update_svi_ip_post_instance_allocation(
         addresses[2].prefix,
         "2001:db8::3/128".parse::<ipnetwork::IpNetwork>()?
     );
+    let reservations =
+        db::machine_interface_address::find_reserved(&env.pool, Some(mac), Some(parked)).await?;
+    assert_eq!(reservations.len(), 1);
+    assert_eq!(reservations[0].address, parked);
+    assert_eq!(reservations[0].reserved_by_mac, mac);
 
     let mut segments = db::network_segment::find_by(
         &mut env.db_reader(),

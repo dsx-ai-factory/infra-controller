@@ -21,14 +21,15 @@ sqlx = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+
 [dev-dependencies]
 carbide-instrument = { path = "../instrument" }
 carbide-macros = { path = "../macros" }
 carbide-sqlx-testing = { path = "../sqlx-testing" }
 chrono = { workspace = true }
 state-controller = { path = "../state-controller", features = ["test-support"] }
-tokio = { workspace = true }
-tokio-util = { workspace = true }
 
 [lints]
 workspace = true

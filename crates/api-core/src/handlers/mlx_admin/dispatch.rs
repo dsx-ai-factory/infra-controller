@@ -29,7 +29,7 @@ const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1800);
 const DATABASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Bound a database attempt without interpreting cancellation as completion.
-async fn database_attempt<T>(
+pub(in crate::handlers) async fn database_attempt<T>(
     machine_id: MachineId,
     operation: &'static str,
     attempt: impl std::future::Future<Output = CarbideResult<T>>,
@@ -42,13 +42,20 @@ async fn database_attempt<T>(
         })?
 }
 
-/// Set a server-side statement bound as well as the outer attempt deadline.
-/// A dropped SQLx future must not leave the server waiting indefinitely.
-async fn database_transaction(pool: &PgPool) -> CarbideResult<db::Transaction<'static>> {
+/// Cap each statement at ten seconds, preserving a shorter operator limit.
+/// This transaction-local bound also applies after a SQLx future is dropped;
+/// the separate attempt deadline includes acquisition and commit.
+pub(in crate::handlers) async fn database_transaction(
+    pool: &PgPool,
+) -> CarbideResult<db::Transaction<'static>> {
     let mut txn = pool.txn_begin().await?;
-    let query = "SELECT set_config('statement_timeout', $1, true)";
+    // A zero setting disables PostgreSQL's timeout. Otherwise retain the site's
+    // shorter limit, including settings expressed with units such as `1500ms`.
+    let query = "SELECT set_config('statement_timeout', \
+        LEAST(NULLIF((EXTRACT(EPOCH FROM pg_catalog.current_setting('statement_timeout')::interval) \
+            * 1000)::bigint, 0), $1::text::bigint)::text, true)";
     sqlx::query(query)
-        .bind(format!("{}ms", DATABASE_TIMEOUT.as_millis()))
+        .bind(DATABASE_TIMEOUT.as_millis().to_string())
         .execute(txn.as_pgconn())
         .await
         .map_err(|error| db::DatabaseError::query(query, error))?;
@@ -231,6 +238,47 @@ mod tests {
     use carbide_test_support::{Check, check_values};
 
     use super::*;
+
+    /// Database attempts cap server work without weakening the operator's limit
+    /// or leaving a changed timeout on the pooled connection after commit.
+    #[crate::sqlx_test]
+    async fn database_statement_timeout_preserves_shorter_limit(pool: PgPool) -> eyre::Result<()> {
+        // A single connection makes the configured and restored session the
+        // same one that the production transaction helper borrows.
+        let single = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await?;
+        for (configured_ms, expected_ms) in [
+            // Disabled timeouts still need the attempt's server-side cap.
+            (0_i64, 10_000_i64),
+            // A longer site timeout must not extend the attempt's statement cap.
+            (60_000, 10_000),
+            // A shorter, fractional-second site limit must never be raised.
+            (1500, 1500),
+        ] {
+            sqlx::query("SELECT set_config('statement_timeout', $1, false)")
+                .bind(configured_ms.to_string())
+                .execute(&single)
+                .await?;
+            let mut txn = database_transaction(&single).await?;
+            let effective_ms: i64 = sqlx::query_scalar(
+                "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(txn.as_pgconn())
+            .await?;
+            assert_eq!(effective_ms, expected_ms, "configured {configured_ms}ms");
+            txn.commit().await?;
+            let restored_ms: i64 = sqlx::query_scalar(
+                "SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'",
+            )
+            .fetch_one(&single)
+            .await?;
+            assert_eq!(restored_ms, configured_ms, "configured {configured_ms}ms");
+        }
+        single.close().await;
+        Ok(())
+    }
 
     /// Successful payloads are distinct contracts. Conflicting lock state,
     /// another command's payload, missing evidence and vendor errors retain ownership.

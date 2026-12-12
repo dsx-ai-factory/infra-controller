@@ -634,6 +634,11 @@ auth:
 machineStateController:
   maxConcurrency: 10
 
+## Power shelf state controller. Enable rack firmware reprovisioning when the
+## site supports the power shelf firmware workflow. The default matches the binary.
+powerShelfStateController:
+  rackFirmwareReprovisioningEnabled: false
+
 ## API admission control. enabled must be true or false, and the chart default
 ## matches the binary default. Keep it enabled on real hardware. Disable it for
 ## a simulated fleet whose agents share one client identity, or as a rollback
@@ -641,6 +646,17 @@ machineStateController:
 ## changed with an [api_admission_control] table in siteConfig.nicoApiSiteConfig.
 apiAdmissionControl:
   enabled: true
+
+## Optional base URL for the PXE service (e.g. "http://pxe.example:8080").
+## If empty or omitted, nico_pxe_service_url is left unset in the generated config.
+## When set, this value is passed unchanged and overrides:
+##   - pxe_public_base_url (default http://carbide-pxe.forge:8080) for Scout
+##     firmware downloads.
+##   - The default DHCPv4 HTTP boot base URL derived from the DPU dhcp-server's
+##     provisioning server IP; per-host booturl redirects still take precedence.
+## It is also forwarded to DPU agents so the DPU dhcp-server advertises it in
+## DHCPv4 replies. It does not override DHCPv4 next-server or DHCPv6 boot URLs.
+nicoPxeServiceUrl: ""
 
 ## Config files -- can be overridden with custom content
 configFiles:

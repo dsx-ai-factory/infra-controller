@@ -750,6 +750,7 @@ impl forge::ExpectedInterfaceIpAllocation {
                     "dynamic" | "expected_interface_ip_allocation_dynamic" => Self::Dynamic,
                     "fixed" | "expected_interface_ip_allocation_fixed" => Self::Fixed,
                     "retained" | "expected_interface_ip_allocation_retained" => Self::Retained,
+                    "preserved" | "expected_interface_ip_allocation_preserved" => Self::Preserved,
                     _ => {
                         return Err(serde::de::Error::custom(format!(
                             "unknown expected interface IP allocation {name:?}"
@@ -778,6 +779,7 @@ impl forge::ExpectedInterfaceIpAllocation {
             Self::Dynamic => "dynamic",
             Self::Fixed => "fixed",
             Self::Retained => "retained",
+            Self::Preserved => "preserved",
         })
     }
 }
@@ -1090,6 +1092,7 @@ impl forge_agent_control_response::Action {
             Self::Noop(_) => "NOOP",
             Self::Reset(_) => "RESET",
             Self::Discovery(_) => "DISCOVERY",
+            Self::Rediscovery(_) => "REDISCOVERY",
             Self::Rebuild(_) => "REBUILD",
             Self::Retry(_) => "RETRY",
             Self::Measure(_) => "MEASURE",

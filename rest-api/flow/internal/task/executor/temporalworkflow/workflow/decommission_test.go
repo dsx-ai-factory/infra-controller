@@ -62,56 +62,48 @@ func shortDecommissionConfig() operationrules.ActionConfig {
 	}
 }
 
-func TestEvaluateDecommissionResult_ManagedHostTerminalState(t *testing.T) {
-	result := &activitypkg.GetDecommissionStatusResult{
-		States: map[string]string{
-			"comp-1": "Decommissioning/Decommissioned",
+func TestEvaluateDecommissionResult(t *testing.T) {
+	tests := []struct {
+		name     string
+		states   map[string]string
+		wantDone bool
+		wantErr  string
+	}{
+		// Only an explicit terminal state completes decommissioning.
+		{
+			name:     "managed host terminal state",
+			states:   map[string]string{"comp-1": "Decommissioning/Decommissioned"},
+			wantDone: true,
+		},
+		// An empty response cannot establish what happened to the component.
+		{name: "empty result", wantErr: "status result is empty"},
+		// Core has accepted the request but has not yet left Ready.
+		{name: "ready", states: map[string]string{"comp-1": "Ready"}},
+		// Prioritized maintenance retains the accepted decommission request.
+		{name: "maintenance power on", states: map[string]string{"comp-1": "Maintenance(PowerOn)"}},
+		{name: "maintenance power off", states: map[string]string{"comp-1": "Maintenance(PowerOff)"}},
+		{name: "maintenance reset", states: map[string]string{"comp-1": "Maintenance(Reset)"}},
+		{name: "future maintenance", states: map[string]string{"comp-1": "Maintenance(FutureOperation)"}},
+		// Core preserves the request until firmware effects and lockdown recovery settle.
+		{name: "nic firmware recovery", states: map[string]string{"comp-1": "NicFirmwareUpdating/RestoringLockdown"}},
+		// An unrelated failure still terminates the wait.
+		{
+			name:    "unexpected state",
+			states:  map[string]string{"comp-1": "Failed/maintenance failed"},
+			wantErr: "reached unexpected state",
 		},
 	}
-
-	done, err := evaluateDecommissionResult(result)
-
-	assert.NoError(t, err)
-	assert.True(t, done)
-}
-
-func TestEvaluateDecommissionResult_EmptyResultFails(t *testing.T) {
-	done, err := evaluateDecommissionResult(&activitypkg.GetDecommissionStatusResult{})
-
-	assert.ErrorContains(t, err, "status result is empty")
-	assert.False(t, done)
-}
-
-func TestEvaluateDecommissionResult_AcceptedPendingStates(t *testing.T) {
-	for _, state := range []string{
-		"Ready",
-		"Maintenance(PowerOn)",
-		"Maintenance(PowerOff)",
-		"Maintenance(Reset)",
-		"Maintenance(FutureOperation)",
-	} {
-		t.Run(state, func(t *testing.T) {
-			result := &activitypkg.GetDecommissionStatusResult{
-				States: map[string]string{"comp-1": state},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			done, err := evaluateDecommissionResult(&activitypkg.GetDecommissionStatusResult{States: tt.states})
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+			} else {
+				assert.NoError(t, err)
 			}
-
-			done, err := evaluateDecommissionResult(result)
-
-			assert.NoError(t, err)
-			assert.False(t, done)
+			assert.Equal(t, tt.wantDone, done)
 		})
 	}
-}
-
-func TestEvaluateDecommissionResult_UnexpectedStateFails(t *testing.T) {
-	result := &activitypkg.GetDecommissionStatusResult{
-		States: map[string]string{"comp-1": "Failed/maintenance failed"},
-	}
-
-	done, err := evaluateDecommissionResult(result)
-
-	assert.Error(t, err)
-	assert.False(t, done)
 }
 
 // TestWaitDecommissioned_AllNotFound verifies that a later ambiguous lookup

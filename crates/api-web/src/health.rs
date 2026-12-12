@@ -65,12 +65,20 @@ pub(super) struct HealthPanel {
     health_contributors: Vec<LabeledHealthReport>,
     history_url: Option<String>,
     history: HealthHistoryTable,
+    /// The health history page, when `history` omits older records.
+    older_history_url: Option<String>,
 }
 
-#[derive(Template)]
+/// Detail pages render every tab up front, so their Health tab requests only
+/// the newest records; the health history page shows all of them.
+const HEALTH_TAB_HISTORY_PAGE_SIZE: u32 = 20;
+
+#[derive(Template, Default)]
 #[template(path = "health_history_table.html")]
 pub(super) struct HealthHistoryTable {
     pub(super) records: Vec<HealthHistoryRecord>,
+    /// Whether records older than `records` exist.
+    has_older: bool,
 }
 
 /// One health history record prepared for display.
@@ -371,6 +379,11 @@ fn health_panel(object: &HealthObject, data: HealthPageData) -> HealthPanel {
         health_contributors: data.health_contributors,
         entries,
         history_url: object.history_url(),
+        older_history_url: data
+            .history
+            .has_older
+            .then(|| object.history_url())
+            .flatten(),
         history: data.history,
     }
 }
@@ -398,8 +411,10 @@ async fn fetch_machine_health_page_data(
     };
     let health_contributors =
         fetch_dpu_health_contributors(api, machine_id, snapshot.associated_dpu_machine_ids).await?;
-    let history = match fetch_machine_health_history(api, machine_id).await {
-        Ok(records) => HealthHistoryTable { records },
+    let history = match fetch_machine_health_history(api, machine_id, HEALTH_TAB_HISTORY_PAGE_SIZE)
+        .await
+    {
+        Ok(history) => history,
         Err(err) => {
             tracing::error!(error = %err, %machine_id, "find_machine_health_histories");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
@@ -431,8 +446,9 @@ async fn fetch_rack_health_page_data(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
         }
     };
-    let history = match fetch_rack_health_history(api, rack_id).await {
-        Ok(records) => HealthHistoryTable { records },
+    let history = match fetch_rack_health_history(api, rack_id, HEALTH_TAB_HISTORY_PAGE_SIZE).await
+    {
+        Ok(history) => history,
         Err(err) => {
             tracing::error!(error = %err, %rack_id, "find_rack_health_histories");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
@@ -464,13 +480,18 @@ async fn fetch_power_shelf_health_page_data(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
         }
     };
-    let history = match fetch_power_shelf_health_history(api, power_shelf_id).await {
-        Ok(records) => HealthHistoryTable { records },
-        Err(err) => {
-            tracing::error!(error = %err, %power_shelf_id, "find_power_shelf_health_histories");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
-        }
-    };
+    let history =
+        match fetch_power_shelf_health_history(api, power_shelf_id, HEALTH_TAB_HISTORY_PAGE_SIZE)
+            .await
+        {
+            Ok(history) => history,
+            Err(err) => {
+                tracing::error!(error = %err, %power_shelf_id, "find_power_shelf_health_histories");
+                return Err(
+                    (StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response()
+                );
+            }
+        };
 
     Ok(HealthPageData {
         entries,
@@ -497,8 +518,10 @@ async fn fetch_switch_health_page_data(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
         }
     };
-    let history = match fetch_switch_health_history(api, switch_id).await {
-        Ok(records) => HealthHistoryTable { records },
+    let history = match fetch_switch_health_history(api, switch_id, HEALTH_TAB_HISTORY_PAGE_SIZE)
+        .await
+    {
+        Ok(history) => history,
         Err(err) => {
             tracing::error!(error = %err, %switch_id, "find_switch_health_histories");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Html(err.to_string())).into_response());
@@ -544,9 +567,7 @@ async fn fetch_nvlink_domain_health_page_data(
         entries,
         aggregate_health,
         health_contributors: Vec::new(),
-        history: HealthHistoryTable {
-            records: Vec::new(),
-        },
+        history: HealthHistoryTable::default(),
     })
 }
 
@@ -1239,101 +1260,105 @@ fn aggregate_health_report_entries(
 }
 
 /// Extracts and converts the records for `object_id` from a `HealthHistories`
-/// response map, dropping entries for any other object id.
-fn health_history_records_for(
-    mut histories: std::collections::HashMap<String, ::rpc::forge::HealthHistoryRecords>,
+/// response, dropping entries for any other object id.
+fn health_history_table_for(
+    mut response: ::rpc::forge::HealthHistories,
     object_id: &str,
-) -> Vec<HealthHistoryRecord> {
-    histories
-        .remove(object_id)
-        .unwrap_or_default()
-        .records
-        .into_iter()
-        .map(HealthHistoryRecord::from_rpc_convert_invalid)
-        .collect()
+) -> HealthHistoryTable {
+    HealthHistoryTable {
+        records: response
+            .histories
+            .remove(object_id)
+            .unwrap_or_default()
+            .records
+            .into_iter()
+            .map(HealthHistoryRecord::from_rpc_convert_invalid)
+            .collect(),
+        has_older: response
+            .next_page_token
+            .is_some_and(|token| !token.is_empty()),
+    }
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_machine_health_history(
     api: &Api,
     machine_id: &MachineId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_machine_health_histories(tonic::Request::new(
             ::rpc::forge::MachineHealthHistoriesRequest {
                 machine_ids: vec![*machine_id],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(
-        histories,
-        &machine_id.to_string(),
-    ))
+    Ok(health_history_table_for(response, &machine_id.to_string()))
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_switch_health_history(
     api: &Api,
     switch_id: &SwitchId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_switch_health_histories(tonic::Request::new(
             ::rpc::forge::SwitchHealthHistoriesRequest {
                 switch_ids: vec![*switch_id],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(
-        histories,
-        &switch_id.to_string(),
-    ))
+    Ok(health_history_table_for(response, &switch_id.to_string()))
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_rack_health_history(
     api: &Api,
     rack_id: &RackId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_rack_health_histories(tonic::Request::new(
             ::rpc::forge::RackHealthHistoriesRequest {
                 rack_ids: vec![rack_id.clone()],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(histories, rack_id.as_ref()))
+    Ok(health_history_table_for(response, rack_id.as_ref()))
 }
 
+/// Fetches the newest `page_size` records, or all of them when `page_size` is zero.
 pub(super) async fn fetch_power_shelf_health_history(
     api: &Api,
     power_shelf_id: &PowerShelfId,
-) -> Result<Vec<HealthHistoryRecord>, tonic::Status> {
-    let histories = api
+    page_size: u32,
+) -> Result<HealthHistoryTable, tonic::Status> {
+    let response = api
         .find_power_shelf_health_histories(tonic::Request::new(
             ::rpc::forge::PowerShelfHealthHistoriesRequest {
                 power_shelf_ids: vec![*power_shelf_id],
-                start_time: None,
-                end_time: None,
+                page_size,
+                ..Default::default()
             },
         ))
-        .await
-        .map(|response| response.into_inner())?
-        .histories;
+        .await?
+        .into_inner();
 
-    Ok(health_history_records_for(
-        histories,
+    Ok(health_history_table_for(
+        response,
         &power_shelf_id.to_string(),
     ))
 }

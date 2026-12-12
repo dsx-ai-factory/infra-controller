@@ -156,6 +156,7 @@ func TestNVLinkInterface_GetAll(t *testing.T) {
 		searchQuery               *string
 		statuses                  []string
 		deviceInstances           []int
+		includeDeleted            bool
 		offset                    *int
 		limit                     *int
 		orderBy                   *paginator.OrderBy
@@ -268,6 +269,9 @@ func TestNVLinkInterface_GetAll(t *testing.T) {
 		nvlinkInterfaces = append(nvlinkInterfaces, *nvli)
 	}
 
+	deletedNvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, nil, totalCount, nil, cutil.GetPtr(NVLinkInterfaceStatusDeleting), tnu1.ID)
+	require.NoError(t, NewNVLinkInterfaceDAO(dbSession).Delete(ctx, nil, deletedNvli.ID))
+
 	tests := []struct {
 		name               string
 		fields             fields
@@ -341,6 +345,20 @@ func TestNVLinkInterface_GetAll(t *testing.T) {
 			},
 			wantCount:      totalCount / 2,
 			wantTotalCount: totalCount / 2,
+			wantErr:        false,
+		},
+		{
+			name: "get all with IncludeDeleted returns soft-deleted objects",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:            context.Background(),
+				instanceIDs:    []uuid.UUID{i1.ID},
+				includeDeleted: true,
+			},
+			wantCount:      totalCount/2 + 1,
+			wantTotalCount: totalCount/2 + 1,
 			wantErr:        false,
 		},
 		{
@@ -457,6 +475,7 @@ func TestNVLinkInterface_GetAll(t *testing.T) {
 					Statuses:                  tt.args.statuses,
 					NVLinkInterfaceIDs:        tt.args.ids,
 					SearchQuery:               tt.args.searchQuery,
+					IncludeDeleted:            tt.args.includeDeleted,
 				},
 				paginator.PageInput{
 					Offset:  tt.args.offset,
@@ -877,6 +896,8 @@ func TestNVLinkInterfaceSQLDAO_Clear(t *testing.T) {
 
 	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, nil, "test-nvlinklogicalpartition", nil, tn.Org, tn.ID, st.ID, cutil.GetPtr(NVLinkLogicalPartitionStatusReady), tnu.ID)
 	nvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, cutil.GetPtr("Nvidia GB200"), 1, cutil.GetPtr("guid"), cutil.GetPtr(NVLinkInterfaceStatusReady), tnu.ID)
+	deletedNvli := testBuildNVLinkInterface(t, dbSession, nil, st.ID, i1.ID, nvllp.ID, nil, nil, 2, nil, cutil.GetPtr(NVLinkInterfaceStatusDeleting), tnu.ID)
+	require.NoError(t, NewNVLinkInterfaceDAO(dbSession).Delete(ctx, nil, deletedNvli.ID))
 
 	// OTEL Spanner configuration
 	_, _, ctx = testCommonTraceProviderSetup(t, context.Background())
@@ -885,10 +906,11 @@ func TestNVLinkInterfaceSQLDAO_Clear(t *testing.T) {
 		dbSession *db.Session
 	}
 	type args struct {
-		ctx    context.Context
-		tx     *db.Tx
-		id     uuid.UUID
-		Device bool
+		ctx     context.Context
+		tx      *db.Tx
+		id      uuid.UUID
+		Device  bool
+		Deleted bool
 	}
 	tests := []struct {
 		name               string
@@ -910,6 +932,17 @@ func TestNVLinkInterfaceSQLDAO_Clear(t *testing.T) {
 			wantErr:            false,
 			verifyChildSpanner: true,
 		},
+		{
+			name: "clearing soft-delete timestamp returns success",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:     ctx,
+				id:      deletedNvli.ID,
+				Deleted: true,
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -922,6 +955,7 @@ func TestNVLinkInterfaceSQLDAO_Clear(t *testing.T) {
 				NVLinkInterfaceClearInput{
 					NVLinkInterfaceID: tt.args.id,
 					Device:            tt.args.Device,
+					Deleted:           tt.args.Deleted,
 				},
 			)
 			if tt.wantErr {
@@ -933,6 +967,7 @@ func TestNVLinkInterfaceSQLDAO_Clear(t *testing.T) {
 			if tt.args.Device {
 				assert.Nil(t, got.Device)
 			}
+			assert.Nil(t, got.Deleted)
 		})
 	}
 }

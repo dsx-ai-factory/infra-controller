@@ -5,14 +5,15 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    Bios, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome, OpCx, PlatformError,
+    Bios, BiosAttributePattern, BiosSettings, BiosStatus, BootInterfaceSelector, DriverOutcome,
+    FixedBiosSettings, OpCx, PlatformError,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::json;
 
 use crate::bios::attributes::BiosAttribute;
 use crate::bios::standard::StandardBios;
-use crate::bios::support::{RedfishBiosExt as _, compare, expected};
+use crate::bios::support::{RedfishBiosExt as _, compare, exact, expected};
 use crate::resources::RedfishResourcesExt as _;
 
 /// NVIDIA GB200 and GB300 NVL compute trays: OpenBMC naming the UEFI
@@ -24,6 +25,7 @@ const UEFI_PASSWORD_NAME: &str = "AdminPassword";
 
 const ATTRIBUTES: &[BiosAttribute] = &[
     BiosAttribute::string("TPM", "Enabled").required(),
+    BiosAttribute::integer("EGMHypervisorReservedMemory", 0).required(),
     INFINITE_BOOT,
 ];
 
@@ -31,9 +33,10 @@ const ATTRIBUTES: &[BiosAttribute] = &[
 /// `Socket0Pcie6DisableOptionROM`.
 const OPTION_ROM: &str = "Pcie6DisableOptionROM";
 
+pub(crate) const OPTION_ROMS: BiosAttributePattern = BiosAttributePattern::Contains(OPTION_ROM);
+
 /// `expected` with every option ROM `current` reports left enabled, so the
-/// DPU appears among the host's network devices and boot options; a profile
-/// value for one takes precedence.
+/// DPU appears among the host's network devices and boot options.
 pub(crate) fn with_option_roms_enabled(
     mut expected: BiosSettings,
     current: &BiosSettings,
@@ -43,10 +46,7 @@ pub(crate) fn with_option_roms_enabled(
         .keys()
         .filter(|key| key.contains(OPTION_ROM))
     {
-        expected
-            .attributes
-            .entry(key.clone())
-            .or_insert(json!(false));
+        expected.attributes.insert(key.clone(), json!(false));
     }
     expected
 }
@@ -55,6 +55,10 @@ pub(crate) fn with_option_roms_enabled(
 /// dropping into the shell.
 const INFINITE_BOOT: BiosAttribute =
     BiosAttribute::string("EmbeddedUefiShell", "Disabled").required();
+
+fn reserved() -> FixedBiosSettings {
+    FixedBiosSettings::new(exact(ATTRIBUTES).chain([OPTION_ROMS]))
+}
 
 #[async_trait]
 impl<B: Bmc> Bios<B> for Gbx00Bios
@@ -65,6 +69,10 @@ where
         &StandardBios
     }
 
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        reserved()
+    }
+
     async fn apply(
         &self,
         cx: &OpCx<'_, B>,
@@ -72,7 +80,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<DriverOutcome, PlatformError> {
         let current = cx.reported_bios_settings().await?;
-        let wanted = with_option_roms_enabled(expected(ATTRIBUTES, &current, profile), &current);
+        let wanted = with_option_roms_enabled(
+            expected(ATTRIBUTES, &current, profile, &reserved()),
+            &current,
+        );
         cx.stage_bios_attributes(&wanted.attributes).await
     }
 
@@ -83,7 +94,10 @@ where
         _boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         let current = cx.reported_bios_settings().await?;
-        let wanted = with_option_roms_enabled(expected(ATTRIBUTES, &current, profile), &current);
+        let wanted = with_option_roms_enabled(
+            expected(ATTRIBUTES, &current, profile, &reserved()),
+            &current,
+        );
         Ok(compare(&current, &wanted))
     }
 

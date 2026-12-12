@@ -15,8 +15,8 @@
  * limitations under the License.
  */
 use std::fs::File;
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use carbide_host_support::dpa_cmds::{DpaCommand, OpCode};
@@ -47,10 +47,11 @@ use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::cfg::{AutoDetect, Command, MlxAction, Mode, Options};
+use crate::platform::{LinuxScout, ScoutPlatform};
 use crate::{
     CarbideClientError, CarbideClientResult, IN_QEMU_VM, MAX_FIRMWARE_UPGRADE_STATUS_FIELD_SIZE,
-    client, deprovision, discovery, firmware_upgrade, lldp_report, machine_validation, metrics,
-    mlx_access, mlx_device, mlx_lockdown, register, stream,
+    client, discovery, firmware_upgrade, lldp_report, machine_validation, metrics, mlx_access,
+    mlx_device, mlx_lockdown, register, stream,
 };
 
 #[cfg(test)]
@@ -61,7 +62,6 @@ pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(60);
 // A blocked filesystem lookup can outlive the Core offer that started it.
 static SCRIPT_RECEIPT_LOOKUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const LLDP_COLLECTION_INTERVAL: Duration = Duration::from_secs(60);
-const REBOOT_COMPLETED_PATH: &str = "/tmp/reboot_completed";
 const CLOUD_INIT_OUTPUT_LOG: &str = "/var/log/cloud-init-output.log";
 
 /// Listed explicitly so that a value we do not recognize is treated as unknown
@@ -124,7 +124,10 @@ pub async fn run_cli() -> Result<(), eyre::Report> {
     Ok(())
 }
 
-async fn initial_setup(config: &Options) -> Result<(uuid::Uuid, MachineId), eyre::Report> {
+async fn initial_setup(
+    config: &Options,
+    platform: &dyn ScoutPlatform,
+) -> Result<(uuid::Uuid, MachineId), eyre::Report> {
     // we use the same retry params for both: retrying the discover_machine
     // call, as well as retrying the whole attestation sequence: discover_machine + attest_quote
     let retry = registration::DiscoveryRetry {
@@ -134,6 +137,7 @@ async fn initial_setup(config: &Options) -> Result<(uuid::Uuid, MachineId), eyre
 
     let (machine_id, interface_id) = match register::Registration::Initial
         .run(
+            platform,
             &config.api,
             &config.root_ca,
             config.machine_interface_id,
@@ -146,10 +150,9 @@ async fn initial_setup(config: &Options) -> Result<(uuid::Uuid, MachineId), eyre
         Err(error) => return Err(report_registration_error(config, error).await),
     };
 
-    if !Path::new(REBOOT_COMPLETED_PATH).exists() {
+    if !platform.reboot_reported() {
         discovery::rebooted(config, &machine_id).await?;
-        let mut data_file = File::create(REBOOT_COMPLETED_PATH).expect("creation failed");
-        data_file.write_all(format!("Reboot completed at {}", chrono::Utc::now()).as_bytes())?;
+        platform.mark_reboot_reported()?;
     }
 
     let machine_interface_id = if let Some(interface_id) = config.machine_interface_id {
@@ -226,10 +229,11 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
     // registration is still reported; that is why ReportForgeScoutError permits
     // the Anonymous principal, since the client cert arrives in the
     // DiscoverMachine response.
-    report_cloud_init_outcome(config).await;
+    let platform: Arc<dyn ScoutPlatform> = Arc::new(LinuxScout);
+    report_cloud_init_outcome(config, platform.as_ref()).await;
 
     // Implement the logic to run as a service here
-    let (machine_interface_id, machine_id) = initial_setup(config).await?;
+    let (machine_interface_id, machine_id) = initial_setup(config, platform.as_ref()).await?;
 
     // set up a task to check once a day if certs are less than two days from expiry
     let client_cert = config.client_cert.clone();
@@ -261,7 +265,13 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
     let cancel_token = CancellationToken::new();
 
     let latest_lldp = carbide_host_support::lldp_collector_task::start_lldp_collector(
-        carbide_host_support::lldp_collector::collect_lldp_neighbors,
+        {
+            let platform = platform.clone();
+            move || {
+                let platform = platform.clone();
+                async move { platform.lldp_neighbors().await }
+            }
+        },
         LLDP_COLLECTION_INTERVAL,
         &mut background_tasks,
         cancel_token.clone(),
@@ -280,7 +290,7 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                 );
 
                 if check_certs_validity(&client_cert)? {
-                    initial_setup(config).await?;
+                    initial_setup(config, platform.as_ref()).await?;
                 }
             }
             if let Some(collected) = latest_lldp.latest() {
@@ -328,10 +338,14 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                         action,
                         &machine_id,
                         machine_interface_id,
-                        config,
-                        &instrumentation,
+                        ActionContext {
+                            config,
+                            platform: platform.as_ref(),
+                            instrumentation: &instrumentation,
+                        },
                         script_poll,
                         Some(&mut discovery_action),
+                        &mut device_report_pending,
                     )
                     .await;
                     instrumentation.emit(match result {
@@ -348,8 +362,8 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                 }
             }
 
-            // Firmware work can finish while control polling continues. Retry
-            // the deferred inventory on that same cadence until it is published.
+            // Retry a deferred scan, including inventory requested by a missing
+            // firmware receipt. Receipt polling continues while hardware is busy.
             mlx_device::publish_device_report_if_pending(
                 config,
                 machine_id,
@@ -425,7 +439,7 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
         },
     };
 
-    let (machine_interface_id, machine_id) = initial_setup(config).await?;
+    let (machine_interface_id, machine_id) = initial_setup(config, &LinuxScout).await?;
 
     //TODO Could be better; this for backward compatibility. Refactor required
     let mut firmware_lookup = FirmwareScriptLookup::default();
@@ -480,10 +494,14 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
         action,
         &machine_id,
         machine_interface_id,
-        config,
-        &instrumentation,
+        ActionContext {
+            config,
+            platform: &LinuxScout,
+            instrumentation: &instrumentation,
+        },
         script_poll,
         None,
+        &mut false,
     )
     .await?;
     Ok(())
@@ -491,23 +509,38 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
 
 type FirmwareScriptPoll = CarbideClientResult<(SupervisorConfig, firmware_upgrade::ScriptPoll)>;
 
+struct ActionContext<'a> {
+    config: &'a Options,
+    platform: &'a dyn ScoutPlatform,
+    instrumentation: &'a Instrumentation,
+}
+
 async fn handle_action(
     action: Action,
     machine_id: &MachineId,
     machine_interface_id: uuid::Uuid,
-    config: &Options,
-    instrumentation: &Instrumentation,
+    ActionContext {
+        config,
+        platform,
+        instrumentation,
+    }: ActionContext<'_>,
     script_poll: Option<FirmwareScriptPoll>,
     service_discovery: Option<&mut discovery::DiscoveryAction>,
+    device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
-        fac::Action::Discovery(_) => {
+        fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => {
             // Discovery prep must not scrub storage. NVMe/HDD cleanup is owned by RESET so
             // cleanup status is reported to the API and retried through the cleanup state.
             let registration = if service_discovery.is_some() {
                 register::Registration::ServiceDiscovery
             } else {
                 register::Registration::StandaloneDiscovery
+            };
+            let kind = if matches!(action, fac::Action::Discovery(_)) {
+                discovery::DiscoveryKind::Initial
+            } else {
+                discovery::DiscoveryKind::AfterFirmwareUpdate
             };
             let retry = registration::DiscoveryRetry {
                 secs: config.discovery_retry_secs,
@@ -526,8 +559,9 @@ async fn handle_action(
             service_discovery
                 .unwrap_or(&mut standalone)
                 .run(
-                    deprovision::run_no_api(&config.tpm_path),
+                    platform.prepare_discovery(&config.tpm_path, kind),
                     registration.run(
+                        platform,
                         &config.api,
                         &config.root_ca,
                         Some(machine_interface_id),
@@ -539,26 +573,38 @@ async fn handle_action(
                 .await?;
         }
         fac::Action::Reset(_) => {
-            deprovision::run(config, machine_id, instrumentation).await?;
+            tracing::info!("full deprovision starts.");
+            if platform.is_host() {
+                tracing::info!("Machine cleanup starting, we are running on a host.");
+                let info = platform.cleanup(machine_id, instrumentation).await?;
+                client::create_forge_client(config)
+                    .await?
+                    .cleanup_machine_completed(tonic::Request::new(info))
+                    .await?;
+            } else {
+                tracing::info!("full deprovision skipped, we are not running on a host.");
+            }
         }
         fac::Action::Rebuild(_) => {
             unimplemented!("Rebuild not written yet");
         }
         fac::Action::Noop(_) => {}
-        fac::Action::LogError(_) => logerror_to_carbide(config, machine_interface_id, None)
-            .await
-            // Propagate the failure so `carbide_scout_actions_total` records this
-            // as `outcome = error`, not a silent success.
-            .map_err(|e| {
-                CarbideClientError::GenericError(format!("logerror_to_carbide failed: {e}"))
-            })?,
+        fac::Action::LogError(_) => {
+            logerror_to_carbide(config, platform, machine_interface_id, None)
+                .await
+                // Propagate the failure so `carbide_scout_actions_total` records this
+                // as `outcome = error`, not a silent success.
+                .map_err(|e| {
+                    CarbideClientError::GenericError(format!("logerror_to_carbide failed: {e}"))
+                })?
+        }
         fac::Action::Retry(_) => {
             panic!(
                 "Retrieved Retry action, which should be handled internally by query_api_with_retries"
             );
         }
         fac::Action::Measure(_) => {
-            initial_setup(config).await.map_err(|e| {
+            initial_setup(config, platform).await.map_err(|e| {
                 CarbideClientError::GenericError(format!(
                     "Could not perform attestation at the request of forge agent control: {e}"
                 ))
@@ -571,20 +617,10 @@ async fn handle_action(
                     "machine validation action missing validation_id".to_string(),
                 )
             })?;
-            let machine_validation_filter = machine_validation
-                .filter
-                .map(Into::into)
-                .unwrap_or_default();
             let ret = if machine_validation.is_enabled {
-                match machine_validation::run(
-                    config,
-                    machine_id,
-                    id,
-                    machine_validation.context,
-                    machine_validation_filter,
-                    instrumentation,
-                )
-                .await
+                match platform
+                    .validate(config, machine_id, id, machine_validation, instrumentation)
+                    .await
                 {
                     Ok(_) => {
                         tracing::info!("Machine validation completed");
@@ -601,11 +637,13 @@ async fn handle_action(
             return ret;
         }
         fac::Action::MlxAction(mlx_action) => {
-            handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
+            *device_report_pending |=
+                handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
-            mlx_device::publish_requested_device_report(config, *machine_id).await?;
+            mlx_device::publish_requested_device_report(config, *machine_id, device_report_pending)
+                .await?;
         }
         fac::Action::FirmwareUpgrade(firmware_upgrade) => {
             handle_firmware_upgrade_action(
@@ -864,13 +902,14 @@ pub(super) fn truncate(value: &str, limit: usize) -> String {
     truncated
 }
 
-/// Dispatch Core's MLX actions and publish a nonempty observation report.
+/// Dispatch Core's MLX actions, publish their observations, and report whether
+/// missing firmware work needs a fresh inventory on the normal polling loop.
 async fn handle_mlxreport_action(
     config: &Options,
     machine_id: &MachineId,
     mlx_action: fac::MlxAction,
     instrumentation: &Instrumentation,
-) {
+) -> bool {
     let supervisor_config = SupervisorConfig::from_env();
     collect_and_publish_mlx_observations(
         machine_id,
@@ -881,9 +920,11 @@ async fn handle_mlxreport_action(
         |request| mlx_device::publish_mlx_observation_report(config, request),
         instrumentation,
     )
-    .await;
+    .await
 }
 
+/// Publish correlated results and request fresh inventory if a supervisor has
+/// no receipt. Core may still be waiting for a previously absent card to return.
 pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     machine_id: &MachineId,
     commands: Vec<fac::MlxDeviceAction>,
@@ -892,7 +933,8 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     discover: impl FnMut(&str) -> Result<rpc::protos::mlx_device::MlxDeviceInfo, DeviceDiscoveryError>,
     publish: impl FnOnce(PublishMlxObservationReportRequest) -> PublishFuture,
     instrumentation: &Instrumentation,
-) where
+) -> bool
+where
     PublishFuture:
         std::future::Future<Output = CarbideClientResult<PublishMlxObservationReportResponse>>,
 {
@@ -955,8 +997,21 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     // Deferred commands have nothing to report yet. Core rejects an empty
     // report, which would turn an expected wait into a publish failure.
     if report.observations.is_empty() {
-        return;
+        return false;
     }
+    let refresh_inventory = report.observations.iter().any(|observation| {
+        matches!(
+            observation
+                .firmware_update_result
+                .as_ref()
+                .and_then(|result| result.result.as_ref()),
+            Some(
+                rpc::protos::mlx_device::mlx_device_update_firmware_result::Result::MissingReceipt(
+                    _
+                )
+            )
+        )
+    });
     let req = PublishMlxObservationReportRequest {
         report: Some(report),
     };
@@ -965,6 +1020,7 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
             error: error.to_string(),
         });
     }
+    refresh_inventory
 }
 
 // A configuration error can contain credentials, so its text stays local and
@@ -1216,7 +1272,7 @@ fn with_direct_mlx_device(
 //
 // A missing or empty log becomes the message rather than an error, because it
 // is itself the thing worth reporting: cloud-init never ran.
-fn get_log_str(max_bytes: usize) -> String {
+pub(super) fn get_log_str(max_bytes: usize) -> String {
     let text = match std::fs::read_to_string(CLOUD_INIT_OUTPUT_LOG) {
         Ok(text) => text,
         Err(error) => {
@@ -1250,7 +1306,7 @@ fn get_log_str(max_bytes: usize) -> String {
 /// different owners: a bad site snippet, an image missing cloud-init, and a
 /// wedged cloud-init are not diagnosed the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CloudInitOutcome {
+pub(super) enum CloudInitOutcome {
     Clean,
     NotClean,
     /// `cloud-init` could not be run at all.
@@ -1293,7 +1349,7 @@ fn classify_cloud_init_status(exit_code: Option<i32>, status_output: &str) -> Cl
 
 /// Asks cloud-init how this boot's site customization went, logging its full
 /// answer locally and returning only a bounded verdict.
-async fn get_cloud_init_outcome() -> CloudInitOutcome {
+pub(super) async fn get_cloud_init_outcome() -> CloudInitOutcome {
     use std::process::Stdio;
 
     use tokio::process::Command;
@@ -1350,8 +1406,8 @@ async fn get_cloud_init_outcome() -> CloudInitOutcome {
 /// Reports a cloud-init outcome that was not clean, so an ineffective snippet
 /// is visible centrally rather than only on this host's console. Must never
 /// fail the boot, so everything here is logged and swallowed.
-async fn report_cloud_init_outcome(config: &Options) {
-    match get_cloud_init_outcome().await {
+async fn report_cloud_init_outcome(config: &Options, platform: &dyn ScoutPlatform) {
+    match platform.cloud_init_outcome().await {
         CloudInitOutcome::Clean => {
             tracing::info!("cloud-init reported a clean boot");
         }
@@ -1382,7 +1438,7 @@ async fn report_cloud_init_outcome(config: &Options) {
             };
             tracing::error!(detail, "reporting the cloud-init failure to the API");
             if let Err(error) =
-                logerror_to_carbide(config, machine_interface_id, Some(detail)).await
+                logerror_to_carbide(config, platform, machine_interface_id, Some(detail)).await
             {
                 tracing::error!(%error, "could not report the cloud-init failure to the API");
             }
@@ -1394,6 +1450,7 @@ async fn report_cloud_init_outcome(config: &Options) {
 // Very similar to report_scout_error below, but is run before discovery is done.
 async fn logerror_to_carbide(
     config: &Options,
+    platform: &dyn ScoutPlatform,
     machine_interface_id: uuid::Uuid,
     detail: Option<&str>,
 ) -> eyre::Result<()> {
@@ -1403,9 +1460,9 @@ async fn logerror_to_carbide(
     let err_str = match detail {
         Some(detail) => {
             let budget = (::rpc::MAX_ERR_MSG_SIZE as usize).saturating_sub(detail.len() + 1);
-            format!("{detail}\n{}", get_log_str(budget))
+            format!("{detail}\n{}", platform.log_tail(budget))
         }
-        None => get_log_str(::rpc::MAX_ERR_MSG_SIZE as usize),
+        None => platform.log_tail(::rpc::MAX_ERR_MSG_SIZE as usize),
     };
     let request: tonic::Request<ForgeScoutErrorReport> =
         tonic::Request::new(ForgeScoutErrorReport {
@@ -1625,6 +1682,119 @@ mod tests {
     use clap::Parser;
 
     use super::*;
+
+    /// Scout's action dispatcher passes the discovery kind through the platform seam.
+    /// Stop after preparation so this wiring proof needs neither hardware nor a Core server.
+    #[tokio::test]
+    async fn discovery_dispatch_preserves_the_requested_preparation() {
+        use std::sync::Mutex;
+
+        use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
+        use carbide_uuid::machine_validation::MachineValidationId;
+
+        struct DiscoveryPlatform(Mutex<Vec<discovery::DiscoveryKind>>);
+
+        #[async_trait::async_trait]
+        impl ScoutPlatform for DiscoveryPlatform {
+            fn inventory(&self) -> CarbideClientResult<rpc::DiscoveryInfo> {
+                unreachable!("registration must follow successful preparation")
+            }
+
+            fn is_host(&self) -> bool {
+                unreachable!("discovery preparation belongs to the platform")
+            }
+
+            fn has_tpm(&self, _: &str) -> bool {
+                unreachable!("registration must follow successful preparation")
+            }
+
+            fn reboot_reported(&self) -> bool {
+                unreachable!("discovery does not report a reboot")
+            }
+
+            fn mark_reboot_reported(&self) -> std::io::Result<()> {
+                unreachable!("discovery does not report a reboot")
+            }
+
+            fn log_tail(&self, _: usize) -> String {
+                unreachable!("discovery does not collect logs")
+            }
+
+            async fn cloud_init_outcome(&self) -> CloudInitOutcome {
+                unreachable!("discovery does not query cloud-init")
+            }
+
+            async fn lldp_neighbors(&self) -> LldpCollectorResult<Vec<LldpNeighbor>> {
+                unreachable!("discovery does not collect LLDP")
+            }
+
+            async fn prepare_discovery(
+                &self,
+                _: &str,
+                kind: discovery::DiscoveryKind,
+            ) -> CarbideClientResult<()> {
+                self.0.lock().unwrap().push(kind);
+                Err(CarbideClientError::GenericError(
+                    "preparation test stop".into(),
+                ))
+            }
+
+            async fn cleanup(
+                &self,
+                _: &MachineId,
+                _: &Instrumentation,
+            ) -> CarbideClientResult<rpc_forge::MachineCleanupInfo> {
+                unreachable!("discovery must not run RESET cleanup")
+            }
+
+            async fn validate(
+                &self,
+                _: &Options,
+                _: &MachineId,
+                _: MachineValidationId,
+                _: fac::MachineValidation,
+                _: &Instrumentation,
+            ) -> CarbideClientResult<()> {
+                unreachable!("discovery does not start machine validation")
+            }
+        }
+
+        let config = Options::parse_from(["forge-scout"]);
+        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+            .parse()
+            .unwrap();
+        for (action, expected) in [
+            // Ordinary discovery must retain the original platform preparation.
+            (Action::discovery(), discovery::DiscoveryKind::Initial),
+            // Post-flash discovery must reach the parameter-preserving preparation.
+            (
+                Action::Rediscovery(fac::Discovery {}),
+                discovery::DiscoveryKind::AfterFirmwareUpdate,
+            ),
+        ] {
+            let platform = DiscoveryPlatform(Mutex::default());
+            let error = handle_action(
+                action,
+                &machine_id,
+                uuid::Uuid::nil(),
+                ActionContext {
+                    config: &config,
+                    platform: &platform,
+                    instrumentation: &Instrumentation::noop(),
+                },
+                None,
+                Some(&mut discovery::DiscoveryAction::default()),
+                &mut false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, CarbideClientError::GenericError(ref message) if message == "preparation test stop"),
+                "{expected:?}: preparation failure must stop registration: {error}",
+            );
+            assert_eq!(*platform.0.lock().unwrap(), [expected]);
+        }
+    }
 
     /// Capture the actual Scout poll so its advertised delivery support cannot drift.
     #[tokio::test]
@@ -1851,7 +2021,7 @@ mod tests {
             ),
         ));
         let mut published = None;
-        let ((), logs) = capture_logs_async(collect_and_publish_mlx_observations(
+        let (refresh_inventory, logs) = capture_logs_async(collect_and_publish_mlx_observations(
             &machine_id,
             commands,
             Err(&configuration_error),
@@ -1864,6 +2034,10 @@ mod tests {
             &carbide_instrument::Instrumentation::noop(),
         ))
         .await;
+        assert!(
+            !refresh_inventory,
+            "configuration failures do not request inventory"
+        );
 
         let report = published
             .expect("generic configuration failure must be published")

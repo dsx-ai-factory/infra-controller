@@ -857,6 +857,127 @@ async fn seed_configured_networks(
     Ok(())
 }
 
+/// The lower-level external-provider seeder must cancel its prepared VLAN on
+/// SVI failure and retry after release. This fixture bypasses setup's runtime
+/// gate, which only permits Integrated providers, even in listen-only mode.
+#[crate::sqlx_test]
+async fn configured_admin_retries_after_parked_svi_is_released(
+    database: PgPool,
+) -> eyre::Result<()> {
+    let mut fixture = segment_fixture(database, &SEGMENT_POOLS[..1]).await?;
+    create_fixture_tenant(&fixture.env, FIXTURE_TENANT_ORG_ID).await?;
+    let target = create_admin_target(&fixture, "parked-admin").await?;
+    configure_admin_fnn(&mut fixture, target.status.as_ref().unwrap().vni.unwrap());
+    let mut definition = configured_networks()?.remove("a-completed").unwrap();
+    definition.vpc_name = Some("parked-admin".into());
+    definition.reserve_first = 3;
+    let name = "parked-svi";
+    let networks = HashMap::from([(name.into(), definition)]);
+    let address = "198.51.100.2".parse()?;
+    let mac = "02:00:00:00:99:71".parse()?;
+    let mut txn = fixture.env.pool.txn_begin().await?;
+    db::machine_interface_address::insert_reserved(
+        txn.as_mut(),
+        mac,
+        address,
+        model::allocation_type::AllocationType::Static,
+    )
+    .await?;
+    txn.commit().await?;
+
+    // This seeder acquires the provider VLAN before attempting the SVI.
+    let error = seed_configured_networks(&fixture, &networks)
+        .await
+        .unwrap_err();
+    let status = tonic::Status::from(error);
+    assert_eq!(status.code(), Code::FailedPrecondition, "{status}");
+    assert!(status.message().contains(&address.to_string()), "{status}");
+    assert!(status.message().contains("198.51.100.0/24"), "{status}");
+    assert!(
+        !format!("{status:?}").contains(&mac.to_string()),
+        "{status}"
+    );
+    assert!(!db::network_segment::segment_exists(&fixture.env.pool, name).await?);
+    assert!(
+        db::network_segment::stored_def(&fixture.env.pool, name)
+            .await?
+            .is_none()
+    );
+    let cancellations: Vec<uuid::Uuid> = sqlx::query_scalar(
+        "SELECT allocation_id FROM resource_pool_allocations
+         WHERE pool_name = $1 AND state = 'cancel_requested'",
+    )
+    .bind(VLANID)
+    .fetch_all(&fixture.env.pool)
+    .await?;
+    assert_eq!(cancellations.len(), 1);
+    assert_eq!(fixture.provider.local.provisioned_count(), 1);
+    let cancelled = cancellations[0];
+    fixture
+        .remote(VLANID)
+        .reconcile(cancelled, &fixture.cancel)
+        .await?;
+    assert_eq!(
+        remote::load(&fixture.env.pool, cancelled)
+            .await?
+            .unwrap()
+            .state,
+        AllocationState::Cancelled
+    );
+    assert_eq!(fixture.provider.local.provisioned_count(), 0);
+
+    // Release only the reported address for its owner; retry the unchanged declaration.
+    let released = fixture
+        .env
+        .api
+        .admin_release_reserved_addresses(Request::new(
+            forge::AdminReleaseReservedAddressesRequest {
+                reserved_by_mac: Some(mac.to_string()),
+                ip_address: Some(address.to_string()),
+            },
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(released.released_ip_addresses, [address.to_string()]);
+    seed_configured_networks(&fixture, &networks).await?;
+    let segment = db::network_segment::find_by_name(&fixture.env.pool, name).await?;
+    assert_eq!(segment.prefixes[0].svi_ip, Some(address));
+    // Restart repair may overlap ordinary DHCP. It must wait and complete in
+    // this invocation, without another provider allocation or a manual restart.
+    sqlx::query("UPDATE network_prefixes SET svi_ip = NULL WHERE segment_id = $1")
+        .bind(segment.id)
+        .execute(&fixture.env.pool)
+        .await?;
+    let mut allocator = fixture.env.pool.txn_begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *allocator)
+        .await?;
+    db::machine_interface::lock_network_segments_shared(&mut allocator, &[segment.id]).await?;
+    {
+        let seeding = seed_configured_networks(&fixture, &networks);
+        tokio::pin!(seeding);
+        tokio::select! {
+            result = &mut seeding => panic!("startup did not wait for DHCP: {result:?}"),
+            _ = crate::tests::common::postgres::wait_for_blocked_query(&fixture.env.pool, blocker_pid, "pg_advisory_xact_lock") => {}
+        }
+        allocator.commit().await?;
+        tokio::time::timeout(Duration::from_secs(5), &mut seeding).await??;
+    }
+    assert_eq!(
+        db::network_segment::find_by_name(&fixture.env.pool, name)
+            .await?
+            .prefixes[0]
+            .svi_ip,
+        Some(address)
+    );
+    assert_eq!(
+        receipt(&fixture, segment.id, "vlan_id").await?.state,
+        AllocationState::Attached
+    );
+    assert_eq!(fixture.provider.local.provisioned_count(), 1);
+    fixture.stop().await
+}
+
 /// Create a named FNN VPC so the tests can select it by name and use its actual VNI.
 async fn create_admin_target(fixture: &RemotePoolFixture, name: &str) -> eyre::Result<forge::Vpc> {
     Ok(fixture

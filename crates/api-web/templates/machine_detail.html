@@ -558,6 +558,46 @@
 		</div>
 		{% endif %}
 	</section>
+
+	<h2>DPAs</h2>
+	<section class="entity-summary">
+	{% match dpa_interfaces %}
+	{% when Some with (dpas) %}
+		{% if dpas.is_empty() %}
+		<p class="entity-summary-empty">No DPAs.</p>
+		{% else %}
+		<div class="data-table-scroll">
+		<table class="data-table">
+			<thead>
+				<tr>
+					<th>DPA</th>
+					<th>MAC Address</th>
+					<th>Interface Name</th>
+					<th>Underlay IP</th>
+					<th>Overlay IP</th>
+					<th>Controller State</th>
+				</tr>
+			</thead>
+			<tbody>
+			{% for dpa in dpas %}
+				<tr>
+					<td><a href="/admin/dpa/{{ dpa.id|option_fmt }}">{{ dpa.id|option_fmt }}</a></td>
+					<td class="cell-mac"><code class="mac">{{ dpa.mac_addr }}</code></td>
+					<td>{% if let Some(interface_name) = dpa.interface_name %}{{ interface_name }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					<td>{% if dpa.underlay_ip.is_empty() %}<span class="text-muted">—</span>{% else %}{{ dpa.underlay_ip }}{% endif %}</td>
+					<td>{% if dpa.overlay_ip.is_empty() %}<span class="text-muted">—</span>{% else %}{{ dpa.overlay_ip }}{% endif %}</td>
+					{% let state = dpa.controller_state|state_with_substate_label %}
+					<td class="state-cell"><span class="bubble" title="{{ state }}">{{ state|slash_breaks|safe }}</span></td>
+				</tr>
+			{% endfor %}
+			</tbody>
+		</table>
+		</div>
+		{% endif %}
+	{% when None %}
+		<p class="cell-error">DPA details are unavailable.</p>
+	{% endmatch %}
+	</section>
 	{% endif %}
 
 	{% if !network_config.is_empty() %}

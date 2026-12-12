@@ -20,11 +20,16 @@ request fields, validation constraints, permissions, and responses.
 
 Rack groups describe membership; they do not create the individual machine,
 switch, power-shelf, or rack records. Each group member has a component type,
-manufacturer, opaque external device identifier, and a rack-unit (U) `position`
-when declared. Supply the position from your inventory as an integer from 0 through
-4294967295. Legacy members can return `position: null`. New create or replacement
-requests and PATCH requests supplying `racks` must provide it for every member.
-The removed `cartridgeIndex` field is not converted to `position`.
+manufacturer, opaque external device identifier, and an optional rack-unit (U)
+`position`. Supply an integer from 0 through 4294967295 when known. If omitted
+or null, the member is returned with `position: null`.
+Upgrade both the REST API and the site's Core service before sending declarations
+that omit a member's position or set it to null.
+
+If your Go SDK client previously passed the position as a fourth argument to
+`NewExpectedRackGroupMemberRequest`, call the constructor with just the type,
+manufacturer, and ID. For a known position, call `SetPosition(u)` on the
+returned member request, including `SetPosition(0)` for U0.
 
 In an otherwise valid PATCH request, omit `racks` or set it to `null` to preserve
 membership. An array replaces the full list. An empty array clears the list when
@@ -33,6 +38,19 @@ membership. An array replaces the full list. An empty array clears the list when
 Preserve the declared rack and member ordering and use consistent identities
 across DCIM records. A group cannot contain duplicate rack IDs or duplicate
 device identity tuples.
+
+A rack can belong to only one Expected Rack Group at a time. Core rejects a create
+or membership update that would assign the same rack to two groups. If a bulk
+replacement assigns a rack to more than one group, Core rejects the entire
+replacement and preserves the existing inventory. This rule applies even when
+`managed_domain` is disabled.
+
+With `managed_domain` enabled, Core derives NVLink Domain slots from the declared
+positions: in each rack, the lowest Compute `position` is slot 1. Declare the
+rack's full layout with a `position` on every Compute and Switch member. Core
+treats the declaration as the source of truth and does not check it against the
+hardware, so partial declarations can unexpectedly shift slot assignments. See
+[Managed Domain creation](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#managed-domain-creation).
 
 Component rack placement is optional, so non-rack hosts do not need a synthetic
 rack or group. For rack-managed equipment, keep the component's rack association

@@ -404,13 +404,14 @@ pub(crate) async fn delete(
     let existing_associated_machines =
         db::machine::find_ids_by_instance_type_id(&mut txn, &id, true).await?;
 
+    // A function pointer avoids FnOnce lifetime inference failure in the DeleteInstanceType future.
+    let machine_id_of: fn(&(HostMachineId, ConfigVersion)) -> &HostMachineId =
+        |(machine_id, _)| machine_id;
+
     // Check that there are no associated instances for the machines.
     let instances = instance::find_by_machine_ids(
         &mut txn,
-        &existing_associated_machines
-            .iter()
-            .map(|v| &v.0)
-            .collect::<Vec<_>>(),
+        existing_associated_machines.iter().map(machine_id_of),
     )
     .await?;
 
@@ -498,28 +499,9 @@ pub(crate) async fn associate_machines(
         .collect::<Result<Vec<HostMachineId>, MachineIdSubtypeParseError>>()
         .map_err(|e| CarbideError::from(RpcDataConversionError::InvalidMachineId(e.to_string())))?;
 
-    let instance_type_id = req
-        .instance_type_id
-        .parse::<InstanceTypeId>()
-        .map_err(|e| {
-            CarbideError::from(RpcDataConversionError::InvalidInstanceTypeId(e.value()))
-        })?;
-
-    // Query the DB to make sure the instance type is valid/active.
-    let instance_types =
-        instance_type::find_by_ids(&mut txn, std::slice::from_ref(&instance_type_id), true).await?;
-
     if instance_types.len() > 1 {
         return Err(CarbideError::Internal {
             message: format!("multiple InstanceType records found for '{instance_type_id}'"),
-        }
-        .into());
-    }
-
-    if instance_types.is_empty() {
-        return Err(CarbideError::NotFoundError {
-            kind: "InstanceType",
-            id: req.instance_type_id,
         }
         .into());
     }
@@ -541,8 +523,7 @@ pub(crate) async fn associate_machines(
     // I expected machine.has_instance() to handle this, but the data
     // that drives that doesn't seem to get persisted until sometime in
     // the future after an instance is created in the DB.
-    let instances =
-        instance::find_by_machine_ids(&mut txn, &machine_ids.iter().collect::<Vec<_>>()).await?;
+    let instances = instance::find_by_machine_ids(&mut txn, &machine_ids).await?;
 
     if !instances.is_empty() {
         return Err(CarbideError::FailedPrecondition(
@@ -636,7 +617,7 @@ pub(crate) async fn remove_machine_association(
     };
 
     // Check that there are no associated instances for the machines.
-    let instances = instance::find_by_machine_ids(&mut txn, &[&machine_id]).await?;
+    let instances = instance::find_by_machine_ids(&mut txn, [&machine_id]).await?;
 
     if let Some(instance) = instances.first()
         && instance.deleted.is_none()

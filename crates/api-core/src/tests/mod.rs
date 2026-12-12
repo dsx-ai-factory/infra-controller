@@ -96,6 +96,7 @@ mod nvl_logical_partition;
 mod nvlink_domain;
 mod preingestion_bfb_identity;
 mod preingestion_dpu_nic_mode;
+mod preserved_allocation;
 mod primary_interface;
 mod rack_health;
 mod redfish_actions;
@@ -130,6 +131,7 @@ pub(crate) use crate::tests::common::api_fixtures::create_test_env;
 /// crate::tests::sqlx_fixture_from_str, so that the
 /// [`carbide_macros::sqlx_test`] can delegate to them.
 pub(crate) use crate::tests::common::sqlx_fixtures::sqlx_fixture_from_str;
+pub(crate) use crate::tests::machine_admin_force_delete::check_force_delete_admission_timeout;
 
 /// Setup logging for tests. Only our own test binary needs this global initializer (it depends on
 /// the dev-only `ctor` crate); consumers of the `test-support` fixtures bring their own logging.

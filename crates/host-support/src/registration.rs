@@ -232,7 +232,7 @@ pub async fn register_machine(
     RegistrationError,
 > {
     let info = rpc::MachineDiscoveryInfo {
-        machine_interface_id: machine_interface_id.map(|mid| mid.into()),
+        machine_interface_id: machine_interface_id.map(Into::into),
         discovery_data: Some(::rpc::forge::machine_discovery_info::DiscoveryData::Info(
             hardware_info,
         )),
@@ -243,7 +243,7 @@ pub async fn register_machine(
     tracing::info!(machine_discovery_info = ?info, "register_machine discovery_info");
 
     let carbide_client_config = create_client_config("register_machine", use_mgmt_vrf, root_ca)?;
-    let response = RegistrationClient::new(forge_api, &carbide_client_config, retry)
+    let mut response = RegistrationClient::new(forge_api, &carbide_client_config, retry)
         .discover_machine(info)
         .await?;
 
@@ -252,12 +252,56 @@ pub async fn register_machine(
     }
 
     if response.machine_certificate.is_some() {
-        match write_certs(response.machine_certificate, None).await {
+        match write_certs(response.machine_certificate.take(), None).await {
             Ok(()) => {}
             Err(e) => return Err(RegistrationError::ClientCertificateError(e)),
         }
     }
 
+    finish_registration(response)
+}
+
+/// Inputs shared by host and embedded registration.
+pub struct DiscoveryRequest {
+    pub machine_interface_id: Option<uuid::Uuid>,
+    pub hardware_info: rpc_discovery::DiscoveryInfo,
+    pub create_machine: bool,
+    pub discovery_reporter: ::rpc::MachineDiscoveryReporter,
+    pub reporter_version: Option<String>,
+}
+
+impl From<DiscoveryRequest> for rpc::MachineDiscoveryInfo {
+    fn from(value: DiscoveryRequest) -> Self {
+        Self {
+            machine_interface_id: value.machine_interface_id.map(Into::into),
+            discovery_data: Some(::rpc::forge::machine_discovery_info::DiscoveryData::Info(
+                value.hardware_info,
+            )),
+            create_machine: value.create_machine,
+            discovery_reporter: value.discovery_reporter as i32,
+            discovery_reporter_version: value.reporter_version,
+        }
+    }
+}
+
+/// Discover once through an existing transport and retain the caller's credentials.
+pub async fn register_with_client(
+    api: &::rpc::protos::carbide_api_client::CarbideApiClient,
+    request: DiscoveryRequest,
+) -> Result<RegistrationData, RegistrationError> {
+    let response = api.discover_machine(request).await?;
+    finish_registration(response).map(|(registration, ..)| registration)
+}
+
+type RegistrationResult = (
+    RegistrationData,
+    Option<rpc::AttestKeyBindChallenge>,
+    Option<uuid::Uuid>,
+);
+
+fn finish_registration(
+    response: rpc::MachineDiscoveryResult,
+) -> Result<RegistrationResult, RegistrationError> {
     let machine_id = response
         .machine_id
         .ok_or(RegistrationError::MissingMachineId)?;

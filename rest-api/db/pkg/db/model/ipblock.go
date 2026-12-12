@@ -79,6 +79,12 @@ var (
 	}
 )
 
+// TenantIPBlockLockID coordinates prefix creation, inventory recovery, and
+// grant removal for one tenant IP Block. Callers choose how to acquire the lock.
+func TenantIPBlockLockID(tenantID, ipBlockID uuid.UUID) uint64 {
+	return db.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenantID, ipBlockID))
+}
+
 // SitePrefixIPBlockLockID coordinates a tenant mutation with inventory for one
 // globally unique Core prefix. Inventory takes this guard before any Site-wide or row locks.
 func SitePrefixIPBlockLockID(prefixID uuid.UUID) uint64 {
@@ -135,6 +141,7 @@ type IPBlock struct {
 	// Bun's default tag replaces zero values with the SQL default, so default:true
 	// would override explicit false inserts. Create supplies the default instead.
 	Managed         bool       `bun:"managed,notnull"`
+	Labels          Labels     `bun:"labels,type:jsonb,notnull,default:'{}'"`
 	RoutingType     string     `bun:"routing_type,notnull"`
 	Prefix          string     `bun:"prefix,notnull"`
 	PrefixLength    int        `bun:"prefix_length,notnull"`
@@ -218,6 +225,7 @@ type IPBlockCreateInput struct {
 	SitePrefixID *uuid.UUID
 	// Managed defaults to true. Tenant-created IP Blocks explicitly set false.
 	Managed         *bool
+	Labels          map[string]string
 	RoutingType     string
 	Prefix          string
 	PrefixLength    int
@@ -235,12 +243,14 @@ type IPBlockUpdateInput struct {
 	SiteID                   *uuid.UUID
 	InfrastructureProviderID *uuid.UUID
 	TenantID                 *uuid.UUID
-	RoutingType              *string
-	Prefix                   *string
-	PrefixLength             *int
-	ProtocolVersion          *string
-	FullGrant                *bool
-	Status                   *string
+	// Labels replaces the stored labels when non-nil; an empty map clears them.
+	Labels          map[string]string
+	RoutingType     *string
+	Prefix          *string
+	PrefixLength    *int
+	ProtocolVersion *string
+	FullGrant       *bool
+	Status          *string
 }
 
 // IPBlockClearInput input parameters for Clear method
@@ -368,6 +378,10 @@ func (ipbsd IPBlockSQLDAO) Create(ctx context.Context, tx *db.Tx, input IPBlockC
 	if input.Managed != nil {
 		managed = *input.Managed
 	}
+	labels := Labels(input.Labels)
+	if labels == nil {
+		labels = Labels{}
+	}
 
 	ipb := &IPBlock{
 		ID:                       id,
@@ -378,6 +392,7 @@ func (ipbsd IPBlockSQLDAO) Create(ctx context.Context, tx *db.Tx, input IPBlockC
 		TenantID:                 input.TenantID,
 		SitePrefixID:             input.SitePrefixID,
 		Managed:                  managed,
+		Labels:                   labels,
 		RoutingType:              input.RoutingType,
 		Prefix:                   input.Prefix,
 		PrefixLength:             input.PrefixLength,
@@ -586,10 +601,11 @@ func (ipbsd IPBlockSQLDAO) setQueryWithFilter(query *bun.SelectQuery, filter IPB
 	if ok {
 		query = query.WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
 			return q.
-				Where("to_tsvector('english', (coalesce(ipb.name, ' ') || ' ' || coalesce(ipb.description, ' ') || ' ' || coalesce(ipb.status, ' '))) @@ to_tsquery('english', ?)", *searchTokens).
+				Where("to_tsvector('english', (coalesce(ipb.name, ' ') || ' ' || coalesce(ipb.description, ' ') || ' ' || coalesce(ipb.status, ' ') || ' ' || coalesce(ipb.labels::text, ' '))) @@ to_tsquery('english', ?)", *searchTokens).
 				WhereOr("ipb.name ILIKE ?", "%"+searchQuery+"%").
 				WhereOr("ipb.description ILIKE ?", "%"+searchQuery+"%").
-				WhereOr("ipb.status ILIKE ?", "%"+searchQuery+"%")
+				WhereOr("ipb.status ILIKE ?", "%"+searchQuery+"%").
+				WhereOr("ipb.labels::text ILIKE ?", "%"+searchQuery+"%")
 		})
 		cotel.SetAttribute(span, attribute.String("search_query", searchQuery))
 	}
@@ -677,6 +693,10 @@ func (ipbsd IPBlockSQLDAO) Update(ctx context.Context, tx *db.Tx, input IPBlockU
 	if input.TenantID != nil {
 		ipb.TenantID = input.TenantID
 		updatedFields = append(updatedFields, "tenant_id")
+	}
+	if input.Labels != nil {
+		ipb.Labels = input.Labels
+		updatedFields = append(updatedFields, "labels")
 	}
 	if input.RoutingType != nil {
 		ipb.RoutingType = *input.RoutingType

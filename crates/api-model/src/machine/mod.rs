@@ -315,6 +315,10 @@ pub enum NotAllocatableReason {
     MaintenanceMode,
     #[error("A health alert prevents the machine from being allocated: {0:?}")]
     HealthAlert(Box<health_report::HealthProbeAlert>),
+    /// A DPU in the host topology has not reported the current host network
+    /// configuration version as applied.
+    #[error("a DPU of the machine has not applied the current network configuration")]
+    DpuNetworkConfigNotApplied,
 }
 
 impl NotAllocatableReason {
@@ -330,6 +334,7 @@ impl NotAllocatableReason {
             Self::NoDpuSnapshots => "no_dpu_snapshots",
             Self::MaintenanceMode => "maintenance_mode",
             Self::HealthAlert(_) => "health_alert",
+            Self::DpuNetworkConfigNotApplied => "dpu_network_config_not_applied",
         }
     }
 }
@@ -612,6 +617,8 @@ impl ManagedHostStateSnapshot {
     /// - no pending or operator maintenance, even when `allow_unhealthy` is true
     /// - the desired boot-interface generation to have a matching observation
     /// - no started DPU reprovision request, even when `allow_unhealthy` is true
+    /// - every DPU in the host topology to have applied the current host network
+    ///   configuration, even when `allow_unhealthy` is true
     ///
     /// `FindHostStatesByIds` also runs this on a compact snapshot that blanks
     /// host topology, interface addresses and vendors, DPU interfaces,
@@ -682,6 +689,15 @@ impl ManagedHostStateSnapshot {
             )
         {
             return Err(NotAllocatableReason::HealthAlert(Box::new(alert.clone())));
+        }
+
+        // `InstanceState::WaitingForNetworkConfig` holds a new instance until
+        // every DPU applies the host network configuration, whatever
+        // `allow_unhealthy` was. A DPU that has not applied the current version
+        // may never apply the next one, so the host is not offered. This check
+        // stays last so that hosts blocked above keep their reason.
+        if !self.managed_host_network_config_version_synced() {
+            return Err(NotAllocatableReason::DpuNetworkConfigNotApplied);
         }
 
         Ok(())
@@ -1115,7 +1131,7 @@ pub struct Machine<ID: MachineIdSubtypeTrait> {
     /// Desired Astra plane maintenance keyed by logical interface name; absent on non-Astra machines.
     pub spx_multiplane: Option<MachineSpxMultiplane>,
 
-    /// When set by the API, the state controller transitions a Ready managed host into the
+    /// When set by the API, the state controller transitions an unassigned managed host into the
     /// decommissioning workflow and clears the marker in the same transaction.
     pub decommission_requested: bool,
 
@@ -1289,9 +1305,9 @@ pub struct HostProfile {
     /// after BIOS/UEFI configuration.
     pub disable_lockdown: bool,
     /// When `true` this machine is designated to retain-hbn-config-on-boot.
-    /// This allows the machine to boot while NICO's DHCP and gRPC services
-    /// are unavailable. No
-    /// state machine reads this field yet. Defaulted on deserialization
+    /// This records the offline-boot designation; HBN persistence must be
+    /// configured separately. No state machine consumes this designation.
+    /// Defaulted on deserialization
     /// because snapshots written before this field exists omit it.
     #[serde(default)]
     pub retain_hbn_config_on_boot: bool,
@@ -2197,6 +2213,17 @@ impl ManagedHostState {
                 if *retry_count >= MAX_FIRMWARE_UPGRADE_RETRIES
         )
     }
+
+    /// Returns true if the current state of this managed host is such that it should be serving
+    /// tenant cloud-init instructions
+    pub fn should_serve_tenant_cloud_init(&self) -> bool {
+        matches!(
+            self,
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready | InstanceState::WaitingForRebootToReady,
+            }
+        )
+    }
 }
 
 // Since order is derived, Enum members must be in initial to last state sequence.
@@ -2721,6 +2748,13 @@ pub enum MachineState {
         #[serde(default)]
         skip_reboot_wait: bool,
     },
+    /// Check selected NIC firmware during initial host ingestion. Satisfied checks
+    /// continue to `Ready` or `BootConfiguring`; required updates wait for the
+    /// update manager to start `NicFirmwareUpdating`.
+    CheckingNicFirmware {
+        /// Selected cards and read-only observations retained while the check waits.
+        preparation: nic_firmware::initial::NicFirmwarePreparation,
+    },
     /// Lockdown handling.
     WaitingForLockdown {
         lockdown_info: LockdownInfo,
@@ -3229,7 +3263,11 @@ impl Display for DpuInitState {
 
 impl Display for MachineState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(self, f)
+        match self {
+            // Keep the state label stable while diagnostics and selected targets change.
+            Self::CheckingNicFirmware { .. } => f.write_str("CheckingNicFirmware"),
+            _ => std::fmt::Debug::fmt(self, f),
+        }
     }
 }
 
@@ -3316,7 +3354,12 @@ impl Display for FailureCause {
 
 impl Display for FailureDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/{}", self.source, self.cause)
+        write!(f, "{}/{}", self.source, self.cause)?;
+        // Failure details carry the explanation; lifecycle labels use the cause alone.
+        if let FailureCause::SpdmAttestationFailed { err } = &self.cause {
+            write!(f, ": {err}")?;
+        }
+        Ok(())
     }
 }
 
@@ -3739,6 +3782,14 @@ pub fn state_sla(
         }
         ManagedHostState::HostInit { machine_state } => match machine_state {
             MachineState::Init => StateSla::no_sla(),
+            MachineState::CheckingNicFirmware { preparation } => {
+                // A new inventory report or wait diagnostic still belongs to the original check.
+                let age = Utc::now()
+                    .signed_duration_since(preparation.requested_at)
+                    .to_std()
+                    .unwrap_or_default();
+                StateSla::with_sla(slas::HOST_INIT, age)
+            }
             _ => StateSla::with_sla(slas::HOST_INIT, time_in_state),
         },
         ManagedHostState::Ready => StateSla::no_sla(),
@@ -5104,6 +5155,40 @@ mod tests {
         );
     }
 
+    /// Keeps a host out of allocation while a DPU in its topology has not applied the current
+    /// network configuration.
+    #[test]
+    fn unapplied_dpu_network_config_blocks_allocation() {
+        let blocking_alert = alert_with_classifications(vec![
+            health_report::HealthAlertClassification::prevent_allocations(),
+        ]);
+
+        scenarios!(
+            run = |(with_blocking_alert, allow_unhealthy)| {
+                let mut snapshot = managed_host_state_snapshot();
+                let dpu = snapshot
+                    .dpu_snapshots
+                    .last_mut()
+                    .expect("fixture has two DPUs");
+                dpu.network_status_observation
+                    .as_mut()
+                    .expect("fixture DPU has reported its network status")
+                    .network_config_version = None;
+                if with_blocking_alert {
+                    snapshot.aggregate_health.alerts.push(blocking_alert.clone());
+                }
+                snapshot.is_usable_as_instance(allow_unhealthy)
+            };
+            "an unapplied network configuration on any DPU blocks even unhealthy allocation" {
+                (false, true) => FailsWith(NotAllocatableReason::DpuNetworkConfigNotApplied),
+            }
+            "a blocking health alert keeps its own reason" {
+                (true, false) =>
+                    FailsWith(NotAllocatableReason::HealthAlert(Box::new(blocking_alert.clone()))),
+            }
+        );
+    }
+
     /// Preserves distinct allocation rejection codes so API clients can identify why a Machine
     /// is unavailable, including a force-delete that has not reached terminal cleanup.
     #[test]
@@ -5120,6 +5205,7 @@ mod tests {
             NotAllocatableReason::NoDpuSnapshots,
             NotAllocatableReason::MaintenanceMode,
             NotAllocatableReason::HealthAlert(Box::new(alert)),
+            NotAllocatableReason::DpuNetworkConfigNotApplied,
         ]
         .map(|reason| reason.code());
 
@@ -5136,6 +5222,7 @@ mod tests {
                 "no_dpu_snapshots",
                 "maintenance_mode",
                 "health_alert",
+                "dpu_network_config_not_applied",
             ]
         );
         assert_eq!(HashSet::from(codes).len(), codes.len());
@@ -6605,6 +6692,52 @@ mod tests {
         );
     }
 
+    /// A refreshed preparation keeps its discovery age and exposes only its phase in the label.
+    #[test]
+    fn checking_nic_firmware_reloads_under_host_init() {
+        let wire = serde_json::json!({
+            "state": "hostinit",
+            "machine_state": {
+                "state": "checkingnicfirmware",
+                "preparation": {
+                    "requested_at": "2020-01-01T00:00:00Z",
+                    "diagnostic": "waiting for fresh inventory", "targets": [], "observed_dispatch": null
+                }
+            }
+        });
+        let mut state: ManagedHostState = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+        assert_eq!(state.to_string(), "HostInitializing/CheckingNicFirmware");
+
+        // A new state version cannot hide a check that is already past the host initialization SLA.
+        let sla = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &state,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert_eq!(sla.sla, Some(slas::HOST_INIT));
+        assert!(sla.time_in_state_above_sla);
+
+        // A newly requested check is not overdue merely because it uses this state.
+        let ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } = &mut state
+        else {
+            panic!("decoded initial firmware check");
+        };
+        preparation.requested_at = chrono::Utc::now();
+        let fresh = state_sla(
+            &crate::test_support::machine_snapshot::host_machine_id().into(),
+            &state,
+            &ConfigVersion::initial(),
+            &health_report_with_alerts(vec![]),
+            &slas::MachineSlaConfig::default(),
+        );
+        assert!(!fresh.time_in_state_above_sla);
+    }
+
     /// Pin populated persisted progress and the labels consumed outside Rust.
     /// Active workflow age has no SLA; restored terminal failure breaches
     /// immediately. Individual calls have their own deadlines.
@@ -7061,23 +7194,45 @@ mod tests {
     }
 
     #[test]
-    fn dpf_error_deserialization() {
+    fn failure_details_preserve_lifecycle_labels() {
         let machine_id =
             MachineId::from_str("fm100ds7blqjsadm2uuh3qqbf1h7k8pmf47um6v9uckrg7l03po8mhqgvng")
                 .unwrap();
-        let state = ManagedHostState::Failed {
-            details: FailureDetails {
-                cause: FailureCause::DpfProvisioning {
-                    err: "This should be in display".to_string(),
-                },
-                failed_at: chrono::Utc::now(),
-                source: FailureSource::NoError,
-            },
-            machine_id,
-            retry_count: 1,
-        };
 
-        let output = state.to_string();
-        assert!(output.contains("This should be in display"));
+        // Detailed errors can expand without changing the labels used to identify states.
+        value_scenarios!(
+            run = |cause| {
+                let details = FailureDetails {
+                    cause,
+                    failed_at: Utc::now(),
+                    source: FailureSource::StateMachine,
+                };
+                let description = details.to_string();
+                let state = ManagedHostState::Failed {
+                    details,
+                    machine_id,
+                    retry_count: 1,
+                };
+                (description, state.to_string())
+            };
+            "DPF keeps its existing detailed state label" {
+                FailureCause::DpfProvisioning { err: "provisioning failed".into() } => (
+                    "StateMachine/DpfProvisioning provisioning failed".to_string(),
+                    "Failed/DpfProvisioning provisioning failed".to_string(),
+                ),
+            }
+            "SPDM details include the explanation while its state label stays short" {
+                FailureCause::SpdmAttestationFailed { err: "NRAS measurement mismatch".into() } => (
+                    "StateMachine/SpdmAttestationFailed: NRAS measurement mismatch".to_string(),
+                    "Failed/SpdmAttestationFailed".to_string(),
+                ),
+            }
+            "other failures keep their existing formatting" {
+                FailureCause::Discovery { err: "discovery failed".into() } => (
+                    "StateMachine/Discovery".to_string(),
+                    "Failed/Discovery".to_string(),
+                ),
+            }
+        );
     }
 }

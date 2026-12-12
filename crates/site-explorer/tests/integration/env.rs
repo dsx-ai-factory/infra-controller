@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use carbide_instrument::testing::capture_logs_async;
+use carbide_instrument::testing::capture_logs_on_current_thread;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_site_explorer::test_support::{MockEndpointExplorer, TestSiteExplorer};
 use carbide_site_explorer::{EndpointExplorationService, SiteExplorer};
@@ -31,7 +31,7 @@ use model::expected_switch::{ExpectedNvosInterface, ExpectedSwitch};
 use model::metadata::Metadata;
 use model::site_explorer::{
     Chassis, ComputerSystem, EndpointExplorationError, EndpointExplorationReport, EndpointType,
-    EthernetInterface, ExploredManagedSwitch, PreingestionState,
+    EthernetInterface, PreingestionState,
 };
 
 /// Keep this shared env to the setup common to most site-explorer tests.
@@ -129,7 +129,10 @@ impl Env {
         };
         explorer.insert_endpoint_result(address, Err(error.clone()));
 
-        let (result, logs) = capture_logs_async(explorer.run_single_iteration()).await;
+        let (capture_guard, read_logs) = capture_logs_on_current_thread();
+        let result = explorer.run_single_iteration().await;
+        drop(capture_guard);
+        let logs = read_logs();
         result?;
         let address_text = address.to_string();
         let guard_log = logs
@@ -239,14 +242,12 @@ pub(super) fn expected_switch_fixture(
     }
 }
 
-/// An explored NVIDIA switch whose report carries the switch chassis with
-/// `chassis_serial` and one NVOS interface with `nvos_mac`; the report alone
-/// is what an explored endpoint stores.
+/// An NVIDIA switch report with `chassis_serial` and one NVOS interface
+/// with `nvos_mac`.
 pub(super) fn explored_managed_switch_fixture(
-    bmc_ip: IpAddr,
     nvos_mac: MacAddress,
     chassis_serial: Option<&str>,
-) -> ExploredManagedSwitch {
+) -> EndpointExplorationReport {
     let chassis = Chassis {
         id: "mgx_nvswitch_0".to_string(),
         manufacturer: Some("NVIDIA".to_string()),
@@ -255,21 +256,18 @@ pub(super) fn explored_managed_switch_fixture(
         part_number: chassis_serial.map(String::from),
         ..Default::default()
     };
-    ExploredManagedSwitch {
-        bmc_ip,
-        report: EndpointExplorationReport {
-            endpoint_type: EndpointType::Bmc,
-            vendor: Some(bmc_vendor::BMCVendor::Nvidia),
-            chassis: vec![chassis],
-            systems: vec![ComputerSystem {
-                ethernet_interfaces: vec![EthernetInterface {
-                    mac_address: Some(nvos_mac),
-                    ..Default::default()
-                }],
+    EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        vendor: Some(bmc_vendor::BMCVendor::Nvidia),
+        chassis: vec![chassis],
+        systems: vec![ComputerSystem {
+            ethernet_interfaces: vec![EthernetInterface {
+                mac_address: Some(nvos_mac),
                 ..Default::default()
             }],
-            model: Some("Switch".to_string()),
             ..Default::default()
-        },
+        }],
+        model: Some("Switch".to_string()),
+        ..Default::default()
     }
 }

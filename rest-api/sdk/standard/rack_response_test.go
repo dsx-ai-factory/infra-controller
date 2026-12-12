@@ -11,14 +11,14 @@ import (
 )
 
 func TestRack_UnmarshalJSON(t *testing.T) {
-	const payload = `{"operationStatus":"Unknown","operationStatusDetails":null,"health":null,"nvLinkDomainIds":[],"taskStats":{"pendingTaskCount":0,"activeTaskCount":0}}`
+	const payload = `{"id":"rack-1","name":"Rack 1","manufacturer":"NVIDIA","model":"GB200","serialNumber":"SN-1","description":"","operationStatus":"Unknown","operationStatusDetails":null,"health":null,"nvLinkDomainIds":[],"taskStats":{"pendingTaskCount":0,"activeTaskCount":0}}`
 	tests := []struct {
 		name    string
 		missing string
 	}{
 		{name: "accepts required nulls"},
-		{name: "rejects missing details", missing: "operationStatusDetails"},
-		{name: "rejects missing health", missing: "health"},
+		{name: "accepts missing details", missing: "operationStatusDetails"},
+		{name: "accepts missing health", missing: "health"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -31,15 +31,19 @@ func TestRack_UnmarshalJSON(t *testing.T) {
 			require.NoError(t, err)
 			var racks []Rack
 			err = json.Unmarshal(encoded, &racks)
-			if tt.missing != "" {
-				require.ErrorContains(t, err, "required property "+tt.missing)
-				return
-			}
 			require.NoError(t, err)
 			require.Len(t, racks, 1)
-			require.True(t, racks[0].OperationStatusDetails.IsSet())
+			if tt.missing != "operationStatusDetails" {
+				require.True(t, racks[0].OperationStatusDetails.IsSet())
+			} else {
+				require.False(t, racks[0].OperationStatusDetails.IsSet())
+			}
 			require.Nil(t, racks[0].OperationStatusDetails.Get())
-			require.True(t, racks[0].Health.IsSet())
+			if tt.missing != "health" {
+				require.True(t, racks[0].Health.IsSet())
+			} else {
+				require.False(t, racks[0].Health.IsSet())
+			}
 			require.Nil(t, racks[0].Health.Get())
 		})
 	}

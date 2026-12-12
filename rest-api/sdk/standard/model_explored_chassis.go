@@ -25,11 +25,11 @@ var _ MappedNullable = &ExploredChassis{}
 // ExploredChassis Redfish Chassis reported during exploration.
 type ExploredChassis struct {
 	Id              string                   `json:"id"`
-	NetworkAdapters []ExploredNetworkAdapter `json:"networkAdapters,omitempty"`
-	Manufacturer    NullableString           `json:"manufacturer,omitempty"`
-	Model           NullableString           `json:"model,omitempty"`
-	PartNumber      NullableString           `json:"partNumber,omitempty"`
-	SerialNumber    NullableString           `json:"serialNumber,omitempty"`
+	NetworkAdapters []ExploredNetworkAdapter `json:"networkAdapters"`
+	Manufacturer    NullableString           `json:"manufacturer"`
+	Model           NullableString           `json:"model"`
+	PartNumber      NullableString           `json:"partNumber"`
+	SerialNumber    NullableString           `json:"serialNumber"`
 }
 
 type _ExploredChassis ExploredChassis
@@ -38,9 +38,14 @@ type _ExploredChassis ExploredChassis
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredChassis(id string) *ExploredChassis {
+func NewExploredChassis(id string, networkAdapters []ExploredNetworkAdapter, manufacturer NullableString, model NullableString, partNumber NullableString, serialNumber NullableString) *ExploredChassis {
 	this := ExploredChassis{}
 	this.Id = id
+	this.NetworkAdapters = networkAdapters
+	this.Manufacturer = manufacturer
+	this.Model = model
+	this.PartNumber = partNumber
+	this.SerialNumber = serialNumber
 	return &this
 }
 
@@ -76,17 +81,19 @@ func (o *ExploredChassis) SetId(v string) {
 	o.Id = v
 }
 
-// GetNetworkAdapters returns the NetworkAdapters field value if set, zero value otherwise.
+// GetNetworkAdapters returns the NetworkAdapters field value
+// If the value is explicit nil, the zero value for []ExploredNetworkAdapter will be returned
 func (o *ExploredChassis) GetNetworkAdapters() []ExploredNetworkAdapter {
-	if o == nil || IsNil(o.NetworkAdapters) {
+	if o == nil {
 		var ret []ExploredNetworkAdapter
 		return ret
 	}
+
 	return o.NetworkAdapters
 }
 
-// GetNetworkAdaptersOk returns a tuple with the NetworkAdapters field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetNetworkAdaptersOk returns a tuple with the NetworkAdapters field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExploredChassis) GetNetworkAdaptersOk() ([]ExploredNetworkAdapter, bool) {
 	if o == nil || IsNil(o.NetworkAdapters) {
 		return nil, false
@@ -94,30 +101,23 @@ func (o *ExploredChassis) GetNetworkAdaptersOk() ([]ExploredNetworkAdapter, bool
 	return o.NetworkAdapters, true
 }
 
-// HasNetworkAdapters returns a boolean if a field has been set.
-func (o *ExploredChassis) HasNetworkAdapters() bool {
-	if o != nil && !IsNil(o.NetworkAdapters) {
-		return true
-	}
-
-	return false
-}
-
-// SetNetworkAdapters gets a reference to the given []ExploredNetworkAdapter and assigns it to the NetworkAdapters field.
+// SetNetworkAdapters sets field value
 func (o *ExploredChassis) SetNetworkAdapters(v []ExploredNetworkAdapter) {
 	o.NetworkAdapters = v
 }
 
-// GetManufacturer returns the Manufacturer field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetManufacturer returns the Manufacturer field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredChassis) GetManufacturer() string {
-	if o == nil || IsNil(o.Manufacturer.Get()) {
+	if o == nil || o.Manufacturer.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Manufacturer.Get()
 }
 
-// GetManufacturerOk returns a tuple with the Manufacturer field value if set, nil otherwise
+// GetManufacturerOk returns a tuple with the Manufacturer field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredChassis) GetManufacturerOk() (*string, bool) {
@@ -127,40 +127,23 @@ func (o *ExploredChassis) GetManufacturerOk() (*string, bool) {
 	return o.Manufacturer.Get(), o.Manufacturer.IsSet()
 }
 
-// HasManufacturer returns a boolean if a field has been set.
-func (o *ExploredChassis) HasManufacturer() bool {
-	if o != nil && o.Manufacturer.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetManufacturer gets a reference to the given NullableString and assigns it to the Manufacturer field.
+// SetManufacturer sets field value
 func (o *ExploredChassis) SetManufacturer(v string) {
 	o.Manufacturer.Set(&v)
 }
 
-// SetManufacturerNil sets the value for Manufacturer to be an explicit nil
-func (o *ExploredChassis) SetManufacturerNil() {
-	o.Manufacturer.Set(nil)
-}
-
-// UnsetManufacturer ensures that no value is present for Manufacturer, not even an explicit nil
-func (o *ExploredChassis) UnsetManufacturer() {
-	o.Manufacturer.Unset()
-}
-
-// GetModel returns the Model field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetModel returns the Model field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredChassis) GetModel() string {
-	if o == nil || IsNil(o.Model.Get()) {
+	if o == nil || o.Model.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Model.Get()
 }
 
-// GetModelOk returns a tuple with the Model field value if set, nil otherwise
+// GetModelOk returns a tuple with the Model field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredChassis) GetModelOk() (*string, bool) {
@@ -170,40 +153,23 @@ func (o *ExploredChassis) GetModelOk() (*string, bool) {
 	return o.Model.Get(), o.Model.IsSet()
 }
 
-// HasModel returns a boolean if a field has been set.
-func (o *ExploredChassis) HasModel() bool {
-	if o != nil && o.Model.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetModel gets a reference to the given NullableString and assigns it to the Model field.
+// SetModel sets field value
 func (o *ExploredChassis) SetModel(v string) {
 	o.Model.Set(&v)
 }
 
-// SetModelNil sets the value for Model to be an explicit nil
-func (o *ExploredChassis) SetModelNil() {
-	o.Model.Set(nil)
-}
-
-// UnsetModel ensures that no value is present for Model, not even an explicit nil
-func (o *ExploredChassis) UnsetModel() {
-	o.Model.Unset()
-}
-
-// GetPartNumber returns the PartNumber field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPartNumber returns the PartNumber field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredChassis) GetPartNumber() string {
-	if o == nil || IsNil(o.PartNumber.Get()) {
+	if o == nil || o.PartNumber.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PartNumber.Get()
 }
 
-// GetPartNumberOk returns a tuple with the PartNumber field value if set, nil otherwise
+// GetPartNumberOk returns a tuple with the PartNumber field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredChassis) GetPartNumberOk() (*string, bool) {
@@ -213,40 +179,23 @@ func (o *ExploredChassis) GetPartNumberOk() (*string, bool) {
 	return o.PartNumber.Get(), o.PartNumber.IsSet()
 }
 
-// HasPartNumber returns a boolean if a field has been set.
-func (o *ExploredChassis) HasPartNumber() bool {
-	if o != nil && o.PartNumber.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPartNumber gets a reference to the given NullableString and assigns it to the PartNumber field.
+// SetPartNumber sets field value
 func (o *ExploredChassis) SetPartNumber(v string) {
 	o.PartNumber.Set(&v)
 }
 
-// SetPartNumberNil sets the value for PartNumber to be an explicit nil
-func (o *ExploredChassis) SetPartNumberNil() {
-	o.PartNumber.Set(nil)
-}
-
-// UnsetPartNumber ensures that no value is present for PartNumber, not even an explicit nil
-func (o *ExploredChassis) UnsetPartNumber() {
-	o.PartNumber.Unset()
-}
-
-// GetSerialNumber returns the SerialNumber field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialNumber returns the SerialNumber field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredChassis) GetSerialNumber() string {
-	if o == nil || IsNil(o.SerialNumber.Get()) {
+	if o == nil || o.SerialNumber.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SerialNumber.Get()
 }
 
-// GetSerialNumberOk returns a tuple with the SerialNumber field value if set, nil otherwise
+// GetSerialNumberOk returns a tuple with the SerialNumber field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredChassis) GetSerialNumberOk() (*string, bool) {
@@ -256,28 +205,9 @@ func (o *ExploredChassis) GetSerialNumberOk() (*string, bool) {
 	return o.SerialNumber.Get(), o.SerialNumber.IsSet()
 }
 
-// HasSerialNumber returns a boolean if a field has been set.
-func (o *ExploredChassis) HasSerialNumber() bool {
-	if o != nil && o.SerialNumber.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialNumber gets a reference to the given NullableString and assigns it to the SerialNumber field.
+// SetSerialNumber sets field value
 func (o *ExploredChassis) SetSerialNumber(v string) {
 	o.SerialNumber.Set(&v)
-}
-
-// SetSerialNumberNil sets the value for SerialNumber to be an explicit nil
-func (o *ExploredChassis) SetSerialNumberNil() {
-	o.SerialNumber.Set(nil)
-}
-
-// UnsetSerialNumber ensures that no value is present for SerialNumber, not even an explicit nil
-func (o *ExploredChassis) UnsetSerialNumber() {
-	o.SerialNumber.Unset()
 }
 
 func (o ExploredChassis) MarshalJSON() ([]byte, error) {
@@ -291,46 +221,15 @@ func (o ExploredChassis) MarshalJSON() ([]byte, error) {
 func (o ExploredChassis) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
-	if !IsNil(o.NetworkAdapters) {
-		toSerialize["networkAdapters"] = o.NetworkAdapters
-	}
-	if o.Manufacturer.IsSet() {
-		toSerialize["manufacturer"] = o.Manufacturer.Get()
-	}
-	if o.Model.IsSet() {
-		toSerialize["model"] = o.Model.Get()
-	}
-	if o.PartNumber.IsSet() {
-		toSerialize["partNumber"] = o.PartNumber.Get()
-	}
-	if o.SerialNumber.IsSet() {
-		toSerialize["serialNumber"] = o.SerialNumber.Get()
-	}
+	toSerialize["networkAdapters"] = o.NetworkAdapters
+	toSerialize["manufacturer"] = o.Manufacturer.Get()
+	toSerialize["model"] = o.Model.Get()
+	toSerialize["partNumber"] = o.PartNumber.Get()
+	toSerialize["serialNumber"] = o.SerialNumber.Get()
 	return toSerialize, nil
 }
 
 func (o *ExploredChassis) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExploredChassis := _ExploredChassis{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -343,6 +242,51 @@ func (o *ExploredChassis) UnmarshalJSON(data []byte) (err error) {
 	*o = ExploredChassis(varExploredChassis)
 
 	return err
+}
+
+func (o *ExploredChassis) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredChassis")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["networkAdapters"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "networkAdapters")
+	}
+	if _, exists := allProperties["manufacturer"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "manufacturer")
+	}
+	if _, exists := allProperties["model"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "model")
+	}
+	if _, exists := allProperties["partNumber"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "partNumber")
+	}
+	if _, exists := allProperties["serialNumber"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialNumber")
+	}
+
+	varExploredChassis := _ExploredChassis{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredChassis)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredChassis(varExploredChassis)
+	return nil
 }
 
 type NullableExploredChassis struct {

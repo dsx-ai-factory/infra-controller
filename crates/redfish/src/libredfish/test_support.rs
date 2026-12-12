@@ -114,13 +114,16 @@ struct RedfishSimState {
     /// (perfectly in sync); tests set it to simulate a BMC clock that is out of
     /// sync to exercise the time-sync reset/retry path.
     bmc_time_offset_seconds: i64,
+    /// Explicit log responses let tests exercise restart verification without
+    /// changing the default unsupported behavior of unrelated fixtures.
+    bmc_event_log: Option<Vec<libredfish::model::sel::LogEntry>>,
     /// When enabled, powered-off hosts report the stable BlueField-3
     /// StandbyOffline state as `Paused`.
     paused_when_off: bool,
     /// When enabled, successful `ForceRestart` requests leave power unchanged.
     force_restart_leaves_power_unchanged: bool,
-    /// Number of `get_tasks` calls to fail after a BMC reset, modelling the
-    /// interval before the reset service is reachable again.
+    /// Number of `get_tasks` or `get_power_state` calls to fail after a BMC
+    /// reset, modelling the interval before the BMC is reachable again.
     bmc_reset_unavailable_polls: usize,
     /// Records every call to `RedfishClientPool::create_client` so tests can
     /// assert what vendor was passed at each call site.
@@ -641,8 +644,16 @@ impl RedfishSim {
         self.state.lock().unwrap().bmc_time_offset_seconds = offset;
     }
 
-    /// Keep the simulated BMC unavailable to task queries for this many polls
-    /// after reset, before allowing the caller to power the host back on.
+    /// `set_bmc_event_log` enables successful BMC log reads for this simulator.
+    /// Every client returns these entries unchanged. An empty list means the
+    /// read succeeded without finding a restart; unset logs remain unsupported.
+    pub fn set_bmc_event_log(&self, entries: Vec<libredfish::model::sel::LogEntry>) {
+        self.state.lock().unwrap().bmc_event_log = Some(entries);
+    }
+
+    /// Keep the simulated BMC unavailable to task and power-state reads for
+    /// this many polls after reset, before allowing the caller to power the
+    /// host back on.
     pub fn set_bmc_reset_unavailable_polls(&self, polls: usize) {
         self.state.lock().unwrap().bmc_reset_unavailable_polls = polls;
     }
@@ -1107,6 +1118,13 @@ impl Redfish for RedfishSimClient {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
             self.authorize(&mut state, "Systems/System.Embedded.1")?;
+            let host_state = state.hosts.get_mut(&self._host).unwrap();
+            if host_state.bmc_reset_unavailable_polls > 0 {
+                host_state.bmc_reset_unavailable_polls -= 1;
+                return Err(RedfishError::GenericError {
+                    error: "BMC reset is still in progress".to_string(),
+                });
+            }
             if let Some((remaining, error)) = state.next_power_state_error.as_mut() {
                 if *remaining == 0 {
                     let error = error.clone();
@@ -2321,6 +2339,9 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<Vec<libredfish::model::sel::LogEntry>, RedfishError>>
     {
         Box::pin(async move {
+            if let Some(entries) = &self.state.lock().unwrap().bmc_event_log {
+                return Ok(entries.clone());
+            }
             Err(RedfishError::NotSupported(
                 "BMC Event Log not supported for tests".to_string(),
             ))

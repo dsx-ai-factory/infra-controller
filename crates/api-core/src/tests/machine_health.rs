@@ -1002,6 +1002,7 @@ async fn load_host_health_history(
                 machine_ids: vec![*machine_id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             },
         ))
         .await
@@ -1096,6 +1097,7 @@ async fn load_health_alerts_by_time_range(
                 machine_ids: vec![*machine_id],
                 start_time: Some(start_time.into()),
                 end_time: Some(end_time.into()),
+                ..Default::default()
             },
         ))
         .await

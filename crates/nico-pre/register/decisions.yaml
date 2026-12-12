@@ -302,14 +302,13 @@ decisions:
     exists on every site controller, no other VRRP instance uses router id 126 on that segment, and the
     Kubernetes API endpoint the DPUs will use answers from a DPU-network vantage point; and `nico-pre-install`
     verifies the BMC root password is seeded for the two-phase deploy; the DPF image, chart, clone, and
-    BFB entries add their own checks. Value-gated, not asked (agreed 2026-11-06): when `[dpu_config] service_vpc_slot_count`
-    is above zero, `nico-pre-config` also verifies the generated plus topology-derived HBN interfaces
+    BFB entries add their own checks. The service-VPC checks below are specified but not implemented in `nico-pre-config`. Operators must verify the family CNI runtime and raw NAD before canary admission. With DPF enabled, Core separately requires a non-empty packaged chart version when either top-level `serviceVpcNetworks` family `enabled` control is explicit, including `false`, independently of slot count. Value-gated, not asked (agreed 2026-11-06): when `[dpu_config] service_vpc_slot_count`
+    is above zero, the specified `nico-pre-config` checks would verify the generated plus topology-derived HBN interfaces
     total at most 32, the SF commitment (base SFs plus two per slot, the endpoint limit and `additional_managed_sf`)
     fits `pf_total_sf_reserved` or, with intercept bridging, is recorded as a flavor change that reprovisions
     the DPUs, a positive `max_active_service_vpc_interfaces_per_dpu` comes with a positive slot count,
-    every `service_vpc_enabled_address_families` entry has at least one slot and that family''s DHCP CNI
-    and raw NAD installed, and a `serviceVpcNetworks` overlay on `dhcp_server` names a non-empty chart
-    version; at zero none of these rows run. Skip: those checks are off, and what runs instead follows
+    every `service_vpc_enabled_address_families` entry has at least one slot and that family''s CNI runtime
+    and raw NAD installed (DHCP CNI for IPv4, `nico-service-vpc-ipam` for IPv6). Skip: those checks are off, and what runs instead follows
     the Managed-host DPU policy. With `nic` or `ignore` (zero-DPU hosts): the HostInband segment with
     DHCP relay to the `nico-dhcp` VIP, the expected-machine records with a primary onboard-NIC interface,
     the host boot path (DHCP option 67 or the Redfish-pinned URI), the `nico-pxe` VIP reachable from the
@@ -1082,8 +1081,8 @@ decisions:
   title: SPDM and NRAS
   section: Firmware and hardware policy
   stated: false
-  source: 'NICo TOML file: `[spdm]` `enabled`, `[spdm.nras_config]` `nras_url`, `nras_gpu_url_suffix`,
-    `nras_jwks_url`, `validate_jwt_expiry` (`crates/api-core/src/cfg/README.md`; `docs/design/attestation/attestation-profiles.md`);
+  source: 'NICo TOML file: `[spdm]` `enabled`, `[spdm.nras_config]` `nras_url`, `nras_jwks_url`,
+    `validate_jwt_expiry` (`crates/api-core/src/cfg/README.md`; `docs/design/attestation/attestation-profiles.md`);
     `nico-admin-cli attestation spdm {list,get,trigger,cancel,coverage,profile}`'
   options:
   - name: 'Off'
@@ -1092,8 +1091,9 @@ decisions:
     text: 'On: `[spdm] enabled = true` with `[spdm.nras_config]`, GPU, ERoT and CPU evidence verified
       by NVIDIA''s Remote Attestation Service'
   recommended: 'Off'
-  check: 'On: `nico-pre-config`: the four `nras_config` fields set, staging host not air-gapped (conflict
-    otherwise); `nico-pre-stage`: `nras_url` and `nras_jwks_url` answer over HTTPS from the staging host
+  check: 'On: `nico-pre-config`: the three `nras_config` fields set; flag `nras_gpu_url_suffix` under
+    `[spdm.nras_config]` when present: it must be removed before the upgrade; staging host not air-gapped
+    (conflict otherwise); `nico-pre-stage`: `nras_url` and `nras_jwks_url` answer over HTTPS from the staging host
     and, in `nico-pre-platform`, from the cluster through the site''s egress; `nico-pre-ingest`: at least
     one SPDM profile exists and the first BMC of each model exposes `ComponentIntegrity`. Off: no check'
 - id: firmware-automation

@@ -129,8 +129,9 @@ These are conventional values used in site configuration, not RTs assigned autom
 
 **Import/export policies**:
 
-- Tenant/admin networks (`:50200` through `:50500`) must import `:50100` to reach control-plane VIPs.
-- Site controllers exporting `:50100` must import `:50200` through `:50500` to reach all managed endpoints.
+- Managed-host DPU VRFs and network-device VRFs that need to reach control-plane VIPs import the full service VIP route target, conventionally `<asn>:50100`.
+- The controller-side VRF must import the full route targets exported by the admin and tenant networks that use NICo services. The conventional
+  targets are `<datacenter-asn>:50200` through `<datacenter-asn>:50500`, as applicable.
 
 <Note>While many deployments align the route target number with the VNI for administrative simplicity, the routing policy is strictly governed by the route target import/export configuration, not the VNI itself.</Note>
 
@@ -142,9 +143,13 @@ NICo's control plane pods (DHCP, DNS, API, PXE, SSH console, and others) must be
 - The admin network
 - Tenant VPCs
 
-The reference architecture is MetalLB advertising L3 LoadBalancer VIPs to the site controller's DPU uplinks (if DPUs are present) or directly to the ToR switches (if site controller nodes have no DPUs).
+In the reference architecture, MetalLB advertises Layer 3 `LoadBalancer` VIPs to BGP peers on the site controller DPUs. If the site controller
+nodes have no DPUs, MetalLB peers with the top-of-rack (ToR) switches.
 
-For better traffic isolation and routing, configure the endpoints for NICo pods (whether exposed as `LoadBalancer` objects or otherwise) as route-tagged prefixes and import them into the admin and VPC routing profiles. See [VPC Routing Profiles](../../manuals/vpc/vpc_routing_profiles.md).
+For Fabric Nearest Neighbor (FNN) sites, export the routes to NICo service endpoints into EVPN with the site controller's service VIP route
+target. Use the same full target in every VRF that needs to import those routes. Refer to
+[NICo service VIP reachability](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability) for the Core TOML fields and the fabric
+policies for both directions.
 
 ## Switch Configuration
 
@@ -155,8 +160,8 @@ These are the minimum switch configuration requirements:
 - Configure BGP route maps to accept delegated routes.
 - Enable the EVPN address family.
 - Accept dual-stacked IPv4 + EVPN sessions from site controllers.
-- Configure site controllers to export service VIPs with a dedicated EVPN route-target that all managed-host DPUs import.
-- Configure site controllers to import EVPN route-targets for all internal tenant networks, external tenant networks, and any additional route-targets required for service connectivity.
+- Apply the [service VIP and return-path policies](../../manuals/vpc/vpc_routing_profiles.md#nico-service-vip-reachability)
+  on the site controller DPUs or ToR switches, as applicable.
 
 ## Site Controller Networking Topology
 

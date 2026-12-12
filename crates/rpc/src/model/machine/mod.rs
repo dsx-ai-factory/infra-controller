@@ -172,6 +172,7 @@ impl RpcTryFrom<ManagedHostStateSnapshot> for Option<rpc::Instance> {
                     .map(|cert| BASE64_STANDARD.encode(cert.into_bytes()))
             }),
             nvlink_config_version: instance.nvlink_config_version.version_string(),
+            spx_config_version: instance.spx_config_version.version_string(),
         }))
     }
 }
@@ -412,6 +413,7 @@ impl<ID: MachineIdSubtypeTrait> From<model::machine::Machine<ID>> for rpc::forge
             instance_network_restrictions,
             bmc_status: Some((&machine.status.bmc_info).into()),
             nic_firmware_dispatch: machine.status.hardware_dispatch.map(Into::into),
+            gpu_skus: Vec::new(), // Filled by FindMachinesByIds from the host BMC's exploration report
             lifecycle: Some(rpc::forge::LifecycleStatus {
                 state: rpc_state.clone(),
                 version: rpc_state_version.clone(),
@@ -690,7 +692,10 @@ fn machine_instance_network_restrictions(
 mod test {
     use carbide_test_support::{Check, check_values};
     use model::bmc_info::BmcInfo;
-    use model::machine::{ManagedHostStateSnapshot, slas, state_sla};
+    use model::machine::{
+        FailureCause, FailureDetails, FailureSource, ManagedHostState, ManagedHostStateSnapshot,
+        slas, state_sla,
+    };
     use model::test_support::machine_snapshot;
 
     use crate as rpc;
@@ -837,6 +842,54 @@ mod test {
                         .bmc_status
                         .expect("BMC status is populated"),
                 )
+            },
+        );
+    }
+
+    #[test]
+    fn machine_failure_details_use_the_stored_record() {
+        let nras_failure = concat!(
+            "NRAS verification failed for gpu_0: overall=Warning, device=Warning; ",
+            "details={\"reason\":\"measurement mismatch\"}; result=token-123"
+        );
+        let cause = FailureCause::SpdmAttestationFailed {
+            err: nras_failure.to_string(),
+        };
+
+        // The API reads the stored record even when the lifecycle also holds a failure.
+        check_values(
+            [
+                Check {
+                    scenario: "stored SPDM failure includes the NRAS explanation",
+                    input: cause.clone(),
+                    expect: Some(format!(
+                        "StateMachine/SpdmAttestationFailed: {nras_failure}"
+                    )),
+                },
+                Check {
+                    scenario: "an empty record produces no failure details",
+                    input: FailureCause::NoError,
+                    expect: None,
+                },
+            ],
+            |recorded_cause| {
+                let mut machine = machine_snapshot::host_machine();
+                machine.state.value = ManagedHostState::Failed {
+                    details: FailureDetails {
+                        cause: cause.clone(),
+                        source: FailureSource::StateMachine,
+                        ..machine.status.failure_details.clone()
+                    },
+                    retry_count: 0,
+                    machine_id: machine.id.into(),
+                };
+                machine.status.failure_details.cause = recorded_cause;
+                machine.status.failure_details.source = FailureSource::StateMachine;
+
+                rpc::Machine::from(machine)
+                    .status
+                    .expect("machine status is populated")
+                    .failure_details
             },
         );
     }

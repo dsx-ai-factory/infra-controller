@@ -17,10 +17,8 @@ nico-admin-cli machine force-delete <--machine>
 [--delete-retained-boot-interfaces]
 [--release-preserved-addresses]
 [--allow-delete-with-instance-type]
-[--allow-delete-with-instance] [--extended]
-[--wait-for-instance-dpu]
-[--allow-delete-with-orphaned-dpf-crds] [--sort-by]
-[-h|--help]
+[--allow-delete-with-instance] [--wait-for-instance-dpu]
+[--allow-delete-with-orphaned-dpf-crds] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -31,7 +29,10 @@ Force delete a machine
 
 `--machine <MACHINE>`
 
-UUID, IPv4, MAC or hostname of the host or DPU machine to delete
+Machine ID, or the IP address, MAC address, or hostname of a non-BMC
+interface, of the host or DPU machine to delete. BMC addresses and
+hostnames do not match. If no machine matches, Core returns
+all_done=true without deleting anything, and the CLI reports success.
 
 `-d, --delete-interfaces`
 
@@ -75,21 +76,16 @@ an assigned Instance Type and removes the attached Instance
 control-plane record without first requesting a graceful workload
 shutdown; force-delete cleanup may forcibly restart the host.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
 `--wait-for-instance-dpu`
 
 Wait for all attached DPUs to acknowledge the Admin network
 configuration before deleting a host that has an instance when force
-deletion starts. Disabled by default; a fresh deletion without this flag
-does not wait for DPU acknowledgements. A fresh deletion without an
-instance does not wait.
+deletion starts. Disabled by default. Service VPC interface cleanup
+still requires current DPU network and DPF evidence without this flag
+unless --allow-delete-with-orphaned-dpf-crds bypasses that cleanup.
+Without Service VPC interfaces or a recorded wait, a fresh deletion
+without this flag does not wait for DPU acknowledgements. A fresh
+deletion without an instance does not wait.
 
 Once recorded, the wait survives retries; omitting this flag cannot
 cancel it. Only servers supporting this option enforce a recorded wait.
@@ -99,23 +95,26 @@ newer server already recorded the wait.
 An unavailable DPU can prevent completion indefinitely. The CLI waits 5
 seconds between polling calls, with a nominal 20-minute retry limit. It
 checks the limit after RPC calls, so slow calls can extend the total
-time. A timeout does not cancel deletion. This flag does not replace
+time. A timeout does not cancel deletion. This flag still applies with
+--allow-delete-with-orphaned-dpf-crds and does not replace
 --allow-delete-with-instance.
 
 `--allow-delete-with-orphaned-dpf-crds`
 
-Delete machine even if DPF CRDs exist and DPF is disabled at the site
-level. This flag acknowledges that orphaned DPF resources may remain
+Allow force deletion to discard Core-owned Service VPC resources without
+confirmed interface cleanup and continue when DPF resources cannot be
+removed, including when DPF was used to ingest the host but is disabled
+(dpf.enabled = false) in the Core site configuration. Orphaned DPF
+resources can remain and require manual cleanup.
 
-`--sort-by <SORT_BY> [default: primary-id]`
+Consent applies only to the request that supplies this flag. The CLI
+repeats it on each automatic poll. Repeat it on every manual retry until
+deletion completes. Omitting it after the machine enters ForceDeletion
+with retained Service VPC interfaces returns FailedPrecondition instead
+of resuming interface cleanup.
 
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+This flag does not cancel a recorded --wait-for-instance-dpu requirement
+or replace --allow-delete-with-instance.
 
 `-h, --help`
 
@@ -124,12 +123,14 @@ Print help (see a summary with '-h')
 ## Examples
 
 ```sh
-nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567
-nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 --delete-interfaces
-nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 --delete-interfaces --delete-bmc-interfaces --delete-bmc-suppressions --delete-retained-boot-interfaces
-nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 --allow-delete-with-instance-type
-nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 --allow-delete-with-instance
-nico-admin-cli machine force-delete --machine 12345678-1234-5678-90ab-cdef01234567 --delete-interfaces --release-preserved-addresses
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --delete-interfaces
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --delete-interfaces --delete-bmc-interfaces --delete-bmc-suppressions --delete-retained-boot-interfaces
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --allow-delete-with-instance-type
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --allow-delete-with-instance
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --allow-delete-with-instance --wait-for-instance-dpu
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --allow-delete-with-instance --allow-delete-with-orphaned-dpf-crds
+nico-admin-cli machine force-delete --machine fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg --delete-interfaces --release-preserved-addresses
 ```
 
 ---

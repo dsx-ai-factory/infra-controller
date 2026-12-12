@@ -143,7 +143,7 @@ const SERVICE_UNAVAILABLE: u16 = 503;
 fn bmc_unavailable(error: &PlatformError) -> bool {
     matches!(
         error,
-        PlatformError::Unreachable
+        PlatformError::Unreachable { .. }
             | PlatformError::Bmc {
                 status: SERVICE_UNAVAILABLE,
                 ..
@@ -637,6 +637,7 @@ pub(super) async fn handle_bios_setup_failed_recovery(
 
 #[cfg(test)]
 mod tests {
+    use bmc_platform::UnreachableCause;
     use carbide_test_support::value_scenarios;
     use chrono::TimeZone;
 
@@ -746,7 +747,10 @@ mod tests {
     }
 
     fn unreadable() -> ReadBootProgress {
-        Err(PlatformError::Unreachable)
+        Err(PlatformError::Unreachable {
+            cause: UnreachableCause::TimedOut,
+            message: "operation timed out".to_string(),
+        })
     }
 
     fn settle(

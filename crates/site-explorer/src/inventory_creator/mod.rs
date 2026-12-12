@@ -27,7 +27,7 @@ use mac_address::MacAddress;
 use model::expected_machine::HostDpuPolicy;
 use model::rack_type::RackProfileConfig;
 use model::resource_pool::common::CommonPools;
-use model::site_explorer::PreingestionState;
+use model::site_explorer::{EndpointExplorationReport, ExploredEndpoint, PreingestionState};
 use sqlx::{PgConnection, PgPool};
 
 use crate::errors::SiteExplorerResult;
@@ -127,7 +127,8 @@ impl InventoryCreator {
         }
     }
 
-    /// Creates hosts, with periodic switch and power-shelf passes.
+    /// Creates hosts, with periodic switch and power-shelf passes. The first
+    /// periodic pass clears the shared snapshot so later passes read fresh reports.
     pub(super) async fn create_hosts(
         &self,
         metrics: &mut SiteExplorationMetrics,
@@ -135,6 +136,7 @@ impl InventoryCreator {
         expected_endpoint_index: &ExploredEndpointIndex,
         already_ingested_bmc_ips: &HashSet<IpAddr>,
         suppressed_bmc_macs: &HashSet<MacAddress>,
+        inventory_endpoints: &mut Option<Vec<ExploredEndpoint>>,
     ) {
         if self.config.create_machines.load(Ordering::Relaxed) {
             // The identify phase hands the hosts over in hash order. Creating
@@ -172,6 +174,10 @@ impl InventoryCreator {
                 match progress {
                     machine_creator::CreationProgress::Done => break,
                     machine_creator::CreationProgress::PassDue => {
+                        // A periodic pass needs current readiness and reports.
+                        // Release the initial snapshot before refreshing so the
+                        // final pass also reads fresh reports.
+                        drop(inventory_endpoints.take());
                         tracing::info!(
                             created_machine_count = metrics.created_machines,
                             "Running the switch and power shelf pass between host creations"
@@ -181,6 +187,7 @@ impl InventoryCreator {
                                 metrics,
                                 expected_endpoint_index,
                                 suppressed_bmc_macs,
+                                None,
                             )
                             .await
                         {
@@ -200,24 +207,34 @@ impl InventoryCreator {
     /// Identifies and creates the power shelves and switches whose endpoints
     /// have completed preingestion. Runs once at the end of every run and,
     /// while hosts are still being created, each time
-    /// `switch_and_power_shelf_pass_interval` has elapsed since the run
+    /// `switch_and_power_shelf_pass_interval` has elapsed since host creation
     /// started or since the previous pass and the in-flight host creations
-    /// have finished, so a switch or shelf that completes preingestion during
-    /// a long host creation phase waits about one interval instead of for the
-    /// end of the phase. The interval is checked when a host attempt completes
+    /// have finished. The interval is checked when a host attempt completes
     /// and restarts when the pass becomes due, before the pass runs. The
     /// per-run latency totals and the per-run caps accumulate over the passes
     /// of one run.
+    ///
+    /// Without a periodic pass, the final pass reuses the completed reports
+    /// read after probing. Devices absent from the resulting candidate list
+    /// wait for the next run. Creation still rechecks all allocated aliases,
+    /// so a selected device can be created if its remaining aliases complete
+    /// before that check. Once a periodic pass runs, all remaining passes read
+    /// fresh reports instead.
     pub(super) async fn create_switches_and_power_shelves(
         &self,
         metrics: &mut SiteExplorationMetrics,
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
+        completed_endpoints: Option<&[ExploredEndpoint]>,
     ) -> SiteExplorerResult<()> {
         let identify_power_shelves_to_ingest_start = Instant::now();
-        let explored_power_shelves = self
+        let power_shelf_addresses = self
             .power_shelf_creator
-            .identify_power_shelves_to_ingest(expected_endpoint_index, suppressed_bmc_macs)
+            .identify_power_shelves_to_ingest(
+                expected_endpoint_index,
+                suppressed_bmc_macs,
+                completed_endpoints,
+            )
             .await?;
         metrics.record_phase_latency(
             "identify_power_shelves_to_ingest",
@@ -228,7 +245,7 @@ impl InventoryCreator {
             let start_create_power_shelves = Instant::now();
             let create_power_shelves_res = self
                 .power_shelf_creator
-                .create_power_shelves(metrics, explored_power_shelves, expected_endpoint_index)
+                .create_power_shelves(metrics, power_shelf_addresses, expected_endpoint_index)
                 .await;
             let create_power_shelves_latency = start_create_power_shelves.elapsed();
             metrics.create_power_shelves_latency = Some(
@@ -237,18 +254,22 @@ impl InventoryCreator {
             );
             metrics.record_phase_latency("create_power_shelves", create_power_shelves_latency);
             create_power_shelves_res?;
-        } else if !explored_power_shelves.is_empty() {
+        } else if !power_shelf_addresses.is_empty() {
             tracing::info!(
-                power_shelf_count = explored_power_shelves.len(),
-                "Identified power shelves during exploration but create_power_shelves=false; skipping PowerShelf creation. \
-                 Set [site_explorer] create_power_shelves=true and declare matching expected_power_shelves records to ingest them."
+                power_shelf_count = power_shelf_addresses.len(),
+                "Power shelf BMC reports match expected addresses, but create_power_shelves=false; skipping PowerShelf creation. \
+                 Set [site_explorer] create_power_shelves=true to enable eligible power shelf creation."
             );
         }
 
         let identify_switches_to_ingest_start = Instant::now();
-        let explored_switches = self
+        let switch_addresses = self
             .switch_creator
-            .identify_switches_to_ingest(expected_endpoint_index, suppressed_bmc_macs)
+            .identify_switches_to_ingest(
+                expected_endpoint_index,
+                suppressed_bmc_macs,
+                completed_endpoints,
+            )
             .await?;
         metrics.record_phase_latency(
             "identify_switches_to_ingest",
@@ -259,18 +280,18 @@ impl InventoryCreator {
             let start_create_switches = Instant::now();
             let create_switches_res = self
                 .switch_creator
-                .create_switches(metrics, &explored_switches, expected_endpoint_index)
+                .create_switches(metrics, &switch_addresses, expected_endpoint_index)
                 .await;
             let create_switches_latency = start_create_switches.elapsed();
             metrics.create_switches_latency =
                 Some(metrics.create_switches_latency.unwrap_or_default() + create_switches_latency);
             metrics.record_phase_latency("create_switches", create_switches_latency);
             create_switches_res?;
-        } else if !explored_switches.is_empty() {
+        } else if !switch_addresses.is_empty() {
             tracing::info!(
-                switch_count = explored_switches.len(),
-                "Identified switches during exploration but create_switches=false; skipping Switch creation. \
-                 Set [site_explorer] create_switches=true and declare matching expected_switches records to ingest them."
+                switch_count = switch_addresses.len(),
+                "Switch BMC reports match expected addresses, but create_switches=false; skipping Switch creation. \
+                 Set [site_explorer] create_switches=true to enable eligible switch creation."
             );
         }
 
@@ -278,21 +299,34 @@ impl InventoryCreator {
     }
 }
 
-/// Require completed preingestion for every allocated BMC address and the candidate IP.
+/// Returns the candidate report after checking completed preingestion for every
+/// allocated BMC address. Creation uses this report because
+/// an explicit refresh can replace reports retained during host creation.
+/// Returns `None` if the candidate no longer belongs to this BMC or any alias
+/// is unexplored or unfinished.
 /// The caller must retain the interface locks through its inventory creation writes.
-async fn is_preingestion_complete(
+async fn load_completed_bmc_report(
     txn: &mut PgConnection,
     bmc_mac_address: MacAddress,
     bmc_ip_address: IpAddr,
-) -> SiteExplorerResult<bool> {
-    // Re-read aliases under the shared interface lock because candidate selection can be stale.
+) -> SiteExplorerResult<Option<EndpointExplorationReport>> {
+    // Re-read aliases under the interface locks because candidate selection can be stale.
     let interfaces =
         db::machine_interface::find_by_mac_address_for_update(txn, bmc_mac_address).await?;
-    let mut addresses = interfaces
+    let addresses = interfaces
         .iter()
         .flat_map(|interface| interface.addresses.iter().copied())
         .collect::<HashSet<_>>();
-    addresses.insert(bmc_ip_address);
+    // An operator can reassign this address after selection. Its replacement
+    // report must not supply another device's identity for this BMC.
+    if !addresses.contains(&bmc_ip_address) {
+        tracing::info!(
+            %bmc_mac_address,
+            %bmc_ip_address,
+            "Selected endpoint no longer belongs to the expected BMC",
+        );
+        return Ok(None);
+    }
     let endpoints =
         db::explored_endpoints::find_by_ips(&mut *txn, addresses.iter().copied().collect()).await?;
     for address in addresses {
@@ -305,8 +339,11 @@ async fn is_preingestion_complete(
                 bmc_ip_address = %address,
                 "Waiting for all BMC endpoints to complete preingestion",
             );
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(endpoints
+        .into_iter()
+        .find(|endpoint| endpoint.address == bmc_ip_address)
+        .map(|endpoint| endpoint.report))
 }

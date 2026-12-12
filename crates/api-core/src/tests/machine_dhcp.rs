@@ -186,7 +186,7 @@ pub(super) async fn enable_slaac_eui64_inference(
     Ok(())
 }
 
-async fn create_admin_network_segment_with_id(
+pub(super) async fn create_admin_network_segment_with_id(
     env: &TestEnv,
     id: NetworkSegmentId,
     name: &str,

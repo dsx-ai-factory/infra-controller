@@ -33,6 +33,10 @@ checks do not establish Core's current ownership state or replace Core's
 server-side enforcement. During a mixed-version rollout, use only endpoints
 that reach verified Core builds before relying on these safeguards.
 
+Service VPC interfaces and their cleanup require the Core and DPU agent changes in [Reconcile Service VPC attachment readiness and cleanup](https://github.com/dsx-ai-factory/infra-controller/pull/9364). NICo v2.4.x and earlier releases do not include these changes. NICo v2.4.x rejects new Service VPC attachments. NICo v2.2.x and v2.3.x do not recognize Service VPC interface requirements or VPC selections and can accept a DPF Helm service definition or attachment without them. The NICo v2.5.0 release candidates include them. Before creating Service VPC interfaces, upgrade every Core replica that receives requests or reconciles observations, and the DPU agents on the target hosts, to a release that includes these changes. Stop any Core replica that runs an earlier release. To check a Core replica, run `nico-admin-cli --api-url <server-url> version` against that server and read `build_version` in the `carbide-api` result. To check the DPU agents, run `nico-admin-cli dpu versions` and read the `Agent` column for the target hosts' DPUs.
+
+Do not downgrade any Core replica to a release without these changes while Service VPC interfaces exist or a force deletion is pending. Such a release can replace the complete NVIDIA DOCA Platform Framework (DPF) Helm observation, erasing the Kubernetes Node identity that NICo recorded for each DPU and any detected finalizer-bypass evidence. NICo v2.4.x rejects default force deletion while Service VPC interfaces remain, and earlier releases force-delete the Instance without confirming Service VPC interface cleanup. Such a release also cannot read the `PowerOffObserved` reset phase that a pending force deletion can leave on the host. Before downgrading, detach the networked extension services from Instances that are not terminating and wait for confirmed Service VPC interface cleanup. Finish each pending force deletion with a release that includes these changes by polling until `all_done=true`.
+
 ## Force-Deletion Steps
 
 Use these steps to delete the host's records and restart discovery.
@@ -43,12 +47,7 @@ Access `nico-admin-cli` on your NICo deployment.
 
 ### 2. Execute the `nico-admin-cli machine force-delete` command
 
-The command removes most machine and instance records from the database and
-cleans up associated CRDs. You can identify the host or DPU by machine ID,
-hostname, MAC address, or IP address. NICo deletes the host and its DPUs together.
-If it cannot find a host for the specified DPU, it deletes only that DPU. The
-response lists the affected machine and instance IDs and, when available, the
-host's BMC IP.
+The command removes most machine and instance records from the database and cleans up associated CRDs. You can identify the host or DPU by machine ID, or by the hostname, MAC address, or IP address of one of its non-BMC interfaces. BMC addresses and hostnames do not identify a Machine. NICo deletes the host and its DPUs together. If it cannot find a host for the specified DPU, it deletes only that DPU. The response lists the affected machine and instance IDs and, when available, the host's BMC IP. If no Machine matches, the API returns `all_done=true` with no machine IDs and deletes nothing, and the CLI still reports success.
 
 By default, the API rejects a Machine assigned to an Instance Type or attached
 to an Instance with `FailedPrecondition`. Add `--allow-delete-with-instance-type`
@@ -57,16 +56,13 @@ that override and removes the attached Instance control-plane record without
 first requesting a graceful workload shutdown. These checks also apply to the
 host when the query identifies one of its DPUs.
 
-By default, a new deletion does not wait for a DPU response, even if the DPU is
-offline. To wait for confirmation that tenant networking has stopped, refer to
-[Optional DPU Acknowledgement Wait](#optional-dpu-acknowledgement-wait) before
-running the command.
+By default, retained Service VPC interfaces defer deletion until their cleanup is confirmed. [Default Service VPC Cleanup](#default-service-vpc-cleanup) describes that requirement and the explicit orphan override. If no Service VPC interfaces remain and no earlier force-delete request for the host saved a `--wait-for-instance-dpu` wait, deletion does not wait for a DPU response. To require every attached DPU to acknowledge Admin networking, refer to [Optional DPU Acknowledgement Wait](#optional-dpu-acknowledgement-wait) before running the command.
 
 This example assumes that the host has no Instance Type association or attached
 Instance:
 
 ```bash
-/opt/nico/nico-admin-cli -a https://127.0.0.1:1079 machine force-delete --machine="60cef902-9779-4666-8362-c9bb4b37184f"
+/opt/nico/nico-admin-cli -a https://127.0.0.1:1079 machine force-delete --machine="fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
 ```
 
 To also remove interfaces, BMC interfaces, BMC suppressions, and retained boot
@@ -74,7 +70,7 @@ targets for a full rediscovery, use these flags:
 
 ```bash
 /opt/nico/nico-admin-cli -a https://127.0.0.1:1079 machine force-delete \
-  --machine="60cef902-9779-4666-8362-c9bb4b37184f" \
+  --machine="fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg" \
   --delete-interfaces --delete-bmc-interfaces \
   --delete-bmc-suppressions --delete-retained-boot-interfaces
 ```
@@ -98,11 +94,41 @@ After the first reboot, the DPU should boot into the NICo discovery image and
 start discovery. Reboot a second time to start host discovery. After both steps,
 the host should be rebuilt and available.
 
+## Default Service VPC Cleanup
+
+When an Instance retains Service VPC interfaces, force deletion marks the service attachments for removal, marks the Instance for deletion, and requests Admin networking. The API returns `all_done=false` while retaining the Instance, the Machine records, and service-network allocations. The host remains outside `ForceDeletion` so the machine controller can reconcile Service VPC interface cleanup and continue active DPU reprovisioning.
+
+Before reclaiming an attachment, the controller requires current evidence for every DPU recorded for its Service VPC interfaces:
+
+- Placement labels are observed withdrawn from the expected `DPUDevice`.
+- DPU network acknowledgements match the required configuration and Service VPC interface UUID set. Whole-Instance retirement on the primary DPU in Admin networking uses the current host-network acknowledgement instead.
+- NICo confirms through DPF that the expected `DPUServiceChain` registration, `DPUCluster`, and `ServiceChainSet` still exist, and that the DPU's Kubernetes `Node` keeps the UID that NICo recorded before placing the service, or during cleanup if no UID was recorded earlier (the retained Node). The current `ServiceChainSet` generation acknowledges exclusion before a complete, fresh list confirms no relevant `ServiceChain` remains.
+
+The [service-network acknowledgement contract](../manuals/dpu_extension_service.md#dpf-helm-attachment-status) describes what a DPU network acknowledgement confirms. The acknowledgement does not prove Dynamic Host Configuration Protocol (DHCP) listener readiness or lease delivery, service networking through the Container Network Interface (CNI), Pod health, Host-Based Networking (HBN) health after application, or traffic forwarding.
+
+A missing `DPUDevice`, missing `Node`, or stale acknowledgement does not independently establish cleanup. Persisted evidence of finalizer bypass blocks reclamation even if a later list contains no `ServiceChain`. An unavailable DPU or configured but unreachable DPF observer can leave cleanup pending indefinitely. The controller retains Service VPC interface addresses and any still-referenced shared VPC-DPU loopbacks until cleanup permits reclamation.
+
+These checks require the retained Node to remain present with the same UID. They assume that DPF cleanup finalizers run normally and that no other path forwards the service traffic. NICo cannot detect a manually removed finalizer after the resource is already gone.
+
+If DPF was used to ingest the host and DPF is disabled on the API server (`dpf.enabled = false` in the Core site configuration), force deletion returns `FailedPrecondition` before saving removal or changing the Machine state, whether or not Service VPC interfaces remain. Restore the DPF configuration or explicitly accept orphaned resources as described below. If DPF is enabled but the API server cannot reach it, the API server can accept the initial request and leave cleanup pending.
+
+### Explicit Orphan Override
+
+Use `--allow-delete-with-orphaned-dpf-crds` to skip the Service VPC interface cleanup wait when you accept deletion of the Core-owned Service VPC records and allocations without confirmed Service VPC interface cleanup. The option also permits deletion when DPF is disabled on the API server, or when DPF resource removal fails or remains incomplete. Orphaned DPF resources can remain and require manual cleanup.
+
+The following command also acknowledges deletion of the attached Instance:
+
+```bash
+/opt/nico/nico-admin-cli -a https://127.0.0.1:1079 machine force-delete \
+  --machine="fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg" \
+  --allow-delete-with-instance --allow-delete-with-orphaned-dpf-crds
+```
+
+Orphan consent applies only to each request that supplies the flag. Repeat the flag on every manual retry until deletion completes. The CLI repeats the selected flags while polling automatically. After an orphan override enters `ForceDeletion` with retained Service VPC interfaces, omitting the override returns `FailedPrecondition`. The terminal state cannot resume normal Service VPC interface cleanup. The override does not cancel a recorded `--wait-for-instance-dpu` requirement or replace Instance deletion consent.
+
 ## Optional DPU Acknowledgement Wait
 
-Deleting records does not prove that a DPU has stopped forwarding tenant traffic.
-Add `--wait-for-instance-dpu` to request that confirmation. The flag defaults to
-false.
+Deleting records does not prove that a DPU has stopped forwarding tenant traffic. Add `--wait-for-instance-dpu` to require acknowledgement of the current Admin network configuration. The flag defaults to false.
 
 If an instance exists when you start deletion with this flag, the API requests
 the Admin network configuration. It keeps the instance and machine records until
@@ -110,8 +136,9 @@ every attached DPU confirms that configuration. While waiting, the API returns
 `all_done=false`. A new deletion without an instance does not wait, even with
 the flag.
 
-Returning to Admin stops tenant networking through the DPUs. It does not shut
-down the tenant operating system or wipe its data.
+This optional wait is separate from default Service VPC interface cleanup. Service VPC cleanup still requires its current network and DPF evidence when this flag is omitted. Conversely, a saved `--wait-for-instance-dpu` wait still applies when `--allow-delete-with-orphaned-dpf-crds` bypasses Service VPC interface cleanup.
+
+Acknowledging Admin networking does not confirm Service VPC interface withdrawal on secondary DPUs when `--allow-delete-with-orphaned-dpf-crds` bypasses Service VPC interface cleanup. Returning to Admin does not shut down the tenant operating system or wipe its data.
 
 **Before you use the wait.** Check the build on every API server that can receive
 the command or its retries. Run this read-only command against each server
@@ -145,7 +172,7 @@ To request both, use the following command:
 
 ```bash
 /opt/nico/nico-admin-cli -a https://127.0.0.1:1079 machine force-delete \
-  --machine="60cef902-9779-4666-8362-c9bb4b37184f" \
+  --machine="fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg" \
   --allow-delete-with-instance --wait-for-instance-dpu
 ```
 
@@ -155,15 +182,11 @@ nominal 20-minute retry limit.
 The CLI checks that limit after each RPC call, so a slow call can extend the
 total time. An RPC error also makes the CLI exit and can leave the result unknown.
 
-Stopping the CLI or reaching its time limit does not cancel deletion. After the
-API saves the wait, it remains in effect across retries, API restarts, and later
-removal of the instance. Omitting the flag on a retry does not cancel it. An
-unavailable DPU can leave the machine in `ForceDeletion` indefinitely. You cannot
-cancel the deletion.
+Stopping the CLI or reaching its time limit does not cancel deletion. After the API saves the wait, the wait remains in effect across retries, API restarts, and later removal of the Instance. Omitting `--wait-for-instance-dpu` on a retry does not cancel it. An unavailable DPU can leave the deletion pending indefinitely. During default Service VPC cleanup, the host remains outside `ForceDeletion` while active DPU reprovisioning can continue. After cleanup or an explicit orphan override, pending Admin-network acknowledgement leaves the host in `ForceDeletion`. You cannot cancel the deletion.
 
-If the command stops before completion, resolve the reported error or restore
-DPU communication. Then rerun the same command to resume or confirm completion.
-The machine controller does not finish force deletion in the background.
+If the command stops before completion, resolve the reported error or restore DPU and DPF communication. Resume pending host deletion with `--machine` set to the printed `managed_host_machine_id` when available. If the deletion targeted a DPU that has no associated host, use the DPU machine ID printed in the response. Preserve all original flags, including any explicit orphan override. If the CLI printed no machine ID, confirm that the IP address, MAC address, or hostname still identifies the original Machine before you pass it to `--machine` again. A value that matches no Machine returns `all_done=true` without deleting anything.
+
+The machine controller reconciles Service VPC interface cleanup in the background, but another force-delete request is required to finish force deletion after cleanup. The CLI sends one on each poll. Keep polling until `all_done=true` and wait for the CLI to finish successfully before power-cycling the host.
 
 ## REST API Deletion and Retained-Record Recovery
 
@@ -215,6 +238,8 @@ If Core rediscovers the Machine before the records are removed, inventory
 restores it as a present Machine. A repeated forced DELETE then deletes it on
 the Site again. The direct `nico-admin-cli` polling and recovery behavior
 described above is separate from this REST workflow.
+
+The REST API does not offer the orphan override. A forced DELETE for a host with retained Service VPC interfaces returns HTTP `409` until [default Service VPC cleanup](#default-service-vpc-cleanup) completes. If DPF was used to ingest the host and DPF is disabled on the API server, Core rejects every forced DELETE for that host, with or without Service VPC interfaces, and REST returns HTTP `412`. A forced DELETE also returns HTTP `412` after an earlier orphan override moved the host to `ForceDeletion` with retained Service VPC interfaces. Repeating the request does not resolve either rejection. Restoring the DPF configuration resolves only the first. To resolve either, finish the deletion with `nico-admin-cli machine force-delete --delete-interfaces --delete-bmc-interfaces` and the [explicit orphan override](#explicit-orphan-override). These options match the interface cleanup that the forced DELETE requests. Then repeat the forced DELETE so REST finishes its cleanup.
 
 ## Reinstall OS Steps
 

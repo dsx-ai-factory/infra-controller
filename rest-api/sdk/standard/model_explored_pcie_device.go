@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the ExploredPCIeDevice type satisfies the MappedNullable interface at compile time
@@ -22,23 +24,34 @@ var _ MappedNullable = &ExploredPCIeDevice{}
 
 // ExploredPCIeDevice Redfish PCIe device reported during exploration.
 type ExploredPCIeDevice struct {
-	Description     NullableString        `json:"description,omitempty"`
-	FirmwareVersion NullableString        `json:"firmwareVersion,omitempty"`
-	GpuVendor       NullableString        `json:"gpuVendor,omitempty"`
-	Id              NullableString        `json:"id,omitempty"`
-	Manufacturer    NullableString        `json:"manufacturer,omitempty"`
-	Name            NullableString        `json:"name,omitempty"`
-	PartNumber      NullableString        `json:"partNumber,omitempty"`
-	SerialNumber    NullableString        `json:"serialNumber,omitempty"`
-	Status          *ExploredSystemStatus `json:"status,omitempty"`
+	Description     NullableString               `json:"description"`
+	FirmwareVersion NullableString               `json:"firmwareVersion"`
+	GpuVendor       NullableString               `json:"gpuVendor"`
+	Id              NullableString               `json:"id"`
+	Manufacturer    NullableString               `json:"manufacturer"`
+	Name            NullableString               `json:"name"`
+	PartNumber      NullableString               `json:"partNumber"`
+	SerialNumber    NullableString               `json:"serialNumber"`
+	Status          NullableExploredSystemStatus `json:"status"`
 }
+
+type _ExploredPCIeDevice ExploredPCIeDevice
 
 // NewExploredPCIeDevice instantiates a new ExploredPCIeDevice object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredPCIeDevice() *ExploredPCIeDevice {
+func NewExploredPCIeDevice(description NullableString, firmwareVersion NullableString, gpuVendor NullableString, id NullableString, manufacturer NullableString, name NullableString, partNumber NullableString, serialNumber NullableString, status NullableExploredSystemStatus) *ExploredPCIeDevice {
 	this := ExploredPCIeDevice{}
+	this.Description = description
+	this.FirmwareVersion = firmwareVersion
+	this.GpuVendor = gpuVendor
+	this.Id = id
+	this.Manufacturer = manufacturer
+	this.Name = name
+	this.PartNumber = partNumber
+	this.SerialNumber = serialNumber
+	this.Status = status
 	return &this
 }
 
@@ -50,16 +63,18 @@ func NewExploredPCIeDeviceWithDefaults() *ExploredPCIeDevice {
 	return &this
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetDescriptionOk() (*string, bool) {
@@ -69,40 +84,23 @@ func (o *ExploredPCIeDevice) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *ExploredPCIeDevice) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *ExploredPCIeDevice) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetFirmwareVersion returns the FirmwareVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetFirmwareVersion returns the FirmwareVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetFirmwareVersion() string {
-	if o == nil || IsNil(o.FirmwareVersion.Get()) {
+	if o == nil || o.FirmwareVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.FirmwareVersion.Get()
 }
 
-// GetFirmwareVersionOk returns a tuple with the FirmwareVersion field value if set, nil otherwise
+// GetFirmwareVersionOk returns a tuple with the FirmwareVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetFirmwareVersionOk() (*string, bool) {
@@ -112,40 +110,23 @@ func (o *ExploredPCIeDevice) GetFirmwareVersionOk() (*string, bool) {
 	return o.FirmwareVersion.Get(), o.FirmwareVersion.IsSet()
 }
 
-// HasFirmwareVersion returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasFirmwareVersion() bool {
-	if o != nil && o.FirmwareVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetFirmwareVersion gets a reference to the given NullableString and assigns it to the FirmwareVersion field.
+// SetFirmwareVersion sets field value
 func (o *ExploredPCIeDevice) SetFirmwareVersion(v string) {
 	o.FirmwareVersion.Set(&v)
 }
 
-// SetFirmwareVersionNil sets the value for FirmwareVersion to be an explicit nil
-func (o *ExploredPCIeDevice) SetFirmwareVersionNil() {
-	o.FirmwareVersion.Set(nil)
-}
-
-// UnsetFirmwareVersion ensures that no value is present for FirmwareVersion, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetFirmwareVersion() {
-	o.FirmwareVersion.Unset()
-}
-
-// GetGpuVendor returns the GpuVendor field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetGpuVendor returns the GpuVendor field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetGpuVendor() string {
-	if o == nil || IsNil(o.GpuVendor.Get()) {
+	if o == nil || o.GpuVendor.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.GpuVendor.Get()
 }
 
-// GetGpuVendorOk returns a tuple with the GpuVendor field value if set, nil otherwise
+// GetGpuVendorOk returns a tuple with the GpuVendor field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetGpuVendorOk() (*string, bool) {
@@ -155,40 +136,23 @@ func (o *ExploredPCIeDevice) GetGpuVendorOk() (*string, bool) {
 	return o.GpuVendor.Get(), o.GpuVendor.IsSet()
 }
 
-// HasGpuVendor returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasGpuVendor() bool {
-	if o != nil && o.GpuVendor.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetGpuVendor gets a reference to the given NullableString and assigns it to the GpuVendor field.
+// SetGpuVendor sets field value
 func (o *ExploredPCIeDevice) SetGpuVendor(v string) {
 	o.GpuVendor.Set(&v)
 }
 
-// SetGpuVendorNil sets the value for GpuVendor to be an explicit nil
-func (o *ExploredPCIeDevice) SetGpuVendorNil() {
-	o.GpuVendor.Set(nil)
-}
-
-// UnsetGpuVendor ensures that no value is present for GpuVendor, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetGpuVendor() {
-	o.GpuVendor.Unset()
-}
-
-// GetId returns the Id field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetId returns the Id field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetId() string {
-	if o == nil || IsNil(o.Id.Get()) {
+	if o == nil || o.Id.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Id.Get()
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetIdOk() (*string, bool) {
@@ -198,40 +162,23 @@ func (o *ExploredPCIeDevice) GetIdOk() (*string, bool) {
 	return o.Id.Get(), o.Id.IsSet()
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasId() bool {
-	if o != nil && o.Id.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given NullableString and assigns it to the Id field.
+// SetId sets field value
 func (o *ExploredPCIeDevice) SetId(v string) {
 	o.Id.Set(&v)
 }
 
-// SetIdNil sets the value for Id to be an explicit nil
-func (o *ExploredPCIeDevice) SetIdNil() {
-	o.Id.Set(nil)
-}
-
-// UnsetId ensures that no value is present for Id, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetId() {
-	o.Id.Unset()
-}
-
-// GetManufacturer returns the Manufacturer field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetManufacturer returns the Manufacturer field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetManufacturer() string {
-	if o == nil || IsNil(o.Manufacturer.Get()) {
+	if o == nil || o.Manufacturer.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Manufacturer.Get()
 }
 
-// GetManufacturerOk returns a tuple with the Manufacturer field value if set, nil otherwise
+// GetManufacturerOk returns a tuple with the Manufacturer field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetManufacturerOk() (*string, bool) {
@@ -241,40 +188,23 @@ func (o *ExploredPCIeDevice) GetManufacturerOk() (*string, bool) {
 	return o.Manufacturer.Get(), o.Manufacturer.IsSet()
 }
 
-// HasManufacturer returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasManufacturer() bool {
-	if o != nil && o.Manufacturer.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetManufacturer gets a reference to the given NullableString and assigns it to the Manufacturer field.
+// SetManufacturer sets field value
 func (o *ExploredPCIeDevice) SetManufacturer(v string) {
 	o.Manufacturer.Set(&v)
 }
 
-// SetManufacturerNil sets the value for Manufacturer to be an explicit nil
-func (o *ExploredPCIeDevice) SetManufacturerNil() {
-	o.Manufacturer.Set(nil)
-}
-
-// UnsetManufacturer ensures that no value is present for Manufacturer, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetManufacturer() {
-	o.Manufacturer.Unset()
-}
-
-// GetName returns the Name field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetName returns the Name field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetName() string {
-	if o == nil || IsNil(o.Name.Get()) {
+	if o == nil || o.Name.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Name.Get()
 }
 
-// GetNameOk returns a tuple with the Name field value if set, nil otherwise
+// GetNameOk returns a tuple with the Name field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetNameOk() (*string, bool) {
@@ -284,40 +214,23 @@ func (o *ExploredPCIeDevice) GetNameOk() (*string, bool) {
 	return o.Name.Get(), o.Name.IsSet()
 }
 
-// HasName returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasName() bool {
-	if o != nil && o.Name.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetName gets a reference to the given NullableString and assigns it to the Name field.
+// SetName sets field value
 func (o *ExploredPCIeDevice) SetName(v string) {
 	o.Name.Set(&v)
 }
 
-// SetNameNil sets the value for Name to be an explicit nil
-func (o *ExploredPCIeDevice) SetNameNil() {
-	o.Name.Set(nil)
-}
-
-// UnsetName ensures that no value is present for Name, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetName() {
-	o.Name.Unset()
-}
-
-// GetPartNumber returns the PartNumber field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetPartNumber returns the PartNumber field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetPartNumber() string {
-	if o == nil || IsNil(o.PartNumber.Get()) {
+	if o == nil || o.PartNumber.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.PartNumber.Get()
 }
 
-// GetPartNumberOk returns a tuple with the PartNumber field value if set, nil otherwise
+// GetPartNumberOk returns a tuple with the PartNumber field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetPartNumberOk() (*string, bool) {
@@ -327,40 +240,23 @@ func (o *ExploredPCIeDevice) GetPartNumberOk() (*string, bool) {
 	return o.PartNumber.Get(), o.PartNumber.IsSet()
 }
 
-// HasPartNumber returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasPartNumber() bool {
-	if o != nil && o.PartNumber.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetPartNumber gets a reference to the given NullableString and assigns it to the PartNumber field.
+// SetPartNumber sets field value
 func (o *ExploredPCIeDevice) SetPartNumber(v string) {
 	o.PartNumber.Set(&v)
 }
 
-// SetPartNumberNil sets the value for PartNumber to be an explicit nil
-func (o *ExploredPCIeDevice) SetPartNumberNil() {
-	o.PartNumber.Set(nil)
-}
-
-// UnsetPartNumber ensures that no value is present for PartNumber, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetPartNumber() {
-	o.PartNumber.Unset()
-}
-
-// GetSerialNumber returns the SerialNumber field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSerialNumber returns the SerialNumber field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredPCIeDevice) GetSerialNumber() string {
-	if o == nil || IsNil(o.SerialNumber.Get()) {
+	if o == nil || o.SerialNumber.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SerialNumber.Get()
 }
 
-// GetSerialNumberOk returns a tuple with the SerialNumber field value if set, nil otherwise
+// GetSerialNumberOk returns a tuple with the SerialNumber field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetSerialNumberOk() (*string, bool) {
@@ -370,60 +266,35 @@ func (o *ExploredPCIeDevice) GetSerialNumberOk() (*string, bool) {
 	return o.SerialNumber.Get(), o.SerialNumber.IsSet()
 }
 
-// HasSerialNumber returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasSerialNumber() bool {
-	if o != nil && o.SerialNumber.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSerialNumber gets a reference to the given NullableString and assigns it to the SerialNumber field.
+// SetSerialNumber sets field value
 func (o *ExploredPCIeDevice) SetSerialNumber(v string) {
 	o.SerialNumber.Set(&v)
 }
 
-// SetSerialNumberNil sets the value for SerialNumber to be an explicit nil
-func (o *ExploredPCIeDevice) SetSerialNumberNil() {
-	o.SerialNumber.Set(nil)
-}
-
-// UnsetSerialNumber ensures that no value is present for SerialNumber, not even an explicit nil
-func (o *ExploredPCIeDevice) UnsetSerialNumber() {
-	o.SerialNumber.Unset()
-}
-
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
+// If the value is explicit nil, the zero value for ExploredSystemStatus will be returned
 func (o *ExploredPCIeDevice) GetStatus() ExploredSystemStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil || o.Status.Get() == nil {
 		var ret ExploredSystemStatus
 		return ret
 	}
-	return *o.Status
+
+	return *o.Status.Get()
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredPCIeDevice) GetStatusOk() (*ExploredSystemStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return o.Status.Get(), o.Status.IsSet()
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *ExploredPCIeDevice) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given ExploredSystemStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *ExploredPCIeDevice) SetStatus(v ExploredSystemStatus) {
-	o.Status = &v
+	o.Status.Set(&v)
 }
 
 func (o ExploredPCIeDevice) MarshalJSON() ([]byte, error) {
@@ -436,34 +307,86 @@ func (o ExploredPCIeDevice) MarshalJSON() ([]byte, error) {
 
 func (o ExploredPCIeDevice) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.FirmwareVersion.IsSet() {
-		toSerialize["firmwareVersion"] = o.FirmwareVersion.Get()
-	}
-	if o.GpuVendor.IsSet() {
-		toSerialize["gpuVendor"] = o.GpuVendor.Get()
-	}
-	if o.Id.IsSet() {
-		toSerialize["id"] = o.Id.Get()
-	}
-	if o.Manufacturer.IsSet() {
-		toSerialize["manufacturer"] = o.Manufacturer.Get()
-	}
-	if o.Name.IsSet() {
-		toSerialize["name"] = o.Name.Get()
-	}
-	if o.PartNumber.IsSet() {
-		toSerialize["partNumber"] = o.PartNumber.Get()
-	}
-	if o.SerialNumber.IsSet() {
-		toSerialize["serialNumber"] = o.SerialNumber.Get()
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["firmwareVersion"] = o.FirmwareVersion.Get()
+	toSerialize["gpuVendor"] = o.GpuVendor.Get()
+	toSerialize["id"] = o.Id.Get()
+	toSerialize["manufacturer"] = o.Manufacturer.Get()
+	toSerialize["name"] = o.Name.Get()
+	toSerialize["partNumber"] = o.PartNumber.Get()
+	toSerialize["serialNumber"] = o.SerialNumber.Get()
+	toSerialize["status"] = o.Status.Get()
 	return toSerialize, nil
+}
+
+func (o *ExploredPCIeDevice) UnmarshalJSON(data []byte) (err error) {
+	varExploredPCIeDevice := _ExploredPCIeDevice{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredPCIeDevice)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredPCIeDevice(varExploredPCIeDevice)
+
+	return err
+}
+
+func (o *ExploredPCIeDevice) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredPCIeDevice")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["firmwareVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "firmwareVersion")
+	}
+	if _, exists := allProperties["gpuVendor"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "gpuVendor")
+	}
+	if _, exists := allProperties["id"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "id")
+	}
+	if _, exists := allProperties["manufacturer"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "manufacturer")
+	}
+	if _, exists := allProperties["name"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "name")
+	}
+	if _, exists := allProperties["partNumber"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "partNumber")
+	}
+	if _, exists := allProperties["serialNumber"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "serialNumber")
+	}
+	if _, exists := allProperties["status"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "status")
+	}
+
+	varExploredPCIeDevice := _ExploredPCIeDevice{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredPCIeDevice)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredPCIeDevice(varExploredPCIeDevice)
+	return nil
 }
 
 type NullableExploredPCIeDevice struct {

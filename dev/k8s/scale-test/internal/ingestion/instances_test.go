@@ -103,7 +103,11 @@ func (f *instanceSite) meta(family probeapi.Family) probeapi.SweepInfo {
 		start = start.Add(-3 * time.Minute)
 		readAt = start.Add(time.Second)
 	}
-	return probeapi.SweepInfo{SnapshotID: fmt.Sprintf("%.0f-devices-%d", f.process*1000, start.Unix()), Family: family, LastAttemptSucceeded: new(f.mode != "partial"), SweepStart: jsonx.Time{Time: start}, ReadAt: jsonx.Time{Time: readAt}, SweepIntervalSeconds: 30, SweepAgeSeconds: time.Since(readAt).Seconds()}
+	info := probeapi.SweepInfo{SnapshotID: fmt.Sprintf("%.0f-devices-%d", f.process*1000, start.Unix()), Family: family, LastAttemptSucceeded: new(f.mode != "partial" && f.mode != "sweep-failed"), SweepStart: jsonx.Time{Time: start}, ReadAt: jsonx.Time{Time: readAt}, SweepIntervalSeconds: 30, SweepAgeSeconds: time.Since(readAt).Seconds()}
+	if f.mode == "sweep-failed" {
+		info.LastAttemptError = new("REST /instance total changed during paging")
+	}
+	return info
 }
 func (f *instanceSite) machineStatus(id, state string) {
 	r := f.state[probeapi.FamilyRestMachines][id]
@@ -890,6 +894,48 @@ func TestInstanceSourceTimes(t *testing.T) {
 	}
 }
 
+func TestInstanceSourceMetaFailedAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*probeapi.SweepInfo)
+		pending bool
+		hard    string
+	}{
+		{"failed-with-error", func(m *probeapi.SweepInfo) {}, true, ""},
+		{"failed-wrong-cadence", func(m *probeapi.SweepInfo) { m.SweepIntervalSeconds = 240 }, false, "cadence"},
+		{"failed-wrong-family", func(m *probeapi.SweepInfo) { m.Family = probeapi.FamilyDpu }, false, "latest attempt"},
+		{"failed-stale", func(m *probeapi.SweepInfo) {
+			m.ReadAt.Time = time.Now().Add(-3 * time.Minute)
+			m.SweepStart.Time = m.ReadAt.Add(-time.Second)
+		}, false, "latest attempt"},
+		{"failed-odd-sweep-start", func(m *probeapi.SweepInfo) { m.SweepStart.Time = m.ReadAt.Time }, false, "latest attempt"},
+		{"failed-without-error", func(m *probeapi.SweepInfo) { m.LastAttemptError = nil }, false, "latest attempt"},
+		{"attempt-unknown", func(m *probeapi.SweepInfo) { m.LastAttemptSucceeded, m.LastAttemptError = nil, nil }, false, "latest attempt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := instanceFixture(1)
+			m := f.meta(probeapi.FamilyHost)
+			m.LastAttemptSucceeded, m.LastAttemptError = new(false), new("REST /instance total changed during paging")
+			tc.mutate(&m)
+			err := sourceMeta(m, probeapi.FamilyHost, f.process, 30)
+			if err == nil || isPending(err) != tc.pending || !tc.pending && !strings.Contains(err.Error(), tc.hard) {
+				t.Fatalf("pending=%t want %t: %v", isPending(err), tc.pending, err)
+			}
+			if tc.pending && !strings.Contains(err.Error(), "total changed during paging") {
+				t.Fatalf("sidecar error lost: %v", err)
+			}
+			if tc.pending && completedSourceMeta(m, probeapi.FamilyHost, f.process, 30) == nil {
+				t.Fatal("completedSourceMeta must keep rejecting a failed attempt")
+			}
+		})
+	}
+	hard := instanceIssue("hard")
+	pending := instanceObservationError(&probe.Error{Kind: probe.NoCompleteSweep})
+	if isPending(errors.Join(pending, hard)) || isPending(instanceObservationError(errors.Join(pending, hard))) || isPending(fmt.Errorf("wrapped: %w", errors.Join(pending, hard))) || !isPending(fmt.Errorf("wrapped: %w", pending)) || !isPending(errors.Join(pending, pending)) || isPending(nil) || isPending(hard) {
+		t.Fatal("isPending misclassified joined errors")
+	}
+}
+
 func TestInstanceSlots(t *testing.T) {
 	for _, tc := range []struct{ name, slot string }{
 		{"st-run-b0-c0-abc123-1", "st-run-b0-c0-1"},
@@ -1421,6 +1467,102 @@ func TestCalibrationRejectsSourceRestart(t *testing.T) {
 	_, err = readInstanceSnapshot(t.Context(), f, until, test.s, first)
 	if err == nil || !strings.Contains(err.Error(), "native probe process changed") || len(f.requests) != 0 {
 		t.Fatalf("source restart accepted: %v", err)
+	}
+}
+
+func pendingRefreshRun(t *testing.T, f *instanceSite, window time.Duration) *instanceRun {
+	t.Helper()
+	test, r, c := instanceCommand(t, f, "instance-create", "pending-read", t.TempDir(), 5)
+	until := time.Now().Add(window)
+	latest, err := readInstanceSnapshot(c.Context(), f, until, test.s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := openEvidence(t.TempDir(), "pending-read", 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ev.file.Close() })
+	previous := map[string]string{}
+	for id := range latest.rows[probeapi.FamilyHost] {
+		previous[id] = hostSignature(latest, id)
+	}
+	return &instanceRun{t: test, w: r.w, ctx: c.Context(), end: until, latest: latest, healthStop: make(chan struct{}), d: instanceDetail{Evidence: map[string]any{}}, evidence: ev, previous: previous}
+}
+
+func TestRefreshWaitsOutFailedSweep(t *testing.T) {
+	for _, tc := range []string{"recovers", "deadline"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := instanceFixture(6)
+				in := pendingRefreshRun(t, f, 3*time.Minute)
+				f.mode = "sweep-failed"
+				if tc == "recovers" {
+					time.AfterFunc(45*time.Second, func() {
+						f.mu.Lock()
+						f.mode = ""
+						f.mu.Unlock()
+					})
+				}
+				start := time.Now()
+				err := in.refresh()
+				if tc == "recovers" && (err != nil || time.Since(start) < 45*time.Second) {
+					t.Fatalf("refresh did not wait for recovery: %v after %s", err, time.Since(start))
+				}
+				if tc == "deadline" && (err == nil || !strings.Contains(err.Error(), "total changed during paging") || time.Now().After(in.end.Add(time.Second))) {
+					t.Fatalf("deadline lost the sidecar error or overran: %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestRefreshKeepsHardErrorOverFailedSweep(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := instanceFixture(6)
+		in := pendingRefreshRun(t, f, 3*time.Minute)
+		f.mode = "sweep-failed"
+		f.process++
+		start := time.Now()
+		err := in.refresh()
+		if err == nil || isPending(err) || time.Since(start) != 0 {
+			t.Fatalf("hard error was retried or hidden: %v", err)
+		}
+	})
+}
+
+func TestFirstSnapshotWaitsOutFailedSweep(t *testing.T) {
+	for _, tc := range []string{"recovers", "deadline", "hard"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := instanceFixture(6)
+				test, _, c := instanceCommand(t, f, "instance-create", "first-read", t.TempDir(), 5)
+				f.mode = "sweep-failed"
+				if tc == "hard" {
+					test.s.Observation.IntervalSeconds = 60
+				}
+				if tc == "recovers" {
+					time.AfterFunc(45*time.Second, func() {
+						f.mu.Lock()
+						f.mode = ""
+						f.mu.Unlock()
+					})
+				}
+				until := time.Now().Add(2*time.Minute + 5*time.Second)
+				test.s.preparing = true
+				in := &instanceRun{t: test, ctx: c.Context(), end: until, store: &instanceMetrics{}}
+				start := time.Now()
+				err := in.calibrate(until)
+				switch {
+				case tc == "recovers" && (err != nil || time.Since(start) < 45*time.Second):
+					t.Fatalf("first read did not wait for recovery: %v after %s", err, time.Since(start))
+				case tc == "deadline" && (err == nil || !strings.Contains(err.Error(), "total changed during paging") || time.Now().After(until.Add(time.Second))):
+					t.Fatalf("deadline lost the probe error or overran: %v", err)
+				case tc == "hard" && (!errors.As(err, new(instanceIssue)) || !strings.Contains(fmt.Sprint(err), "cadence is 30 seconds") || time.Since(start) != 0):
+					t.Fatalf("hard error was retried or hidden: %v", err)
+				}
+			})
+		})
 	}
 }
 

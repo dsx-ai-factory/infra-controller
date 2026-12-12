@@ -178,36 +178,6 @@ func (o FirmwareObservation) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareObservation) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"source",
-		"observed",
-		"entries",
-		"error",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"source":   {},
-		"observed": {},
-		"error":    {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varFirmwareObservation := _FirmwareObservation{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -220,6 +190,45 @@ func (o *FirmwareObservation) UnmarshalJSON(data []byte) (err error) {
 	*o = FirmwareObservation(varFirmwareObservation)
 
 	return err
+}
+
+func (o *FirmwareObservation) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"entries",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareObservation")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["source"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "source")
+	}
+	if _, exists := allProperties["observed"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "observed")
+	}
+	if _, exists := allProperties["error"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "error")
+	}
+
+	varFirmwareObservation := _FirmwareObservation{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareObservation)
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareObservation(varFirmwareObservation)
+	return nil
 }
 
 type NullableFirmwareObservation struct {

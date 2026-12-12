@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use carbide_instrument::testing::MetricsCapture;
+use carbide_instrument::testing::{MetricsCapture, capture_logs_on_current_thread};
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_site_explorer::test_support::TestSiteExplorer;
 use carbide_test_harness::network::segment::TestNetworkSegment;
@@ -45,7 +45,9 @@ use model::machine_boot_interface::{MachineBootInterface, MachineBootInterfaceTa
 use model::network_segment::NetworkSegmentType;
 use model::predicted_machine_interface::NewPredictedMachineInterface;
 use model::rack::RackConfig;
-use model::site_explorer::{EndpointExplorationReport, ExploredManagedHost};
+use model::site_explorer::{
+    Chassis, EndpointExplorationReport, EndpointType, ExploredManagedHost, PreingestionState,
+};
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use rpc::forge::forge_server::Forge;
 use rpc::{DiscoveryData, DiscoveryInfo, MachineDiscoveryInfo};
@@ -895,13 +897,11 @@ async fn test_zero_dpu_reconciliation_checks_persisted_dpu_attachments(
         .await?;
         txn.commit().await?;
 
-        explorer.run_single_iteration().await?;
-
-        let observed_dpu_count =
-            db::explored_managed_host::find_by_ips(&env.pool, vec![fixture.host.host_bmc_ip])
-                .await?
-                .first()
-                .map_or(0, |host| host.dpus.len());
+        let identified = explorer.run_single_iteration().await?;
+        let observed_dpu_count = identified
+            .iter()
+            .find(|(host, _)| host.host_bmc_ip == fixture.host.host_bmc_ip)
+            .map_or(0, |(host, _)| host.dpus.len());
         assert_eq!(
             observed_dpu_count,
             usize::from(!omit_dpu_inventory),
@@ -1245,10 +1245,11 @@ async fn test_host_reconciler_rolls_back_conflicting_oob_ownership(
     let (explorer, fixtures) =
         ingest_hosts_then_disable_creation(&env, std::slice::from_ref(&host)).await?;
     let fixture = &fixtures[0];
-    let observed =
-        db::explored_managed_host::find_by_ips(&env.pool, vec![fixture.host.host_bmc_ip])
-            .await?
-            .remove(0);
+    let identified = explorer.run_single_iteration().await?;
+    let (observed, _) = identified
+        .iter()
+        .find(|(host, _)| host.host_bmc_ip == fixture.host.host_bmc_ip)
+        .expect("the fixture host is identified");
     let first_index = fixture
         .host
         .dpus
@@ -1558,12 +1559,20 @@ async fn test_predicted_zero_dpu_refresh_rechecks_ownership_after_admission(
         let permits = hold_every_admin_lock_admission_permit().await;
         let iteration = explorer.run_single_iteration();
         tokio::pin!(iteration);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(250), &mut iteration)
-                .await
-                .is_err(),
-            "{scenario}: predicted interface updates must wait for admission"
-        );
+        // Keep polling the iteration until it reaches the held admission gate.
+        tokio::select! {
+            biased;
+            result = &mut iteration => {
+                result?;
+                panic!("{scenario}: iteration completed before admission");
+            }
+            result = tokio::time::timeout(
+                Duration::from_secs(30),
+                explorer.wait_for_predicted_host_admission_request(),
+            ) => {
+                result.unwrap_or_else(|_| panic!("{scenario}: iteration did not reach admission"));
+            }
+        }
         let idle_transactions: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM pg_stat_activity \
              WHERE datname = current_database() AND state = 'idle in transaction'",
@@ -1836,7 +1845,7 @@ async fn test_ingested_host_ipv6_alias_preserves_inventory_and_settled_dpu_mode(
     .await?;
     txn.commit().await?;
     explorer.insert_endpoints(vec![(alias, fixture.host_report.clone())]);
-    explorer.run_single_iteration().await?;
+    let identified = explorer.run_single_iteration().await?;
 
     assert!(
         mock.explore_endpoint_calls
@@ -1857,10 +1866,9 @@ async fn test_ingested_host_ipv6_alias_preserves_inventory_and_settled_dpu_mode(
             .await?
             .remove(&host_machine_id)
             .expect("the host topology remains saved");
-    let identified = db::explored_managed_host::find_all(&env.pool).await?;
-    let aliased_host = identified
+    let (aliased_host, _) = identified
         .iter()
-        .find(|identified| identified.host_bmc_ip == alias)
+        .find(|(host, _)| host.host_bmc_ip == alias)
         .expect("the alias reached host identification in the same iteration");
     assert_eq!(aliased_host.dpus.len(), 1);
     assert_eq!(aliased_host.dpus[0].bmc_ip, dpu.bmc_ip);
@@ -2624,7 +2632,7 @@ async fn register_ingestible_switch(
     env: &Env,
     serial_number: &str,
     bmc_mac_address: MacAddress,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<IpAddr, Box<dyn std::error::Error>> {
     let bmc_ip = discover_bmc(
         env.api(),
         env.underlay_segment,
@@ -2632,9 +2640,7 @@ async fn register_ingestible_switch(
         "NVIDIA/OOB",
     )
     .await;
-    let report =
-        super::env::explored_managed_switch_fixture(bmc_ip, bmc_mac_address, Some(serial_number))
-            .report;
+    let report = super::env::explored_managed_switch_fixture(bmc_mac_address, Some(serial_number));
     let mut txn = env.pool.txn_begin().await?;
     db::expected_switch::create(
         &mut txn,
@@ -2644,7 +2650,7 @@ async fn register_ingestible_switch(
     db::explored_endpoints::insert(bmc_ip, &report, false, txn.as_mut()).await?;
     db::explored_endpoints::set_preingestion_complete(bmc_ip, txn.as_mut()).await?;
     txn.commit().await?;
-    Ok(())
+    Ok(bmc_ip)
 }
 
 async fn switch_count(pool: &PgPool) -> Result<i64, Box<dyn std::error::Error>> {
@@ -2653,12 +2659,297 @@ async fn switch_count(pool: &PgPool) -> Result<i64, Box<dyn std::error::Error>> 
         .await?)
 }
 
+async fn register_ingestible_power_shelf(
+    env: &Env,
+    serial_number: &str,
+    bmc_mac_address: MacAddress,
+) -> Result<IpAddr, Box<dyn std::error::Error>> {
+    let bmc_ip = discover_bmc(
+        env.api(),
+        env.underlay_segment,
+        bmc_mac_address,
+        "NVIDIA/OOB",
+    )
+    .await;
+    let mut txn = env.pool.txn_begin().await?;
+    db::expected_power_shelf::create(
+        &mut txn,
+        model::expected_power_shelf::ExpectedPowerShelf {
+            bmc_mac_address,
+            serial_number: serial_number.to_string(),
+            metadata: model::metadata::Metadata {
+                name: serial_number.to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await?;
+    db::explored_endpoints::insert(
+        bmc_ip,
+        &EndpointExplorationReport {
+            endpoint_type: EndpointType::Bmc,
+            chassis: vec![Chassis {
+                id: "powershelf".to_string(),
+                serial_number: Some(serial_number.to_string()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        false,
+        &mut txn,
+    )
+    .await?;
+    db::explored_endpoints::set_preingestion_complete(bmc_ip, &mut txn).await?;
+    txn.commit().await?;
+    Ok(bmc_ip)
+}
+
+async fn power_shelf_count(pool: &PgPool) -> Result<i64, Box<dyn std::error::Error>> {
+    Ok(sqlx::query_scalar("SELECT count(*) FROM power_shelves")
+        .fetch_one(pool)
+        .await?)
+}
+
+/// Runs the action after the shared report read, while the first host insert
+/// is blocked, then lets the iteration finish.
+async fn during_host_creation(
+    env: &Env,
+    explorer: &TestSiteExplorer,
+    action: impl AsyncFnOnce() -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let mut gate = env.pool.txn_begin().await?;
+    sqlx::query("LOCK TABLE machines IN SHARE MODE")
+        .execute(gate.as_mut())
+        .await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(gate.as_mut())
+        .await?;
+    let iteration = explorer.run_single_iteration();
+    tokio::pin!(iteration);
+    let mut observer = PgPoolReader::from(env.pool.clone());
+    tokio::select! {
+        result = &mut iteration => panic!("iteration bypassed the machine insert gate: {result:?}"),
+        _ = wait_for_blocked_query(&mut observer, gate_pid, "INSERT INTO machines(") => {}
+    }
+
+    action().await?;
+    gate.rollback().await?;
+    let hosts = tokio::time::timeout(Duration::from_secs(30), iteration).await??;
+    Ok(hosts.len())
+}
+
+async fn complete_devices_during_host_creation(
+    env: &Env,
+    explorer: &TestSiteExplorer,
+    addresses: &[IpAddr],
+) -> Result<usize, Box<dyn std::error::Error>> {
+    let _admission_test_guard = ADMIN_LOCK_ADMISSION_TEST_SERIAL.lock().await;
+    let before = db::explored_endpoints::find_by_ips(&env.pool, addresses.to_vec()).await?;
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::set_preingestion_for_addresses(
+        addresses,
+        PreingestionState::Initial,
+        &mut txn,
+    )
+    .await?;
+    txn.commit().await?;
+
+    during_host_creation(env, explorer, async || {
+        let mut txn = env.pool.txn_begin().await?;
+        for address in addresses {
+            db::explored_endpoints::set_preingestion_complete(*address, txn.as_mut()).await?;
+        }
+        txn.commit().await?;
+        let completed = db::explored_endpoints::find_by_ips(&env.pool, addresses.to_vec()).await?;
+        assert_eq!(completed.len(), addresses.len());
+        for endpoint in completed {
+            assert_eq!(endpoint.preingestion_state, PreingestionState::Complete);
+            assert_eq!(
+                endpoint.report_version,
+                before
+                    .iter()
+                    .find(|old| old.address == endpoint.address)
+                    .unwrap()
+                    .report_version,
+                "readiness changes independently of the report version"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[sqlx_test]
+async fn test_switch_creation_uses_report_refreshed_during_host_creation(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _admission_test_guard = ADMIN_LOCK_ADMISSION_TEST_SERIAL.lock().await;
+    let env = Env::new(pool).await;
+    let hosts = [ingestible_host(ExpectedMachineData::default())];
+    let (fixtures, endpoints) = register_ingestible_hosts(&env, &hosts).await?;
+    let bmc_mac = "B8:3F:D2:90:97:C0".parse()?;
+    let switch_ip = register_ingestible_switch(&env, "SW-OLD", bmc_mac).await?;
+    let refreshed_report =
+        super::env::explored_managed_switch_fixture(bmc_mac, Some("SW-REFRESHED"));
+    let refreshed_id = refreshed_report.clone().generate_switch_id()?.unwrap();
+    let explorer = super::env::test_site_explorer(
+        &env.test_harness,
+        SiteExplorerConfig {
+            explorations_per_run: 0,
+            switch_and_power_shelf_pass_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    explorer.insert_endpoints(endpoints);
+
+    let identified_host_count = during_host_creation(&env, &explorer, async || {
+        explorer.insert_endpoint_result(switch_ip, Ok(refreshed_report));
+        // RefreshEndpointReport does not take the iteration work lock, so an
+        // operator can replace a completed report during host creation.
+        let refreshed = tokio::time::timeout(
+            Duration::from_secs(30),
+            explorer
+                .endpoint_exploration_service()
+                .refresh_endpoint_report(switch_ip, env.api().instrumentation()),
+        )
+        .await??;
+        assert_eq!(
+            refreshed.report.clone().generate_switch_id()?,
+            Some(refreshed_id)
+        );
+        assert_eq!(
+            refreshed.preingestion_state,
+            model::site_explorer::PreingestionState::Complete
+        );
+        Ok(())
+    })
+    .await?;
+    assert_eq!(identified_host_count, fixtures.len());
+    assert!(
+        explorer
+            .endpoint_explorer()
+            .redfish_get_power_state_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|address| address.ip() != switch_ip),
+        "switch reports must not enter host power checks"
+    );
+    assert_eq!(ingested_host_count(&env.pool, &fixtures).await?, 1);
+    assert_eq!(
+        db::switch::find_ids(&env.pool, Default::default()).await?,
+        vec![refreshed_id],
+        "creation must use the report already refreshed before its final pass"
+    );
+    Ok(())
+}
+
+/// Without an intermediate pass, devices absent from the completed candidate
+/// list are picked up by the next iteration's post-probe read.
+#[sqlx_test]
+async fn test_device_readiness_after_the_shared_read_waits_for_the_next_iteration(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let hosts = [ingestible_host(ExpectedMachineData::default())];
+    let (fixtures, endpoints) = register_ingestible_hosts(&env, &hosts).await?;
+    let switch_ip =
+        register_ingestible_switch(&env, "SW-LATE", "B8:3F:D2:90:97:C0".parse()?).await?;
+    let shelf_ip =
+        register_ingestible_power_shelf(&env, "PS-LATE", "B8:3F:D2:90:97:C2".parse()?).await?;
+    let explorer = super::env::test_site_explorer(
+        &env.test_harness,
+        SiteExplorerConfig {
+            explorations_per_run: 0,
+            switch_and_power_shelf_pass_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    explorer.insert_endpoints(endpoints);
+
+    assert_eq!(
+        complete_devices_during_host_creation(&env, &explorer, &[switch_ip, shelf_ip]).await?,
+        fixtures.len()
+    );
+
+    assert_eq!(ingested_host_count(&env.pool, &fixtures).await?, 1);
+    assert_eq!(switch_count(&env.pool).await?, 0);
+    assert_eq!(power_shelf_count(&env.pool).await?, 0);
+    explorer.run_single_iteration().await?;
+    assert_eq!(switch_count(&env.pool).await?, 1);
+    assert_eq!(power_shelf_count(&env.pool).await?, 1);
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_selected_devices_accept_aliases_completed_during_host_creation(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::allocation_type::AllocationType;
+
+    let env = Env::new(pool).await;
+    let hosts = [ingestible_host(ExpectedMachineData::default())];
+    let (fixtures, endpoints) = register_ingestible_hosts(&env, &hosts).await?;
+    let switch_mac = "B8:3F:D2:90:97:C0".parse()?;
+    let shelf_mac = "B8:3F:D2:90:97:C2".parse()?;
+    let switch_ip = register_ingestible_switch(&env, "SW-ALIAS-LATE", switch_mac).await?;
+    let shelf_ip = register_ingestible_power_shelf(&env, "PS-ALIAS-LATE", shelf_mac).await?;
+    let switch_alias: IpAddr = "2001:db8::97c0".parse()?;
+    let shelf_alias: IpAddr = "2001:db8::97c2".parse()?;
+
+    // Each device has one completed candidate before the shared read. Its
+    // second address will complete only after host creation has started.
+    let mut txn = env.pool.txn_begin().await?;
+    for (bmc_mac, address, alias) in [
+        (switch_mac, switch_ip, switch_alias),
+        (shelf_mac, shelf_ip, shelf_alias),
+    ] {
+        let interfaces = db::machine_interface::find_by_mac_address(&mut *txn, bmc_mac).await?;
+        let interface = interfaces.first().expect("DHCP created the BMC interface");
+        db::machine_interface_address::insert(&mut txn, interface.id, alias, AllocationType::Dhcp)
+            .await?;
+        let reports = db::explored_endpoints::find_by_ips(&mut *txn, vec![address]).await?;
+        let report = &reports.first().expect("the candidate report exists").report;
+        db::explored_endpoints::insert(alias, report, false, &mut txn).await?;
+    }
+    txn.commit().await?;
+
+    let explorer = super::env::test_site_explorer(
+        &env.test_harness,
+        SiteExplorerConfig {
+            explorations_per_run: 0,
+            switch_and_power_shelf_pass_interval: Duration::ZERO,
+            ..Default::default()
+        },
+    );
+    explorer.insert_endpoints(endpoints);
+
+    assert_eq!(
+        complete_devices_during_host_creation(&env, &explorer, &[switch_alias, shelf_alias])
+            .await?,
+        fixtures.len()
+    );
+    assert_eq!(ingested_host_count(&env.pool, &fixtures).await?, 1);
+    assert_eq!(
+        switch_count(&env.pool).await?,
+        1,
+        "the selected switch is created after its alias completes in the same iteration"
+    );
+    assert_eq!(
+        power_shelf_count(&env.pool).await?,
+        1,
+        "the selected shelf is created after its alias completes in the same iteration"
+    );
+    Ok(())
+}
+
 /// The switch and power shelf pass runs between host creations once the
-/// interval has elapsed, so a switch that completed preingestion is created
-/// while hosts are still being created, and the per-run switch cap holds
+/// interval has elapsed, so devices that completed preingestion are created
+/// while hosts are still being created, and each per-run cap holds
 /// across the passes of one run.
 #[sqlx_test]
-async fn test_create_machines_runs_the_switch_pass_between_hosts(
+async fn test_create_machines_runs_device_passes_between_hosts(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = Env::new(pool).await;
@@ -2666,8 +2957,14 @@ async fn test_create_machines_runs_the_switch_pass_between_hosts(
         .map(|_| ingestible_host(ExpectedMachineData::default()))
         .collect::<Vec<_>>();
     let (fixtures, endpoints) = register_ingestible_hosts(&env, &hosts).await?;
-    register_ingestible_switch(&env, "SW-SN-001", "B8:3F:D2:90:97:C0".parse().unwrap()).await?;
-    register_ingestible_switch(&env, "SW-SN-002", "B8:3F:D2:90:97:C2".parse().unwrap()).await?;
+    let switch_ips = [
+        register_ingestible_switch(&env, "SW-SN-001", "B8:3F:D2:90:97:C0".parse()?).await?,
+        register_ingestible_switch(&env, "SW-SN-002", "B8:3F:D2:90:97:C2".parse()?).await?,
+    ];
+    let shelf_ips = [
+        register_ingestible_power_shelf(&env, "PS-SN-001", "B8:3F:D2:90:97:C4".parse()?).await?,
+        register_ingestible_power_shelf(&env, "PS-SN-002", "B8:3F:D2:90:97:C6".parse()?).await?,
+    ];
 
     let explorer = super::env::test_site_explorer(
         &env.test_harness,
@@ -2675,12 +2972,33 @@ async fn test_create_machines_runs_the_switch_pass_between_hosts(
             explorations_per_run: 0,
             machine_creation_concurrency: 1,
             switches_created_per_run: 1,
+            power_shelves_created_per_run: 1,
             switch_and_power_shelf_pass_interval: Duration::from_nanos(1),
             ..Default::default()
         },
     );
     explorer.insert_endpoints(endpoints);
-    explorer.run_single_iteration().await?;
+    let (capture_guard, read_logs) = capture_logs_on_current_thread();
+    assert_eq!(
+        complete_devices_during_host_creation(&env, &explorer, &[switch_ips, shelf_ips].concat())
+            .await?,
+        fixtures.len()
+    );
+    drop(capture_guard);
+    let logs = read_logs();
+
+    // These records are emitted after creation commits. The switch must be
+    // created between hosts, before the end-of-run pass can create it.
+    let creations = logs
+        .iter()
+        .filter_map(|log| match log.message.as_str() {
+            "Created managed host from explored endpoint" => Some("host"),
+            "Created managed switch from explored endpoint" => Some("switch"),
+            "Created power shelf" => Some("power shelf"),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(creations, ["host", "power shelf", "switch", "host", "host"]);
 
     assert_eq!(
         ingested_host_count(&env.pool, &fixtures).await?,
@@ -2705,6 +3023,11 @@ async fn test_create_machines_runs_the_switch_pass_between_hosts(
         1,
         "the per-run switch cap holds across the passes of one run"
     );
+    assert_eq!(
+        power_shelf_count(&env.pool).await?,
+        1,
+        "the per-run shelf cap holds across the passes of one run"
+    );
 
     explorer.run_single_iteration().await?;
     assert_eq!(
@@ -2712,7 +3035,110 @@ async fn test_create_machines_runs_the_switch_pass_between_hosts(
         2,
         "the next run creates the remaining switch"
     );
+    assert_eq!(power_shelf_count(&env.pool).await?, 2);
 
+    Ok(())
+}
+
+/// Once a periodic pass has run, the final pass must read again. Complete
+/// these devices while the last host is blocked, after the periodic selection.
+#[sqlx_test]
+async fn test_final_device_pass_reads_fresh_after_a_periodic_pass(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _admission_test_guard = ADMIN_LOCK_ADMISSION_TEST_SERIAL.lock().await;
+    let env = Env::new(pool).await;
+    let rack_a = RackId::new(format!("rack-a-{}", uuid::Uuid::new_v4()));
+    let rack_b = RackId::new(format!("rack-b-{}", uuid::Uuid::new_v4()));
+    create_expected_racks(&env.pool, &[&rack_a, &rack_b]).await?;
+    let hosts = [&rack_a, &rack_b].map(|rack_id| {
+        ingestible_host(ExpectedMachineData {
+            rack_id: Some(rack_id.clone()),
+            ..Default::default()
+        })
+    });
+    let (fixtures, endpoints) = register_ingestible_hosts(&env, &hosts).await?;
+    let switch_mac = "B8:3F:D2:90:97:C0".parse()?;
+    let shelf_mac = "B8:3F:D2:90:97:C2".parse()?;
+    let switch_ip = register_ingestible_switch(&env, "SW-FINAL", switch_mac).await?;
+    let shelf_ip = register_ingestible_power_shelf(&env, "PS-FINAL", shelf_mac).await?;
+    let addresses = [switch_ip, shelf_ip];
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::set_preingestion_for_addresses(
+        &addresses,
+        PreingestionState::Initial,
+        &mut txn,
+    )
+    .await?;
+    txn.commit().await?;
+
+    let explorer = super::env::test_site_explorer(
+        &env.test_harness,
+        SiteExplorerConfig {
+            explorations_per_run: 0,
+            machine_creation_concurrency: 1,
+            switch_and_power_shelf_pass_interval: Duration::from_nanos(1),
+            ..Default::default()
+        },
+    );
+    explorer.insert_endpoints(endpoints);
+    let mut gate = hold_dpu_machine_row(&env.pool, &fixtures[1]).await?;
+    let gate_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(gate.as_mut())
+        .await?;
+    let iteration = explorer.run_single_iteration();
+    tokio::pin!(iteration);
+    let mut observer = PgPoolReader::from(env.pool.clone());
+    tokio::select! {
+        result = &mut iteration => panic!("iteration bypassed the last host gate: {result:?}"),
+        _ = wait_for_blocked_query(&mut observer, gate_pid, "INSERT INTO machines(") => {}
+    }
+    assert_eq!(ingested_host_count(&env.pool, &fixtures[..1]).await?, 1);
+    assert_eq!(switch_count(&env.pool).await?, 0);
+    assert_eq!(power_shelf_count(&env.pool).await?, 0);
+
+    let mut txn = env.pool.txn_begin().await?;
+    for address in addresses {
+        db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?;
+    }
+    txn.commit().await?;
+    gate.rollback().await?;
+    let identified_hosts = tokio::time::timeout(Duration::from_secs(30), iteration).await??;
+    assert_eq!(identified_hosts.len(), fixtures.len());
+    assert_eq!(ingested_host_count(&env.pool, &fixtures).await?, 2);
+    let expected_switch_id =
+        super::env::explored_managed_switch_fixture(switch_mac, Some("SW-FINAL"))
+            .generate_switch_id()?
+            .unwrap();
+    assert_eq!(
+        db::switch::find_ids(&env.pool, Default::default()).await?,
+        vec![expected_switch_id]
+    );
+    let shelf = db::power_shelf::find_by_bmc_mac_address(&env.pool, shelf_mac)
+        .await?
+        .expect("the final pass creates the newly ready shelf");
+    assert_eq!(
+        shelf.id,
+        model::power_shelf::power_shelf_id::from_hardware_info(
+            "PS-FINAL",
+            "NVIDIA",
+            "PowerShelf",
+            carbide_uuid::power_shelf::PowerShelfIdSource::ProductBoardChassisSerial,
+            carbide_uuid::power_shelf::PowerShelfType::Rack,
+        )?
+    );
+    let device_passes = env
+        .test_harness
+        .test_meter
+        .parsed_metrics("carbide_site_explorer_phase_latency_milliseconds_count")
+        .into_iter()
+        .find(|(attributes, _)| attributes.contains("phase=\"create_switches\""))
+        .map(|(_, count)| count);
+    assert_eq!(
+        device_passes.as_deref(),
+        Some("2"),
+        "one periodic pass and the final pass"
+    );
     Ok(())
 }
 

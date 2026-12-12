@@ -11,8 +11,7 @@ maintenance mode. Prevents an instance being assigned to it
 
 ```text
 nico-admin-cli managed-host maintenance on <--host>
-<--reference> [--extended] [--sort-by]
-[-h|--help]
+<--reference> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -29,24 +28,6 @@ Managed Host ID
 `--reference <REFERENCE>`
 
 URL of reference (ticket, issue, etc) for this machine's maintenance
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
-//! Contracts shared by BMC operation drivers and their runtime.
+//! Contracts and resource interpretation shared by BMC drivers and exploration.
 //!
 //! A capability whose operations have a spec-compliant Redfish form defaults
 //! every operation to the driver named by its `standard` method, so a vendor
 //! or model driver implements only its deviations. The standard behavior
 //! itself lives with the drivers.
+//! Shared boot-option predicates and persistent-order reads let drivers and
+//! exploration identify the same firmware entry; mutation policy stays in drivers.
 //!
 //! This crate intentionally contains no transport implementation, credentials,
 //! endpoint origins, or API-model types.
@@ -35,15 +37,18 @@ mod selection;
 mod transport;
 
 pub use capabilities::{
-    Accounts, Attestation, Bios, BiosDiff, BiosSettings, BiosStatus, BmcControl, BootController,
-    BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, BootProgressTypes, Console,
-    ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus, Dpu, DpuStatus,
-    EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent, FirmwareUpload, HostPrivilegeLevel,
+    Accounts, Attestation, Bios, BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus,
+    BmcControl, BootController, BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress,
+    BootProgressTypes, Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState,
+    ConsoleStatus, Dpu, DpuStatus, EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent,
+    FirmwareFile, FirmwareUpload, FixedBiosSettings, HostPrivilegeLevel, HpeBootOrder, ImageUpdate,
     Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
     ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
     RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
+    gbx00_http_boot_option_matches, gbx00_ordered_boot_options, hpe_http_boot_option_matches,
+    matches_http_ipv4_device_path,
 };
-pub use error::{AuthError, PlatformError};
+pub use error::{AuthError, PlatformError, UnreachableCause};
 pub use identity::{
     ChassisIdentity, FirmwareInventoryIdentity, ManagerIdentity, PlatformIdentity,
     ServiceRootIdentity, SystemIdentity,
@@ -54,6 +59,8 @@ pub use matcher::{
 };
 /// The Redfish power types the [`Power`] capability reads and requests.
 pub use nv_redfish::resource::{PowerState, ResetType};
+/// Standard Redfish Task schema types returned by task inspection operations.
+pub use nv_redfish::schema::task::{Task, TaskState};
 pub use operation::{
     Cancellation, DriverOutcome, OperationReference, OperationStatus, VendorJobId, VendorJobIdError,
 };

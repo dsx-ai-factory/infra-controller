@@ -55,7 +55,7 @@ The following table lists these overview transitions:
 | `Ready` | `Measuring` | Redo Measurements Request |
 | `Ready` | `BomValidating` | BOM Validation Request |
 | `Ready` | `Validation` | Machine Validation Request |
-| `Ready` | `Decommissioning` | Decommission Request |
+| Any state except `ForceDeletion` and `Decommissioning` | `Decommissioning/SuppressingSiteExplorer` | Pending decommission request and no attached instance |
 | `Assigned` | `PostAssignedMeasuring` | Measurements required |
 | `Assigned` | `WaitingForCleanup` | Cleanup |
 | `Assigned` | `HostReprovision` | Host reprovision needed |
@@ -176,7 +176,7 @@ A locked changed card needs its MAC and settled current IKM version; a rotation 
 
 Admission freezes ordered targets, profile revisions, artifacts and digests, activation options, delivery mode, and original lockdown policies. Only the committed admitted state reserves the host. NIC requests are considered oldest request first, then host ID, after the DPU and host update modules. Admitted NIC work joins the union of active host IDs, including `NicFirmwareUpdating/Failed` until state departure. Refer to [Managed-Machine Scheduling](../../operations/firmware-updates/configuration.md#managed-machine-scheduling) for the shared budget. If both `machine_updater.max_concurrent_machine_updates_absolute` and `machine_updater.max_concurrent_machine_updates_percent` are unset, effective capacity is zero. Changed NIC work requires positive effective capacity and an available slot. Pending checks do not add a budget entry.
 
-The model also supports a queued idle check that continues to `Ready`. It remains allocatable; allocation invalidates it while retaining the allocation's frozen selection. An idle check yields to a queued decommission request. Required initial preparation, release restoration, and readiness qualification finish before `Ready` consumes that request. There is no production idle-check producer or allocation admission entry point.
+The model also supports a queued idle check that continues to `Ready`. It remains allocatable; allocation invalidates it while retaining the allocation's frozen selection. There is no production idle-check producer or allocation admission entry point.
 
 Baseline restoration uses the current baseline policy rather than the previous tenant's frozen selection. Exact cards requiring restoration remain recorded across teardown. An unrelated approved card cannot clear a missing card's obligation; restoration waits for a current target or operator reconciliation. Matching versions alone do not prove an optional configuration artifact was applied to a dirty card. Recorded artifacts identify the approved selection; ordinary inventory reports identity and installed/running versions, not image-byte identity.
 
@@ -702,6 +702,7 @@ stateDiagram-v2
     state bv_validation_context <<choice>>
 
     state "Validation/RebootHost" as Validation_V_RebootHost
+    state "Validation/MachineValidating" as Validation_V_MachineValidating
     state "HostInit/Discovered" as HostInit_HI_Discovered
 
     HostInitState_HI_WFL_WaitForDPUUp --> BV_MatchingSku
@@ -734,7 +735,8 @@ stateDiagram-v2
     BV_MatchingSku --> bv_validation_context : BOM validation disabled OR (SKU Present and matched)
     BV_VerifyingSku --> bv_validation_context : SKU diff is empty
 
-    bv_validation_context --> Validation_V_RebootHost : Machine validation context present
+    bv_validation_context --> Validation_V_RebootHost : All other cases with a validation context
+    bv_validation_context --> Validation_V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     bv_validation_context --> HostInit_HI_Discovered : No machine validation context
 ```
 
@@ -757,7 +759,8 @@ stateDiagram-v2
     state Failed
 
     Ready --> V_RebootHost : validation is requested
-    BomValidating_bv_validation_context --> V_RebootHost : Machine validation context present
+    BomValidating_bv_validation_context --> V_RebootHost : All other cases with a validation context
+    BomValidating_bv_validation_context --> V_MachineValidating : Cleanup context, validation enabled, cleanup restart not yet booted
     V_RebootHost --> V_MachineValidating : Validation enabled
     V_RebootHost --> HostInit_HI_Discovered : Validation skipped, no Cleanup NIC readiness qualification obligation
     V_RebootHost --> HostInit_HI_WaitingForPlatformConfiguration : Validation skipped, Cleanup NIC readiness qualification required
@@ -774,6 +777,8 @@ in `Ready` while NICo checks compatibility or retries a failed DPU restart.
 Refer to [DPU Firmware Updates](../../operations/firmware-updates/dpu-firmware.md#eligibility-and-scheduling)
 for the start checks, saved start timestamps, and retry behavior behind the
 reprovisioning transitions in these diagrams.
+
+NICo rejects an allocation request for a `Ready` host until every associated DPU acknowledges the current managed host network configuration version. Refer to [Allocation Requires the Applied Configuration](../../playbooks/stuck_objects/waiting_for_network_config.md#allocation-requires-the-applied-configuration) for the error and blocking reason.
 
 Shows what can happen in Ready state:
 
@@ -807,12 +812,22 @@ stateDiagram-v2
     Ready --> Assigned_A_WaitingForNetworkSegmentToBeReady : Instance assigned
     Ready --> Measuring_M_WaitingForMeasurements : Redo measuring requested
     Ready --> HostInit_HI_UefiSetup_HI_USS_UnlockHost : Need setup BIOS password
-    Ready --> Decommissioning_SuppressingSiteExplorer : Decommission requested
+    Ready --> Decommissioning_SuppressingSiteExplorer : Decommission requested, no instance
 ```
 
 ## Decommissioning State Details
 
-Decommissioning starts only from `Ready` and follows this top-level sequence:
+The controller handles a pending decommission request before normal lifecycle
+work if the host has no attached instance and is outside `ForceDeletion` and
+`Decommissioning`. On entry to `SuppressingSiteExplorer`, it clears the request
+and the recorded failure details for the host and its attached DPUs. If a host
+reset has already started, takeover clears its reset request. A queued reset
+remains pending and can interrupt cleanup when normal state handling resumes
+on the next iteration. A new failure can also interrupt cleanup.
+A repeated request preserves the step while the host is in
+`Decommissioning`, including the terminal `Decommissioned` substate. A new
+request from `Failed` starts again at `SuppressingSiteExplorer`. Earlier hardware
+operations can continue or retry after takeover.
 
 ```mermaid
 stateDiagram-v2
@@ -831,7 +846,7 @@ stateDiagram-v2
     state "DeletingManagedCredentials" as DeletingManagedCredentials
     state "Decommissioned (terminal)" as Decommissioned
 
-    [*] --> SuppressingSiteExplorer
+    [*] --> SuppressingSiteExplorer : Take over unassigned host
     SuppressingSiteExplorer --> DeconfiguringHost : Site Explorer acknowledges suppressions
     DeconfiguringHost --> DeconfiguringDpus : Host firmware configuration reset
     DeconfiguringDpus --> SuppressingOobDhcp : DPUs run preingestion BFB
@@ -952,8 +967,8 @@ stateDiagram-v2
 
     A_SwitchToAdminNetwork --> A_WaitingForNetworkReconfig : Update network config
 
-    A_WaitingForNetworkReconfig --> A_WaitingForNetworkReconfig : Network not synced
-    A_WaitingForNetworkReconfig --> a_release_instance : Delete instance & clean network config
+    A_WaitingForNetworkReconfig --> A_WaitingForNetworkReconfig : Cleanup pending OR force deletion pending OR ForceRestart request fails
+    A_WaitingForNetworkReconfig --> a_release_instance : Cleanup complete AND no force deletion pending; ForceRestart
     a_release_instance --> PostAssignedMeasuring_M_WaitingForMeasurements : attenstation enabled
     a_release_instance --> WaitingForCleanup_C_Init : attenstation disabled
 
@@ -998,6 +1013,8 @@ stateDiagram-v2
 ```
 
 `PollingBiosSetup` leaves for `SetBootOrder` once the host has booted after this BIOS attempt, through a documented compatibility fallback, or at the settle timeout. Refer to [Applying the boot order](../../provisioning/boot-interfaces-and-dpu-modes.md#applying-the-boot-order).
+
+In `Assigned/WaitingForNetworkReconfig`, cleanup is complete when every DPU acknowledges the Admin network configuration, no Service VPC interfaces remain, and the extension-service, DPA, host-health, and InfiniBand checks pass. For some unobservable InfiniBand ports, the controller instead sets an `IbCleanupPending` health alert and releases the Instance while `IbFabricMonitor` removes the UFM memberships, as described in [Force-Delete and Cleanup](../../manuals/networking/infiniband_partitioning.md#force-delete-and-cleanup). While a force deletion is pending, the host waits until a later `AdminForceDeleteMachine` request moves it to `ForceDeletion`. After cleanup completes and no force deletion is pending, the controller requests a host `ForceRestart` through the BMC (a power-on if the host is Off) and deletes the Instance. If the BMC is unreachable or the request fails, the Instance remains and the controller retries on a later iteration.
 
 ### Network Readiness Gates
 
@@ -1098,6 +1115,7 @@ stateDiagram-v2
     state "CheckingFirmwareRepeat" as HR_CheckingFirmwareRepeat
     state "InitialReset" as HR_InitialReset {
         state "Start" as HR_IR_Start
+        state "PowerOffObserved" as HR_IR_PowerOffObserved
         state "BMCWasReset" as HR_IR_BMCWasReset
         state "WaitBoot" as HR_IR_WaitBoot
     }
@@ -1116,6 +1134,8 @@ stateDiagram-v2
     Assigned_A_BootingWithDiscoveryImage --> HR_CheckingFirmware : Host reprovision request
 
     HR_CheckingFirmware --> HR_IR_Start : Firmware needs pre-update reset
+    HR_IR_Start --> HR_IR_PowerOffObserved : Force-delete pending AND host observed Off
+    HR_IR_PowerOffObserved --> HR_IR_PowerOffObserved : Wait power-down grace OR recover owed On OR wait for force-delete polling
     HR_IR_Start --> HR_IR_BMCWasReset : Power Off
     HR_IR_BMCWasReset --> HR_IR_WaitBoot : Power On
     HR_IR_WaitBoot --> HR_IR_WaitBoot : Wait 20 min
@@ -1145,6 +1165,8 @@ stateDiagram-v2
     hr_completed --> Assigned_A_Ready : if Assigned state
     hr_completed --> Ready : if source is Ready state
 ```
+
+The controller enters `InitialReset/PowerOffObserved` only while a force deletion is pending. On entry, it records the time it observed the host Off, which starts the power-down grace period (`power_down_wait` in `[machine_state_controller]`, default `2m`). If the host is still Off after that period and Core has not recorded an accepted power-on request since the recorded Off time, the controller requests only a power-on. Observing the host On without a Core-recorded power-on request leaves the recovery owed. A recorded accepted Core power-on consumes the recovery while `PowerOffObserved` remains saved, so a later Off that Core did not request does not trigger another power-on. The same recovery applies when a pending force deletion finds the host in `InitialReset/BMCWasReset`, using its saved reset time. The controller keeps the firmware state while it waits for a later `AdminForceDeleteMachine` request to enter `ForceDeletion` after Service VPC interface reclamation. A request with explicit orphan consent can enter `ForceDeletion` before reclamation, as described in [Default Service VPC Cleanup](../../playbooks/force_delete.md#default-service-vpc-cleanup).
 
 ## DPU Reprovision State Details (DpuReprovisionState)
 

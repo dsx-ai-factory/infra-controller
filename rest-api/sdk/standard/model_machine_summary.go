@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineSummary type satisfies the MappedNullable interface at compile time
@@ -23,29 +25,39 @@ var _ MappedNullable = &MachineSummary{}
 // MachineSummary Describes a subset of core attributes for a Machine
 type MachineSummary struct {
 	// Unique ID of Machine
-	Id *string `json:"id,omitempty"`
+	Id string `json:"id"`
 	// ID of the Machine at Site, now same as the primary ID
-	ControllerMachineId *string `json:"controllerMachineId,omitempty"`
+	ControllerMachineId string `json:"controllerMachineId"`
 	// Denotes architecture (x86 vs ARM) of the Machine
-	ControllerMachineType NullableString `json:"controllerMachineType,omitempty"`
+	ControllerMachineType NullableString `json:"controllerMachineType"`
 	// SKU derived device type of the machine, e.g. cpu, gpu, cache, storage, etc.
-	HwSkuDeviceType NullableString `json:"hwSkuDeviceType,omitempty"`
+	HwSkuDeviceType NullableString `json:"hwSkuDeviceType"`
 	// Name of the vendor of the Machine
-	Vendor NullableString `json:"vendor,omitempty"`
+	Vendor NullableString `json:"vendor"`
 	// Product name of the Machine
-	ProductName NullableString `json:"productName,omitempty"`
+	ProductName NullableString `json:"productName"`
 	// If the Machine is in maintenance mode, this message will typically describe the reason and how long it is expected to be in maintenance
-	MaintenanceMessage NullableString `json:"maintenanceMessage,omitempty"`
+	MaintenanceMessage NullableString `json:"maintenanceMessage"`
 	// Status represents the status of the machine
-	Status *MachineStatus `json:"status,omitempty"`
+	Status MachineStatus `json:"status"`
 }
+
+type _MachineSummary MachineSummary
 
 // NewMachineSummary instantiates a new MachineSummary object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineSummary() *MachineSummary {
+func NewMachineSummary(id string, controllerMachineId string, controllerMachineType NullableString, hwSkuDeviceType NullableString, vendor NullableString, productName NullableString, maintenanceMessage NullableString, status MachineStatus) *MachineSummary {
 	this := MachineSummary{}
+	this.Id = id
+	this.ControllerMachineId = controllerMachineId
+	this.ControllerMachineType = controllerMachineType
+	this.HwSkuDeviceType = hwSkuDeviceType
+	this.Vendor = vendor
+	this.ProductName = productName
+	this.MaintenanceMessage = maintenanceMessage
+	this.Status = status
 	return &this
 }
 
@@ -57,80 +69,66 @@ func NewMachineSummaryWithDefaults() *MachineSummary {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise.
+// GetId returns the Id field value
 func (o *MachineSummary) GetId() string {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Id
+
+	return o.Id
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 func (o *MachineSummary) GetIdOk() (*string, bool) {
-	if o == nil || IsNil(o.Id) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Id, true
+	return &o.Id, true
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *MachineSummary) HasId() bool {
-	if o != nil && !IsNil(o.Id) {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given string and assigns it to the Id field.
+// SetId sets field value
 func (o *MachineSummary) SetId(v string) {
-	o.Id = &v
+	o.Id = v
 }
 
-// GetControllerMachineId returns the ControllerMachineId field value if set, zero value otherwise.
+// GetControllerMachineId returns the ControllerMachineId field value
 func (o *MachineSummary) GetControllerMachineId() string {
-	if o == nil || IsNil(o.ControllerMachineId) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.ControllerMachineId
+
+	return o.ControllerMachineId
 }
 
-// GetControllerMachineIdOk returns a tuple with the ControllerMachineId field value if set, nil otherwise
+// GetControllerMachineIdOk returns a tuple with the ControllerMachineId field value
 // and a boolean to check if the value has been set.
 func (o *MachineSummary) GetControllerMachineIdOk() (*string, bool) {
-	if o == nil || IsNil(o.ControllerMachineId) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ControllerMachineId, true
+	return &o.ControllerMachineId, true
 }
 
-// HasControllerMachineId returns a boolean if a field has been set.
-func (o *MachineSummary) HasControllerMachineId() bool {
-	if o != nil && !IsNil(o.ControllerMachineId) {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerMachineId gets a reference to the given string and assigns it to the ControllerMachineId field.
+// SetControllerMachineId sets field value
 func (o *MachineSummary) SetControllerMachineId(v string) {
-	o.ControllerMachineId = &v
+	o.ControllerMachineId = v
 }
 
-// GetControllerMachineType returns the ControllerMachineType field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetControllerMachineType returns the ControllerMachineType field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineSummary) GetControllerMachineType() string {
-	if o == nil || IsNil(o.ControllerMachineType.Get()) {
+	if o == nil || o.ControllerMachineType.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ControllerMachineType.Get()
 }
 
-// GetControllerMachineTypeOk returns a tuple with the ControllerMachineType field value if set, nil otherwise
+// GetControllerMachineTypeOk returns a tuple with the ControllerMachineType field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineSummary) GetControllerMachineTypeOk() (*string, bool) {
@@ -140,40 +138,23 @@ func (o *MachineSummary) GetControllerMachineTypeOk() (*string, bool) {
 	return o.ControllerMachineType.Get(), o.ControllerMachineType.IsSet()
 }
 
-// HasControllerMachineType returns a boolean if a field has been set.
-func (o *MachineSummary) HasControllerMachineType() bool {
-	if o != nil && o.ControllerMachineType.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetControllerMachineType gets a reference to the given NullableString and assigns it to the ControllerMachineType field.
+// SetControllerMachineType sets field value
 func (o *MachineSummary) SetControllerMachineType(v string) {
 	o.ControllerMachineType.Set(&v)
 }
 
-// SetControllerMachineTypeNil sets the value for ControllerMachineType to be an explicit nil
-func (o *MachineSummary) SetControllerMachineTypeNil() {
-	o.ControllerMachineType.Set(nil)
-}
-
-// UnsetControllerMachineType ensures that no value is present for ControllerMachineType, not even an explicit nil
-func (o *MachineSummary) UnsetControllerMachineType() {
-	o.ControllerMachineType.Unset()
-}
-
-// GetHwSkuDeviceType returns the HwSkuDeviceType field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetHwSkuDeviceType returns the HwSkuDeviceType field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineSummary) GetHwSkuDeviceType() string {
-	if o == nil || IsNil(o.HwSkuDeviceType.Get()) {
+	if o == nil || o.HwSkuDeviceType.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.HwSkuDeviceType.Get()
 }
 
-// GetHwSkuDeviceTypeOk returns a tuple with the HwSkuDeviceType field value if set, nil otherwise
+// GetHwSkuDeviceTypeOk returns a tuple with the HwSkuDeviceType field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineSummary) GetHwSkuDeviceTypeOk() (*string, bool) {
@@ -183,40 +164,23 @@ func (o *MachineSummary) GetHwSkuDeviceTypeOk() (*string, bool) {
 	return o.HwSkuDeviceType.Get(), o.HwSkuDeviceType.IsSet()
 }
 
-// HasHwSkuDeviceType returns a boolean if a field has been set.
-func (o *MachineSummary) HasHwSkuDeviceType() bool {
-	if o != nil && o.HwSkuDeviceType.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetHwSkuDeviceType gets a reference to the given NullableString and assigns it to the HwSkuDeviceType field.
+// SetHwSkuDeviceType sets field value
 func (o *MachineSummary) SetHwSkuDeviceType(v string) {
 	o.HwSkuDeviceType.Set(&v)
 }
 
-// SetHwSkuDeviceTypeNil sets the value for HwSkuDeviceType to be an explicit nil
-func (o *MachineSummary) SetHwSkuDeviceTypeNil() {
-	o.HwSkuDeviceType.Set(nil)
-}
-
-// UnsetHwSkuDeviceType ensures that no value is present for HwSkuDeviceType, not even an explicit nil
-func (o *MachineSummary) UnsetHwSkuDeviceType() {
-	o.HwSkuDeviceType.Unset()
-}
-
-// GetVendor returns the Vendor field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetVendor returns the Vendor field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineSummary) GetVendor() string {
-	if o == nil || IsNil(o.Vendor.Get()) {
+	if o == nil || o.Vendor.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Vendor.Get()
 }
 
-// GetVendorOk returns a tuple with the Vendor field value if set, nil otherwise
+// GetVendorOk returns a tuple with the Vendor field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineSummary) GetVendorOk() (*string, bool) {
@@ -226,40 +190,23 @@ func (o *MachineSummary) GetVendorOk() (*string, bool) {
 	return o.Vendor.Get(), o.Vendor.IsSet()
 }
 
-// HasVendor returns a boolean if a field has been set.
-func (o *MachineSummary) HasVendor() bool {
-	if o != nil && o.Vendor.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetVendor gets a reference to the given NullableString and assigns it to the Vendor field.
+// SetVendor sets field value
 func (o *MachineSummary) SetVendor(v string) {
 	o.Vendor.Set(&v)
 }
 
-// SetVendorNil sets the value for Vendor to be an explicit nil
-func (o *MachineSummary) SetVendorNil() {
-	o.Vendor.Set(nil)
-}
-
-// UnsetVendor ensures that no value is present for Vendor, not even an explicit nil
-func (o *MachineSummary) UnsetVendor() {
-	o.Vendor.Unset()
-}
-
-// GetProductName returns the ProductName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetProductName returns the ProductName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineSummary) GetProductName() string {
-	if o == nil || IsNil(o.ProductName.Get()) {
+	if o == nil || o.ProductName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ProductName.Get()
 }
 
-// GetProductNameOk returns a tuple with the ProductName field value if set, nil otherwise
+// GetProductNameOk returns a tuple with the ProductName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineSummary) GetProductNameOk() (*string, bool) {
@@ -269,40 +216,23 @@ func (o *MachineSummary) GetProductNameOk() (*string, bool) {
 	return o.ProductName.Get(), o.ProductName.IsSet()
 }
 
-// HasProductName returns a boolean if a field has been set.
-func (o *MachineSummary) HasProductName() bool {
-	if o != nil && o.ProductName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetProductName gets a reference to the given NullableString and assigns it to the ProductName field.
+// SetProductName sets field value
 func (o *MachineSummary) SetProductName(v string) {
 	o.ProductName.Set(&v)
 }
 
-// SetProductNameNil sets the value for ProductName to be an explicit nil
-func (o *MachineSummary) SetProductNameNil() {
-	o.ProductName.Set(nil)
-}
-
-// UnsetProductName ensures that no value is present for ProductName, not even an explicit nil
-func (o *MachineSummary) UnsetProductName() {
-	o.ProductName.Unset()
-}
-
-// GetMaintenanceMessage returns the MaintenanceMessage field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMaintenanceMessage returns the MaintenanceMessage field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineSummary) GetMaintenanceMessage() string {
-	if o == nil || IsNil(o.MaintenanceMessage.Get()) {
+	if o == nil || o.MaintenanceMessage.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MaintenanceMessage.Get()
 }
 
-// GetMaintenanceMessageOk returns a tuple with the MaintenanceMessage field value if set, nil otherwise
+// GetMaintenanceMessageOk returns a tuple with the MaintenanceMessage field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineSummary) GetMaintenanceMessageOk() (*string, bool) {
@@ -312,60 +242,33 @@ func (o *MachineSummary) GetMaintenanceMessageOk() (*string, bool) {
 	return o.MaintenanceMessage.Get(), o.MaintenanceMessage.IsSet()
 }
 
-// HasMaintenanceMessage returns a boolean if a field has been set.
-func (o *MachineSummary) HasMaintenanceMessage() bool {
-	if o != nil && o.MaintenanceMessage.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMaintenanceMessage gets a reference to the given NullableString and assigns it to the MaintenanceMessage field.
+// SetMaintenanceMessage sets field value
 func (o *MachineSummary) SetMaintenanceMessage(v string) {
 	o.MaintenanceMessage.Set(&v)
 }
 
-// SetMaintenanceMessageNil sets the value for MaintenanceMessage to be an explicit nil
-func (o *MachineSummary) SetMaintenanceMessageNil() {
-	o.MaintenanceMessage.Set(nil)
-}
-
-// UnsetMaintenanceMessage ensures that no value is present for MaintenanceMessage, not even an explicit nil
-func (o *MachineSummary) UnsetMaintenanceMessage() {
-	o.MaintenanceMessage.Unset()
-}
-
-// GetStatus returns the Status field value if set, zero value otherwise.
+// GetStatus returns the Status field value
 func (o *MachineSummary) GetStatus() MachineStatus {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		var ret MachineStatus
 		return ret
 	}
-	return *o.Status
+
+	return o.Status
 }
 
-// GetStatusOk returns a tuple with the Status field value if set, nil otherwise
+// GetStatusOk returns a tuple with the Status field value
 // and a boolean to check if the value has been set.
 func (o *MachineSummary) GetStatusOk() (*MachineStatus, bool) {
-	if o == nil || IsNil(o.Status) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Status, true
+	return &o.Status, true
 }
 
-// HasStatus returns a boolean if a field has been set.
-func (o *MachineSummary) HasStatus() bool {
-	if o != nil && !IsNil(o.Status) {
-		return true
-	}
-
-	return false
-}
-
-// SetStatus gets a reference to the given MachineStatus and assigns it to the Status field.
+// SetStatus sets field value
 func (o *MachineSummary) SetStatus(v MachineStatus) {
-	o.Status = &v
+	o.Status = v
 }
 
 func (o MachineSummary) MarshalJSON() ([]byte, error) {
@@ -378,31 +281,77 @@ func (o MachineSummary) MarshalJSON() ([]byte, error) {
 
 func (o MachineSummary) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Id) {
-		toSerialize["id"] = o.Id
-	}
-	if !IsNil(o.ControllerMachineId) {
-		toSerialize["controllerMachineId"] = o.ControllerMachineId
-	}
-	if o.ControllerMachineType.IsSet() {
-		toSerialize["controllerMachineType"] = o.ControllerMachineType.Get()
-	}
-	if o.HwSkuDeviceType.IsSet() {
-		toSerialize["hwSkuDeviceType"] = o.HwSkuDeviceType.Get()
-	}
-	if o.Vendor.IsSet() {
-		toSerialize["vendor"] = o.Vendor.Get()
-	}
-	if o.ProductName.IsSet() {
-		toSerialize["productName"] = o.ProductName.Get()
-	}
-	if o.MaintenanceMessage.IsSet() {
-		toSerialize["maintenanceMessage"] = o.MaintenanceMessage.Get()
-	}
-	if !IsNil(o.Status) {
-		toSerialize["status"] = o.Status
-	}
+	toSerialize["id"] = o.Id
+	toSerialize["controllerMachineId"] = o.ControllerMachineId
+	toSerialize["controllerMachineType"] = o.ControllerMachineType.Get()
+	toSerialize["hwSkuDeviceType"] = o.HwSkuDeviceType.Get()
+	toSerialize["vendor"] = o.Vendor.Get()
+	toSerialize["productName"] = o.ProductName.Get()
+	toSerialize["maintenanceMessage"] = o.MaintenanceMessage.Get()
+	toSerialize["status"] = o.Status
 	return toSerialize, nil
+}
+
+func (o *MachineSummary) UnmarshalJSON(data []byte) (err error) {
+	varMachineSummary := _MachineSummary{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineSummary)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineSummary(varMachineSummary)
+
+	return err
+}
+
+func (o *MachineSummary) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"controllerMachineId",
+		"status",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineSummary")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["controllerMachineType"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "controllerMachineType")
+	}
+	if _, exists := allProperties["hwSkuDeviceType"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "hwSkuDeviceType")
+	}
+	if _, exists := allProperties["vendor"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "vendor")
+	}
+	if _, exists := allProperties["productName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "productName")
+	}
+	if _, exists := allProperties["maintenanceMessage"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "maintenanceMessage")
+	}
+
+	varMachineSummary := _MachineSummary{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineSummary)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineSummary(varMachineSummary)
+	return nil
 }
 
 type NullableMachineSummary struct {

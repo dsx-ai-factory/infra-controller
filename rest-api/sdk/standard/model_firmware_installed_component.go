@@ -149,35 +149,6 @@ func (o FirmwareInstalledComponent) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareInstalledComponent) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"version",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"id":      {},
-		"name":    {},
-		"version": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varFirmwareInstalledComponent := _FirmwareInstalledComponent{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -190,6 +161,43 @@ func (o *FirmwareInstalledComponent) UnmarshalJSON(data []byte) (err error) {
 	*o = FirmwareInstalledComponent(varFirmwareInstalledComponent)
 
 	return err
+}
+
+func (o *FirmwareInstalledComponent) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareInstalledComponent")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["id"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "id")
+	}
+	if _, exists := allProperties["name"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "name")
+	}
+	if _, exists := allProperties["version"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "version")
+	}
+
+	varFirmwareInstalledComponent := _FirmwareInstalledComponent{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareInstalledComponent)
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareInstalledComponent(varFirmwareInstalledComponent)
+	return nil
 }
 
 type NullableFirmwareInstalledComponent struct {

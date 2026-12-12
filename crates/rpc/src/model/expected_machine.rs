@@ -136,6 +136,7 @@ impl From<ExpectedInterfaceIpAllocation> for rpc::forge::ExpectedInterfaceIpAllo
             ExpectedInterfaceIpAllocation::Dynamic => Self::Dynamic,
             ExpectedInterfaceIpAllocation::Fixed => Self::Fixed,
             ExpectedInterfaceIpAllocation::Retained => Self::Retained,
+            ExpectedInterfaceIpAllocation::Preserved => Self::Preserved,
         }
     }
 }
@@ -157,6 +158,7 @@ impl TryFrom<rpc::forge::ExpectedInterfaceIpAllocation> for ExpectedInterfaceIpA
             rpc::forge::ExpectedInterfaceIpAllocation::Dynamic => Ok(Self::Dynamic),
             rpc::forge::ExpectedInterfaceIpAllocation::Fixed => Ok(Self::Fixed),
             rpc::forge::ExpectedInterfaceIpAllocation::Retained => Ok(Self::Retained),
+            rpc::forge::ExpectedInterfaceIpAllocation::Preserved => Ok(Self::Preserved),
         }
     }
 }
@@ -200,6 +202,7 @@ impl From<BmcIpAllocationType> for rpc::forge::BmcIpAllocationType {
             BmcIpAllocationType::Dynamic => rpc::forge::BmcIpAllocationType::Dynamic,
             BmcIpAllocationType::Fixed => rpc::forge::BmcIpAllocationType::Fixed,
             BmcIpAllocationType::Retained => rpc::forge::BmcIpAllocationType::Retained,
+            BmcIpAllocationType::Preserved => rpc::forge::BmcIpAllocationType::Preserved,
         }
     }
 }
@@ -211,9 +214,9 @@ impl From<rpc::forge::BmcIpAllocationType> for BmcIpAllocationType {
             rpc::forge::BmcIpAllocationType::Dynamic => BmcIpAllocationType::Dynamic,
             rpc::forge::BmcIpAllocationType::Fixed => BmcIpAllocationType::Fixed,
             rpc::forge::BmcIpAllocationType::Retained => BmcIpAllocationType::Retained,
-            // Unspecified (0) or any unknown value means "use the default",
-            // which preserves behavior for old clients that don't send the
-            // field at all.
+            rpc::forge::BmcIpAllocationType::Preserved => BmcIpAllocationType::Preserved,
+            // The known Unspecified value uses the default. Raw unknown
+            // numbers are rejected before this typed conversion.
             rpc::forge::BmcIpAllocationType::Unspecified => BmcIpAllocationType::default(),
         }
     }
@@ -795,15 +798,21 @@ mod tests {
     }
 
     /// `BmcIpAllocationType::from(rpc::forge::BmcIpAllocationType)` maps each
-    /// named variant onto its model twin, and Unspecified (what old clients send)
-    /// onto the default — keeping existing deployments behaving as before. The
-    /// named rows also stand in for the model -> rpc -> model round trip, since
-    /// the rpc input is exactly what `rpc::forge::BmcIpAllocationType::from(model)`
-    /// produces.
+    /// named variant onto its model twin and back to its wire value.
+    /// Unspecified (what old clients send) normalizes to the default.
     #[test]
     fn rpc_bmc_ip_allocation_maps_to_model() {
         value_scenarios!(
-            run = BmcIpAllocationType::from;
+            run = |wire| {
+                let model = BmcIpAllocationType::from(wire);
+                let normalized = if wire == rpc::forge::BmcIpAllocationType::Unspecified {
+                    rpc::forge::BmcIpAllocationType::Auto
+                } else {
+                    wire
+                };
+                assert_eq!(rpc::forge::BmcIpAllocationType::from(model), normalized);
+                model
+            };
             "unspecified maps to default" {
                 rpc::forge::BmcIpAllocationType::Unspecified => BmcIpAllocationType::default(),
             }
@@ -822,6 +831,10 @@ mod tests {
 
             "retained round trips" {
                 rpc::forge::BmcIpAllocationType::Retained => BmcIpAllocationType::Retained,
+            }
+
+            "preserved round trips" {
+                rpc::forge::BmcIpAllocationType::Preserved => BmcIpAllocationType::Preserved,
             }
         );
     }
@@ -1048,6 +1061,18 @@ mod tests {
                         Some(ExpectedInterfaceIpAllocation::Retained),
                         ExpectedInterfaceIpAllocation::Retained,
                         Some(rpc::forge::ExpectedInterfaceIpAllocation::Retained as i32),
+                    ),
+                },
+                Check {
+                    scenario: "preserved round trips without becoming retained",
+                    input: WireDeclaration {
+                        policy: Some(4),
+                        fixed_ip: None,
+                    },
+                    expect: (
+                        Some(ExpectedInterfaceIpAllocation::Preserved),
+                        ExpectedInterfaceIpAllocation::Preserved,
+                        Some(4),
                     ),
                 },
             ],

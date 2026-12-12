@@ -208,6 +208,8 @@ navigation:
               path: dpu-management/dpu_configuration.md
             - page: DPU Extension Service Management
               path: manuals/dpu_extension_service.md
+            - link: Update Extension Services on an Instance
+              href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/instance/instance-update-extension-services.md
             - page: BlueField DPU Operations
               path: dpu-management/dpu-operations.md
         - section: Flow Operations
@@ -756,6 +758,12 @@ navigation:
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-get-reset-status.md
                 - link: Inspect RMS Jobs
                   href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/backend/backend-rms-get-job-status.md
+            - section: Extension Service CLI Reference
+              contents:
+                - link: Extension Service Commands
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/extension-service/extension-service.md
+                - link: Update Instance Extension Services
+                  href: https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/instance/instance-update-extension-services.md
             - section: NIC Firmware CLI Reference
               contents:
                 - link: NIC Firmware Overview

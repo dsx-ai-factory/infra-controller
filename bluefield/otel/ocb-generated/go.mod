@@ -2,7 +2,7 @@
 
 module otelcol-contrib
 
-go 1.27.3
+go 1.27.4
 
 require (
 	fileresourceprocessor v0.0.1

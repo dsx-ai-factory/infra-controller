@@ -30,7 +30,7 @@ type CredentialRotationResult struct {
 	// Newly published site-wide target version that devices converge to.
 	TargetVersion uint32 `json:"targetVersion"`
 	// When the rotation was staged.
-	Started NullableTime `json:"started,omitempty"`
+	Started NullableTime `json:"started"`
 }
 
 type _CredentialRotationResult CredentialRotationResult
@@ -39,10 +39,11 @@ type _CredentialRotationResult CredentialRotationResult
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewCredentialRotationResult(credentialType string, targetVersion uint32) *CredentialRotationResult {
+func NewCredentialRotationResult(credentialType string, targetVersion uint32, started NullableTime) *CredentialRotationResult {
 	this := CredentialRotationResult{}
 	this.CredentialType = credentialType
 	this.TargetVersion = targetVersion
+	this.Started = started
 	return &this
 }
 
@@ -102,16 +103,18 @@ func (o *CredentialRotationResult) SetTargetVersion(v uint32) {
 	o.TargetVersion = v
 }
 
-// GetStarted returns the Started field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetStarted returns the Started field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *CredentialRotationResult) GetStarted() time.Time {
-	if o == nil || IsNil(o.Started.Get()) {
+	if o == nil || o.Started.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.Started.Get()
 }
 
-// GetStartedOk returns a tuple with the Started field value if set, nil otherwise
+// GetStartedOk returns a tuple with the Started field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *CredentialRotationResult) GetStartedOk() (*time.Time, bool) {
@@ -121,28 +124,9 @@ func (o *CredentialRotationResult) GetStartedOk() (*time.Time, bool) {
 	return o.Started.Get(), o.Started.IsSet()
 }
 
-// HasStarted returns a boolean if a field has been set.
-func (o *CredentialRotationResult) HasStarted() bool {
-	if o != nil && o.Started.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetStarted gets a reference to the given NullableTime and assigns it to the Started field.
+// SetStarted sets field value
 func (o *CredentialRotationResult) SetStarted(v time.Time) {
 	o.Started.Set(&v)
-}
-
-// SetStartedNil sets the value for Started to be an explicit nil
-func (o *CredentialRotationResult) SetStartedNil() {
-	o.Started.Set(nil)
-}
-
-// UnsetStarted ensures that no value is present for Started, not even an explicit nil
-func (o *CredentialRotationResult) UnsetStarted() {
-	o.Started.Unset()
 }
 
 func (o CredentialRotationResult) MarshalJSON() ([]byte, error) {
@@ -157,35 +141,11 @@ func (o CredentialRotationResult) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["credentialType"] = o.CredentialType
 	toSerialize["targetVersion"] = o.TargetVersion
-	if o.Started.IsSet() {
-		toSerialize["started"] = o.Started.Get()
-	}
+	toSerialize["started"] = o.Started.Get()
 	return toSerialize, nil
 }
 
 func (o *CredentialRotationResult) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"credentialType",
-		"targetVersion",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varCredentialRotationResult := _CredentialRotationResult{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -198,6 +158,40 @@ func (o *CredentialRotationResult) UnmarshalJSON(data []byte) (err error) {
 	*o = CredentialRotationResult(varCredentialRotationResult)
 
 	return err
+}
+
+func (o *CredentialRotationResult) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"credentialType",
+		"targetVersion",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into CredentialRotationResult")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["started"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "started")
+	}
+
+	varCredentialRotationResult := _CredentialRotationResult{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varCredentialRotationResult)
+	if err != nil {
+		return err
+	}
+
+	*o = CredentialRotationResult(varCredentialRotationResult)
+	return nil
 }
 
 type NullableCredentialRotationResult struct {

@@ -24,9 +24,9 @@ var _ MappedNullable = &ExploredMachineSetupStatus{}
 
 // ExploredMachineSetupStatus Result of a Redfish machine-setup check.
 type ExploredMachineSetupStatus struct {
-	IsDone                 bool                                `json:"isDone"`
-	Diffs                  []ExploredMachineSetupDiff          `json:"diffs,omitempty"`
-	EvaluatedBootInterface *ExploredMachineBootInterfaceTarget `json:"evaluatedBootInterface,omitempty"`
+	IsDone                 bool                                       `json:"isDone"`
+	Diffs                  []ExploredMachineSetupDiff                 `json:"diffs"`
+	EvaluatedBootInterface NullableExploredMachineBootInterfaceTarget `json:"evaluatedBootInterface"`
 }
 
 type _ExploredMachineSetupStatus ExploredMachineSetupStatus
@@ -35,9 +35,11 @@ type _ExploredMachineSetupStatus ExploredMachineSetupStatus
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredMachineSetupStatus(isDone bool) *ExploredMachineSetupStatus {
+func NewExploredMachineSetupStatus(isDone bool, diffs []ExploredMachineSetupDiff, evaluatedBootInterface NullableExploredMachineBootInterfaceTarget) *ExploredMachineSetupStatus {
 	this := ExploredMachineSetupStatus{}
 	this.IsDone = isDone
+	this.Diffs = diffs
+	this.EvaluatedBootInterface = evaluatedBootInterface
 	return &this
 }
 
@@ -73,17 +75,19 @@ func (o *ExploredMachineSetupStatus) SetIsDone(v bool) {
 	o.IsDone = v
 }
 
-// GetDiffs returns the Diffs field value if set, zero value otherwise.
+// GetDiffs returns the Diffs field value
+// If the value is explicit nil, the zero value for []ExploredMachineSetupDiff will be returned
 func (o *ExploredMachineSetupStatus) GetDiffs() []ExploredMachineSetupDiff {
-	if o == nil || IsNil(o.Diffs) {
+	if o == nil {
 		var ret []ExploredMachineSetupDiff
 		return ret
 	}
+
 	return o.Diffs
 }
 
-// GetDiffsOk returns a tuple with the Diffs field value if set, nil otherwise
-// and a boolean to check if the value has been set.
+// GetDiffsOk returns a tuple with the Diffs field value
+// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
 func (o *ExploredMachineSetupStatus) GetDiffsOk() ([]ExploredMachineSetupDiff, bool) {
 	if o == nil || IsNil(o.Diffs) {
 		return nil, false
@@ -91,50 +95,35 @@ func (o *ExploredMachineSetupStatus) GetDiffsOk() ([]ExploredMachineSetupDiff, b
 	return o.Diffs, true
 }
 
-// HasDiffs returns a boolean if a field has been set.
-func (o *ExploredMachineSetupStatus) HasDiffs() bool {
-	if o != nil && !IsNil(o.Diffs) {
-		return true
-	}
-
-	return false
-}
-
-// SetDiffs gets a reference to the given []ExploredMachineSetupDiff and assigns it to the Diffs field.
+// SetDiffs sets field value
 func (o *ExploredMachineSetupStatus) SetDiffs(v []ExploredMachineSetupDiff) {
 	o.Diffs = v
 }
 
-// GetEvaluatedBootInterface returns the EvaluatedBootInterface field value if set, zero value otherwise.
+// GetEvaluatedBootInterface returns the EvaluatedBootInterface field value
+// If the value is explicit nil, the zero value for ExploredMachineBootInterfaceTarget will be returned
 func (o *ExploredMachineSetupStatus) GetEvaluatedBootInterface() ExploredMachineBootInterfaceTarget {
-	if o == nil || IsNil(o.EvaluatedBootInterface) {
+	if o == nil || o.EvaluatedBootInterface.Get() == nil {
 		var ret ExploredMachineBootInterfaceTarget
 		return ret
 	}
-	return *o.EvaluatedBootInterface
+
+	return *o.EvaluatedBootInterface.Get()
 }
 
-// GetEvaluatedBootInterfaceOk returns a tuple with the EvaluatedBootInterface field value if set, nil otherwise
+// GetEvaluatedBootInterfaceOk returns a tuple with the EvaluatedBootInterface field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredMachineSetupStatus) GetEvaluatedBootInterfaceOk() (*ExploredMachineBootInterfaceTarget, bool) {
-	if o == nil || IsNil(o.EvaluatedBootInterface) {
+	if o == nil {
 		return nil, false
 	}
-	return o.EvaluatedBootInterface, true
+	return o.EvaluatedBootInterface.Get(), o.EvaluatedBootInterface.IsSet()
 }
 
-// HasEvaluatedBootInterface returns a boolean if a field has been set.
-func (o *ExploredMachineSetupStatus) HasEvaluatedBootInterface() bool {
-	if o != nil && !IsNil(o.EvaluatedBootInterface) {
-		return true
-	}
-
-	return false
-}
-
-// SetEvaluatedBootInterface gets a reference to the given ExploredMachineBootInterfaceTarget and assigns it to the EvaluatedBootInterface field.
+// SetEvaluatedBootInterface sets field value
 func (o *ExploredMachineSetupStatus) SetEvaluatedBootInterface(v ExploredMachineBootInterfaceTarget) {
-	o.EvaluatedBootInterface = &v
+	o.EvaluatedBootInterface.Set(&v)
 }
 
 func (o ExploredMachineSetupStatus) MarshalJSON() ([]byte, error) {
@@ -148,37 +137,12 @@ func (o ExploredMachineSetupStatus) MarshalJSON() ([]byte, error) {
 func (o ExploredMachineSetupStatus) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["isDone"] = o.IsDone
-	if !IsNil(o.Diffs) {
-		toSerialize["diffs"] = o.Diffs
-	}
-	if !IsNil(o.EvaluatedBootInterface) {
-		toSerialize["evaluatedBootInterface"] = o.EvaluatedBootInterface
-	}
+	toSerialize["diffs"] = o.Diffs
+	toSerialize["evaluatedBootInterface"] = o.EvaluatedBootInterface.Get()
 	return toSerialize, nil
 }
 
 func (o *ExploredMachineSetupStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"isDone",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExploredMachineSetupStatus := _ExploredMachineSetupStatus{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -191,6 +155,42 @@ func (o *ExploredMachineSetupStatus) UnmarshalJSON(data []byte) (err error) {
 	*o = ExploredMachineSetupStatus(varExploredMachineSetupStatus)
 
 	return err
+}
+
+func (o *ExploredMachineSetupStatus) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"isDone",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredMachineSetupStatus")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["diffs"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "diffs")
+	}
+	if _, exists := allProperties["evaluatedBootInterface"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "evaluatedBootInterface")
+	}
+
+	varExploredMachineSetupStatus := _ExploredMachineSetupStatus{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredMachineSetupStatus)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredMachineSetupStatus(varExploredMachineSetupStatus)
+	return nil
 }
 
 type NullableExploredMachineSetupStatus struct {

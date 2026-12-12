@@ -53,6 +53,8 @@ type APIIPBlockCreateRequest struct {
 	Name string `json:"name"`
 	// Description is the description of the IPBlock
 	Description *string `json:"description"`
+	// Labels is a set of user-defined key-value pairs
+	Labels map[string]string `json:"labels"`
 	// SiteID is the ID of the site
 	SiteID string `json:"siteId"`
 	// RoutingType is the routing type of the IPBlock
@@ -89,6 +91,11 @@ func (ipbcr *APIIPBlockCreateRequest) Validate() error {
 			validation.Required.Error(validationErrorValueRequired),
 			validation.In(cdbm.IPBlockProtocolVersionV4, cdbm.IPBlockProtocolVersionV6).Error(validationErrorIPBlockProtocolVersion)),
 	)
+	if err != nil {
+		return err
+	}
+
+	err = util.ValidateLabels(ipbcr.Labels)
 	if err != nil {
 		return err
 	}
@@ -159,17 +166,24 @@ type APIIPBlockUpdateRequest struct {
 	Name *string `json:"name"`
 	// Description is the description of the IPBlock
 	Description *string `json:"description"`
+	// Labels replaces the IPBlock's user-defined key-value pairs when supplied
+	Labels map[string]string `json:"labels"`
 }
 
 // Validate ensure the values passed in request are acceptable
 func (ipbur APIIPBlockUpdateRequest) Validate() error {
-	return validation.ValidateStruct(&ipbur,
+	err := validation.ValidateStruct(&ipbur,
 		validation.Field(&ipbur.Name,
 			// length validation rule accepts empty string as valid, hence, required is needed
 			validation.When(ipbur.Name != nil, validation.Required.Error(validationErrorStringLength)),
 			validation.When(ipbur.Name != nil, validation.By(util.ValidateNameCharacters)),
 			validation.When(ipbur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
 	)
+	if err != nil {
+		return err
+	}
+
+	return util.ValidateLabels(ipbur.Labels)
 }
 
 // APIIPBlock is the data structure to capture API representation of an IPBlock
@@ -180,6 +194,8 @@ type APIIPBlock struct {
 	Name string `json:"name"`
 	// Description is the description of the IPBlock
 	Description *string `json:"description"`
+	// Labels is the set of user-defined key-value pairs
+	Labels APILabels `json:"labels"`
 	// SiteID is the ID of the Site
 	SiteID string `json:"siteId"`
 	// Site is the summary of the Site
@@ -220,6 +236,7 @@ func NewAPIIPBlock(dbipb *cdbm.IPBlock, dbsds []cdbm.StatusDetail, dbpu *ipam.Us
 		ID:                       dbipb.ID.String(),
 		Name:                     dbipb.Name,
 		Description:              dbipb.Description,
+		Labels:                   APILabels(dbipb.Labels),
 		SiteID:                   dbipb.SiteID.String(),
 		InfrastructureProviderID: dbipb.InfrastructureProviderID.String(),
 		TenantID:                 util.GetUUIDPtrToStrPtr(dbipb.TenantID),
@@ -249,7 +266,7 @@ func NewAPIIPBlock(dbipb *cdbm.IPBlock, dbsds []cdbm.StatusDetail, dbpu *ipam.Us
 		apiIPBlock.UsageStats = &APIIPBlockUsageStats{
 			AvailableIPs:              dbpu.AvailableIPs,
 			AcquiredIPs:               dbpu.AcquiredIPs,
-			AvailablePrefixes:         dbpu.AvailablePrefixes,
+			AvailablePrefixes:         append([]string{}, dbpu.AvailablePrefixes...),
 			AcquiredPrefixes:          dbpu.AcquiredPrefixes,
 			AvailableSmallestPrefixes: dbpu.AvailableSmallestPrefixes,
 		}
@@ -350,6 +367,19 @@ func unmarshalTenantIPBlockFields(data []byte, fields any) error {
 	return decoder.Decode(fields)
 }
 
+// validateTenantIPBlockLabelKeys rejects label keys Core would refuse. Core metadata
+// permits Unicode label values, but requires ASCII label keys.
+func validateTenantIPBlockLabelKeys(value interface{}) error {
+	labels, _ := value.(map[string]string)
+	for key := range labels {
+		err := validationis.ASCII.Validate(key)
+		if err != nil {
+			return fmt.Errorf("key %q %w", key, err)
+		}
+	}
+	return nil
+}
+
 // ValidateTenant restricts tenant-created roots to Core's private IPv4 contract.
 func (r *APIIPBlockCreateRequest) ValidateTenant() error {
 	err := r.Validate()
@@ -366,6 +396,7 @@ func (r *APIIPBlockCreateRequest) ValidateTenant() error {
 	return validation.ValidateStruct(r,
 		validation.Field(&r.Name, validationis.PrintableASCII),
 		validation.Field(&r.Description, validation.Length(0, 1024), validation.Match(tenantIPBlockDescriptionRegexp).Error("must not contain NUL")),
+		validation.Field(&r.Labels, validation.By(validateTenantIPBlockLabelKeys)),
 	)
 }
 
@@ -378,6 +409,7 @@ func (r APIIPBlockUpdateRequest) ValidateTenant() error {
 	return validation.ValidateStruct(&r,
 		validation.Field(&r.Name, validationis.PrintableASCII),
 		validation.Field(&r.Description, validation.Length(0, 1024), validation.Match(tenantIPBlockDescriptionRegexp).Error("must not contain NUL")),
+		validation.Field(&r.Labels, validation.By(validateTenantIPBlockLabelKeys)),
 	)
 }
 
@@ -387,6 +419,7 @@ func (r APIIPBlockCreateRequest) ToSitePrefixCreationRequest() *corev1.SitePrefi
 	if r.Description != nil {
 		metadata.Description = *r.Description
 	}
+	metadata.Labels = cdbm.Labels(r.Labels).ToProto()
 	return &corev1.SitePrefixCreationRequest{Id: &corev1.SitePrefixId{Value: r.SitePrefixID.String()}, TenantOrganizationId: r.TenantOrg, Prefix: fmt.Sprintf("%s/%d", r.Prefix, r.PrefixLength), Metadata: metadata}
 }
 
@@ -399,6 +432,10 @@ func (r APIIPBlockUpdateRequest) ToSitePrefixUpdateRequest(current *corev1.SiteP
 	}
 	if r.Description != nil {
 		metadata.Description = *r.Description
+	}
+	// Supplied labels replace Core's, and an empty map clears them.
+	if r.Labels != nil {
+		metadata.Labels = cdbm.Labels(r.Labels).ToProto()
 	}
 	version := current.Version
 	return &corev1.SitePrefixUpdateRequest{Id: &corev1.SitePrefixId{Value: r.SitePrefixID.String()}, TenantOrganizationId: r.TenantOrg, Metadata: metadata, IfVersionMatch: &version}

@@ -12,7 +12,7 @@ echo "$PKG_VERSION" >/etc/scout-image-version
 # NVIDIA DRIVERS & DCGM
 # ============================================================================
 # We install these in postinst to avoid double-triggering the DKMS build
-NV_PACKAGES="nvidia-open datacenter-gpu-manager-4-cuda13 datacenter-gpu-manager-4-core datacenter-gpu-manager-4-proprietary-cuda13 libnvidia-cfg1 libnvidia-compute libnvidia-decode libnvidia-encode libnvidia-fbc1 libnvidia-gl libnvidia-gpucomp nvidia-dkms-open nvidia-driver-open nvidia-fabricmanager nvidia-firmware nvidia-kernel-common nvidia-kernel-source-open nvidia-modprobe nvidia-persistenced xserver-xorg-video-nvidia libxnvctrl0 nvidia-settings nvidia-imex mft"
+NV_PACKAGES="nvidia-open datacenter-gpu-manager-4-cuda13 datacenter-gpu-manager-4-core datacenter-gpu-manager-4-proprietary-cuda13 libnvidia-cfg1 libnvidia-compute libnvidia-decode libnvidia-encode libnvidia-fbc1 libnvidia-gl libnvidia-gpucomp nvidia-dkms-open nvidia-driver-open nvidia-fabricmanager-direct nvidia-firmware nvidia-kernel-common nvidia-kernel-source-open nvidia-modprobe nvidia-persistenced xserver-xorg-video-nvidia libxnvctrl0 nvidia-settings nvidia-imex-direct mft"
 # nerdctl --gpus all invokes the toolkit on the Scout host before starting a container.
 NV_PACKAGES+=" nvidia-container-toolkit"
 APT_SANDBOX_OPTS="-o APT::Sandbox::User=root"
@@ -31,7 +31,7 @@ for attempt in 1 2 3; do
   echo "APT index update failed; retrying in 30 seconds (${attempt}/3)" >&2
   sleep 30
 done
-apt-get ${APT_SANDBOX_OPTS} -y install nvidia-driver-pinning-615
+apt-get ${APT_SANDBOX_OPTS} -y install nvidia-driver-pinning-620
 
 # Debug: Check what NVIDIA driver packages are actually available
 echo "=== Checking NVIDIA repository status ==="
@@ -116,6 +116,9 @@ ln -s /etc/systemd/system/check-scout-updates.timer /etc/systemd/system/timers.t
 cp /build-output/load_modules.sh /opt/forge/
 cp /build-output/forge-scout-network.sh /opt/forge/
 
+# Scout supervises /bin/cat when reading a NIC's running firmware version.
+test -x /bin/cat
+
 # Ensure key commands are present
 for bin in /opt/forge/forge-scout \
            /opt/forge/mlx-firmware-supervisor \
@@ -156,8 +159,9 @@ done
 nvidia-container-cli --version
 nvidia-ctk --version
 
-# Check the nvidia driver versions are consistent
-NV_PKGS="nvidia-open libnvidia-compute nvidia-dkms-open nvidia-driver-open nvidia-fabricmanager
+# Fabric Manager and IMEX have independent versions starting with R620.
+# Check their driver libraries alongside the other driver packages.
+NV_PKGS="nvidia-open libnvidia-compute libnvidia-fmdrv1 libnvidia-imex1 nvidia-dkms-open nvidia-driver-open
          nvidia-firmware nvidia-kernel-common nvidia-kernel-source-open nvidia-persistenced"
 if [ $(dpkg -l ${NV_PKGS} | grep '^ii' | awk '{print $3}' | cut -d. -f1-2 | sort -u | wc -l) -ne 1 ]
 then
@@ -165,22 +169,33 @@ then
   exit 1
 fi
 
-# Check for key modules
-for mod in nvidia.ko.zst mlx5_ib.ko.zst
+# Check each installed kernel's headers and driver modules, regardless of compression.
+for kernel_dir in /usr/lib/modules/*
 do
-  if [ $(find /lib/modules -type f -name ${mod} | wc -l) == "0" ]
-  then
-    echo "ERROR: Missing module ${mod}, forge-scout will not inventory hardware correctly"
-    exit 1
-  fi
-done
-
-# Ensure we have header files for the installed kernel
-for kern_ver in $(ls -1 /usr/lib/modules)
-do
-  if [ ! -d /usr/src/linux-headers-${kern_ver} ]
+  kern_ver=${kernel_dir##*/}
+  if [ ! -d "/usr/src/linux-headers-${kern_ver}" ]
   then
     echo "ERROR: Kernel headers missing for kernel ${kern_ver}"
     exit 1
   fi
+
+  if ! grep -q '^CONFIG_ARM64_64K_PAGES=y$' "/boot/config-${kern_ver}"
+  then
+    echo "ERROR: Kernel ${kern_ver} does not use 64K pages"
+    exit 1
+  fi
+
+  for mod in nvidia mlx5_ib nvidia_fs
+  do
+    if ! vermagic=$(modinfo -k "${kern_ver}" -F vermagic "${mod}")
+    then
+      echo "ERROR: Missing module ${mod} for kernel ${kern_ver}"
+      exit 1
+    fi
+    if [ "${vermagic%% *}" != "${kern_ver}" ]
+    then
+      echo "ERROR: Module ${mod} does not match kernel ${kern_ver}: ${vermagic}"
+      exit 1
+    fi
+  done
 done

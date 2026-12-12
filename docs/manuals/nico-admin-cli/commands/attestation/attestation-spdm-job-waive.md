@@ -10,8 +10,8 @@ attestation job
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm job waive [--sort-by]
-[-h|--help] <JOB_ID>
+nico-admin-cli attestation spdm job waive [-h|--help]
+<JOB_ID>
 ```
 
 ## DESCRIPTION
@@ -25,16 +25,6 @@ ongoing cleanup. Stored attestation results and completion times stay
 available as history.
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

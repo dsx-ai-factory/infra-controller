@@ -175,35 +175,6 @@ func (o RackComponentPowerOperations) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"actions",
-		"actionsError",
-		"tasks",
-		"tasksError",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"actionsError": {},
-		"tasksError":   {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varRackComponentPowerOperations := _RackComponentPowerOperations{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -216,6 +187,43 @@ func (o *RackComponentPowerOperations) UnmarshalJSON(data []byte) (err error) {
 	*o = RackComponentPowerOperations(varRackComponentPowerOperations)
 
 	return err
+}
+
+func (o *RackComponentPowerOperations) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"actions",
+		"tasks",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into RackComponentPowerOperations")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["actionsError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "actionsError")
+	}
+	if _, exists := allProperties["tasksError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "tasksError")
+	}
+
+	varRackComponentPowerOperations := _RackComponentPowerOperations{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRackComponentPowerOperations)
+	if err != nil {
+		return err
+	}
+
+	*o = RackComponentPowerOperations(varRackComponentPowerOperations)
+	return nil
 }
 
 type NullableRackComponentPowerOperations struct {

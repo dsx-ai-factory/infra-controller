@@ -1,4 +1,4 @@
-# DNS <Badge intent="info">v2.0</Badge>
+# DNS
 
 NICo answers DNS for everything it manages. Records are never authored by hand: they derive from the machine, BMC, and instance inventory in the `nico-api` database, appear when an interface or instance gains an address, and disappear when it loses one. This page covers the names NICo serves, site zones and per-segment subdomains, reverse (PTR) resolution, and IPv6 Service configuration. For the overall DNS deployment, including the recursive resolver and fixed infrastructure service names, refer to [IP and Network Configuration](../provisioning/ip-and-network-configuration.md#3-dns-configuration).
 
@@ -77,6 +77,7 @@ DHCP option 6 tells managed machines where to resolve, and it must point at the 
 
 - On the site DHCP path, option 6 comes from the `nico-dhcp` Kea hook parameter `carbide-nameservers` (the `config.kea.hookParameters.nameservers` Helm value emits it).
 - Hosts behind a DPU receive the DPU's own resolver set.
+- Hosts that receive DHCPv6 from the DPU get the IPv6 members of the DPU agent's resolver set in option 23. While Core applies a tenant DHCP Option Set with IPv6 DNS servers, those servers replace that list in option 23. Core does not apply the set in some instance states, including discovery-image boot and reprovisioning, even while the host uses tenant networking. Routed FNN tenant interfaces that receive router advertisements (RAs) also get the agent's IPv6 resolvers as Recursive DNS Server (RDNSS) options, which a DHCP Option Set does not change. [Tenant IPv6 Addressing and Router Advertisements](../dpu-management/dpu_configuration.md#tenant-ipv6-addressing-and-router-advertisements) describes when the DPU sends RAs, when Core applies a DHCP Option Set, how the agent refreshes its resolver list, and how guests choose between these sources.
 - The opt-in [DHCPv6 deployment](../provisioning/dhcpv6-deployment.md) advertises IPv6 recursive resolvers in option 23 through the `dhcp.v6DnsServers` Helm value.
 
 ## nico-dns External Services

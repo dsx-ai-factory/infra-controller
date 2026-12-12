@@ -255,40 +255,11 @@ func (o NVLinkDomain) ToMap() (map[string]interface{}, error) {
 	toSerialize["name"] = o.Name
 	toSerialize["topology"] = o.Topology.Get()
 	toSerialize["operationStatus"] = o.OperationStatus
-	if o.Components != nil {
-		toSerialize["components"] = o.Components
-	}
+	toSerialize["components"] = o.Components
 	return toSerialize, nil
 }
 
 func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"rackGroupId",
-		"nmxcClusterId",
-		"name",
-		"topology",
-		"operationStatus",
-		"components",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varNVLinkDomain := _NVLinkDomain{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -301,6 +272,48 @@ func (o *NVLinkDomain) UnmarshalJSON(data []byte) (err error) {
 	*o = NVLinkDomain(varNVLinkDomain)
 
 	return err
+}
+
+func (o *NVLinkDomain) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"rackGroupId",
+		"name",
+		"operationStatus",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into NVLinkDomain")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["nmxcClusterId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "nmxcClusterId")
+	}
+	if _, exists := allProperties["topology"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "topology")
+	}
+	if _, exists := allProperties["components"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "components")
+	}
+
+	varNVLinkDomain := _NVLinkDomain{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varNVLinkDomain)
+	if err != nil {
+		return err
+	}
+
+	*o = NVLinkDomain(varNVLinkDomain)
+	return nil
 }
 
 type NullableNVLinkDomain struct {

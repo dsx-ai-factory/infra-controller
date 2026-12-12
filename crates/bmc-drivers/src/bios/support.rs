@@ -9,7 +9,10 @@
 //! the settings it expects, then either [`compare`]s or stages those with
 //! [`RedfishResourcesExt::stage_bios_attributes`].
 
-use bmc_platform::{BiosDiff, BiosSettings, BiosStatus, DriverOutcome, OpCx, PlatformError};
+use bmc_platform::{
+    BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus, DriverOutcome, FixedBiosSettings,
+    OpCx, PlatformError,
+};
 use nv_redfish::core::{ActionError, Bmc};
 use serde_json::Value;
 
@@ -17,25 +20,40 @@ use crate::bios::attributes::{BiosAttribute, desired_settings};
 use crate::resources::{RedfishResourcesExt, attribute_map};
 
 /// The settings `attributes` call for on a BIOS reporting `current`, with the
-/// caller's `profile` taking precedence.
+/// caller's `profile` for every attribute the driver does not reserve.
 pub(super) fn expected(
     attributes: &[BiosAttribute],
     current: &BiosSettings,
     profile: &BiosSettings,
+    reserved: &FixedBiosSettings,
 ) -> BiosSettings {
-    with_profile(desired_settings(attributes, current), profile)
+    with_profile(desired_settings(attributes, current), profile, reserved)
 }
 
-/// `settings` with every entry of the caller's `profile` added, replacing any
-/// entry for the same attribute.
-pub(super) fn with_profile(mut settings: BiosSettings, profile: &BiosSettings) -> BiosSettings {
-    settings.attributes.extend(
-        profile
-            .attributes
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
+/// `settings` with every entry of the caller's `profile` for an attribute
+/// `settings` does not already hold and the driver does not reserve.
+pub(super) fn with_profile(
+    mut settings: BiosSettings,
+    profile: &BiosSettings,
+    reserved: &FixedBiosSettings,
+) -> BiosSettings {
+    for (key, value) in &profile.attributes {
+        if !reserved.covers(key) {
+            settings
+                .attributes
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
+        }
+    }
     settings
+}
+
+pub(super) fn exact(
+    attributes: &[BiosAttribute],
+) -> impl Iterator<Item = BiosAttributePattern> + '_ {
+    attributes
+        .iter()
+        .map(|attribute| BiosAttributePattern::Exact(attribute.name))
 }
 
 /// Settings holding exactly `entries`.
@@ -169,6 +187,7 @@ pub(super) async fn assert_apply_requests_tpm_clear(
     let mut current = with_profile(
         desired_settings(attributes, &BiosSettings::default()),
         &profile,
+        &FixedBiosSettings::default(),
     )
     .attributes;
     current.extend(serde_json::from_value::<BTreeMap<String, Value>>(idle).expect("an object"));
@@ -212,25 +231,253 @@ pub(super) async fn assert_apply_requests_tpm_clear(
 
 #[cfg(test)]
 mod tests {
+    use bmc_mock::test_support::TestBmc;
+    use bmc_platform::Bios;
     use serde_json::json;
 
     use super::*;
+    use crate::bios::ami::megarac::MegaRacBios;
+    use crate::bios::dell::idrac::IdracBios;
+    use crate::bios::giga_computing::ami::GigaComputingAmiBios;
+    use crate::bios::hpe::ilo::IloBios;
+    use crate::bios::liteon::power_shelf::LiteOnPowerShelfBios;
+    use crate::bios::nvidia::bluefield::BlueFieldBios;
+    use crate::bios::nvidia::bluefield4::BlueField4Bios;
+    use crate::bios::nvidia::gbx00::Gbx00Bios;
+    use crate::bios::nvidia::gh200::Gh200Bios;
+    use crate::bios::nvidia::lpx::LpxBios;
+    use crate::bios::nvidia::switch::SwitchBios;
+    use crate::bios::nvidia::vera_rubin::VeraRubinBios;
+    use crate::bios::nvidia::viking::VikingBios;
+    use crate::bios::standard::StandardBios;
+    use crate::bios::supermicro::smc::SmcBios;
+    use crate::bios::{lenovo, supermicro};
+    use crate::dell::idrac_with_job_service;
+    use crate::test_support::{Fixture, assert_bios_writes_covered};
+
+    fn host(current: Value) -> Fixture {
+        Fixture::new("Vendor", "", "1", "1").bios("1", current, json!({}))
+    }
+
+    fn with_empty_boot_options(fixture: Fixture) -> Fixture {
+        const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const BOOT_OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
+        fixture
+            .document(
+                SYSTEM,
+                json!({"@odata.id": SYSTEM, "Id": "1", "Name": "1",
+                       "Bios": {"@odata.id": format!("{SYSTEM}/Bios")},
+                       "Boot": {"BootOptions": {"@odata.id": BOOT_OPTIONS}}}),
+            )
+            .document(
+                BOOT_OPTIONS,
+                json!({"@odata.id": BOOT_OPTIONS,
+                       "@odata.type": "#BootOptionCollection.BootOptionCollection",
+                       "Name": "Boot Options", "Members": []}),
+            )
+    }
+
+    fn with_nvram_clear(fixture: Fixture) -> Fixture {
+        const UPDATE_SERVICE: &str = "/redfish/v1/UpdateService";
+        fixture.document(
+            UPDATE_SERVICE,
+            json!({
+                "@odata.id": UPDATE_SERVICE,
+                "Id": "UpdateService",
+                "Name": "Update Service",
+                "FirmwareInventory": {"@odata.id": "/redfish/v1/UpdateService/FirmwareInventory"},
+                "Actions": {"Oem": {"#NvidiaUpdateService.ClearNVRAM": {
+                    "target": "/redfish/v1/UpdateService/Actions/Oem/NvidiaUpdateService.ClearNVRAM"
+                }}},
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn every_bios_write_is_a_reserved_attribute() {
+        let option_roms = json!({
+            "Socket0Pcie6DisableOptionROM": true,
+            "Socket1Pcie6DisableOptionROM": true,
+            "Unrelated": "x",
+        });
+        let cases: Vec<(&str, &dyn Bios<TestBmc>, Fixture)> = vec![
+            ("AMI MegaRAC", &MegaRacBios, host(json!({"Unrelated": "x"}))),
+            (
+                "Dell iDRAC",
+                &IdracBios,
+                idrac_with_job_service("Disabled").bios(
+                    "System.Embedded.1",
+                    json!({
+                        "RedirAfterBoot": "Disabled",
+                        "ExtSerialConnector": "Serial2",
+                        "BootSeqRetry": "Disabled",
+                        "SerialPortAddress": "Com2",
+                        "BootMode": "Bios",
+                        "Unrelated": "x",
+                    }),
+                    json!({}),
+                ),
+            ),
+            (
+                "Giga Computing AMI",
+                &GigaComputingAmiBios,
+                host(json!({"Unrelated": "x"})),
+            ),
+            (
+                "HPE iLO",
+                &IloBios,
+                host(json!({
+                    "IntelProcVtd": "Disabled",
+                    "ProcAmdIoVt": "Disabled",
+                    "ProcVirtualization": "Disabled",
+                    "Dhcpv4": "Disabled",
+                    "HttpSupport": "Disabled",
+                    "Unrelated": "x",
+                })),
+            ),
+            (
+                "Lenovo GB300",
+                &lenovo::gb300::Gb300Bios,
+                host(json!({"Unrelated": "x"})),
+            ),
+            (
+                "Lenovo XCC",
+                &lenovo::xcc::XccBios,
+                with_empty_boot_options(host(json!({
+                    "Processors_IntelVirtualizationTechnology": "Disabled",
+                    "Processors_SVMMode": "Disabled",
+                    "LegacyBIOS_NonOnboardPXE": "Enabled",
+                    "LegacyBIOS_LegacyBIOS": "Enabled",
+                    "Unrelated": "x",
+                }))),
+            ),
+            (
+                "BlueField with unspaced names",
+                &BlueFieldBios,
+                host(json!({"Unrelated": "x"})),
+            ),
+            (
+                "BlueField with spaced names",
+                &BlueFieldBios,
+                host(json!({
+                    "Host Privilege Level": "Privileged",
+                    "Internal CPU Model": "Separated",
+                    "Unrelated": "x",
+                })),
+            ),
+            ("NVIDIA GBx00", &Gbx00Bios, host(option_roms.clone())),
+            (
+                "NVIDIA LP30",
+                &LpxBios,
+                host(
+                    json!({"OpRomRpDisMask_low": 4294902015u32, "OpRomRpDisMask_high": 4294967295u32}),
+                ),
+            ),
+            (
+                "NVIDIA Vera Rubin",
+                &VeraRubinBios,
+                host(json!({"OpRomDisabledDevices": "0x15B31023 0x15B3A2DF", "Unrelated": "x"})),
+            ),
+            (
+                "NVIDIA Viking",
+                &VikingBios,
+                with_nvram_clear(host(json!({
+                    "SriovSupport": "Disabled",
+                    "SRIOVEnable": "Disable",
+                    "VTdSupport": "Disable",
+                    "Ipv4Http": "Disabled",
+                    "Ipv4Pxe": "Enabled",
+                    "Ipv6Http": "Disabled",
+                    "Ipv6Pxe": "Enabled",
+                    "NvidiaInfiniteboot": "Disable",
+                    "Unrelated": "x",
+                }))),
+            ),
+            (
+                "Supermicro GB300",
+                &supermicro::gb300::Gb300Bios,
+                host(option_roms),
+            ),
+            (
+                "Supermicro SMC",
+                &SmcBios,
+                host(json!({
+                    "QuietBoot_0001": true,
+                    "CSMSupport_0002": "Enabled",
+                    "SecureBootEnable_0003": true,
+                    "TXTSupport_0004": "Disabled",
+                    "DeviceSelect_0005": "TPM 1.2",
+                    "IntelVTforDirectedI_O_VT_d_0006": "Disable",
+                    "SR-IOVSupport_0007": "Disabled",
+                    "SR_IOVSupport_0008": "Disabled",
+                    "IPv4HTTPSupport_009F": "Disabled",
+                    "IPv4PXESupport_000A": "Enabled",
+                    "IPv6HTTPSupport_000B": "Enabled",
+                    "IPv6PXESupport_000C": "Enabled",
+                    "SecurityDeviceSupport_000D": "Disable",
+                    "IntelVirtualizationTechnology_000E": "Disabled",
+                    "PendingOperation_7A3C": "None",
+                    "Re_tryBoot_000F": "Disabled",
+                    "Unrelated": "x",
+                })),
+            ),
+        ];
+        for (scenario, driver, fixture) in cases {
+            let bmc = fixture.build().await;
+            let cx = bmc.cx().await;
+
+            driver
+                .apply(&cx, &BiosSettings::default(), None)
+                .await
+                .unwrap_or_else(|error| panic!("{scenario}: {error}"));
+            for (operation, result) in [
+                ("TPM clear", driver.clear_tpm(&cx).await),
+                ("reset", driver.reset(&cx).await),
+                ("NVRAM clear", driver.clear_nvram(&cx).await),
+            ] {
+                match result {
+                    Ok(_) | Err(PlatformError::Unsupported) => {}
+                    Err(error) => panic!("{scenario}: {operation}: {error}"),
+                }
+            }
+            assert_bios_writes_covered(&bmc, &driver.reserved_bios_attributes(), scenario);
+        }
+    }
+
+    #[test]
+    fn drivers_writing_only_the_profile_fix_nothing() {
+        let drivers: [&dyn Bios<TestBmc>; 5] = [
+            &StandardBios,
+            &LiteOnPowerShelfBios,
+            &Gh200Bios,
+            &BlueField4Bios,
+            &SwitchBios,
+        ];
+        for driver in drivers {
+            assert!(driver.reserved_bios_attributes().is_empty());
+        }
+    }
 
     fn from_json(attributes: serde_json::Value) -> BiosSettings {
         serde_json::from_value(json!({ "attributes": attributes })).expect("settings")
     }
 
     #[test]
-    fn profile_wins_over_the_platform_expectations() {
+    fn platform_expectations_and_reserved_attributes_win_over_the_profile() {
         let table = [BiosAttribute::string("Virtualization", "Enabled")];
         assert_eq!(
             expected(
                 &table,
                 &from_json(json!({"Virtualization": "Disabled", "Other": "x"})),
-                &from_json(json!({"Virtualization": "Profile", "PowerProfile": "Performance"})),
+                &from_json(json!({
+                    "Virtualization": "Profile",
+                    "PowerProfile": "Performance",
+                    "TpmOperation": "Clear",
+                })),
+                &FixedBiosSettings::new([BiosAttributePattern::Exact("TpmOperation")]),
             ),
             from_json(json!({
-                "Virtualization": "Profile",
+                "Virtualization": "Enabled",
                 "PowerProfile": "Performance",
             }))
         );

@@ -31,7 +31,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 │                                                                         │
 │  API server config                                                      │
 │    asn              ──────────────────────────────► DPU BGP ASN pool    │
-│    datacenter_asn   ──────────────────────────────► route-target ASN    │
+│    datacenter_asn   ───────────────────► native VPC route-target ASN    │
 │                                                                         │
 │  fnn config                                                             │
 │    routing_profiles[EXTERNAL/INTERNAL/…]                                │
@@ -72,7 +72,7 @@ for every VPC hosted on its managed host. Routes flow between VRFs and the fabri
 | DPU BGP ASN | `fnn-asn` pool | Per-DPU ASN allocated from the pool; used in BGP session setup and route-target construction |
 | Site BGP ASN | `asn` in the API server config | Ethernet-virtualization ASN; still present in the config but superseded by per-DPU ASNs |
 | Datacenter ASN | `datacenter_asn` in the API server config | The ASN component used when forming route-targets from VNIs: `<datacenter_asn>:<vni>` |
-| Routing profile | `fnn.routing_profiles` in the API server config | Defines `route_target_imports`, `route_targets_on_exports`, and leak behavior for a VPC's VRF |
+| Routing profile | `fnn.routing_profiles` in the API server config | Defines `route_target_imports`, `route_targets_on_exports`, `route_targets_on_exports_by_prefix`, and leak behavior for a VPC's VRF |
 | Common export RT | `fnn.common_internal_route_target` | Optional site-wide tag added to tenant VRF exports independently of the routing profile |
 | Additional RT imports | `fnn.additional_route_target_imports` | Extra route-targets imported into every VPC VRF site-wide |
 | Deny-prefix ACL | `deny_prefixes` in the API server config | Prefixes tenant instances are not permitted to reach |
@@ -85,9 +85,8 @@ Pool definitions (ranges, prefix sizes) are configured in the API server `pools`
 
 ### Why `datacenter_asn` and `asn` are separate
 
-`datacenter_asn` is the ASN component embedded in route-targets (`<datacenter_asn>:<vni>`). It
-identifies the datacenter to the network fabric and must match the route-target values programmed
-on network devices.
+NICo uses `datacenter_asn` for native VPC route targets (`<datacenter_asn>:<vpc_vni>`).
+Configure the fabric to use that ASN for those targets.
 
 `asn` is a site-wide fallback ASN inherited from the earlier
 Ethernet Virtualizer model. Each DPU is now allocated a unique ASN from the `fnn-asn` pool for
@@ -222,10 +221,8 @@ The connected-prefix redistribution and route-target imports are rendered by the
 ### Site-wide additional route-target imports
 
 `fnn.additional_route_target_imports` injects extra route-targets into every VPC VRF across the
-entire site, regardless of the VPC's routing
-profile. This is appropriate for routes that all VPCs must be able to reach unconditionally,
-such as control-plane service VIPs. The standard import for site-controller VIPs uses route-target
-`:50100` (see [Network Prerequisites](../../getting-started/prerequisites/network.md)).
+entire site, regardless of the VPC routing profile. For the choice between site-wide and per-profile
+imports of control-plane service routes, refer to the [NICo service VIP reachability](vpc_routing_profiles.md#nico-service-vip-reachability) section.
 
 ---
 
@@ -349,6 +346,7 @@ When the DPU advertises routes from a VPC into the fabric, it tags them with:
 
 1. The VPC's native route-target: `<datacenter_asn>:<vpc_vni>`
 1. Any route-targets listed in `route_targets_on_exports` for the VPC's effective routing profile, including per-VPC overrides
+1. Targets from every matching `route_targets_on_exports_by_prefix` rule in that profile. These conditional targets apply only to already eligible type-5 exports. Refer to [conditional export route targets](vpc_routing_profiles.md#conditional-export-route-targets) for per-profile limits and final DPU configuration size checks.
 1. The optional site-wide `fnn.common_internal_route_target`, when configured
 
 The profile's export RTs can be shared by many VPCs. For example, an internal profile can tag all its tenant routes with `:50200`, while an external profile uses `:50500`. A storage or gateway VRF can import those common RTs to learn return routes without tracking each VPC's native RT. Exporting a common RT does not make tenant VPCs import it. Imports are configured separately.
@@ -359,7 +357,7 @@ The network device VRFs must import the route-targets present on VPC routes to s
 
 This is the most common cause of one-way connectivity: the instance can send packets out, but responses are dropped because the network cannot route back.
 
-**Diagnostic question to ask the network team**: Does the network VRF import at least one RT carried by the VPC's routes? Check the VPC's native RT, `route_targets_on_exports` from its effective profile (including per-VPC overrides), and `fnn.common_internal_route_target` when configured.
+**Diagnostic question to ask the network team**: Does the network VRF import at least one RT carried by the VPC's routes? Check the VPC's native RT, `route_targets_on_exports` from its effective profile (including per-VPC overrides), targets from matching `route_targets_on_exports_by_prefix` rules, and `fnn.common_internal_route_target` when configured.
 
 See [VPC Routing Profiles — Troubleshooting: No Internet Access](vpc_routing_profiles.md#troubleshooting-example-no-internet-access-in-a-vpc) for the full troubleshooting procedure.
 
@@ -418,11 +416,11 @@ In the API server configuration file:
 
 ```toml
 asn = <site-asn>
-datacenter_asn = <datacenter-asn>        # must match network device route-target config
+datacenter_asn = <datacenter-asn>        # ASN for native VPC route targets
 
 [fnn]
 additional_route_target_imports = [
-    { asn = <datacenter_asn>, vni = 50100 },   # site-controller VIPs
+    { asn = <controller-routes-asn>, vni = 50100 },   # site-controller VIPs
 ]
 
 [fnn.routing_profiles.EXTERNAL]
@@ -448,9 +446,9 @@ leak_default_route_from_underlay = false
 leak_tenant_host_routes_to_underlay = false
 ```
 
-Replace placeholder values with site-specific values agreed with the network team. The route-target
-numbers `:50100`, `:50200`, and `:50500` are conventional; see
-[Network Prerequisites](../../getting-started/prerequisites/network.md) for the full standard route-target table.
+Replace placeholder values with site-specific values agreed with the network team. Use the ASN and number that the controller-side VRF exports
+for the service VIPs; the ASN can differ from `datacenter_asn`. The route-target numbers `:50100`, `:50200`, and `:50500` are conventional;
+refer to the [Network Prerequisites](../../getting-started/prerequisites/network.md#route-targets) section for the full route-target table.
 
 </Step>
 <Step title="Confirm network device configuration">
@@ -463,7 +461,8 @@ Have the network team confirm:
     access, or
   - `<datacenter_asn>:<vpc_vni>` for each external VPC (native route-target injection), or
   - a default route is reachable in the underlay (if using `leak_default_route_from_underlay`).
-- [ ] Network device VRFs import the site-controller VIP route-target (`:50100` or equivalent).
+- [ ] Network-device VRFs that need to reach the site-controller VIPs import the
+      full target used in the [service VIP export policy](vpc_routing_profiles.md#advertise-the-vip-routes).
 - [ ] DPU loopback prefixes from the `lo-ip` pool are reachable from all other DPUs (full mesh or
       aggregate).
 

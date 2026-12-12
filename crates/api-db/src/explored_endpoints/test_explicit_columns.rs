@@ -122,10 +122,12 @@ async fn exercise_endpoint_queries(
     );
     set_preingestion_complete(address, txn.as_mut()).await?;
     expected.preingestion_state = PreingestionState::Complete;
-    assert_eq!(
+    for found in [
         find_all_preingestion_complete(txn.as_mut()).await?,
-        vec![expected.clone()]
-    );
+        find_preingestion_complete_by_ips(txn.as_mut(), &[address]).await?,
+    ] {
+        assert_eq!(found, vec![expected.clone()]);
+    }
 
     let mut failed_report = report.clone();
     failed_report.last_exploration_error = Some(EndpointExplorationError::ConnectionTimeout {

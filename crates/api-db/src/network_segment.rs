@@ -1190,6 +1190,18 @@ pub async fn mark_as_deleted(
     value: &NetworkSegment,
     txn: &mut PgConnection,
 ) -> DatabaseResult<NetworkSegmentId> {
+    // Physical allocation, including ordinary DHCP, must finish before deletion
+    // checks whether this segment is empty. Do not wait while an API caller may
+    // hold other rows the allocator needs; a contended deletion can be retried
+    // without losing a MAC reservation. Tenant allocation keeps its own locking.
+    if value.config.segment_type != NetworkSegmentType::Tenant
+        && !crate::machine_interface::try_lock_network_segment_exclusive(txn, value.id).await?
+    {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "network segment {} is allocating addresses; retry deletion",
+            value.id,
+        )));
+    }
     // This check is not strictly necessary here, since the segment state machine
     // will also wait until all allocated addresses have been freed before actually
     // deleting the segment. However it gives the user some early feedback for
@@ -1346,19 +1358,50 @@ pub async fn mark_as_deleted_no_validation(
     Ok(id)
 }
 
-/// SVI IP is needed for Network Segments attached to FNN VPCs.
-/// Usually third IP of a prefix is used as SVI IP. In case, first 3 IPs are not reserved,
-/// carbide will pick any available free IP and store it in DB for further use.
-/// Allocates SVI IPs for all prefixes in a segment that don't already have one.
-/// For dual-stack segments, this allocates one SVI IP per prefix (v4 and v6).
+/// Fill missing SVI addresses for the segment's prefixes and return the first
+/// prefix's SVI address. Existing assignments are left unchanged.
 ///
-/// For each prefix, the SVI IP is the 3rd address in the prefix (e.g. 10.0.1.2
-/// in 10.0.1.0/24, or 2001:db8::2 in 2001:db8::/112). This address is shared
-/// across all DPUs via VRR.
+/// A prefix reserving at least three addresses designates the third as its SVI.
+/// On physical networks, a MAC reservation at that address must be resolved
+/// before retrying. Other prefixes use the next available address. Contention
+/// with physical DHCP allocation returns a retryable FailedPrecondition.
 pub async fn allocate_svi_ip(
     value: &NetworkSegment,
     txn: &mut crate::Transaction<'_>,
 ) -> Result<IpAddr, DatabaseError> {
+    // DHCP holds the same allocator lock through marking or restoration. Check
+    // ownership only after obtaining it, so neither write can miss the other.
+    // VPC updates may already hold instance rows; waiting here could reverse
+    // DHCP's lock order. Existing SVI assignments need no allocation lock.
+    let refreshed;
+    let value = if value.config.segment_type != NetworkSegmentType::Tenant
+        && value.prefixes.iter().any(|prefix| prefix.svi_ip.is_none())
+    {
+        if !crate::machine_interface::try_lock_network_segment_exclusive(txn.as_mut(), value.id)
+            .await?
+        {
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "network segment {} is allocating addresses; retry SVI allocation",
+                value.id,
+            )));
+        }
+        // The caller can have read its snapshot before another SVI transaction
+        // committed. Preserve that assignment instead of selecting a second IP.
+        refreshed = find_by(
+            txn,
+            ObjectColumnFilter::One(IdColumn, &value.id),
+            NetworkSegmentSearchConfig::default(),
+        )
+        .await?
+        .pop()
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "network_segment",
+            id: value.id.to_string(),
+        })?;
+        &refreshed
+    } else {
+        value
+    };
     let mut first_svi_ip = None;
 
     // A tenant prefix with fewer than three reserved addresses falls back to
@@ -1383,14 +1426,22 @@ pub async fn allocate_svi_ip(
             continue;
         }
 
-        // For prefixes with num_reserved >= 3, the 3rd IP is guaranteed reserved
-        // and safe to use as the SVI IP. For smaller prefixes, the 3rd IP may
-        // already be allocated to an instance, so we fall back to the IP allocator
-        // to find the next free address in this specific prefix.
         let svi_ip = if prefix.num_reserved >= 3 {
-            prefix.prefix.iter().nth(2).ok_or_else(|| {
+            let address = prefix.prefix.iter().nth(2).ok_or_else(|| {
                 DatabaseError::internal(format!("Prefix {} does not have 3 valid IPs.", prefix.id))
-            })?
+            })?;
+            // HostInband shares physical ownership despite using the instance
+            // allocator below. Tenant VPCs have independent address namespaces.
+            // A designated SVI cannot move to another IP when a MAC reserves it.
+            if value.config.segment_type != NetworkSegmentType::Tenant
+                && crate::machine_interface_address::is_reserved(txn.as_mut(), address).await?
+            {
+                return Err(DatabaseError::FailedPrecondition(format!(
+                    "SVI address {address} in prefix {} has a MAC reservation",
+                    prefix.prefix
+                )));
+            }
+            address
         } else {
             // Build a single-prefix segment view so the allocator only looks
             // at this prefix (avoids the cross-prefix bug for dual-stack).
@@ -2223,6 +2274,191 @@ mod tests {
             "failed final deletion must retain the segment",
         );
         txn.rollback().await?;
+        Ok(())
+    }
+
+    /// The third address is a designated SVI, not a choice from the free pool. If a
+    /// physical MAC already owns it, keep the reservation until the operator releases it.
+    #[crate::sqlx_test]
+    async fn designated_physical_svi_waits_for_release_of_parked_address(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        // HostInband is classified as tenant for allocator routing, but not ownership.
+        for segment_type in [NetworkSegmentType::Admin, NetworkSegmentType::HostInband] {
+            let mut txn = pool.txn_begin().await?;
+            let address: IpAddr = "192.0.2.2".parse()?;
+            let mac = "02:00:00:00:99:71".parse()?;
+            crate::machine_interface_address::insert_reserved(
+                txn.as_mut(),
+                mac,
+                address,
+                model::allocation_type::AllocationType::Static,
+            )
+            .await?;
+            let mut definition = crate::test_support::network_segment::admin_segment(
+                "designated-svi",
+                "192.0.2.0/29",
+                "192.0.2.1",
+                3,
+            );
+            definition.segment_type = segment_type;
+            let segment =
+                persist(definition, &mut txn, NetworkSegmentControllerState::Ready).await?;
+            // An exact release must leave this same MAC's other family untouched.
+            let sibling = "2001:db8::2".parse()?;
+            crate::machine_interface_address::insert_reserved(
+                txn.as_mut(),
+                mac,
+                sibling,
+                model::allocation_type::AllocationType::Static,
+            )
+            .await?;
+            let reservations =
+                crate::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), None)
+                    .await?;
+
+            let error = allocate_svi_ip(&segment, &mut txn).await.unwrap_err();
+            assert!(
+                matches!(&error, DatabaseError::FailedPrecondition(message)
+            if message.contains(&address.to_string())
+                && message.contains("192.0.2.0/29")
+                && !message.contains(&mac.to_string())),
+                "{error}"
+            );
+            let prefix_id = segment.prefixes[0].id;
+            assert_eq!(
+                crate::network_prefix::find(txn.as_mut(), prefix_id)
+                    .await?
+                    .svi_ip,
+                None
+            );
+            // Supplying both selectors is an intersection, never a union.
+            assert!(
+                crate::machine_interface_address::release_reserved(
+                    txn.as_mut(),
+                    Some("02:00:00:00:99:72".parse()?),
+                    Some(address),
+                )
+                .await?
+                .is_empty()
+            );
+            assert_eq!(
+                crate::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), None,)
+                    .await?,
+                reservations
+            );
+            let released = crate::machine_interface_address::release_reserved(
+                txn.as_mut(),
+                Some(mac),
+                Some(address),
+            )
+            .await?;
+            assert_eq!(released, [address]);
+            assert_eq!(allocate_svi_ip(&segment, &mut txn).await?, address);
+            assert_eq!(
+                crate::network_prefix::find(txn.as_mut(), prefix_id)
+                    .await?
+                    .svi_ip,
+                Some(address)
+            );
+            assert_eq!(
+                crate::machine_interface_address::find_reserved(txn.as_mut(), Some(mac), None,)
+                    .await?,
+                reservations
+                    .into_iter()
+                    .filter(|row| row.address == sibling)
+                    .collect::<Vec<_>>()
+            );
+            txn.rollback().await?;
+        }
+        Ok(())
+    }
+
+    /// HostInband shares physical addresses, whereas the same number is available
+    /// to a tenant, whether its SVI is selected from the pool or designated.
+    #[crate::sqlx_test]
+    async fn svi_selection_respects_the_parked_address_namespace(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (segment_type, prefix, reserved, parked, expected) in [
+            (
+                NetworkSegmentType::HostInband,
+                "2001:db8::/124",
+                2,
+                "2001:db8::2",
+                "2001:db8::3",
+            ),
+            (
+                NetworkSegmentType::Admin,
+                "192.0.2.0/29",
+                2,
+                "192.0.2.2",
+                "192.0.2.3",
+            ),
+            (
+                NetworkSegmentType::Tenant,
+                "192.0.2.0/29",
+                2,
+                "192.0.2.2",
+                "192.0.2.2",
+            ),
+            (
+                NetworkSegmentType::Tenant,
+                "192.0.2.0/29",
+                3,
+                "192.0.2.2",
+                "192.0.2.2",
+            ),
+        ] {
+            let mut txn = pool.txn_begin().await?;
+            crate::machine_interface_address::insert_reserved(
+                txn.as_mut(),
+                "02:00:00:00:99:71".parse()?,
+                parked.parse()?,
+                model::allocation_type::AllocationType::Static,
+            )
+            .await?;
+            let reservations = crate::machine_interface_address::find_reserved(
+                txn.as_mut(),
+                None,
+                Some(parked.parse()?),
+            )
+            .await?;
+            let mut definition = crate::test_support::network_segment::admin_segment(
+                "svi-namespace",
+                "192.0.2.0/29",
+                "192.0.2.1",
+                reserved,
+            );
+            definition.segment_type = segment_type;
+            definition.prefixes[0].prefix = prefix.parse()?;
+            if definition.prefixes[0].prefix.is_ipv6() {
+                definition.prefixes[0].gateway = None;
+            }
+            let segment =
+                persist(definition, &mut txn, NetworkSegmentControllerState::Ready).await?;
+            assert_eq!(
+                allocate_svi_ip(&segment, &mut txn).await?,
+                expected.parse::<IpAddr>()?,
+                "{segment_type:?} with {reserved} reserved addresses"
+            );
+            assert_eq!(
+                crate::network_prefix::find(txn.as_mut(), segment.prefixes[0].id)
+                    .await?
+                    .svi_ip,
+                Some(expected.parse()?)
+            );
+            assert_eq!(
+                crate::machine_interface_address::find_reserved(
+                    txn.as_mut(),
+                    None,
+                    Some(parked.parse()?),
+                )
+                .await?,
+                reservations
+            );
+            txn.rollback().await?;
+        }
         Ok(())
     }
 

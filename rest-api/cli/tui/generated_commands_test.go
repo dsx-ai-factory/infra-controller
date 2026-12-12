@@ -757,6 +757,8 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 	}, freeForm)
 }
 
+// TestCanonicalGeneratedResourceType_NormalizesSelectorKeys preserves resource
+// fetcher names across field spellings so guided selectors can list their resources.
 func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 	for name, test := range map[string]struct {
 		command   string
@@ -777,6 +779,10 @@ func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 		},
 		"numbered vpc": {
 			command: "vpc-peering create", parameter: "vpc1Id", want: "vpc",
+		},
+		// Service VPC selections use the VPC fetcher despite the deployment-specific field name.
+		"service vpc": {
+			command: "instance batch-create", parameter: "serviceVpcIds", want: "vpc",
 		},
 		"tenant account": {
 			command: "tenant-account get", parameter: "accountId", want: "tenant-account",

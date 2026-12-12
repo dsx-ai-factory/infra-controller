@@ -36,11 +36,11 @@ type TaskRunTarget struct {
 	// Zero-based index of the phase this target belongs to.
 	PhaseIndex int32 `json:"phaseIndex"`
 	// ID of the Task this target submitted. Null until the target is submitted; drill into execution detail via `GET /task/{taskId}`.
-	TaskId NullableString `json:"taskId,omitempty"`
+	TaskId NullableString `json:"taskId"`
 	// Current execution state of the target.
 	Status string `json:"status"`
 	// Optional human-readable detail for the current target status.
-	Message *string `json:"message,omitempty"`
+	Message string `json:"message"`
 	// Timestamp when the target was created.
 	Created time.Time `json:"created"`
 	// Timestamp when the target was last updated.
@@ -53,14 +53,16 @@ type _TaskRunTarget TaskRunTarget
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTaskRunTarget(id string, runId string, rackId string, sequenceIndex int32, phaseIndex int32, status string, created time.Time, updated time.Time) *TaskRunTarget {
+func NewTaskRunTarget(id string, runId string, rackId string, sequenceIndex int32, phaseIndex int32, taskId NullableString, status string, message string, created time.Time, updated time.Time) *TaskRunTarget {
 	this := TaskRunTarget{}
 	this.Id = id
 	this.RunId = runId
 	this.RackId = rackId
 	this.SequenceIndex = sequenceIndex
 	this.PhaseIndex = phaseIndex
+	this.TaskId = taskId
 	this.Status = status
+	this.Message = message
 	this.Created = created
 	this.Updated = updated
 	return &this
@@ -194,16 +196,18 @@ func (o *TaskRunTarget) SetPhaseIndex(v int32) {
 	o.PhaseIndex = v
 }
 
-// GetTaskId returns the TaskId field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetTaskId returns the TaskId field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *TaskRunTarget) GetTaskId() string {
-	if o == nil || IsNil(o.TaskId.Get()) {
+	if o == nil || o.TaskId.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.TaskId.Get()
 }
 
-// GetTaskIdOk returns a tuple with the TaskId field value if set, nil otherwise
+// GetTaskIdOk returns a tuple with the TaskId field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *TaskRunTarget) GetTaskIdOk() (*string, bool) {
@@ -213,28 +217,9 @@ func (o *TaskRunTarget) GetTaskIdOk() (*string, bool) {
 	return o.TaskId.Get(), o.TaskId.IsSet()
 }
 
-// HasTaskId returns a boolean if a field has been set.
-func (o *TaskRunTarget) HasTaskId() bool {
-	if o != nil && o.TaskId.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetTaskId gets a reference to the given NullableString and assigns it to the TaskId field.
+// SetTaskId sets field value
 func (o *TaskRunTarget) SetTaskId(v string) {
 	o.TaskId.Set(&v)
-}
-
-// SetTaskIdNil sets the value for TaskId to be an explicit nil
-func (o *TaskRunTarget) SetTaskIdNil() {
-	o.TaskId.Set(nil)
-}
-
-// UnsetTaskId ensures that no value is present for TaskId, not even an explicit nil
-func (o *TaskRunTarget) UnsetTaskId() {
-	o.TaskId.Unset()
 }
 
 // GetStatus returns the Status field value
@@ -261,36 +246,28 @@ func (o *TaskRunTarget) SetStatus(v string) {
 	o.Status = v
 }
 
-// GetMessage returns the Message field value if set, zero value otherwise.
+// GetMessage returns the Message field value
 func (o *TaskRunTarget) GetMessage() string {
-	if o == nil || IsNil(o.Message) {
+	if o == nil {
 		var ret string
 		return ret
 	}
-	return *o.Message
+
+	return o.Message
 }
 
-// GetMessageOk returns a tuple with the Message field value if set, nil otherwise
+// GetMessageOk returns a tuple with the Message field value
 // and a boolean to check if the value has been set.
 func (o *TaskRunTarget) GetMessageOk() (*string, bool) {
-	if o == nil || IsNil(o.Message) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Message, true
+	return &o.Message, true
 }
 
-// HasMessage returns a boolean if a field has been set.
-func (o *TaskRunTarget) HasMessage() bool {
-	if o != nil && !IsNil(o.Message) {
-		return true
-	}
-
-	return false
-}
-
-// SetMessage gets a reference to the given string and assigns it to the Message field.
+// SetMessage sets field value
 func (o *TaskRunTarget) SetMessage(v string) {
-	o.Message = &v
+	o.Message = v
 }
 
 // GetCreated returns the Created field value
@@ -356,47 +333,15 @@ func (o TaskRunTarget) ToMap() (map[string]interface{}, error) {
 	toSerialize["rackId"] = o.RackId
 	toSerialize["sequenceIndex"] = o.SequenceIndex
 	toSerialize["phaseIndex"] = o.PhaseIndex
-	if o.TaskId.IsSet() {
-		toSerialize["taskId"] = o.TaskId.Get()
-	}
+	toSerialize["taskId"] = o.TaskId.Get()
 	toSerialize["status"] = o.Status
-	if !IsNil(o.Message) {
-		toSerialize["message"] = o.Message
-	}
+	toSerialize["message"] = o.Message
 	toSerialize["created"] = o.Created
 	toSerialize["updated"] = o.Updated
 	return toSerialize, nil
 }
 
 func (o *TaskRunTarget) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"runId",
-		"rackId",
-		"sequenceIndex",
-		"phaseIndex",
-		"status",
-		"created",
-		"updated",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varTaskRunTarget := _TaskRunTarget{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -409,6 +354,47 @@ func (o *TaskRunTarget) UnmarshalJSON(data []byte) (err error) {
 	*o = TaskRunTarget(varTaskRunTarget)
 
 	return err
+}
+
+func (o *TaskRunTarget) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"runId",
+		"rackId",
+		"sequenceIndex",
+		"phaseIndex",
+		"status",
+		"message",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into TaskRunTarget")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["taskId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "taskId")
+	}
+
+	varTaskRunTarget := _TaskRunTarget{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTaskRunTarget)
+	if err != nil {
+		return err
+	}
+
+	*o = TaskRunTarget(varTaskRunTarget)
+	return nil
 }
 
 type NullableTaskRunTarget struct {
