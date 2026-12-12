@@ -96,6 +96,80 @@ env:
 
 Enable log collection only through the target site's deployment values.
 
+#### Configuration File
+
+The chart can provide hardware health settings as a TOML file instead of
+environment variables. Set `config` to the TOML text:
+
+```yaml
+nico-hardware-health:
+  config: |
+    [collectors.telemetry]
+    fetch_interval = "5m"
+
+    [sinks.otlp]
+    enabled = true
+
+    [[sinks.otlp.targets]]
+    endpoint = "http://<otlp-collector>:4317"
+    batch_size = 256
+    flush_interval = "2s"
+    queue_capacity = 2097152
+    max_concurrent_exports = 1024
+```
+
+With `--set-file`, Helm reads the text from a file instead:
+
+```bash
+helm upgrade <release> <chart> --reuse-values --set-file nico-hardware-health.config=hardware-health.toml
+```
+
+When `config` is not empty, the chart creates a ConfigMap named
+`<name>-config` from the text, mounts it at
+`/etc/nico-hardware-health/config.toml` in every pod, and passes that path to
+the service as its first argument. The pods restart when the text changes. An
+empty `config`, the default, creates no ConfigMap and passes no path. The chart
+rejects a value that is not a string, and it rejects an `extraVolumes` entry
+named `hardware-health-config`, the name of the volume it adds. A TOML syntax
+error or an invalid value stops the service at startup, and the pod log shows
+the error. A misspelled key can be ignored without an error, so confirm the
+effective settings in the `config` field of the `Started carbide-hw-health` log
+line.
+
+When you set `shutdown_timeout` in the file, set the chart's
+`terminationGracePeriodSeconds` to a larger value. For example, for
+`shutdown_timeout = "45s"`, set `terminationGracePeriodSeconds: 60`. Helm's
+render-time validation does not check the timeout in the TOML file.
+
+Environment variables override the file. The chart sets
+`NICO_HEALTH__COLLECTORS__LOGS__ENABLED` and
+`CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED` in `env` by default, so those two
+settings in the file have no effect until you remove the corresponding
+`env` keys. Set each key you want to remove to `null` in the site's Helm
+values.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__LOGS__ENABLED: null
+    CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED: null
+```
+
+The chart sets the shard variables when `config` is set, so `shard` and
+`shards_count` in the file have no effect. With `shards` at `1`, the pod runs
+as shard `0` of `1`. The exception is an `env` that sets both a shard,
+`NICO_HEALTH__SHARD` or `CARBIDE_HEALTH__SHARD`, and a shard count,
+`NICO_HEALTH__SHARDS_COUNT` or `CARBIDE_HEALTH__SHARDS_COUNT`, in any letter
+case. The chart then adds no shard variables. Rendering fails when `env` sets
+only one of the two. A build without the `NICO_HEALTH__` prefix reads only the
+`CARBIDE_HEALTH__` names, so set both under that prefix for such a build. With
+`shards` above `1`, each pod gets its own shard. An environment variable for a
+list setting replaces the whole list in the file. For example, when `env` sets
+`CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
+`[[sinks.otlp.targets]]` table in the file. Remove that variable from `env`
+when you move the targets to the file. Refer to
+`crates/health/example/config.example.toml` for the available settings.
+
 #### Sensor Selection
 
 Set the sensor path list as a string in the site's Helm values. The same list
@@ -162,9 +236,12 @@ Rendering fails in the following cases:
 - `shards` is above `1` and `env` sets `POD_NAME` or a chart-managed shard setting.
   The service treats `NICO_HEALTH__SHARD`, `NICO_HEALTH__SHARDS_COUNT`,
   `CARBIDE_HEALTH__SHARD`, and `CARBIDE_HEALTH__SHARDS_COUNT` case-insensitively.
+- `shards` is `1`, `config` is set, and `env` sets a shard without a shard
+  count or a shard count without a shard. Refer to
+  [Configuration File](#configuration-file).
 
 With `shards` at `1`, the chart applies neither the `replicas` check nor the
-`env` check.
+check for `POD_NAME` and chart-managed shard settings.
 
 Change the number of shards only through the `shards` value. A change restarts
 every pod and moves racks between pods, because the service assigns a rack by a

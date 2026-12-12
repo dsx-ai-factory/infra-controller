@@ -1,0 +1,270 @@
+suite: hardware-health config file
+templates:
+  - templates/deployment.yaml
+  - templates/statefulset.yaml
+  - templates/configmap.yaml
+tests:
+  - it: renders no ConfigMap, mount, or path by default
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'config\.toml'
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: hardware-health-config
+          any: true
+        template: templates/deployment.yaml
+      - notExists:
+          path: spec.template.metadata.annotations
+        template: templates/deployment.yaml
+
+  - it: treats a blank string as no config
+    set:
+      config: "  \n"
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/configmap.yaml
+
+  - it: renders the ConfigMap, mount, volume, and path for a Deployment
+    set:
+      config: |
+        [collectors.telemetry]
+        fetch_interval = "5m"
+    asserts:
+      - equal:
+          path: metadata.name
+          value: nico-hardware-health-config
+        template: templates/configmap.yaml
+      - equal:
+          path: data["config.toml"]
+          value: |
+            [collectors.telemetry]
+            fetch_interval = "5m"
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'exec /opt/nico/nico-hw-health /etc/nico-hardware-health/config\.toml\n'
+        template: templates/deployment.yaml
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'exec /opt/carbide/forge-hw-health /etc/nico-hardware-health/config\.toml\n'
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /etc/nico-hardware-health
+            name: hardware-health-config
+            readOnly: true
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: hardware-health-config
+            configMap:
+              name: nico-hardware-health-config
+        template: templates/deployment.yaml
+      - exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+        template: templates/deployment.yaml
+
+  - it: sets the checksum annotation from the config text
+    set:
+      config: "a = 1\n"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: cb78bd8a17f7b751fe0d4663366dcbc257204033ef7ddd64b1f2969573b5b2e2
+        template: templates/deployment.yaml
+
+  - it: mounts the same file in every shard pod
+    set:
+      shards: 3
+      config: "a = 1\n"
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].command[2]
+          pattern: 'exec /opt/nico/nico-hw-health /etc/nico-hardware-health/config\.toml\n'
+        template: templates/statefulset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: hardware-health-config
+            configMap:
+              name: nico-hardware-health-config
+        template: templates/statefulset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            mountPath: /etc/nico-hardware-health
+            name: hardware-health-config
+            readOnly: true
+        template: templates/statefulset.yaml
+      - equal:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: cb78bd8a17f7b751fe0d4663366dcbc257204033ef7ddd64b1f2969573b5b2e2
+        template: templates/statefulset.yaml
+
+  - it: names the ConfigMap after a name override
+    set:
+      nameOverride: carbide-hardware-health
+      config: "a = 1\n"
+    asserts:
+      - equal:
+          path: metadata.name
+          value: carbide-hardware-health-config
+        template: templates/configmap.yaml
+
+  - it: rejects a config that is not a string
+    template: templates/deployment.yaml
+    set:
+      config:
+        collectors: {}
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: config must be a string of TOML, got map"
+
+  - it: rejects an extra volume that uses the config volume name
+    template: templates/deployment.yaml
+    set:
+      config: "a = 1\n"
+      extraVolumes:
+        - name: hardware-health-config
+          emptyDir: {}
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: extraVolumes must not use the name hardware-health-config when config is set, the chart adds that volume"
+
+  - it: keeps the indentation of a config whose first line is indented
+    template: templates/configmap.yaml
+    set:
+      config: "  [collectors.telemetry]\nfetch_interval = \"5m\"\n"
+    asserts:
+      - equal:
+          path: data["config.toml"]
+          value: "  [collectors.telemetry]\nfetch_interval = \"5m\"\n"
+
+  - it: pins a single-shard Deployment to shard 0 of 1 over conflicting TOML
+    set:
+      config: |
+        shard = 0
+        shards_count = 3
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+            value: "0"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+            value: "1"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARD
+            value: "0"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARDS_COUNT
+            value: "1"
+        template: templates/deployment.yaml
+
+  - it: adds no shard defaults when env sets shard variables under both prefixes
+    set:
+      config: "a = 1\n"
+      env:
+        NICO_HEALTH__SHARD: "2"
+        CARBIDE_HEALTH__SHARDS_COUNT: "3"
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+            value: "2"
+        template: templates/deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARDS_COUNT
+            value: "3"
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARD
+          any: true
+        template: templates/deployment.yaml
+
+  - it: adds no shard defaults when env sets only the CARBIDE shard variables
+    set:
+      config: "a = 1\n"
+      env:
+        carbide_health__shard: "2"
+        CARBIDE_HEALTH__SHARDS_COUNT: "3"
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARD
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+          any: true
+        template: templates/deployment.yaml
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: CARBIDE_HEALTH__SHARD
+          any: true
+        template: templates/deployment.yaml
+
+  - it: rejects a shard in env without a shard count when config is set
+    template: templates/deployment.yaml
+    set:
+      config: |
+        shard = 0
+        shards_count = 3
+      env:
+        NICO_HEALTH__SHARD: "0"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: with config set, provide both shard and shards_count in env or leave both unset"
+
+  - it: rejects a shard count in env without a shard when config is set
+    template: templates/deployment.yaml
+    set:
+      config: "a = 1\n"
+      env:
+        carbide_health__shards_count: "3"
+    asserts:
+      - failedTemplate:
+          errorMessage: "nico-hardware-health: with config set, provide both shard and shards_count in env or leave both unset"
+
+  - it: sets no shard variables without a config file
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: NICO_HEALTH__SHARDS_COUNT
+          any: true
+        template: templates/deployment.yaml
