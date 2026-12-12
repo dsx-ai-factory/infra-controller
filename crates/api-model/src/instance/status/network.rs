@@ -159,6 +159,7 @@ impl InstanceNetworkStatus {
                                         .as_ref()
                                         .map(|dl| dl.device_instance)
                                         .unwrap_or_default(),
+                                    dpu_machine_id: Some(*dpu_machine_id),
                                 });
                             }
                             None => {
@@ -188,6 +189,7 @@ impl InstanceNetworkStatus {
                                         .as_ref()
                                         .map(|dl| dl.device_instance)
                                         .unwrap_or_default(),
+                                    dpu_machine_id: Some(*dpu_machine_id),
                                 });
                                 configs_synced = SyncState::Pending;
                             }
@@ -211,6 +213,7 @@ impl InstanceNetworkStatus {
                                 .as_ref()
                                 .map(|dl| dl.device_instance)
                                 .unwrap_or_default(),
+                            dpu_machine_id: Some(*dpu_machine_id),
                         });
                         missing_dpus.push(dpu_machine_id);
                         configs_synced = SyncState::Pending;
@@ -235,7 +238,7 @@ impl InstanceNetworkStatus {
                         return Self::unsynchronized_for_config(&config);
                     }
 
-                    if let Some((_id, dpu_obs)) = observations.iter().next() {
+                    if let Some((obs_dpu_machine_id, dpu_obs)) = observations.iter().next() {
                         let intf_obs = dpu_obs
                             .interfaces
                             .iter()
@@ -259,6 +262,7 @@ impl InstanceNetworkStatus {
                                         .as_ref()
                                         .map(|dl| dl.device_instance)
                                         .unwrap_or_default(),
+                                    dpu_machine_id: Some(**obs_dpu_machine_id),
                                 });
                             }
                             None => {
@@ -287,6 +291,7 @@ impl InstanceNetworkStatus {
                                         .as_ref()
                                         .map(|dl| dl.device_instance)
                                         .unwrap_or_default(),
+                                    dpu_machine_id: Some(**obs_dpu_machine_id),
                                 });
                             }
                         }
@@ -332,6 +337,7 @@ impl InstanceNetworkStatus {
                         .as_ref()
                         .map(|dl| dl.device_instance)
                         .unwrap_or_default(),
+                    dpu_machine_id: None,
                 })
                 .collect(),
             configs_synced: SyncState::Pending,
@@ -390,6 +396,13 @@ pub struct InstanceInterfaceStatus {
 
     pub device: Option<String>,
     pub device_instance: usize,
+
+    /// The DPU that serves this interface, when NICo has resolved it.
+    ///
+    /// Set from the device locator, or to the single DPU that reports
+    /// interfaces when the config names no device. `None` while the
+    /// configuration is not yet synchronized and for host-inband interfaces.
+    pub dpu_machine_id: Option<DpuMachineId>,
 }
 
 impl InstanceInterfaceStatus {
@@ -447,6 +460,7 @@ impl InstanceInterfaceStatus {
             resolved_vpc_prefixes,
             device: None,
             device_instance: 0,
+            dpu_machine_id: None,
         }
     }
 }
@@ -906,6 +920,7 @@ mod tests {
                     resolved_vpc_prefixes: None,
                     device: None,
                     device_instance: 0,
+                    dpu_machine_id: None,
                 },
                 InstanceInterfaceStatus {
                     function_id: InterfaceFunctionId::Virtual { id: 1 },
@@ -917,6 +932,7 @@ mod tests {
                     resolved_vpc_prefixes: None,
                     device: None,
                     device_instance: 0,
+                    dpu_machine_id: None,
                 },
                 InstanceInterfaceStatus {
                     function_id: InterfaceFunctionId::Virtual { id: 2 },
@@ -928,6 +944,7 @@ mod tests {
                     resolved_vpc_prefixes: None,
                     device: None,
                     device_instance: 0,
+                    dpu_machine_id: None,
                 },
             ],
             configs_synced: SyncState::Pending,
@@ -954,6 +971,7 @@ mod tests {
                 .as_ref()
                 .map(|dl| dl.device_instance)
                 .unwrap_or_default(),
+            dpu_machine_id: Some(MachineId::from_str(DPU_ID1).unwrap()),
         });
         let iface = iface_iter.next().unwrap();
 
@@ -971,6 +989,7 @@ mod tests {
                 .as_ref()
                 .map(|dl| dl.device_instance)
                 .unwrap_or_default(),
+            dpu_machine_id: Some(MachineId::from_str(DPU_ID1).unwrap()),
         });
 
         let iface = iface_iter.next().unwrap();
@@ -989,6 +1008,7 @@ mod tests {
                 .as_ref()
                 .map(|dl| dl.device_instance)
                 .unwrap_or_default(),
+            dpu_machine_id: Some(MachineId::from_str(DPU_ID1).unwrap()),
         });
 
         InstanceNetworkStatus {
@@ -1010,6 +1030,7 @@ mod tests {
                     resolved_vpc_prefixes: None,
                     device: None,
                     device_instance: 0,
+                    dpu_machine_id: None,
                 },
                 InstanceInterfaceStatus {
                     function_id: InterfaceFunctionId::Virtual { id: 1 },
@@ -1021,6 +1042,7 @@ mod tests {
                     resolved_vpc_prefixes: None,
                     device: None,
                     device_instance: 0,
+                    dpu_machine_id: None,
                 },
                 InstanceInterfaceStatus {
                     function_id: InterfaceFunctionId::Virtual { id: 2 },
@@ -1032,6 +1054,7 @@ mod tests {
                     resolved_vpc_prefixes: None,
                     device: None,
                     device_instance: 0,
+                    dpu_machine_id: None,
                 },
             ],
             configs_synced: SyncState::Synced,
@@ -1086,6 +1109,56 @@ mod tests {
                 ipv4_vpc_prefix_id: Some(ipv4_vpc_prefix_id),
                 ipv6_vpc_prefix_id: Some(ipv6_vpc_prefix_id),
             })
+        );
+    }
+
+    #[test]
+    fn network_status_reports_dpu_resolved_from_device_locator() {
+        // Two DPUs of the same model; the interfaces target the second one.
+        const DPU_ID2: &str = "fm100ds038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg";
+        let device = "BlueField-3".to_string();
+        let mut config = network_config();
+        for iface in config.interfaces.iter_mut() {
+            iface.device_locator = Some(crate::instance::config::network::DeviceLocator {
+                device: device.clone(),
+                device_instance: 1,
+            });
+        }
+        let version = ConfigVersion::initial();
+        let dpu1 = MachineId::from_str(DPU_ID1).unwrap();
+        let dpu2 = MachineId::from_str(DPU_ID2).unwrap();
+        let mut observations = observations_for_config(&config, version);
+        let observation = observations.remove(&dpu1).unwrap();
+        observations.insert(dpu2, observation);
+
+        let status = InstanceNetworkStatus::from_config_and_observations(
+            HashMap::from([(device, vec![dpu1, dpu2])]),
+            Versioned::new(&config, version),
+            &observations,
+            false,
+        );
+
+        assert_eq!(status.configs_synced, SyncState::Synced);
+        assert!(!status.interfaces.is_empty());
+        for iface in &status.interfaces {
+            assert_eq!(iface.dpu_machine_id, Some(dpu2));
+        }
+    }
+
+    #[test]
+    fn network_status_without_observations_has_no_dpu() {
+        let config = network_config();
+        let status = InstanceNetworkStatus::from_config_and_observations(
+            HashMap::default(),
+            Versioned::new(&config, ConfigVersion::initial()),
+            &HashMap::default(),
+            false,
+        );
+        assert!(
+            status
+                .interfaces
+                .iter()
+                .all(|iface| iface.dpu_machine_id.is_none())
         );
     }
 

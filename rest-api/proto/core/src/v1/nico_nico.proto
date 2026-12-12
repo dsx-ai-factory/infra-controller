@@ -4726,6 +4726,11 @@ message InstanceInterfaceStatus {
 
   // Prefixes resolved from explicit selections or automatic VPC intent.
   optional InstanceInterfaceResolvedVpcPrefixes resolved_vpc_prefixes = 9;
+
+  // The DPU that serves this interface, once NICo has resolved it from the
+  // interface's device locator (or the primary DPU when no device is set).
+  // Unset while the interface configuration is not yet synchronized.
+  optional common.MachineId dpu_machine_id = 10;
 }
 
 // The actual status of a single IB interface of an instance
