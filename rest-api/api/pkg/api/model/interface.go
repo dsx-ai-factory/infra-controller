@@ -320,7 +320,8 @@ type APIInterface struct {
 	IsPhysical bool `json:"isPhysical"`
 	// MacAddress is the MAC address of the Interface
 	MacAddress *string `json:"macAddress"`
-	// DpuMachineID is the ID of the DPU that serves the Interface, once the Site Controller has resolved it
+	// DpuMachineID is the ID of the DPU that serves the Interface, as resolved by the Site Controller.
+	// Nil until resolved; kept at the last resolved value while an Interface update is pending
 	DpuMachineID *string `json:"dpuMachineId"`
 	// IPAddresses is the list of IP addresses assigned to the Interface
 	IPAddresses []string `json:"ipAddresses"`

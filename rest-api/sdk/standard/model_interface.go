@@ -51,7 +51,7 @@ type Interface struct {
 	VirtualFunctionId NullableInt32 `json:"virtualFunctionId"`
 	// MAC address of the Interface
 	MacAddress NullableString `json:"macAddress"`
-	// ID of the DPU that serves the Interface. Set by the Site Controller once it has resolved the DPU; null until then.
+	// ID of the DPU that serves the Interface, as resolved by the Site Controller. Null until resolved, for host in-band Interfaces, and when the configured device does not resolve to a DPU. While an Interface update is pending, the last resolved value is kept.
 	DpuMachineId NullableString `json:"dpuMachineId,omitempty"`
 	// A list of IPv4 or IPv6 addresses
 	IpAddresses []string `json:"ipAddresses"`

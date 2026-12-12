@@ -4888,9 +4888,12 @@ message InstanceInterfaceStatus {
   // Prefixes resolved from explicit selections or automatic VPC intent.
   optional InstanceInterfaceResolvedVpcPrefixes resolved_vpc_prefixes = 9;
 
-  // The DPU that serves this interface, once NICo has resolved it from the
-  // interface's device locator (or the primary DPU when no device is set).
-  // Unset while the interface configuration is not yet synchronized.
+  // The DPU that serves this interface. Set from the device locator. When the
+  // config names no device, set to the DPU whose observation supplied this
+  // interface's status. Unset when a configured locator does not resolve,
+  // while a network config request is pending or a DPU reports an older
+  // config version, and for host-inband interfaces. Can be set while the
+  // interface itself is still pending (no observation from that DPU yet).
   optional common.MachineId dpu_machine_id = 10 [(carbide.codegen.v1.field_rust_type) = ".common.DpuMachineId"];
 }
 

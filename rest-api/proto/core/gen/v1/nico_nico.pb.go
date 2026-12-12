@@ -24810,9 +24810,12 @@ type InstanceInterfaceStatus struct {
 	VpcId *VpcId `protobuf:"bytes,8,opt,name=vpc_id,json=vpcId,proto3,oneof" json:"vpc_id,omitempty"`
 	// Prefixes resolved from explicit selections or automatic VPC intent.
 	ResolvedVpcPrefixes *InstanceInterfaceResolvedVpcPrefixes `protobuf:"bytes,9,opt,name=resolved_vpc_prefixes,json=resolvedVpcPrefixes,proto3,oneof" json:"resolved_vpc_prefixes,omitempty"`
-	// The DPU that serves this interface, once NICo has resolved it from the
-	// interface's device locator (or the primary DPU when no device is set).
-	// Unset while the interface configuration is not yet synchronized.
+	// The DPU that serves this interface. Set from the device locator. When the
+	// config names no device, set to the DPU whose observation supplied this
+	// interface's status. Unset when a configured locator does not resolve,
+	// while a network config request is pending or a DPU reports an older
+	// config version, and for host-inband interfaces. Can be set while the
+	// interface itself is still pending (no observation from that DPU yet).
 	DpuMachineId  *MachineId `protobuf:"bytes,10,opt,name=dpu_machine_id,json=dpuMachineId,proto3,oneof" json:"dpu_machine_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

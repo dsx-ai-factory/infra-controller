@@ -715,7 +715,14 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					if ifc.InlineRoutingProfile != nil && interfaceConfig.RoutingProfile == nil {
 						clearInput.InlineRoutingProfile = true
 					}
-					if clearInput.VpcPrefixID || clearInput.SecondaryVpcPrefixID || clearInput.RequestedIpAddress || clearInput.InlineRoutingProfile {
+					// Keep the last resolved DPU while an update is pending (the
+					// interface is still served by it); clear it once a synchronized
+					// report no longer names a DPU.
+					if dpuMachineID == nil && ifc.DpuMachineID != nil &&
+						controllerInstance.Status.Network.ConfigsSynced == corev1.SyncState_SYNCED {
+						clearInput.DpuMachineID = true
+					}
+					if clearInput.VpcPrefixID || clearInput.SecondaryVpcPrefixID || clearInput.RequestedIpAddress || clearInput.InlineRoutingProfile || clearInput.DpuMachineID {
 						_, serr := interfaceDAO.Clear(ctx, nil, clearInput)
 						if serr != nil {
 							slogger.Error().Err(serr).Str("Interface ID", ifc.ID.String()).Msg("failed to update Interface in DB")
