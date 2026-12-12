@@ -443,7 +443,7 @@ nico-dhcp:
         # nico-dns is authoritative-only and does NOT serve .forge, so hand DPUs
         # the unbound VIP (must equal unbound.externalService VIP below).
         nameservers: ""           # REQUIRED: unbound VIP (must serve .forge)
-        ntpServer: ""             # REQUIRED for Kea DHCPv4 if siteConfig.ntp_servers is empty
+        ntpServer: ""             # REQUIRED for Kea DHCPv4 if siteConfig.ntp_servers has no IPv4 address
         provisioningServer: ""    # REQUIRED: nico-pxe VIP
 
 nico-dns:
