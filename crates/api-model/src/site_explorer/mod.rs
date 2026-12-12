@@ -58,6 +58,16 @@ use crate::switch::switch_id;
 const ABSENT_MANUFACTURER: &str = "unknown";
 const ABSENT_MODEL: &str = "nomodel";
 
+/// Whether `hardware_class` is the class of BMCs that report neither
+/// manufacturer nor model.
+pub fn is_unidentified_hardware_class(hardware_class: &str) -> bool {
+    hardware_class
+        .split_once('_')
+        .is_some_and(|(manufacturer, model)| {
+            manufacturer == ABSENT_MANUFACTURER && model == ABSENT_MODEL
+        })
+}
+
 /// GB200 reports the host BMC version in this firmware inventory entry.
 const GB200_HOST_BMC_INVENTORY_ID: &str = "FW_BMC_0";
 /// GB200 leaves `System_0.BiosVersion` blank and reports the host BIOS here.
