@@ -196,7 +196,6 @@
   - [PowerActionDetails](#v1-PowerActionDetails)
   - [PowerActualDetails](#v1-PowerActualDetails)
   - [PowerControlTaskOperation](#v1-PowerControlTaskOperation)
-  - [PowerControlWithCredentialsRequest](#v1-PowerControlWithCredentialsRequest)
   - [PowerDesiredDetails](#v1-PowerDesiredDetails)
   - [PowerOffRackRequest](#v1-PowerOffRackRequest)
   - [PowerOnRackRequest](#v1-PowerOnRackRequest)
@@ -318,6 +317,7 @@
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the AC power cycle even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-AddComponentRequest"></a>
 
@@ -2352,21 +2352,6 @@ A Core observation, including its per-device failure, or a Flow read failure.
 | operation | [PowerControlOperation](#v1-PowerControlOperation) |  | Required. UNSPECIFIED and unknown values are rejected. |
 | override_readiness_check | [bool](#bool) |  | Bypasses the component readiness gate when the task executes. |
 
-<a name="v1-PowerControlWithCredentialsRequest"></a>
-
-### PowerControlWithCredentialsRequest
-
-| Field | Type | Label | Description |
-| ----- | ---- | ----- | ----------- |
-| target_spec | [OperationTargetSpec](#v1-OperationTargetSpec) |  |  |
-| operation | [PowerControlOperation](#v1-PowerControlOperation) |  |  |
-| description | [string](#string) |  |  |
-| queue_options | [QueueOptions](#v1-QueueOptions) | optional |  |
-| rule_id | [UUID](#v1-UUID) | optional |  |
-| execution_mode | [ExecutionMode](#v1-ExecutionMode) |  |  |
-| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Required with at least one complete pair. Omitted pairs retain configured lookup. |
-| override_readiness_check | [bool](#bool) |  | Must be true for direct dispatch. |
-
 <a name="v1-PowerDesiredDetails"></a>
 
 ### PowerDesiredDetails
@@ -2391,6 +2376,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-off even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOnRackRequest"></a>
 
@@ -2404,6 +2390,7 @@ Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the power-on even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerOperations"></a>
 
@@ -2429,6 +2416,7 @@ Core maintenance and Flow tasks are separate records without a correlation ID.
 | rule_id | [UUID](#v1-UUID) | optional | optional: override rule resolution with a specific rule |
 | override_readiness_check | [bool](#bool) |  | When true, proceed with the reset even if one or more target components (or, for rack-scoped components, any host on the owning rack) are reported as not ready for the operation by their persisted ComponentOperationStatus. Intended for operator-supervised maintenance where tenant impact has been acknowledged out-of-band; the bypass is recorded in the server log. |
 | execution_mode | [ExecutionMode](#v1-ExecutionMode) |  | Strict (default) stops on failure. BestEffort excludes missing targets and failed/unknown targets from later steps while continuing other targets. Cross-type stage ordering remains a dependency barrier; failed predecessor types skip later dependent types. Group checks retain the complete group. All exclusions and failures remain in the task report. Tenant readiness and task conflict checks remain enforced. Omitted means Strict. |
+| device_credential_overrides | [DeviceCredentialOverrides](#v1-DeviceCredentialOverrides) |  | Optional device logins for direct dispatch. Requires override_readiness_check. Omitted pairs retain configured credential lookup. |
 
 <a name="v1-PowerTaskDetails"></a>
 
@@ -3772,7 +3760,6 @@ Task kinds include rack lifecycle work not represented by OperationType.
 | PowerOffRack | [PowerOffRackRequest](#v1-PowerOffRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | PowerResetRack | [PowerResetRackRequest](#v1-PowerResetRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
 | ACPowerCycleRack | [ACPowerCycleRackRequest](#v1-ACPowerCycleRackRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) |  |
-| PowerControlWithCredentials | [PowerControlWithCredentialsRequest](#v1-PowerControlWithCredentialsRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) | Submits direct power control with required per-request device logins. |
 | FactoryResetSwitches | [FactoryResetSwitchesRequest](#v1-FactoryResetSwitchesRequest) | [SubmitTaskResponse](#v1-SubmitTaskResponse) | Restores NVOS or SDN configuration defaults on switches. Accepted work is polled; uncertain submissions are never automatically repeated. No reprovisioning. |
 | GetComponentInfoByID | [GetComponentInfoByIDRequest](#v1-GetComponentInfoByIDRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) | Component CRUD |
 | GetComponentInfoBySerial | [GetComponentInfoBySerialRequest](#v1-GetComponentInfoBySerialRequest) | [GetComponentInfoResponse](#v1-GetComponentInfoResponse) |  |

@@ -2104,73 +2104,72 @@ func ExecutePowerControlWorkflow(
 		workflowID += "-best-effort"
 	}
 
-	var operation flowv1.PowerControlOperation
 	var fullMethod string
 	var flowRequest proto.Message
 	ruleUUID := GetFlowUUIDPtr(ruleID)
 
 	switch state {
 	case cam.PowerControlStateOn:
-		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_POWER_ON
 		fullMethod = flowv1.Flow_PowerOnRack_FullMethodName
 		flowRequest = &flowv1.PowerOnRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API power on %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API power on %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateOff:
-		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_POWER_OFF
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
 		flowRequest = &flowv1.PowerOffRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API power off %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API power off %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateCycle:
-		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_RESTART
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
 		flowRequest = &flowv1.PowerResetRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API power cycle %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API power cycle %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateForceOff:
-		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_FORCE_POWER_OFF
 		fullMethod = flowv1.Flow_PowerOffRack_FullMethodName
 		flowRequest = &flowv1.PowerOffRackRequest{
-			TargetSpec:             targetSpec,
-			Forced:                 true,
-			Description:            fmt.Sprintf("API force power off %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Forced:                    true,
+			Description:               fmt.Sprintf("API force power off %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateForceCycle:
-		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_FORCE_RESTART
 		fullMethod = flowv1.Flow_PowerResetRack_FullMethodName
 		flowRequest = &flowv1.PowerResetRackRequest{
-			TargetSpec:             targetSpec,
-			Forced:                 true,
-			Description:            fmt.Sprintf("API force power cycle %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Forced:                    true,
+			Description:               fmt.Sprintf("API force power cycle %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	case cam.PowerControlStateACCycle:
-		operation = flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_COLD_RESET
 		fullMethod = flowv1.Flow_ACPowerCycleRack_FullMethodName
 		flowRequest = &flowv1.ACPowerCycleRackRequest{
-			TargetSpec:             targetSpec,
-			Description:            fmt.Sprintf("API AC power cycle %s", entityName),
-			RuleId:                 ruleUUID,
-			OverrideReadinessCheck: overrideReadinessCheck,
-			ExecutionMode:          cam.ExecutionModeToProto(executionMode),
+			TargetSpec:                targetSpec,
+			Description:               fmt.Sprintf("API AC power cycle %s", entityName),
+			RuleId:                    ruleUUID,
+			OverrideReadinessCheck:    overrideReadinessCheck,
+			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
+			DeviceCredentialOverrides: deviceCredentialOverrides,
 		}
 	default:
 		return nil, cutil.NewAPIError(http.StatusBadRequest, fmt.Sprintf("Invalid power control state: %s", state), nil)
@@ -2183,17 +2182,7 @@ func ExecutePowerControlWorkflow(
 			workflowID, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING)
 	} else {
 		// A credential-bearing request must not attach to another request's execution.
-		request := &flowv1.PowerControlWithCredentialsRequest{
-			TargetSpec:                targetSpec,
-			Operation:                 operation,
-			Description:               fmt.Sprintf("API power control %s", entityName),
-			RuleId:                    ruleUUID,
-			ExecutionMode:             cam.ExecutionModeToProto(executionMode),
-			DeviceCredentialOverrides: deviceCredentialOverrides,
-			OverrideReadinessCheck:    overrideReadinessCheck,
-		}
-
-		proxyErr = ProxyFlowGRPCWithSecrets(ctx, logger, stc, flowv1.Flow_PowerControlWithCredentials_FullMethodName, request, &flowResponse,
+		proxyErr = ProxyFlowGRPCWithSecrets(ctx, logger, stc, fullMethod, flowRequest, &flowResponse,
 			workflowID+"-"+uuid.NewString(), temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED,
 			siteID, "deviceCredentialOverrides")
 	}

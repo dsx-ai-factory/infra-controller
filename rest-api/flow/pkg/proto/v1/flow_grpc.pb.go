@@ -23,88 +23,87 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Flow_Version_FullMethodName                     = "/v1.Flow/Version"
-	Flow_CreateTaskSchedule_FullMethodName          = "/v1.Flow/CreateTaskSchedule"
-	Flow_GetTaskSchedule_FullMethodName             = "/v1.Flow/GetTaskSchedule"
-	Flow_ListTaskSchedules_FullMethodName           = "/v1.Flow/ListTaskSchedules"
-	Flow_UpdateTaskSchedule_FullMethodName          = "/v1.Flow/UpdateTaskSchedule"
-	Flow_PauseTaskSchedule_FullMethodName           = "/v1.Flow/PauseTaskSchedule"
-	Flow_ResumeTaskSchedule_FullMethodName          = "/v1.Flow/ResumeTaskSchedule"
-	Flow_DeleteTaskSchedule_FullMethodName          = "/v1.Flow/DeleteTaskSchedule"
-	Flow_TriggerTaskSchedule_FullMethodName         = "/v1.Flow/TriggerTaskSchedule"
-	Flow_AddTaskScheduleScope_FullMethodName        = "/v1.Flow/AddTaskScheduleScope"
-	Flow_RemoveTaskScheduleScope_FullMethodName     = "/v1.Flow/RemoveTaskScheduleScope"
-	Flow_UpdateTaskScheduleScope_FullMethodName     = "/v1.Flow/UpdateTaskScheduleScope"
-	Flow_ListTaskScheduleScopes_FullMethodName      = "/v1.Flow/ListTaskScheduleScopes"
-	Flow_CheckScheduleConflicts_FullMethodName      = "/v1.Flow/CheckScheduleConflicts"
-	Flow_CreateExpectedRack_FullMethodName          = "/v1.Flow/CreateExpectedRack"
-	Flow_GetRackInfoByID_FullMethodName             = "/v1.Flow/GetRackInfoByID"
-	Flow_GetRackInfoBySerial_FullMethodName         = "/v1.Flow/GetRackInfoBySerial"
-	Flow_GetListOfRacks_FullMethodName              = "/v1.Flow/GetListOfRacks"
-	Flow_PatchRack_FullMethodName                   = "/v1.Flow/PatchRack"
-	Flow_DeleteRack_FullMethodName                  = "/v1.Flow/DeleteRack"
-	Flow_PurgeRack_FullMethodName                   = "/v1.Flow/PurgeRack"
-	Flow_UpgradeFirmware_FullMethodName             = "/v1.Flow/UpgradeFirmware"
-	Flow_BringUpRack_FullMethodName                 = "/v1.Flow/BringUpRack"
-	Flow_IngestRack_FullMethodName                  = "/v1.Flow/IngestRack"
-	Flow_DecommissionRack_FullMethodName            = "/v1.Flow/DecommissionRack"
-	Flow_PowerOnRack_FullMethodName                 = "/v1.Flow/PowerOnRack"
-	Flow_PowerOffRack_FullMethodName                = "/v1.Flow/PowerOffRack"
-	Flow_PowerResetRack_FullMethodName              = "/v1.Flow/PowerResetRack"
-	Flow_ACPowerCycleRack_FullMethodName            = "/v1.Flow/ACPowerCycleRack"
-	Flow_PowerControlWithCredentials_FullMethodName = "/v1.Flow/PowerControlWithCredentials"
-	Flow_FactoryResetSwitches_FullMethodName        = "/v1.Flow/FactoryResetSwitches"
-	Flow_GetComponentInfoByID_FullMethodName        = "/v1.Flow/GetComponentInfoByID"
-	Flow_GetComponentInfoBySerial_FullMethodName    = "/v1.Flow/GetComponentInfoBySerial"
-	Flow_GetComponents_FullMethodName               = "/v1.Flow/GetComponents"
-	Flow_ValidateComponents_FullMethodName          = "/v1.Flow/ValidateComponents"
-	Flow_AddComponent_FullMethodName                = "/v1.Flow/AddComponent"
-	Flow_PatchComponent_FullMethodName              = "/v1.Flow/PatchComponent"
-	Flow_DeleteComponent_FullMethodName             = "/v1.Flow/DeleteComponent"
-	Flow_PurgeComponent_FullMethodName              = "/v1.Flow/PurgeComponent"
-	Flow_CreateNVLDomain_FullMethodName             = "/v1.Flow/CreateNVLDomain"
-	Flow_AttachRacksToNVLDomain_FullMethodName      = "/v1.Flow/AttachRacksToNVLDomain"
-	Flow_DetachRacksFromNVLDomain_FullMethodName    = "/v1.Flow/DetachRacksFromNVLDomain"
-	Flow_GetListOfNVLDomains_FullMethodName         = "/v1.Flow/GetListOfNVLDomains"
-	Flow_GetRacksForNVLDomain_FullMethodName        = "/v1.Flow/GetRacksForNVLDomain"
-	Flow_GetNVLinkDomain_FullMethodName             = "/v1.Flow/GetNVLinkDomain"
-	Flow_GetListOfNVLinkDomains_FullMethodName      = "/v1.Flow/GetListOfNVLinkDomains"
-	Flow_ListTasks_FullMethodName                   = "/v1.Flow/ListTasks"
-	Flow_GetTasksByIDs_FullMethodName               = "/v1.Flow/GetTasksByIDs"
-	Flow_CancelTask_FullMethodName                  = "/v1.Flow/CancelTask"
-	Flow_CreateOperationRule_FullMethodName         = "/v1.Flow/CreateOperationRule"
-	Flow_UpdateOperationRule_FullMethodName         = "/v1.Flow/UpdateOperationRule"
-	Flow_DeleteOperationRule_FullMethodName         = "/v1.Flow/DeleteOperationRule"
-	Flow_GetOperationRule_FullMethodName            = "/v1.Flow/GetOperationRule"
-	Flow_ListOperationRules_FullMethodName          = "/v1.Flow/ListOperationRules"
-	Flow_SetRuleAsDefault_FullMethodName            = "/v1.Flow/SetRuleAsDefault"
-	Flow_CreateEventRule_FullMethodName             = "/v1.Flow/CreateEventRule"
-	Flow_GetEventRule_FullMethodName                = "/v1.Flow/GetEventRule"
-	Flow_GetEffectiveEventRule_FullMethodName       = "/v1.Flow/GetEffectiveEventRule"
-	Flow_ListEventRules_FullMethodName              = "/v1.Flow/ListEventRules"
-	Flow_UpdateEventRule_FullMethodName             = "/v1.Flow/UpdateEventRule"
-	Flow_EnableEventRule_FullMethodName             = "/v1.Flow/EnableEventRule"
-	Flow_DisableEventRule_FullMethodName            = "/v1.Flow/DisableEventRule"
-	Flow_DeleteEventRule_FullMethodName             = "/v1.Flow/DeleteEventRule"
-	Flow_CreateEventRuleBinding_FullMethodName      = "/v1.Flow/CreateEventRuleBinding"
-	Flow_GetEventRuleBinding_FullMethodName         = "/v1.Flow/GetEventRuleBinding"
-	Flow_DeleteEventRuleBinding_FullMethodName      = "/v1.Flow/DeleteEventRuleBinding"
-	Flow_AssociateRuleWithRack_FullMethodName       = "/v1.Flow/AssociateRuleWithRack"
-	Flow_DisassociateRuleFromRack_FullMethodName    = "/v1.Flow/DisassociateRuleFromRack"
-	Flow_GetRackRuleAssociation_FullMethodName      = "/v1.Flow/GetRackRuleAssociation"
-	Flow_ListRackRuleAssociations_FullMethodName    = "/v1.Flow/ListRackRuleAssociations"
-	Flow_CreateOperationRun_FullMethodName          = "/v1.Flow/CreateOperationRun"
-	Flow_GetOperationRun_FullMethodName             = "/v1.Flow/GetOperationRun"
-	Flow_ListOperationRuns_FullMethodName           = "/v1.Flow/ListOperationRuns"
-	Flow_ListOperationRunTargets_FullMethodName     = "/v1.Flow/ListOperationRunTargets"
-	Flow_PauseOperationRun_FullMethodName           = "/v1.Flow/PauseOperationRun"
-	Flow_ResumeOperationRun_FullMethodName          = "/v1.Flow/ResumeOperationRun"
-	Flow_AdvanceOperationRunPhase_FullMethodName    = "/v1.Flow/AdvanceOperationRunPhase"
-	Flow_CancelOperationRun_FullMethodName          = "/v1.Flow/CancelOperationRun"
-	Flow_GetTrayPowerDetails_FullMethodName         = "/v1.Flow/GetTrayPowerDetails"
-	Flow_GetTrayFirmwareDetails_FullMethodName      = "/v1.Flow/GetTrayFirmwareDetails"
-	Flow_GetRackPowerDetails_FullMethodName         = "/v1.Flow/GetRackPowerDetails"
-	Flow_GetRackFirmwareDetails_FullMethodName      = "/v1.Flow/GetRackFirmwareDetails"
+	Flow_Version_FullMethodName                  = "/v1.Flow/Version"
+	Flow_CreateTaskSchedule_FullMethodName       = "/v1.Flow/CreateTaskSchedule"
+	Flow_GetTaskSchedule_FullMethodName          = "/v1.Flow/GetTaskSchedule"
+	Flow_ListTaskSchedules_FullMethodName        = "/v1.Flow/ListTaskSchedules"
+	Flow_UpdateTaskSchedule_FullMethodName       = "/v1.Flow/UpdateTaskSchedule"
+	Flow_PauseTaskSchedule_FullMethodName        = "/v1.Flow/PauseTaskSchedule"
+	Flow_ResumeTaskSchedule_FullMethodName       = "/v1.Flow/ResumeTaskSchedule"
+	Flow_DeleteTaskSchedule_FullMethodName       = "/v1.Flow/DeleteTaskSchedule"
+	Flow_TriggerTaskSchedule_FullMethodName      = "/v1.Flow/TriggerTaskSchedule"
+	Flow_AddTaskScheduleScope_FullMethodName     = "/v1.Flow/AddTaskScheduleScope"
+	Flow_RemoveTaskScheduleScope_FullMethodName  = "/v1.Flow/RemoveTaskScheduleScope"
+	Flow_UpdateTaskScheduleScope_FullMethodName  = "/v1.Flow/UpdateTaskScheduleScope"
+	Flow_ListTaskScheduleScopes_FullMethodName   = "/v1.Flow/ListTaskScheduleScopes"
+	Flow_CheckScheduleConflicts_FullMethodName   = "/v1.Flow/CheckScheduleConflicts"
+	Flow_CreateExpectedRack_FullMethodName       = "/v1.Flow/CreateExpectedRack"
+	Flow_GetRackInfoByID_FullMethodName          = "/v1.Flow/GetRackInfoByID"
+	Flow_GetRackInfoBySerial_FullMethodName      = "/v1.Flow/GetRackInfoBySerial"
+	Flow_GetListOfRacks_FullMethodName           = "/v1.Flow/GetListOfRacks"
+	Flow_PatchRack_FullMethodName                = "/v1.Flow/PatchRack"
+	Flow_DeleteRack_FullMethodName               = "/v1.Flow/DeleteRack"
+	Flow_PurgeRack_FullMethodName                = "/v1.Flow/PurgeRack"
+	Flow_UpgradeFirmware_FullMethodName          = "/v1.Flow/UpgradeFirmware"
+	Flow_BringUpRack_FullMethodName              = "/v1.Flow/BringUpRack"
+	Flow_IngestRack_FullMethodName               = "/v1.Flow/IngestRack"
+	Flow_DecommissionRack_FullMethodName         = "/v1.Flow/DecommissionRack"
+	Flow_PowerOnRack_FullMethodName              = "/v1.Flow/PowerOnRack"
+	Flow_PowerOffRack_FullMethodName             = "/v1.Flow/PowerOffRack"
+	Flow_PowerResetRack_FullMethodName           = "/v1.Flow/PowerResetRack"
+	Flow_ACPowerCycleRack_FullMethodName         = "/v1.Flow/ACPowerCycleRack"
+	Flow_FactoryResetSwitches_FullMethodName     = "/v1.Flow/FactoryResetSwitches"
+	Flow_GetComponentInfoByID_FullMethodName     = "/v1.Flow/GetComponentInfoByID"
+	Flow_GetComponentInfoBySerial_FullMethodName = "/v1.Flow/GetComponentInfoBySerial"
+	Flow_GetComponents_FullMethodName            = "/v1.Flow/GetComponents"
+	Flow_ValidateComponents_FullMethodName       = "/v1.Flow/ValidateComponents"
+	Flow_AddComponent_FullMethodName             = "/v1.Flow/AddComponent"
+	Flow_PatchComponent_FullMethodName           = "/v1.Flow/PatchComponent"
+	Flow_DeleteComponent_FullMethodName          = "/v1.Flow/DeleteComponent"
+	Flow_PurgeComponent_FullMethodName           = "/v1.Flow/PurgeComponent"
+	Flow_CreateNVLDomain_FullMethodName          = "/v1.Flow/CreateNVLDomain"
+	Flow_AttachRacksToNVLDomain_FullMethodName   = "/v1.Flow/AttachRacksToNVLDomain"
+	Flow_DetachRacksFromNVLDomain_FullMethodName = "/v1.Flow/DetachRacksFromNVLDomain"
+	Flow_GetListOfNVLDomains_FullMethodName      = "/v1.Flow/GetListOfNVLDomains"
+	Flow_GetRacksForNVLDomain_FullMethodName     = "/v1.Flow/GetRacksForNVLDomain"
+	Flow_GetNVLinkDomain_FullMethodName          = "/v1.Flow/GetNVLinkDomain"
+	Flow_GetListOfNVLinkDomains_FullMethodName   = "/v1.Flow/GetListOfNVLinkDomains"
+	Flow_ListTasks_FullMethodName                = "/v1.Flow/ListTasks"
+	Flow_GetTasksByIDs_FullMethodName            = "/v1.Flow/GetTasksByIDs"
+	Flow_CancelTask_FullMethodName               = "/v1.Flow/CancelTask"
+	Flow_CreateOperationRule_FullMethodName      = "/v1.Flow/CreateOperationRule"
+	Flow_UpdateOperationRule_FullMethodName      = "/v1.Flow/UpdateOperationRule"
+	Flow_DeleteOperationRule_FullMethodName      = "/v1.Flow/DeleteOperationRule"
+	Flow_GetOperationRule_FullMethodName         = "/v1.Flow/GetOperationRule"
+	Flow_ListOperationRules_FullMethodName       = "/v1.Flow/ListOperationRules"
+	Flow_SetRuleAsDefault_FullMethodName         = "/v1.Flow/SetRuleAsDefault"
+	Flow_CreateEventRule_FullMethodName          = "/v1.Flow/CreateEventRule"
+	Flow_GetEventRule_FullMethodName             = "/v1.Flow/GetEventRule"
+	Flow_GetEffectiveEventRule_FullMethodName    = "/v1.Flow/GetEffectiveEventRule"
+	Flow_ListEventRules_FullMethodName           = "/v1.Flow/ListEventRules"
+	Flow_UpdateEventRule_FullMethodName          = "/v1.Flow/UpdateEventRule"
+	Flow_EnableEventRule_FullMethodName          = "/v1.Flow/EnableEventRule"
+	Flow_DisableEventRule_FullMethodName         = "/v1.Flow/DisableEventRule"
+	Flow_DeleteEventRule_FullMethodName          = "/v1.Flow/DeleteEventRule"
+	Flow_CreateEventRuleBinding_FullMethodName   = "/v1.Flow/CreateEventRuleBinding"
+	Flow_GetEventRuleBinding_FullMethodName      = "/v1.Flow/GetEventRuleBinding"
+	Flow_DeleteEventRuleBinding_FullMethodName   = "/v1.Flow/DeleteEventRuleBinding"
+	Flow_AssociateRuleWithRack_FullMethodName    = "/v1.Flow/AssociateRuleWithRack"
+	Flow_DisassociateRuleFromRack_FullMethodName = "/v1.Flow/DisassociateRuleFromRack"
+	Flow_GetRackRuleAssociation_FullMethodName   = "/v1.Flow/GetRackRuleAssociation"
+	Flow_ListRackRuleAssociations_FullMethodName = "/v1.Flow/ListRackRuleAssociations"
+	Flow_CreateOperationRun_FullMethodName       = "/v1.Flow/CreateOperationRun"
+	Flow_GetOperationRun_FullMethodName          = "/v1.Flow/GetOperationRun"
+	Flow_ListOperationRuns_FullMethodName        = "/v1.Flow/ListOperationRuns"
+	Flow_ListOperationRunTargets_FullMethodName  = "/v1.Flow/ListOperationRunTargets"
+	Flow_PauseOperationRun_FullMethodName        = "/v1.Flow/PauseOperationRun"
+	Flow_ResumeOperationRun_FullMethodName       = "/v1.Flow/ResumeOperationRun"
+	Flow_AdvanceOperationRunPhase_FullMethodName = "/v1.Flow/AdvanceOperationRunPhase"
+	Flow_CancelOperationRun_FullMethodName       = "/v1.Flow/CancelOperationRun"
+	Flow_GetTrayPowerDetails_FullMethodName      = "/v1.Flow/GetTrayPowerDetails"
+	Flow_GetTrayFirmwareDetails_FullMethodName   = "/v1.Flow/GetTrayFirmwareDetails"
+	Flow_GetRackPowerDetails_FullMethodName      = "/v1.Flow/GetRackPowerDetails"
+	Flow_GetRackFirmwareDetails_FullMethodName   = "/v1.Flow/GetRackFirmwareDetails"
 )
 
 // FlowClient is the client API for Flow service.
@@ -144,8 +143,6 @@ type FlowClient interface {
 	PowerOffRack(ctx context.Context, in *PowerOffRackRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
 	PowerResetRack(ctx context.Context, in *PowerResetRackRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
 	ACPowerCycleRack(ctx context.Context, in *ACPowerCycleRackRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
-	// Submits direct power control with required per-request device logins.
-	PowerControlWithCredentials(ctx context.Context, in *PowerControlWithCredentialsRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
 	// Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
 	// uncertain submissions are never automatically repeated. No reprovisioning.
 	FactoryResetSwitches(ctx context.Context, in *FactoryResetSwitchesRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error)
@@ -519,16 +516,6 @@ func (c *flowClient) ACPowerCycleRack(ctx context.Context, in *ACPowerCycleRackR
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SubmitTaskResponse)
 	err := c.cc.Invoke(ctx, Flow_ACPowerCycleRack_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *flowClient) PowerControlWithCredentials(ctx context.Context, in *PowerControlWithCredentialsRequest, opts ...grpc.CallOption) (*SubmitTaskResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(SubmitTaskResponse)
-	err := c.cc.Invoke(ctx, Flow_PowerControlWithCredentials_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1092,8 +1079,6 @@ type FlowServer interface {
 	PowerOffRack(context.Context, *PowerOffRackRequest) (*SubmitTaskResponse, error)
 	PowerResetRack(context.Context, *PowerResetRackRequest) (*SubmitTaskResponse, error)
 	ACPowerCycleRack(context.Context, *ACPowerCycleRackRequest) (*SubmitTaskResponse, error)
-	// Submits direct power control with required per-request device logins.
-	PowerControlWithCredentials(context.Context, *PowerControlWithCredentialsRequest) (*SubmitTaskResponse, error)
 	// Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
 	// uncertain submissions are never automatically repeated. No reprovisioning.
 	FactoryResetSwitches(context.Context, *FactoryResetSwitchesRequest) (*SubmitTaskResponse, error)
@@ -1269,9 +1254,6 @@ func (UnimplementedFlowServer) PowerResetRack(context.Context, *PowerResetRackRe
 }
 func (UnimplementedFlowServer) ACPowerCycleRack(context.Context, *ACPowerCycleRackRequest) (*SubmitTaskResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ACPowerCycleRack not implemented")
-}
-func (UnimplementedFlowServer) PowerControlWithCredentials(context.Context, *PowerControlWithCredentialsRequest) (*SubmitTaskResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method PowerControlWithCredentials not implemented")
 }
 func (UnimplementedFlowServer) FactoryResetSwitches(context.Context, *FactoryResetSwitchesRequest) (*SubmitTaskResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method FactoryResetSwitches not implemented")
@@ -1968,24 +1950,6 @@ func _Flow_ACPowerCycleRack_Handler(srv interface{}, ctx context.Context, dec fu
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(FlowServer).ACPowerCycleRack(ctx, req.(*ACPowerCycleRackRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Flow_PowerControlWithCredentials_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(PowerControlWithCredentialsRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(FlowServer).PowerControlWithCredentials(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Flow_PowerControlWithCredentials_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(FlowServer).PowerControlWithCredentials(ctx, req.(*PowerControlWithCredentialsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3048,10 +3012,6 @@ var Flow_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ACPowerCycleRack",
 			Handler:    _Flow_ACPowerCycleRack_Handler,
-		},
-		{
-			MethodName: "PowerControlWithCredentials",
-			Handler:    _Flow_PowerControlWithCredentials_Handler,
 		},
 		{
 			MethodName: "FactoryResetSwitches",

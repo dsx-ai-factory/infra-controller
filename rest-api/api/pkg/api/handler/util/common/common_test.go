@@ -4167,30 +4167,50 @@ func TestExecuteFirmwareUpdateWorkflow(t *testing.T) {
 func TestExecutePowerControlWorkflow(t *testing.T) {
 	t.Run("proxy requests", func(t *testing.T) { testExecuteFlowMutationWorkflow(t, "power") })
 	t.Run("unknown state", testExecutePowerControlWorkflowRejectsUnknownState)
-	t.Run("credential submissions use independent protected requests", func(t *testing.T) {
+	t.Run("credential submissions use existing methods and independent protected requests", func(t *testing.T) {
 		const siteID = "58fe7a29-58b7-4d61-9b64-e355eaff6024"
-		var previousID string
-		for _, password := range []string{"first-device-secret", "second-device-secret"} {
-			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
-			credentials := &flowv1.DeviceCredentialOverrides{Bmc: &flowv1.DeviceLogin{Username: "operator", Password: password}}
-			_, apiErr := ExecutePowerControlWorkflow(context.Background(), zerolog.Nop(), client,
-				testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"),
-				cam.PowerControlStateForceCycle, nil, true, "tray-power", "Tray", nil, credentials, siteID)
-			require.Nil(t, apiErr)
-			require.NotEqual(t, previousID, call.options.ID)
-			require.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, call.options.WorkflowIDConflictPolicy)
-			previousID = call.options.ID
-			require.Contains(t, string(call.request.RequestJSON), `"deviceCredentialOverrides":"[REDACTED]"`)
-			require.NotContains(t, string(call.request.RequestJSON), password)
-			require.NotContains(t, string(call.request.RequestJSON), "operator")
-			restored, err := grpcproxy.MergeSecrets(call.request.RequestJSON, cutil.DecryptData(call.request.EncryptedSecrets, siteID))
-			require.NoError(t, err)
-			var request flowv1.PowerControlWithCredentialsRequest
-			require.NoError(t, protojson.Unmarshal(restored, &request))
-			require.Equal(t, flowv1.Flow_PowerControlWithCredentials_FullMethodName, call.request.FullMethod)
-			require.Equal(t, flowv1.PowerControlOperation_POWER_CONTROL_OPERATION_FORCE_RESTART, request.GetOperation())
-			require.True(t, request.GetOverrideReadinessCheck())
-			require.True(t, proto.Equal(credentials, request.GetDeviceCredentialOverrides()))
+		var requestIDs []string
+		for _, tc := range []struct {
+			state   string
+			method  string
+			request interface {
+				proto.Message
+				GetDeviceCredentialOverrides() *flowv1.DeviceCredentialOverrides
+				GetOverrideReadinessCheck() bool
+			}
+			forced bool
+		}{
+			{cam.PowerControlStateOn, flowv1.Flow_PowerOnRack_FullMethodName, &flowv1.PowerOnRackRequest{}, false},
+			{cam.PowerControlStateOff, flowv1.Flow_PowerOffRack_FullMethodName, &flowv1.PowerOffRackRequest{}, false},
+			{cam.PowerControlStateCycle, flowv1.Flow_PowerResetRack_FullMethodName, &flowv1.PowerResetRackRequest{}, false},
+			{cam.PowerControlStateForceOff, flowv1.Flow_PowerOffRack_FullMethodName, &flowv1.PowerOffRackRequest{}, true},
+			{cam.PowerControlStateForceCycle, flowv1.Flow_PowerResetRack_FullMethodName, &flowv1.PowerResetRackRequest{}, true},
+			{cam.PowerControlStateACCycle, flowv1.Flow_ACPowerCycleRack_FullMethodName, &flowv1.ACPowerCycleRackRequest{}, false},
+		} {
+			t.Run(tc.state, func(t *testing.T) {
+				for _, password := range []string{"first-device-secret", "second-device-secret"} {
+					client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
+					credentials := &flowv1.DeviceCredentialOverrides{Bmc: &flowv1.DeviceLogin{Username: "operator", Password: password}}
+					_, apiErr := ExecutePowerControlWorkflow(context.Background(), zerolog.Nop(), client,
+						testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), tc.state, nil, true, "tray-power", "Tray", nil, credentials, siteID)
+					require.Nil(t, apiErr)
+					require.NotContains(t, requestIDs, call.options.ID)
+					requestIDs = append(requestIDs, call.options.ID)
+					require.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, call.options.WorkflowIDConflictPolicy)
+					require.Contains(t, string(call.request.RequestJSON), `"deviceCredentialOverrides":"[REDACTED]"`)
+					require.NotContains(t, string(call.request.RequestJSON), password)
+					require.NotContains(t, string(call.request.RequestJSON), "operator")
+					restored, err := grpcproxy.MergeSecrets(call.request.RequestJSON, cutil.DecryptData(call.request.EncryptedSecrets, siteID))
+					require.NoError(t, err)
+					require.Equal(t, tc.method, call.request.FullMethod)
+					require.NoError(t, protojson.Unmarshal(restored, tc.request))
+					require.True(t, tc.request.GetOverrideReadinessCheck())
+					require.True(t, proto.Equal(credentials, tc.request.GetDeviceCredentialOverrides()))
+					if request, ok := tc.request.(interface{ GetForced() bool }); ok {
+						require.Equal(t, tc.forced, request.GetForced())
+					}
+				}
+			})
 		}
 	})
 }

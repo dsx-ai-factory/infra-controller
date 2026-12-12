@@ -831,7 +831,7 @@ func (rs *FlowServerImpl) PowerOnRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
-		nil,
+		req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -855,7 +855,7 @@ func (rs *FlowServerImpl) PowerOffRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
-		nil,
+		req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -879,7 +879,7 @@ func (rs *FlowServerImpl) PowerResetRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
-		nil,
+		req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -899,33 +899,7 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
 		},
 		req.ExecutionMode,
-		nil,
-	)
-}
-
-// PowerControlWithCredentials requires a receiver that understands per-request device credentials.
-func (rs *FlowServerImpl) PowerControlWithCredentials(
-	ctx context.Context,
-	req *pb.PowerControlWithCredentialsRequest,
-) (*pb.SubmitTaskResponse, error) {
-	credentials := req.GetDeviceCredentialOverrides()
-	if credentials == nil {
-		return nil, status.Error(codes.InvalidArgument, "device credential overrides are required")
-	}
-	op, err := protobuf.PowerControlOperationFrom(req.GetOperation())
-	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
-	}
-	forced := op == operations.PowerOperationForcePowerOn ||
-		op == operations.PowerOperationForcePowerOff || op == operations.PowerOperationForceRestart
-	return rs.handlePowerControlTask(ctx,
-		req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(), req.GetRuleId(),
-		&operations.PowerControlTaskInfo{
-			Operation:              op,
-			Forced:                 forced,
-			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
-		},
-		req.GetExecutionMode(), credentials,
+		req.GetDeviceCredentialOverrides(),
 	)
 }
 

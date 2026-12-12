@@ -943,10 +943,6 @@
                 </li>
 
                 <li>
-                  <a href="#v1.PowerControlWithCredentialsRequest"><span class="badge">M</span>PowerControlWithCredentialsRequest</a>
-                </li>
-
-                <li>
                   <a href="#v1.PowerDesiredDetails"><span class="badge">M</span>PowerDesiredDetails</a>
                 </li>
 
@@ -1428,6 +1424,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -8031,79 +8035,6 @@ selected cohort is deterministic and auditable. </p></td>
 
 
 
-        <h3 id="v1.PowerControlWithCredentialsRequest">PowerControlWithCredentialsRequest</h3>
-        <p></p>
-
-
-          <table class="field-table">
-            <thead>
-              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
-            </thead>
-            <tbody>
-
-                <tr>
-                  <td>target_spec</td>
-                  <td><a href="#v1.OperationTargetSpec">OperationTargetSpec</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>operation</td>
-                  <td><a href="#v1.PowerControlOperation">PowerControlOperation</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>description</td>
-                  <td><a href="#string">string</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>queue_options</td>
-                  <td><a href="#v1.QueueOptions">QueueOptions</a></td>
-                  <td>optional</td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>rule_id</td>
-                  <td><a href="#v1.UUID">UUID</a></td>
-                  <td>optional</td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>execution_mode</td>
-                  <td><a href="#v1.ExecutionMode">ExecutionMode</a></td>
-                  <td></td>
-                  <td><p> </p></td>
-                </tr>
-
-                <tr>
-                  <td>device_credential_overrides</td>
-                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
-                  <td></td>
-                  <td><p>Required with at least one complete pair. Omitted pairs retain configured lookup. </p></td>
-                </tr>
-
-                <tr>
-                  <td>override_readiness_check</td>
-                  <td><a href="#bool">bool</a></td>
-                  <td></td>
-                  <td><p>Must be true for direct dispatch. </p></td>
-                </tr>
-
-            </tbody>
-          </table>
-
-
-
-
-
         <h3 id="v1.PowerDesiredDetails">PowerDesiredDetails</h3>
         <p>Stored Core policy, including NotApplicable/Unavailable, or a Flow read failure.</p>
 
@@ -8204,6 +8135,14 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
+                </tr>
+
             </tbody>
           </table>
 
@@ -8271,6 +8210,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -8378,6 +8325,14 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
+                </tr>
+
+                <tr>
+                  <td>device_credential_overrides</td>
+                  <td><a href="#v1.DeviceCredentialOverrides">DeviceCredentialOverrides</a></td>
+                  <td></td>
+                  <td><p>Optional device logins for direct dispatch. Requires override_readiness_check.
+Omitted pairs retain configured credential lookup. </p></td>
                 </tr>
 
             </tbody>
@@ -12756,13 +12711,6 @@ becomes available, or can be cancelled explicitly via CancelTask.</p></td>
                 <td><a href="#v1.ACPowerCycleRackRequest">ACPowerCycleRackRequest</a></td>
                 <td><a href="#v1.SubmitTaskResponse">SubmitTaskResponse</a></td>
                 <td><p></p></td>
-              </tr>
-
-              <tr>
-                <td>PowerControlWithCredentials</td>
-                <td><a href="#v1.PowerControlWithCredentialsRequest">PowerControlWithCredentialsRequest</a></td>
-                <td><a href="#v1.SubmitTaskResponse">SubmitTaskResponse</a></td>
-                <td><p>Submits direct power control with required per-request device logins.</p></td>
               </tr>
 
               <tr>

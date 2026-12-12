@@ -90,10 +90,8 @@ Flow requires `FLOW_DATA_ENCRYPTION_KEY_PATH` for requests with device
 overrides. It encrypts the credentials before storing the power task and
 opens them inside the power dispatch activity. The REST-to-site proxy has
 the [same confidentiality boundary as firmware requests](#persisted-firmware-authentication).
-An updated Site Agent and Flow server are required to accept the
-credential-bearing RPC. Replace all Flow workers before submitting these
-requests. Older workers can ignore the encrypted field when loading a
-newly accepted task.
+Deploy matching REST, Site Agent, Flow server and worker versions before
+submitting requests with device overrides.
 
 Core uses the supplied pairs for direct power dispatch on supported managers.
 Backends that register devices, such as NSM or PSM, can retain the supplied

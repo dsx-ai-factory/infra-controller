@@ -228,7 +228,7 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 	}
 }
 
-func TestFlowServerImpl_PowerControlWithCredentials(t *testing.T) {
+func TestFlowServerImpl_PowerCredentials(t *testing.T) {
 	cipher := newServiceTestCipher(t)
 	credentials := &pb.DeviceCredentialOverrides{Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"}}
 	for _, tc := range []struct {
@@ -244,8 +244,7 @@ func TestFlowServerImpl_PowerControlWithCredentials(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			manager := &firmwareTaskManager{}
 			server := &FlowServerImpl{taskManager: manager, dataCipher: tc.key}
-			_, err := server.PowerControlWithCredentials(context.Background(), &pb.PowerControlWithCredentialsRequest{
-				Operation: pb.PowerControlOperation_POWER_CONTROL_OPERATION_POWER_ON,
+			_, err := server.PowerOnRack(context.Background(), &pb.PowerOnRackRequest{
 				TargetSpec: &pb.OperationTargetSpec{
 					Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{
 						Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}},
