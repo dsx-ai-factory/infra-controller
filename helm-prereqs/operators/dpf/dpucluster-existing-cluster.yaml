@@ -1,0 +1,10 @@
+---
+apiVersion: provisioning.dpu.nvidia.com/v1alpha1
+kind: DPUCluster
+metadata:
+  name: carbide-dpf-cluster
+  namespace: dpf-operator-system
+spec:
+  type: static
+  maxNodes: 1000
+  kubeconfig: carbide-dpf-cluster-existing-kubeconfig
