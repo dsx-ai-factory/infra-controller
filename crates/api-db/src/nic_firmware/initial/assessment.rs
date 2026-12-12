@@ -21,7 +21,7 @@ use model::nic_firmware::NicFirmwareCardSelector;
 
 use super::{Plan, SelectedCard, physical_card, plan};
 use crate::credential_rotation::{CredentialRotationType, device_rotation_operation_state};
-use crate::db_read::DbReader;
+use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
 
 /// The controller can finish a read-only check immediately. Only the update
@@ -45,10 +45,13 @@ pub enum Check {
 /// A caller that persists the result must first lock and reload the host and its
 /// dependencies, then assess and save its decision in that same transaction.
 ///
+/// Each database operation borrows from the supplied [`AsDbReader`]. This starts no
+/// transaction, and pool-backed reads do not share a snapshot.
+///
 /// `qualify` checks site policy for all selected cards and the subset needing a
 /// write. It returns common execution options for those writes, or `None` when
 /// no write is needed. A rejection becomes a waiting diagnostic in `pending`.
-pub async fn assess<DB>(
+pub async fn assess<DB: AsDbReader>(
     db: &mut DB,
     host: &HostMachine,
     pending: &mut NicFirmwarePreparation,
@@ -57,10 +60,7 @@ pub async fn assess<DB>(
         &[SelectedCard],
         &[NicFirmwarePreparationTarget],
     ) -> Result<Option<NicFirmwareExecutionOptions>, &'static str>,
-) -> DatabaseResult<Check>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Check> {
     let dispatch = host.status.hardware_dispatch.as_ref();
     let token = dispatch.map(|command| command.token);
     if pending.observed_dispatch != token {
@@ -77,7 +77,7 @@ where
             pending.diagnostic = None;
         }
     }
-    let cards = match plan(&mut *db, host, report).await? {
+    let cards = match plan(db.as_db_reader(), host, report).await? {
         Plan::Selected(cards) => cards,
         Plan::InvalidSelection(reason) => return Ok(wait(pending, reason, None)),
         Plan::NeedInventory(reason) => {
@@ -92,7 +92,7 @@ where
             return Ok(wait(pending, reason, report.map(|r| r.observed_at)));
         }
     };
-    let baseline = crate::nic_firmware::baseline::find(&mut *db, host.id)
+    let baseline = crate::nic_firmware::baseline::find(db.as_db_reader(), host.id)
         .await?
         .unwrap_or_default();
     // Only the cards promised by this initial lifecycle remain due after a
@@ -164,7 +164,7 @@ where
                 OR d.last_reboot_requested->>'restart_verified' = 'false'))";
     if sqlx::query_scalar::<_, bool>(query)
         .bind(host.id)
-        .fetch_one(&mut *db)
+        .fetch_one(db.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(query, e))?
     {
@@ -247,7 +247,7 @@ where
                     ));
                 };
                 let key = device_rotation_operation_state(
-                    &mut *db,
+                    db.as_db_reader(),
                     CredentialRotationType::LockdownIkm,
                     mac_address,
                 )
