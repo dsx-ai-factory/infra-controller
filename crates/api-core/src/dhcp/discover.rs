@@ -26,9 +26,7 @@ use mac_address::MacAddress;
 use model::allocation_type::AllocationType;
 use model::dhcp_option_set::DhcpOverrides;
 use model::dpa_interface::DpaInterface;
-use model::expected_machine::{
-    ExpectedInterface, ExpectedInterfaceIpAllocation, ExpectedMachine, ExpectedMachineRequest,
-};
+use model::expected_machine::{ExpectedInterface, ExpectedInterfaceIpAllocation};
 use model::machine::MachineInterfaceSnapshot;
 use model::machine_interface::InterfaceType;
 use model::network_segment::{
@@ -332,21 +330,25 @@ async fn ensure_dhcp_address_for_family(
         "Interface missing DHCP address for family, allocating from segment"
     );
 
-    // If the segment only allows static reservations, don't dynamically
-    // allocate. The device has no reservation.
-    if segment.config.allocation_strategy == AllocationStrategy::Reserved {
-        return Err(CarbideError::internal(format!(
-            "segment {} configured for static DHCP leases only; no static reservation for MAC {parsed_mac}",
-            segment.config.name,
-        )));
-    }
-
     let initial_allocation = db::machine_interface::can_apply_expected_allocation(
         &mut *txn,
         machine_interface.id,
         address_family,
     )
     .await?;
+    // Preserve the ordinary Reserved-segment rejection. Only Preserved can
+    // restore an earlier lifetime's reservation instead of drawing from a pool.
+    if segment.config.allocation_strategy == AllocationStrategy::Reserved
+        && !(initial_allocation
+            && expected_interface.is_some_and(|interface| {
+                interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved)
+            }))
+    {
+        return Err(CarbideError::internal(format!(
+            "segment {} configured for static DHCP leases only; no static reservation for MAC {parsed_mac}",
+            segment.config.name,
+        )));
+    }
     if initial_allocation
         && let Some(expected_segment_type) =
             expected_interface.and_then(ExpectedInterface::segment_type_guard)
@@ -357,50 +359,16 @@ async fn ensure_dhcp_address_for_family(
             segment.config.segment_type,
         )));
     }
-    let allocation_type = if initial_allocation
-        && expected_interface.is_some_and(|interface| {
-            interface.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Retained
-        }) {
-        AllocationType::Static
-    } else {
-        AllocationType::Dhcp
-    };
-
-    db::machine_interface::allocate_address_for_family(
+    db::machine_interface::initialize_dhcp_address_for_family(
         txn,
-        machine_interface.id,
+        machine_interface,
         segment,
         address_family,
-        allocation_type,
+        expected_interface.filter(|_| initial_allocation),
     )
     .await?;
 
     Ok(())
-}
-
-/// Read the declaration again under its owner's lock before allocating.
-/// ExpectedMachine updates acquire this lock before interface or segment locks.
-async fn find_expected_machine_for_dhcp(
-    txn: &mut PgConnection,
-    mac_address: MacAddress,
-) -> Result<Option<ExpectedMachine>, CarbideError> {
-    // Resolve the owning BMC first so a nested declaration on another
-    // ExpectedMachine cannot make this BMC look like a data interface.
-    let expected = match expected_machine::find_by_bmc_mac_address(&mut *txn, mac_address).await? {
-        Some(expected) => Some(expected),
-        None => expected_machine::find_by_interface_mac_address(&mut *txn, mac_address).await?,
-    };
-    let Some(expected) = expected else {
-        return Ok(None);
-    };
-    Ok(expected_machine::find_for_update(
-        txn,
-        &ExpectedMachineRequest {
-            id: expected.id,
-            bmc_mac_address: Some(expected.bmc_mac_address),
-        },
-    )
-    .await?)
 }
 
 // Overlay IP address request from DPA. DPA tells us
@@ -712,7 +680,7 @@ pub(crate) async fn discover_dhcp(
     // ExpectedMachine updates lock the owning row before allocation. Keep
     // that order before acquiring the segment and interface locks below.
     let expected = if initial_family_allocation || existing_machine_id.is_none() {
-        find_expected_machine_for_dhcp(&mut txn, parsed_mac).await?
+        expected_machine::find_for_dhcp(&mut txn, parsed_mac).await?
     } else {
         None
     };
@@ -732,6 +700,39 @@ pub(crate) async fn discover_dhcp(
         .filter(|_| initial_family_allocation)
         .and_then(|interface| interface.fixed_ip)
         .filter(|address| address.is_address_family(address_family));
+
+    let explicit_fixed_policy = expected_interface.as_ref().is_some_and(|interface| {
+        expected
+            .as_ref()
+            .is_some_and(|machine| machine.has_explicit_fixed_policy(interface))
+    });
+    let allocation_policy = expected_interface
+        .as_ref()
+        .and_then(|interface| interface.ip_allocation);
+    // Include active markers: teardown can park the address after this read,
+    // even when the earlier interface snapshot had an initialized family.
+    // The inventory row lock orders this read after other DHCP policy decisions.
+    let reservation_address = if explicit_fixed_policy || allocation_policy.is_some() {
+        db::machine_interface_address::find_reserved_for_mac_family(
+            &mut txn,
+            parsed_mac,
+            address_family,
+        )
+        .await?
+    } else {
+        None
+    };
+    let reservation_reply_required = !is_v6_observation
+        && (allocation_policy == Some(ExpectedInterfaceIpAllocation::Preserved)
+            || (reservation_address.is_some()
+                && (explicit_fixed_policy
+                    || matches!(
+                        allocation_policy,
+                        Some(
+                            ExpectedInterfaceIpAllocation::Dynamic
+                                | ExpectedInterfaceIpAllocation::Retained
+                        )
+                    ))));
 
     // Promotion and expected-interface reconciliation can update interface
     // rows before address allocation. Take the allocator locks first, including
@@ -785,12 +786,44 @@ pub(crate) async fn discover_dhcp(
         Vec::new()
     };
 
+    if !is_v6_observation
+        && !initial_family_allocation
+        && explicit_fixed_policy
+        && expected_interface
+            .as_ref()
+            .and_then(|interface| interface.fixed_ip)
+            .is_some_and(|address| address.is_address_family(address_family))
+    {
+        // Keep the lifetime that suppressed Fixed preallocation locked through
+        // DHCP. Teardown needs this same row lock, even for an unmarked address.
+        for interface in &interfaces {
+            match db::machine_interface::lock_for_address_assignment(&mut txn, interface.id).await {
+                Ok(segment_id) if locked_segment_ids.contains(&segment_id) => {}
+                Ok(_) | Err(db::DatabaseError::FindOneReturnedNoResultsError(_)) => {
+                    // The destination was not necessarily in our lock set.
+                    // A new request can use the ordinary Fixed path safely.
+                    return Err(CarbideError::FailedPrecondition(format!(
+                        "interface for MAC {parsed_mac} changed during DHCP allocation; retry to apply its fixed address",
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     if expected_fixed_ip.is_some()
+        // An observation cannot supersede an earlier lifetime's reservation.
+        // Ordinary Fixed preallocation keeps its existing INFO_REQUEST behavior.
+        && !(is_v6_observation && explicit_fixed_policy && reservation_address.is_some())
         && let Some(interface) = expected_interface.as_ref()
     {
         db::machine_interface::preallocate_expected_machine_interface(
             &mut txn,
             interface,
+            expected
+                .as_ref()
+                .filter(|machine| machine.has_explicit_fixed_policy(interface))
+                .map(|machine| machine.bmc_mac_address),
             api.runtime_config.retained_boot_interface_window,
         )
         .await?;
@@ -875,6 +908,53 @@ pub(crate) async fn discover_dhcp(
             })?;
         ensure_dhcpv6_enabled(segment)?;
 
+        if let Some(expected) = expected.as_ref() {
+            // An IPv6 observation also pins the interface used by IPv4.
+            // Check each pending Fixed replacement before creating that row.
+            for family in [IpAddressFamily::Ipv4, IpAddressFamily::Ipv6] {
+                let Some(declaration) =
+                    expected.interface_for_initial_allocation(parsed_mac, family)
+                else {
+                    continue;
+                };
+                let Some(address) = declaration
+                    .fixed_ip
+                    .filter(|ip| ip.is_address_family(family))
+                else {
+                    continue;
+                };
+                if !expected.has_explicit_fixed_policy(&declaration)
+                    || db::machine_interface_address::find_reserved_for_mac_family(
+                        &mut txn, parsed_mac, family,
+                    )
+                    .await?
+                    .is_none()
+                {
+                    continue;
+                }
+                if let Some(interface) = interfaces.first()
+                    && !db::machine_interface::can_apply_expected_allocation(
+                        &mut txn,
+                        interface.id,
+                        family,
+                    )
+                    .await?
+                {
+                    continue;
+                }
+                if db::network_segment::for_static_address(&mut txn, address)
+                    .await?
+                    .id
+                    != segment.id
+                {
+                    return Err(CarbideError::FailedPrecondition(format!(
+                        "DHCPv6 options request for MAC {parsed_mac} reached segment {}, not the destination of fixed address {address}; retry on the configured network",
+                        segment.id,
+                    )));
+                }
+            }
+        }
+
         let interfaces = db::machine_interface::find_by_mac_address(&mut txn, parsed_mac).await?;
         let has_cross_segment_interface = interfaces
             .iter()
@@ -955,7 +1035,25 @@ pub(crate) async fn discover_dhcp(
             address_family,
             &locked_segment_ids,
         )
-        .await?
+        .await
+        .map_err(|error| {
+            // Selection may reject a relay/type before restoration reads the
+            // parked row. Retain the error kind and identify what stays reserved.
+            let Some(address) = reservation_address else {
+                return error;
+            };
+            match error {
+                db::DatabaseError::FailedPrecondition(message) => {
+                    db::DatabaseError::FailedPrecondition(format!(
+                        "reserved address {address} for MAC {parsed_mac}: {message}"
+                    ))
+                }
+                db::DatabaseError::InvalidArgument(message) => db::DatabaseError::InvalidArgument(
+                    format!("reserved address {address} for MAC {parsed_mac}: {message}"),
+                ),
+                other => other,
+            }
+        })?
     };
 
     if let Some(predicted_interface) = predicted_interface_for_observation {
@@ -1096,6 +1194,33 @@ pub(crate) async fn discover_dhcp(
         None
     };
 
+    let missing_record = || CarbideError::NotFoundError {
+        kind: "DHCP record",
+        id: format!(
+            "{parsed_mac} (segment {}, {:?})",
+            machine_interface.segment_id, address_family
+        ),
+    };
+    // A legacy external Fixed BMC address has no DHCP record. Its successful
+    // preallocation still commits, just as it does through inventory writes;
+    // a managed reservation change requires a usable DHCP record before commit.
+    let reserved_record = if reservation_reply_required
+        && !(explicit_fixed_policy
+            && segment.config.name == db::network_segment::STATIC_ASSIGNMENTS_SEGMENT_NAME)
+    {
+        Some(
+            db::dhcp_record::find_by_mac_address(
+                &mut txn,
+                &parsed_mac,
+                &machine_interface.segment_id,
+                address_family,
+            )
+            .await?
+            .ok_or_else(missing_record)?,
+        )
+    } else {
+        None
+    };
     txn.commit().await?;
 
     if let Some(mut record) = options_only_record {
@@ -1103,24 +1228,17 @@ pub(crate) async fn discover_dhcp(
         return Ok(Response::new(record));
     }
 
-    // Permit from the top of discover_dhcp is still held here; the earlier
-    // transaction committed, but the allocation path below takes the same
-    // segment locks, so one permit covers the whole request.
-
-    let record = db::dhcp_record::find_by_mac_address(
-        api.pg_pool(),
-        &parsed_mac,
-        &machine_interface.segment_id,
-        address_family,
-    )
-    .await?
-    .ok_or_else(|| CarbideError::NotFoundError {
-        kind: "DHCP record",
-        id: format!(
-            "{parsed_mac} (segment {}, {:?})",
-            machine_interface.segment_id, address_family
-        ),
-    })?;
+    let record = match reserved_record {
+        Some(record) => record,
+        None => db::dhcp_record::find_by_mac_address(
+            api.pg_pool(),
+            &parsed_mac,
+            &machine_interface.segment_id,
+            address_family,
+        )
+        .await?
+        .ok_or_else(missing_record)?,
+    };
     let mut record: rpc::DhcpRecord = record.into();
 
     record.ntp_servers = api

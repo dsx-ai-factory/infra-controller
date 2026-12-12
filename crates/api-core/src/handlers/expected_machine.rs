@@ -186,10 +186,10 @@ fn validate_expected_machine_for_insert(machine: &ExpectedMachine) -> Result<(),
 
 /// Validate retain-hbn-config-on-boot configuration rules.
 ///
-/// A machine with a retain-hbn-config-on-boot is meant to be able to perform
-/// a full power cycle while NICo, including its DHCP service, is entirely offline. A control-plane machine must complete a full power-on cycle while the
-/// Therefore, the host BMC, and DPU BMC, and BMC must all be configured as
-/// `Fixed` or `Retained` interfaces.
+/// This designation lets a configured machine power-cycle while NICo and its
+/// DHCP service are offline. The Host BMC, DPU BMC, and DPU OS therefore need
+/// `Fixed`, `Retained`, or `Preserved` addresses. The learned policies provide
+/// those addresses after initial DHCP, not before the first allocation.
 ///
 /// The Host BMC is judged through `effective_host_bmc`, because
 /// `normalize_host_bmc` deliberately leaves a legacy-only declaration in the
@@ -209,7 +209,7 @@ fn validate_retain_hbn_config_on_boot_designation(
     let host_bmc = machine.effective_host_bmc();
     if host_bmc.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Dynamic {
         return Err(CarbideError::InvalidArgument(format!(
-            "host bmc {}: a control-plane machine requires a fixed or retained \
+            "host bmc {}: a control-plane machine requires a fixed, retained, or preserved \
              ip_allocation on every {} interface, not dynamic",
             host_bmc.identity(),
             host_bmc.role,
@@ -229,8 +229,8 @@ fn validate_retain_hbn_config_on_boot_designation(
                 .any(|interface| interface.role == required)
             {
                 return Err(CarbideError::InvalidArgument(format!(
-                    "a control-plane machine must declare a {required} interface with a fixed or \
-                     retained ip_allocation, because an undeclared one uses dynamic"
+                    "a control-plane machine must declare a {required} interface with a fixed, \
+                     retained, or preserved ip_allocation, because an undeclared one uses dynamic"
                 )));
             }
         }
@@ -243,9 +243,17 @@ fn validate_retain_hbn_config_on_boot_designation(
         ) {
             continue;
         }
+        if interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved) {
+            interface.require_mac_address().map_err(|message| {
+                CarbideError::InvalidArgument(format!(
+                    "interfaces entry {}: preserved management allocation requires a DHCP-addressable MAC for retainHbnConfigOnBoot: {message}",
+                    interface.identity(),
+                ))
+            })?;
+        }
         if interface.resolved_ip_allocation() == ExpectedInterfaceIpAllocation::Dynamic {
             return Err(CarbideError::InvalidArgument(format!(
-                "interfaces entry {}: a control-plane machine requires a fixed or retained \
+                "interfaces entry {}: a control-plane machine requires a fixed, retained, or preserved \
                  ip_allocation on every {} interface, not dynamic",
                 interface.identity(),
                 interface.role,
@@ -284,6 +292,7 @@ impl<'a> ExpectedMachineWrite<'a> {
         machine: ExpectedMachine,
     ) -> Result<Self, CarbideError> {
         validate_expected_machine_for_insert(&machine)?;
+        validate_preserved_interface_topology(txn, &machine).await?;
         let changed_loopbacks = changed_loopbacks_for_update(txn, &machine).await?;
         validate_loopback_ownership(txn, common_pools, &changed_loopbacks).await?;
         Ok(Self {
@@ -824,6 +833,13 @@ async fn apply_machine_patches(
     }
     let mut txn = api.txn_begin().await?;
     let mut preallocations = Vec::new();
+    if patches.len() > 1 {
+        let ids = patches
+            .iter()
+            .map(|patch| patch.expected_machine_id)
+            .collect::<Vec<_>>();
+        db::expected_machine::lock_batch_for_update(&mut txn, &ids).await?;
+    }
     for patch in patches {
         match apply_machine_patch(&mut txn, &api.common_pools, patch, &preallocator).await {
             Ok(applied) => preallocations.extend(applied),
@@ -1078,6 +1094,39 @@ pub(crate) async fn delete_all(
     txn.commit().await?;
 
     Ok(tonic::Response::new(()))
+}
+
+/// Reject Preserved when discovery has already identified a DPU-served Host
+/// link. `machine` is the proposed inventory and `txn` reads its current physical
+/// associations. A simultaneous discovery/policy edit remains separate work.
+async fn validate_preserved_interface_topology(
+    txn: &mut sqlx::PgConnection,
+    machine: &ExpectedMachine,
+) -> Result<(), CarbideError> {
+    let host_bmc = machine.effective_host_bmc();
+    for declaration in machine
+        .data
+        .interfaces
+        .iter()
+        .chain(std::iter::once(&host_bmc))
+    {
+        if declaration.ip_allocation != Some(ExpectedInterfaceIpAllocation::Preserved) {
+            continue;
+        }
+        let Some(mac) = declaration.mac_address else {
+            continue;
+        };
+        for interface in db::machine_interface::find_by_mac_address(&mut *txn, mac).await? {
+            if interface.attached_dpu_machine_id.is_some()
+                && interface.attached_dpu_machine_id.map(Into::into) != interface.machine_id
+            {
+                return Err(CarbideError::InvalidArgument(format!(
+                    "preserved is not supported for DPU-backed host admin interface {mac}; its IP follows the host when its primary DPU changes",
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reject invalid expected-interface allocation and primary declarations.
@@ -1699,6 +1748,11 @@ async fn process_batch_operations(
     let mut ordered_results = Vec::with_capacity(prepared.len());
     let mut preallocations = Vec::new();
 
+    if op.is_update() && prepared.len() > 1 {
+        let ids = prepared.iter().map(|(_, _, id, _)| *id).collect::<Vec<_>>();
+        db::expected_machine::lock_batch_for_update(&mut txn, &ids).await?;
+    }
+
     for (request_index, machine, id, parsed_mac) in prepared {
         let (result_machine, operation_preallocations) = match apply_operation(
             op,
@@ -1929,6 +1983,16 @@ mod tests {
                     expect: Yields(()),
                 },
                 Case {
+                    scenario: "DPU OS explicitly preserved",
+                    input: (
+                        Some(true),
+                        ExpectedInterfaceRole::DpuOs,
+                        Some(ExpectedInterfaceIpAllocation::Preserved),
+                        false,
+                    ),
+                    expect: Yields(()),
+                },
+                Case {
                     scenario: "host data NIC stays unconstrained",
                     input: (Some(true), ExpectedInterfaceRole::Host, None, false),
                     expect: Yields(()),
@@ -1968,6 +2032,34 @@ mod tests {
                 .map_err(drop)
             },
         );
+    }
+
+    /// A name-only inventory entry cannot preserve a DHCP-learned management
+    /// address: DHCP matches declarations by MAC, not the Astra interface name.
+    #[test]
+    fn retain_hbn_preserved_management_requires_a_mac() {
+        let mut machine = ExpectedMachine {
+            id: None,
+            bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            data: ExpectedMachineData {
+                dpu_policy: HostDpuPolicy::Ignore,
+                interfaces: vec![ExpectedInterface {
+                    physical_ifname: Some("enp1s0".into()),
+                    role: ExpectedInterfaceRole::DpuOs,
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Preserved),
+                    ..Default::default()
+                }],
+                host_lifecycle_profile: model::expected_machine::HostLifecycleProfile {
+                    retain_hbn_config_on_boot: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        let error = validate_retain_hbn_config_on_boot_designation(&machine).unwrap_err();
+        assert!(error.to_string().contains("MAC"));
+        machine.data.interfaces[0].mac_address = Some("02:00:00:00:00:02".parse().unwrap());
+        validate_retain_hbn_config_on_boot_designation(&machine).unwrap();
     }
 
     /// A DPU interface that is never declared takes a dynamic lease when its MAC

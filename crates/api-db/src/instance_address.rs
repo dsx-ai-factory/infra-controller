@@ -950,7 +950,7 @@ impl AssignIpsFrom<OverlayAddressAllocation> for InstanceInterfaceConfig {
 
 /// Select an SVI without overlapping the segment's stored instance prefixes.
 /// HostInband uses this allocator but shares the physical address namespace,
-/// so it must also skip parked physical addresses. Tenant VPCs remain independent.
+/// so it must also skip MAC-reserved physical addresses. Tenant VPCs remain independent.
 pub async fn allocate_svi_ip(
     // Note: This is a crate::Transaction, not a PgConnection, because we will be doing table locking,
     // which must happen in a transaction.
@@ -961,7 +961,7 @@ pub async fn allocate_svi_ip(
     if segment.config.segment_type == NetworkSegmentType::HostInband {
         for prefix in &segment.prefixes {
             busy_ips.extend(
-                crate::machine_interface_address::parked_addresses_in_prefix(
+                crate::machine_interface_address::reserved_addresses_in_prefix(
                     txn.as_mut(),
                     prefix.prefix,
                 )

@@ -89,6 +89,7 @@ struct AdminInterfaceForReconcileRow {
     mac_address: MacAddress,
     address: Option<IpAddr>,
     allocation_type: Option<AllocationType>,
+    reserved_by_mac: Option<MacAddress>,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +106,10 @@ mod collection;
 pub use collection::MachineInterfaces;
 
 mod host_address_candidates;
+mod preserved;
+
+use preserved::DhcpReservation;
+pub use preserved::release_parked_for_fixed_address;
 
 #[cfg(test)]
 mod allocation_benchmark;
@@ -1089,7 +1094,26 @@ async fn find_or_create_machine_interface_inner(
         Some(_) => {
             let mut ifcs = find_by_mac_address(&mut *txn, mac_address).await?;
             match ifcs.len() {
-                1 => Ok(ifcs.remove(0)),
+                1 => {
+                    let mut interface = ifcs.remove(0);
+                    if let Some(family) = address_family
+                        && let Some(expected) = expected_interface.as_ref()
+                        && expected.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved)
+                    {
+                        lock_for_address_assignment(txn, interface.id).await?;
+                        interface = find_one(&mut *txn, interface.id).await?;
+                        preserved::relocate_observation(
+                            txn,
+                            &mut interface,
+                            relays,
+                            expected,
+                            family,
+                            locked_segment_ids,
+                        )
+                        .await?;
+                    }
+                    Ok(interface)
+                }
                 n => {
                     let relaystr = relays.iter().join(", ");
                     tracing::warn!(
@@ -1500,9 +1524,35 @@ async fn validate_existing_mac_and_create_inner(
                 "No existing machine_interface with mac address exists yet, creating one",
             );
 
+            if address_family.is_none()
+                && expected_interface.as_ref().is_some_and(|interface| {
+                    interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved)
+                })
+            {
+                return Err(DatabaseError::FailedPrecondition(
+                    "Preserved allocation requires an address-family-specific DHCP request".into(),
+                ));
+            }
+
             let mut network_segments =
                 network_segments_for_dhcp_relays(&mut *txn, relays, expected_interface.as_ref())
                     .await?;
+
+            let reservation = match address_family {
+                Some(family) => {
+                    let policy = expected_interface
+                        .as_ref()
+                        .and_then(|interface| interface.ip_allocation);
+                    let policy = policy.filter(|policy| {
+                        *policy == ExpectedInterfaceIpAllocation::Preserved
+                            || network_segments.iter().all(|segment| {
+                                segment.config.segment_type != NetworkSegmentType::Tenant
+                            })
+                    });
+                    DhcpReservation::for_policy(txn, mac_address, family, policy).await?
+                }
+                None => DhcpReservation::Unchanged,
+            };
 
             if !network_segments.is_empty() {
                 let exact_segment_ids =
@@ -1524,7 +1574,9 @@ async fn validate_existing_mac_and_create_inner(
                     .iter()
                     .filter(|segment| authoritative_segment_ids.contains(&segment.id))
                 {
-                    validate_dynamic_allocation(segment, mac_address)?;
+                    if reservation.restored_address().is_none() {
+                        validate_dynamic_allocation(segment, mac_address)?;
+                    }
                 }
 
                 if !exact_segment_ids.is_empty() {
@@ -1532,6 +1584,25 @@ async fn validate_existing_mac_and_create_inner(
                     // only prefix candidates and keeps fallback behavior; exact
                     // DHCPv6 fails on that segment if it is v6-disabled or exhausted.
                     network_segments.retain(|segment| exact_segment_ids.contains(&segment.id));
+                }
+
+                if let Some(address) = reservation.restored_address() {
+                    if !network_segments.iter().any(|segment| {
+                        segment
+                            .prefixes
+                            .iter()
+                            .any(|prefix| prefix.prefix.contains(address))
+                    }) {
+                        return Err(DatabaseError::FailedPrecondition(format!(
+                            "reserved address {address} for MAC {mac_address} does not belong to the DHCP relay's candidate segments",
+                        )));
+                    }
+                    network_segments.retain(|segment| {
+                        segment
+                            .prefixes
+                            .iter()
+                            .any(|prefix| prefix.prefix.contains(address))
+                    });
                 }
 
                 if let Some(address_family) = address_family {
@@ -1569,13 +1640,31 @@ async fn validate_existing_mac_and_create_inner(
                         segment.id,
                     )));
                 }
-                let allocation_type = match expected_interface
-                    .as_ref()
-                    .map(ExpectedInterface::resolved_ip_allocation)
-                {
-                    Some(ExpectedInterfaceIpAllocation::Retained) => AllocationType::Static,
-                    _ => AllocationType::Dhcp,
-                };
+                for segment in &network_segments {
+                    reservation.validate_segment(segment, mac_address)?;
+                }
+                if reservation.restored_address().is_some() {
+                    let segment = &network_segments[0];
+                    let interface = create_without_addresses(
+                        txn,
+                        segment,
+                        &mac_address,
+                        expected_primary_interface.unwrap_or(true),
+                        interface_type,
+                        retained_window,
+                    )
+                    .await?;
+                    reservation.restore(txn, interface.id, mac_address).await?;
+                    sync_hostname_after_address_assignment(
+                        txn,
+                        interface.id,
+                        segment.config.subdomain_id,
+                    )
+                    .await?;
+                    return find_one(txn, interface.id).await;
+                }
+                reservation.release(txn, mac_address).await?;
+                let allocation_type = initial_dhcp_allocation_type(expected_interface.as_ref());
                 let interface = create_dynamic(
                     txn,
                     &network_segments,
@@ -1585,6 +1674,9 @@ async fn validate_existing_mac_and_create_inner(
                     allocation_type,
                 )
                 .await?;
+                if let Some(family) = address_family {
+                    reservation.mark(txn, interface.id, family).await?;
+                }
                 restore_retained_boot_interface(txn, interface, retained_window).await
             } else {
                 Err(DatabaseError::FailedPrecondition(format!(
@@ -1632,6 +1724,28 @@ async fn validate_existing_mac_and_create_inner(
                 }
                 None => true,
             };
+            if apply_expected_allocation
+                && let Some(family) = address_family
+                && let Some(expected) = expected_interface.as_ref()
+                && matches!(
+                    expected.ip_allocation,
+                    Some(
+                        ExpectedInterfaceIpAllocation::Preserved
+                            | ExpectedInterfaceIpAllocation::Dynamic
+                            | ExpectedInterfaceIpAllocation::Retained
+                    )
+                )
+            {
+                preserved::relocate_observation(
+                    txn,
+                    &mut existing_interface,
+                    relays,
+                    expected,
+                    family,
+                    locked_segment_ids,
+                )
+                .await?;
+            }
             reconcile_interface_segment(
                 txn,
                 &mut existing_interface,
@@ -1710,6 +1824,7 @@ pub async fn preallocate_machine_interface(
             segment_type_guard: None,
             require_managed_prefix: false,
             from_expected_machine: false,
+            explicit_fixed_owner: None,
         },
         retained_window,
     )
@@ -1732,6 +1847,7 @@ pub async fn preallocate_bmc_machine_interface(
             segment_type_guard: None,
             require_managed_prefix: false,
             from_expected_machine: false,
+            explicit_fixed_owner: None,
         },
         retained_window,
     )
@@ -1743,9 +1859,19 @@ pub async fn preallocate_bmc_machine_interface(
 /// The fixed address is applied only before this family's first stateful
 /// allocation. Role-derived interface settings apply to a new or unassociated
 /// row, but ExpectedMachine does not reclassify an already-associated interface.
+///
+/// # Arguments
+///
+/// * `txn` - Transaction containing inventory reconciliation and allocation.
+/// * `expected_interface` - Fixed address and role settings to apply.
+/// * `explicit_fixed_owner` - Owning ExpectedMachine's BMC MAC when
+///   `has_explicit_fixed_policy` is true, including the scalar Host BMC policy.
+///   `None` means legacy inference, which cannot release a reservation.
+/// * `retained_window` - Retention window for a newly created boot interface.
 pub async fn preallocate_expected_machine_interface(
     txn: &mut PgConnection,
     expected_interface: &ExpectedInterface,
+    explicit_fixed_owner: Option<MacAddress>,
     retained_window: Option<chrono::Duration>,
 ) -> DatabaseResult<()> {
     let mac_address = expected_interface
@@ -1770,6 +1896,7 @@ pub async fn preallocate_expected_machine_interface(
             segment_type_guard: expected_interface.segment_type_guard(),
             require_managed_prefix: !expected_interface.allows_static_assignments_fallback(),
             from_expected_machine: true,
+            explicit_fixed_owner,
         },
         retained_window,
     )
@@ -1794,6 +1921,9 @@ struct PreallocationOptions {
     require_managed_prefix: bool,
     /// Restrict addresses to first allocation and metadata to unassociated rows.
     from_expected_machine: bool,
+    /// BMC MAC of the explicit Fixed declaration's owner, checked before release.
+    /// Inferred Fixed assignments cannot replace a previous reservation.
+    explicit_fixed_owner: Option<MacAddress>,
 }
 
 /// If a machine interface row already exists for `mac_address`, reconcile it
@@ -1854,7 +1984,7 @@ async fn reconcile_existing_preallocation(
             )
             .await?;
             lock_for_address_assignment(&mut allocation_txn, iface.id).await?;
-            let locked_interface = find_one(&mut allocation_txn, iface.id).await?;
+            let mut locked_interface = find_one(&mut allocation_txn, iface.id).await?;
             if can_apply_expected_allocation(
                 &mut allocation_txn,
                 iface.id,
@@ -1862,6 +1992,27 @@ async fn reconcile_existing_preallocation(
             )
             .await?
             {
+                if let Some(owner) = options.explicit_fixed_owner {
+                    // An options-only row can predate the Fixed declaration.
+                    // Only an actual parked owner permits moving that row;
+                    // initialized families and removal history remain authoritative.
+                    let replaced_parked_address = release_parked_for_fixed_address(
+                        &mut allocation_txn,
+                        mac_address,
+                        static_ip,
+                        target_segment,
+                        owner,
+                    )
+                    .await?;
+                    if replaced_parked_address {
+                        preserved::relocate_observation_to_segment(
+                            &mut allocation_txn,
+                            &mut locked_interface,
+                            target_segment,
+                        )
+                        .await?;
+                    }
+                }
                 reconcile_existing_preallocation_address(
                     &mut allocation_txn,
                     &locked_interface,
@@ -2056,6 +2207,16 @@ async fn preallocate_machine_interface_with_options(
     let result = if options.from_expected_machine {
         let mut allocation_txn = Transaction::begin_inner(txn).await?;
         lock_network_segment_exclusive(&mut allocation_txn, &segment).await?;
+        if let Some(owner) = options.explicit_fixed_owner {
+            release_parked_for_fixed_address(
+                &mut allocation_txn,
+                mac_address,
+                static_ip,
+                &segment,
+                owner,
+            )
+            .await?;
+        }
         let result = create_with_type(
             &mut allocation_txn,
             std::slice::from_ref(&segment),
@@ -2654,6 +2815,20 @@ pub async fn lock_network_segments_exclusive(
             .map_err(|e| DatabaseError::query(query, e))?;
     }
     Ok(())
+}
+
+/// Try the allocator's exclusive lock without waiting behind a transaction
+/// that may need interface rows already locked by this caller.
+pub(crate) async fn try_lock_network_segment_exclusive(
+    txn: &mut PgConnection,
+    segment_id: NetworkSegmentId,
+) -> DatabaseResult<bool> {
+    let query = "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))";
+    sqlx::query_scalar(query)
+        .bind(format!("network_segment.{segment_id}"))
+        .fetch_one(txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
 }
 
 /// Acquire shared segment locks in ascending ID order within a transaction.
@@ -3273,6 +3448,7 @@ pub async fn create_host_machine_dpu_interface_proactively(
             id: dpu_id.to_string(),
         })??;
 
+    preserved::reject_preserved_host_admin_link(txn, host_mac).await?;
     let mut interfaces = find_by_mac_address(&mut *txn, host_mac).await?;
     let machine_interface = match interfaces.len() {
         0 => {
@@ -3705,8 +3881,9 @@ async fn repair_admin_addresses_for_host(
 
     if let Some((primary_index, primary_segment)) = primary_to_repair {
         // Repair the active interface first. If a dormant DPU-backed interface already owns a
-        // same-segment DHCP address, move it so the host keeps its current admin IP across
-        // primary-DPU changes. If there is no reusable address, allocate only the missing family.
+        // same-segment unmarked DHCP address, move it across primary-DPU changes.
+        // MAC-owned rows stay with their original interface; allocate a fresh
+        // address when no reusable donor exists, and only for the missing family.
         let missing_families =
             families_missing_on_primary(&interfaces[primary_index], primary_segment)
                 .collect::<Vec<_>>();
@@ -3738,9 +3915,17 @@ async fn repair_admin_addresses_for_host(
                     .push(MachineInterfaceAddressWithType {
                         address: donor_address.address,
                         allocation_type: AllocationType::Dhcp,
+                        reserved_by_mac: None,
                     });
                 active_config_changed = true;
             } else {
+                // An already adopted link can keep a marked sibling family,
+                // but fresh allocations cannot use a Preserved declaration.
+                preserved::reject_preserved_host_admin_policy(
+                    txn.as_pgconn(),
+                    interfaces[primary_index].mac_address,
+                )
+                .await?;
                 // Existing addresses and donor transfers remain valid on Reserved segments;
                 // only a new pool allocation requires Dynamic allocation policy.
                 validate_dynamic_allocation(
@@ -3763,6 +3948,7 @@ async fn repair_admin_addresses_for_host(
                             .map(|address| MachineInterfaceAddressWithType {
                                 address,
                                 allocation_type: AllocationType::Dhcp,
+                                reserved_by_mac: None,
                             }),
                     );
                 // The allocation also re-derives the hostname; refresh our local
@@ -3776,7 +3962,7 @@ async fn repair_admin_addresses_for_host(
         }
     }
 
-    // Remove DHCP allocations from dormant interfaces and make addressless
+    // Remove unmarked DHCP allocations from dormant interfaces and make addressless
     // rows DNS-silent with deterministic MAC-derived hostnames. This cleanup is intentionally not
     // reported as an active config change by itself.
     for interface in interfaces
@@ -3784,11 +3970,9 @@ async fn repair_admin_addresses_for_host(
         .filter(|interface| is_dormant_link(interface))
     {
         let deleted = delete_dhcp_addresses_from_interface(txn.as_pgconn(), interface.id).await?;
-        if !deleted.is_empty() {
-            interface
-                .addresses
-                .retain(|address| address.allocation_type != AllocationType::Dhcp);
-        }
+        interface
+            .addresses
+            .retain(|address| !deleted.contains(&address.address));
 
         if interface.addresses.is_empty() {
             // This interface has lost all its IP addresses. The IP style parks
@@ -3956,10 +4140,9 @@ fn dormant_links(
 }
 
 fn has_dhcp_address(interface: &AdminInterfaceForReconcile) -> bool {
-    interface
-        .addresses
-        .iter()
-        .any(|address| address.allocation_type == AllocationType::Dhcp)
+    interface.addresses.iter().any(|address| {
+        address.allocation_type == AllocationType::Dhcp && address.reserved_by_mac.is_none()
+    })
 }
 
 fn addresses_of(interface: &AdminInterfaceForReconcile) -> Vec<IpAddr> {
@@ -4016,7 +4199,8 @@ SELECT
         AND mi.attached_dpu_machine_id != mi.machine_id AS is_dpu_backed_host_link,
     mi.mac_address,
     mia.address,
-    mia.allocation_type
+    mia.allocation_type,
+    mia.reserved_by_mac
 FROM machine_interfaces mi
 JOIN network_segments ns ON ns.id = mi.segment_id
 LEFT JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
@@ -4089,6 +4273,7 @@ async fn load_host_admin_interfaces(
                 .push(MachineInterfaceAddressWithType {
                     address,
                     allocation_type,
+                    reserved_by_mac: row.reserved_by_mac,
                 });
         }
     }
@@ -4192,7 +4377,7 @@ fn segments_by_id(segments: &[NetworkSegment]) -> HashMap<NetworkSegmentId, &Net
         .collect()
 }
 
-/// Finds an existing same-segment DHCP address that can be reused by the primary interface.
+/// Finds an unmarked same-segment DHCP address the primary interface can reuse.
 fn find_reusable_dhcp_address(
     interfaces: &[AdminInterfaceForReconcile],
     primary_index: usize,
@@ -4213,6 +4398,7 @@ fn find_reusable_dhcp_address(
                 .iter()
                 .find(|address| {
                     address.allocation_type == AllocationType::Dhcp
+                        && address.reserved_by_mac.is_none()
                         && address.address.is_address_family(family)
                 })
                 .cloned()
@@ -4238,6 +4424,7 @@ FROM machine_interfaces source_interface, machine_interfaces destination_interfa
 WHERE mia.interface_id = $2
   AND mia.address = $3::inet
   AND mia.allocation_type = $4
+  AND mia.reserved_by_mac IS NULL
   AND source_interface.id = $2
   AND destination_interface.id = $1
   AND source_interface.segment_id = destination_interface.segment_id
@@ -4262,12 +4449,12 @@ RETURNING mia.address"#;
     }
 }
 
-/// Deletes all DHCP addresses from an interface and returns the deleted addresses.
+/// Deletes unmarked DHCP addresses from an interface and returns those addresses.
 async fn delete_dhcp_addresses_from_interface(
     txn: &mut PgConnection,
     interface_id: MachineInterfaceId,
 ) -> DatabaseResult<Vec<IpAddr>> {
-    let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1 AND allocation_type = $2 RETURNING address";
+    let query = "DELETE FROM machine_interface_addresses WHERE interface_id = $1 AND allocation_type = $2 AND reserved_by_mac IS NULL RETURNING address";
     let removed: Vec<IpAddr> = sqlx::query_scalar(query)
         .bind(interface_id)
         .bind(AllocationType::Dhcp)
@@ -4547,6 +4734,69 @@ async fn reconcile_interface_segment_candidates(
     Ok(())
 }
 
+/// Map the first-allocation `expected` policy to the existing address type.
+/// The independent MAC marker distinguishes Preserved from ordinary Static.
+fn initial_dhcp_allocation_type(expected: Option<&ExpectedInterface>) -> AllocationType {
+    match expected.map(ExpectedInterface::resolved_ip_allocation) {
+        Some(
+            ExpectedInterfaceIpAllocation::Retained | ExpectedInterfaceIpAllocation::Preserved,
+        ) => AllocationType::Static,
+        _ => AllocationType::Dhcp,
+    }
+}
+
+/// Initialize a missing DHCP family using its current explicit declaration.
+///
+/// Pass `None` for a previously initialized family: renewal must not adopt a
+/// later inventory edit. The caller holds the segment and interface locks and
+/// removes any SLAAC observation before this call. Reservation release, restore,
+/// or marking commits only with the caller's successful DHCP allocation.
+pub async fn initialize_dhcp_address_for_family(
+    txn: &mut PgConnection,
+    interface: &MachineInterfaceSnapshot,
+    segment: &NetworkSegment,
+    family: IpAddressFamily,
+    expected: Option<&ExpectedInterface>,
+) -> DatabaseResult<()> {
+    let policy = expected
+        .and_then(|interface| interface.ip_allocation)
+        .filter(|policy| {
+            *policy == ExpectedInterfaceIpAllocation::Preserved
+                || segment.config.segment_type != NetworkSegmentType::Tenant
+        });
+    if policy == Some(ExpectedInterfaceIpAllocation::Preserved)
+        && interface.attached_dpu_machine_id.is_some()
+        && interface.attached_dpu_machine_id.map(Into::into) != interface.machine_id
+    {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "cannot preserve an address on DPU-served Host admin interface {}: its address follows the host when its primary DPU changes",
+            interface.mac_address,
+        )));
+    }
+    let reservation =
+        DhcpReservation::for_policy(txn, interface.mac_address, family, policy).await?;
+    reservation.validate_segment(segment, interface.mac_address)?;
+    if reservation.restored_address().is_some() {
+        reservation
+            .restore(txn, interface.id, interface.mac_address)
+            .await?;
+        sync_hostname_after_address_assignment(txn, interface.id, segment.config.subdomain_id)
+            .await?;
+        return Ok(());
+    }
+    validate_dynamic_allocation(segment, interface.mac_address)?;
+    reservation.release(txn, interface.mac_address).await?;
+    allocate_address_for_family(
+        txn,
+        interface.id,
+        segment,
+        family,
+        initial_dhcp_allocation_type(expected),
+    )
+    .await?;
+    reservation.mark(txn, interface.id, family).await
+}
+
 /// Allocate pool addresses of `allocation_type` for one missing family.
 ///
 /// Other families and the caller's prior writes are unchanged. The interface must
@@ -4557,7 +4807,7 @@ async fn reconcile_interface_segment_candidates(
 /// Ownership races retry within savepoints up to `HOST_ALLOCATION_MAX_ATTEMPTS`,
 /// then return `Internal`. Prefix exhaustion returns `ResourceExhausted`; candidate
 /// lock contention returns `TryAgain` at the end of the prefix or scan budget.
-pub async fn allocate_address_for_family(
+async fn allocate_address_for_family(
     txn: &mut PgConnection,
     interface_id: MachineInterfaceId,
     segment: &NetworkSegment,

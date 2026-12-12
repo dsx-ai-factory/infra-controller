@@ -3454,6 +3454,8 @@ func (DpuMode) EnumDescriptor() ([]byte, []int) {
 //   - BMC_IP_ALLOCATION_TYPE_FIXED: the operator-specified `bmc_ip_address` (static).
 //   - BMC_IP_ALLOCATION_TYPE_RETAINED: an auto-allocated DHCP address that stays
 //     static for the lifetime of its machine-interface record.
+//   - BMC_IP_ALLOCATION_TYPE_PRESERVED: learn through stateful DHCP and reserve
+//     the address for this BMC MAC across interface deletion. No fixed address.
 //
 // On create, omission and `BMC_IP_ALLOCATION_TYPE_UNSPECIFIED` mean AUTO. On
 // single and batch update, omission preserves the effective Host BMC policy,
@@ -3468,6 +3470,10 @@ const (
 	BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_DYNAMIC     BmcIpAllocationType = 2
 	BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_FIXED       BmcIpAllocationType = 3
 	BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_RETAINED    BmcIpAllocationType = 4
+	// Learn through stateful DHCP and reserve the address for this BMC MAC across
+	// interface deletion. Cannot be combined with bmc_ip_address. Requires Core
+	// and CLI versions that support Preserved; older readers are incompatible.
+	BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED BmcIpAllocationType = 5
 )
 
 // Enum value maps for BmcIpAllocationType.
@@ -3478,6 +3484,7 @@ var (
 		2: "BMC_IP_ALLOCATION_TYPE_DYNAMIC",
 		3: "BMC_IP_ALLOCATION_TYPE_FIXED",
 		4: "BMC_IP_ALLOCATION_TYPE_RETAINED",
+		5: "BMC_IP_ALLOCATION_TYPE_PRESERVED",
 	}
 	BmcIpAllocationType_value = map[string]int32{
 		"BMC_IP_ALLOCATION_TYPE_UNSPECIFIED": 0,
@@ -3485,6 +3492,7 @@ var (
 		"BMC_IP_ALLOCATION_TYPE_DYNAMIC":     2,
 		"BMC_IP_ALLOCATION_TYPE_FIXED":       3,
 		"BMC_IP_ALLOCATION_TYPE_RETAINED":    4,
+		"BMC_IP_ALLOCATION_TYPE_PRESERVED":   5,
 	}
 )
 
@@ -5895,8 +5903,9 @@ func (OperatingSystemType) EnumDescriptor() ([]byte, []int) {
 }
 
 // Identifies which machine endpoint owns an entry in `ExpectedMachine.host_nics`.
-// Physical-interface roles accept Dynamic, Fixed, and Retained allocation plus
-// the optional segment guard, and derive interface type and primary behavior.
+// Physical-interface roles accept Dynamic, Fixed, Retained, and Preserved
+// allocation plus the optional segment guard, and derive interface type and
+// primary behavior.
 // DpuLoopback accepts only Fixed allocation, explicit or inferred from fixed_ip,
 // and rejects physical-interface settings.
 //
@@ -5999,6 +6008,35 @@ const (
 	// address is not converted back to DHCP if the policy later changes. The
 	// segment guard must match the relay's selected segment when configured.
 	ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED ExpectedInterfaceIpAllocation = 3
+	// Learn each family's first stateful DHCP address as Static and reserve it
+	// for this MAC across interface deletion. A compatible new lifetime restores
+	// the same address. An incompatible relay, prefix or segment guard returns an
+	// error without releasing the reservation. An explicitly different policy
+	// releases it only with a successful new allocation; omission does not.
+	// Existing stateful allocations remain unchanged. SLAAC and INFO_REQUEST
+	// are observations, not stateful initialization; a later stateful request
+	// may replace the observed address when restoring the reservation.
+	// Supports Host, DpuOs, DpuBmc and HostBmc on Admin, Underlay and HostInband;
+	// not Tenant, DpuLoopback or DPU-backed Host admin links. No fixed_ip allowed.
+	// A MAC is required to apply this policy. A physical_ifname-only declaration
+	// remains inventory until a MAC is supplied; DHCP cannot resolve the name.
+	//
+	// Deploy readers and writers that support Preserved before configuring it.
+	// Older Core binaries cannot deserialize its stored JSON or BMC enum value;
+	// older CLIs can fail to export JSON containing the named interface policy.
+	// Omitted policy on a matching declaration preserves it when fixed_ip presence
+	// is unchanged; explicit Unspecified resets it to inference. Older clients
+	// that replace the declaration or send Unspecified can therefore reset it.
+	// Before rollback, replace all Preserved declarations, including the scalar
+	// Host BMC policy, and inspect reserved addresses before deciding which to
+	// release. AdminFindReservedAddressIds and AdminFindReservedAddressesByIds
+	// list parked rows; AdminReleaseReservedAddresses releases them. Active
+	// markers remain until teardown. Declaration cleanup
+	// alone does not undo the newer migration history: an older nico-api migrate
+	// or Helm migration job rejects that history. Direct nico-api run does not
+	// invoke the migration command. Use a compatible migration binary; do not
+	// delete migration records to bypass this check.
+	ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED ExpectedInterfaceIpAllocation = 4
 )
 
 // Enum value maps for ExpectedInterfaceIpAllocation.
@@ -6008,12 +6046,14 @@ var (
 		1: "EXPECTED_INTERFACE_IP_ALLOCATION_DYNAMIC",
 		2: "EXPECTED_INTERFACE_IP_ALLOCATION_FIXED",
 		3: "EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED",
+		4: "EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED",
 	}
 	ExpectedInterfaceIpAllocation_value = map[string]int32{
 		"EXPECTED_INTERFACE_IP_ALLOCATION_UNSPECIFIED": 0,
 		"EXPECTED_INTERFACE_IP_ALLOCATION_DYNAMIC":     1,
 		"EXPECTED_INTERFACE_IP_ALLOCATION_FIXED":       2,
 		"EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED":    3,
+		"EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED":   4,
 	}
 )
 
@@ -43133,11 +43173,17 @@ type HostLifecycleProfile struct {
 	// If true, do not lock down the server as part of host lifecycle management. If unset or false, preserve
 	// the default behavior of locking down the server after configuring the BIOS.
 	DisableLockdown *bool `protobuf:"varint,1,opt,name=disable_lockdown,json=disableLockdown,proto3,oneof" json:"disable_lockdown,omitempty"`
-	// If true, designate the machine to retain HBN config on boot even if NICo
-	// is unavailable. The machine must declare a DPU BMC and a DPU OS interface,
-	// and the host BMC and both DPU interfaces must then use a fixed or retained
-	// IP allocation. A machine whose dpu_policy attaches no DPU declares neither.
-	// If unset or false, the machine does not retain the configuration.
+	// If true, store the offline-boot designation and validate expected management
+	// addresses. Configure HBN persistence separately. The host BMC must use fixed, retained, or preserved IP
+	// allocation. DPU BMC and DPU OS declarations are also required unless this
+	// machine explicitly selects the Ignore DPU policy; any supplied DPU management
+	// declaration must use one of those allocation policies. Inheriting a site-level
+	// Ignore policy does not waive this validation. Retained and Preserved require initial
+	// DHCP before an offline boot; selecting the policy does not convert an active
+	// Dynamic lease. Preserved DPU management declarations must specify mac_address;
+	// the Host BMC uses the machine's top-level bmc_mac_address.
+	// False removes the designation. Omission preserves the stored setting on update;
+	// a new machine with this field omitted has no offline-boot designation.
 	RetainHbnConfigOnBoot *bool `protobuf:"varint,2,opt,name=retain_hbn_config_on_boot,json=retainHbnConfigOnBoot,proto3,oneof" json:"retain_hbn_config_on_boot,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
@@ -73058,8 +73104,8 @@ type PatchExpectedMachineRequest struct {
 	// Select `bmc_ip_allocation` with `BMC_IP_ALLOCATION_TYPE_UNSPECIFIED` to
 	// reset allocation to inference from the BMC address. Unknown enum values
 	// are rejected.
-	// Selecting Dynamic or Retained allocation clears a stored fixed address;
-	// selecting a nonempty BMC address with either policy is invalid.
+	// Selecting Dynamic, Retained, or Preserved allocation clears a stored fixed address;
+	// selecting a nonempty BMC address with any of these policies is invalid.
 	//
 	// Selecting `host_nics` replaces the physical-interface entries, including an
 	// empty list. DpuLoopback entries follow the separate replacement rule below.
@@ -91760,13 +91806,14 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\bDPU_MODE\x10\x01\x12\f\n" +
 	"\bNIC_MODE\x10\x02\x12\n" +
 	"\n" +
-	"\x06NO_DPU\x10\x03*\xc9\x01\n" +
+	"\x06NO_DPU\x10\x03*\xef\x01\n" +
 	"\x13BmcIpAllocationType\x12&\n" +
 	"\"BMC_IP_ALLOCATION_TYPE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bBMC_IP_ALLOCATION_TYPE_AUTO\x10\x01\x12\"\n" +
 	"\x1eBMC_IP_ALLOCATION_TYPE_DYNAMIC\x10\x02\x12 \n" +
 	"\x1cBMC_IP_ALLOCATION_TYPE_FIXED\x10\x03\x12#\n" +
-	"\x1fBMC_IP_ALLOCATION_TYPE_RETAINED\x10\x04*'\n" +
+	"\x1fBMC_IP_ALLOCATION_TYPE_RETAINED\x10\x04\x12$\n" +
+	" BMC_IP_ALLOCATION_TYPE_PRESERVED\x10\x05*'\n" +
 	"\x18MachineValidationStarted\x12\v\n" +
 	"\aStarted\x10\x00*-\n" +
 	"\x1bMachineValidationInProgress\x12\x0e\n" +
@@ -92021,12 +92068,13 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x1eEXPECTED_INTERFACE_ROLE_DPU_OS\x10\x02\x12#\n" +
 	"\x1fEXPECTED_INTERFACE_ROLE_DPU_BMC\x10\x03\x12$\n" +
 	" EXPECTED_INTERFACE_ROLE_HOST_BMC\x10\x04\x12(\n" +
-	"$EXPECTED_INTERFACE_ROLE_DPU_LOOPBACK\x10\x05*\xda\x01\n" +
+	"$EXPECTED_INTERFACE_ROLE_DPU_LOOPBACK\x10\x05*\x8a\x02\n" +
 	"\x1dExpectedInterfaceIpAllocation\x120\n" +
 	",EXPECTED_INTERFACE_IP_ALLOCATION_UNSPECIFIED\x10\x00\x12,\n" +
 	"(EXPECTED_INTERFACE_IP_ALLOCATION_DYNAMIC\x10\x01\x12*\n" +
 	"&EXPECTED_INTERFACE_IP_ALLOCATION_FIXED\x10\x02\x12-\n" +
-	")EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED\x10\x03*\xc6\x03\n" +
+	")EXPECTED_INTERFACE_IP_ALLOCATION_RETAINED\x10\x03\x12.\n" +
+	"*EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED\x10\x04*\xc6\x03\n" +
 	"\x1cBootInterfaceSelectionSource\x12/\n" +
 	"+BOOT_INTERFACE_SELECTION_SOURCE_UNSPECIFIED\x10\x00\x124\n" +
 	"0BOOT_INTERFACE_SELECTION_SOURCE_EXPECTED_MACHINE\x10\x01\x12,\n" +

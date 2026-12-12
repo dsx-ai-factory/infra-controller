@@ -2009,9 +2009,21 @@ async fn test_update_network_segments_svi_ip_backfills_partial_dual_stack_segmen
     db::network_prefix::set_svi_ip(txn.as_mut(), ipv4_prefix.id, &ipv4_svi_ip).await?;
     txn.commit().await?;
 
-    // This used to skip the segment because any prefix already had an SVI.
-    // The desired behavior is to allocate SVI addresses for missing prefixes.
-    db_init::update_network_segments_svi_ip(&pool).await?;
+    // Ordinary DHCP contention must delay this one-shot repair, not make it
+    // return success with the IPv6 SVI still missing until another restart.
+    let mut allocator = pool.txn_begin().await?;
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *allocator)
+        .await?;
+    db::machine_interface::lock_network_segments_shared(&mut allocator, &[segment_id]).await?;
+    let backfill = db_init::update_network_segments_svi_ip(&pool);
+    tokio::pin!(backfill);
+    tokio::select! {
+        result = &mut backfill => panic!("startup did not wait for DHCP allocation: {result:?}"),
+        _ = common::postgres::wait_for_blocked_query(&pool, blocker_pid, "pg_advisory_xact_lock") => {}
+    }
+    allocator.commit().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), &mut backfill).await??;
 
     let mut segments = db::network_segment::find_by(
         &mut PgPoolReader::from(pool.clone()),

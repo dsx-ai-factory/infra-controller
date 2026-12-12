@@ -33,6 +33,12 @@ Omitted or `null` `interfaces` preserves the stored list; `[]` clears it. The `h
 accepted, but do not supply both spellings. Interface role and allocation inheritance follow
 `expected-machine patch`. An empty `fallback_dpu_serial_numbers` array clears that list.
 
+The top-level `bmc_ip_allocation` selects the Host BMC policy and overrides a supplied nested
+`host_bmc` policy on Core PATCH. When editing a nested policy in exported JSON, update or remove
+the top-level value as well. For top-level `bmc_ip_allocation`, use `"Preserved"` or `5`. Nested
+`ip_allocation` uses `"preserved"`. Omit `bmc_ip_address` and the nested `fixed_ip` when selecting
+this policy; the update clears the stored fixed BMC declaration.
+
 Omitted or `null` `host_lifecycle_profile` preserves the profile. When supplying the object, set
 `disable_lockdown` and `retain_hbn_config_on_boot` explicitly to `true` or `false`. Omitting either key inside a
 supplied object preserves that setting. An empty object preserves both settings with both

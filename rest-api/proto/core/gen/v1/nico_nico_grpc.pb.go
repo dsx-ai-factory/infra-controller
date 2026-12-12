@@ -708,6 +708,8 @@ type ForgeClient interface {
 	// It does not configure site routing, router advertisements or DHCP relays.
 	AddNetworkSegmentPrefix(ctx context.Context, in *AddNetworkSegmentPrefixRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
 	AttachNetworkSegmentToVpc(ctx context.Context, in *AttachNetworkSegmentToVpcRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
+	// Physical segments reject deletion with FAILED_PRECONDITION while DHCP
+	// holds their allocator lock. Retry after the allocation completes.
 	DeleteNetworkSegment(ctx context.Context, in *NetworkSegmentDeletionRequest, opts ...grpc.CallOption) (*NetworkSegmentDeletionResult, error)
 	// TODO: This functionality should get integrated into NetworkSegmentSearchFilter
 	NetworkSegmentsForVpc(ctx context.Context, in *VpcSearchQuery, opts ...grpc.CallOption) (*NetworkSegmentList, error)
@@ -7740,6 +7742,8 @@ type ForgeServer interface {
 	// It does not configure site routing, router advertisements or DHCP relays.
 	AddNetworkSegmentPrefix(context.Context, *AddNetworkSegmentPrefixRequest) (*NetworkSegment, error)
 	AttachNetworkSegmentToVpc(context.Context, *AttachNetworkSegmentToVpcRequest) (*NetworkSegment, error)
+	// Physical segments reject deletion with FAILED_PRECONDITION while DHCP
+	// holds their allocator lock. Retry after the allocation completes.
 	DeleteNetworkSegment(context.Context, *NetworkSegmentDeletionRequest) (*NetworkSegmentDeletionResult, error)
 	// TODO: This functionality should get integrated into NetworkSegmentSearchFilter
 	NetworkSegmentsForVpc(context.Context, *VpcSearchQuery) (*NetworkSegmentList, error)

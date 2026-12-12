@@ -4222,6 +4222,8 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
         (rpc::forge::BmcIpAllocationType::Dynamic, None),
         (rpc::forge::BmcIpAllocationType::Retained, None),
         (rpc::forge::BmcIpAllocationType::Fixed, Some("192.0.2.25")),
+        // The nested form must normalize into both public BMC representations.
+        (rpc::forge::BmcIpAllocationType::Preserved, None),
     ]
     .into_iter()
     .enumerate()
@@ -4232,8 +4234,21 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
             bmc_username: "ADMIN".into(),
             bmc_password: "PASS".into(),
             chassis_serial_number: format!("EM-BMC-ALLOC-{idx}"),
-            bmc_ip_allocation: Some(mode as i32),
+            bmc_ip_allocation: (mode != rpc::forge::BmcIpAllocationType::Preserved)
+                .then_some(mode as i32),
             bmc_ip_address: bmc_ip_address.map(str::to_string),
+            host_nics: if mode == rpc::forge::BmcIpAllocationType::Preserved {
+                vec![rpc::forge::ExpectedInterface {
+                    mac_address: Some(mac.clone()),
+                    role: Some(rpc::forge::ExpectedInterfaceRole::HostBmc as i32),
+                    ip_allocation: Some(
+                        rpc::forge::ExpectedInterfaceIpAllocation::Preserved as i32,
+                    ),
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            },
             ..Default::default()
         };
 
@@ -4260,6 +4275,37 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
             bmc_ip_address,
             "bmc_ip_address for {mode:?} should survive DB round-trip unchanged"
         );
+        if mode == rpc::forge::BmcIpAllocationType::Preserved {
+            // An omitted-policy update must retain the scalar and the nested
+            // declaration, not merely produce the right initial Add response.
+            env.api
+                .update_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+                    bmc_mac_address: mac.clone(),
+                    ..Default::default()
+                }))
+                .await?;
+            let after = env
+                .api
+                .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+                    bmc_mac_address: mac,
+                    id: None,
+                }))
+                .await?
+                .into_inner();
+            assert_eq!(after.bmc_ip_allocation, retrieved.bmc_ip_allocation);
+            assert_eq!(after.host_nics, retrieved.host_nics);
+            let host_bmc = after
+                .host_nics
+                .iter()
+                .find(|interface| {
+                    interface.role == Some(rpc::forge::ExpectedInterfaceRole::HostBmc as i32)
+                })
+                .unwrap();
+            assert_eq!(
+                host_bmc.ip_allocation,
+                Some(rpc::forge::ExpectedInterfaceIpAllocation::Preserved as i32)
+            );
+        }
     }
 
     Ok(())

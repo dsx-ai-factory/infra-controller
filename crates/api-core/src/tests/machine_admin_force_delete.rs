@@ -5303,13 +5303,13 @@ mod machine_preparation {
                         "UPDATE machines SET controller_state_version",
                     )
                     .await;
-                    // Association locks the interface before updating it. Observe
-                    // that first wait while deletion still holds the interface.
+                    // The Preserved guard locks the interface before association.
+                    // Observe that first wait while deletion still holds the row.
                     pending_at(
                         discovery.as_mut(),
                         &env.pool,
                         deleting,
-                        "FROM machine_interfaces WHERE id = $1 FOR NO KEY UPDATE",
+                        "SELECT segment_id FROM machine_interfaces WHERE id = $1 FOR UPDATE",
                     )
                     .await;
                     gate.rollback().await.unwrap();
