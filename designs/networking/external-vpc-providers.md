@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed.
+Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU.
 
 Statements about current behavior describe `main` at commit `aafad9407ad230281441dbae6ccc7cea4067ecb6`.
 
@@ -140,7 +140,9 @@ NICo's peering object is a symmetric pair today, so v1 sends each peering as imp
 
 The new segment type `External` is allowed only in External VPCs, and External VPCs allow only it. A tenant does not give prefixes at creation. The request says what to ask the provider for: bridged or routed, which address families, and an optional prefix length per family. NICo refuses families, modes or lengths the provider does not declare.
 
-Segments go from `Provisioning` to `Ready` unconditionally today. For External segments the segment controller waits until the manager has recorded the provider's prefixes and gateways as ordinary `network_prefixes` rows, so DHCP, DNS and instance addressing keep using the keys they use today. A segment has no VLAN or VNI in NICo. Those are the provider's decisions and are not exposed in the tenant API, as [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) requires.
+A bridged segment is one subnet with one gateway, and every attachment gets an address in it. A routed segment's prefix is a pool, and each attachment gets a point-to-point link of its own from it: a /31 for IPv4 and a /127 for IPv6, with the gateway on the lower address and the host on the upper one. That's the shape FNN gives a host behind a DPU, with the switch port where the DPU would be, so a host looks the same with or without a DPU.
+
+Segments go from `Provisioning` to `Ready` unconditionally today. For External segments the segment controller waits until the manager has recorded the provider's prefixes, with a bridged segment's gateway, as ordinary `network_prefixes` rows, so DHCP, DNS and instance addressing keep using the keys they use today. A segment has no VLAN or VNI in NICo. Those are the provider's decisions and are not exposed in the tenant API, as [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843) requires.
 
 After creation, only the DHCP relay targets and service prefixes may change. Prefixes, mode and families are fixed, so addresses already handed out stay valid.
 
@@ -157,9 +159,9 @@ An endpoint can carry several attachments, one per segment, which is how one por
 flowchart TB
     ep["Endpoint h-17/data0<br/>machine id and serial number<br/>logical name data0, physical identifier, MAC"]
     a1["Attachment to app, untagged<br/>10.20.0.12/24, gateway 10.20.0.1<br/>allocation handle"]
-    a2["Attachment to storage<br/>802.1q tag 3012, chosen by the provider<br/>10.30.1.7/22 and 2001:db8:30::7/64<br/>allocation handles<br/>delegated 2001:db8:30:100::/56"]
+    a2["Attachment to storage<br/>802.1q tag 3012, chosen by the provider<br/>10.30.1.7/31 and 2001:db8:30::7/127<br/>gateways 10.30.1.6 and 2001:db8:30::6<br/>allocation handles<br/>delegated 2001:db8:30:100::/56"]
     sega["Segment app, bridged, IPv4<br/>provider chose 10.20.0.0/24<br/>gateway 10.20.0.1"]
-    segb["Segment storage, routed, dual stack<br/>provider chose 10.30.0.0/22<br/>and 2001:db8:30::/64"]
+    segb["Segment storage, routed, dual stack<br/>provider chose 10.30.0.0/22<br/>and 2001:db8:30::/64<br/>a /31 and a /127 link per attachment"]
     vpc["External VPC prod, tenant org-a<br/>provider fabric-a for its whole life"]
     ep --> a1
     ep --> a2
@@ -248,7 +250,7 @@ classDiagram
     }
     class SegmentPrefix {
         string prefix
-        string gateway
+        optional string gateway
     }
     class ObjectStatus {
         State state: PENDING, READY or ERROR
@@ -262,7 +264,7 @@ classDiagram
     Segment *-- ObjectStatus
 ```
 
-`import_from` must be empty unless the provider declares `peering`, and `dhcp_relay` must be empty unless it declares `dhcp_relay`. A segment returns one prefix per allocated family once it is ready. The endpoint NICo sends:
+`import_from` must be empty unless the provider declares `peering`, and `dhcp_relay` must be empty unless it declares `dhcp_relay`. A segment returns one prefix per allocated family once it is ready. On a bridged segment the prefix carries the segment's gateway. On a routed segment it is the pool the links come from and carries none. The endpoint NICo sends:
 
 ```mermaid
 classDiagram
@@ -321,7 +323,7 @@ classDiagram
     Attachment *-- Allocation
 ```
 
-An endpoint is `READY` when every attachment in its spec is realized and every removed one is gone from the fabric. `vlan` is unset for the untagged attachment, and `addresses` has one allocation per family.
+An endpoint is `READY` when every attachment in its spec is realized and every removed one is gone from the fabric. `vlan` is unset for the untagged attachment, and `addresses` has one allocation per family. On a bridged segment an allocation has the segment's prefix length and gateway. On a routed segment it is the attachment's link: `prefix_length` is 31 or 127, `gateway` is the link's lower address and `address` its upper one.
 
 A call that needs an undeclared capability is answered `UNIMPLEMENTED`. The manager records each provider's capabilities, and NICo's API checks tenant requests against that record, so the tenant sees the refusal first.
 
@@ -386,7 +388,7 @@ The conformance suite checks invariants 3 to 6 through the contract. Invariants 
 
 ### 3.7 Delegated IPAM
 
-For External VPCs, the provider's allocations are authoritative. A segment's prefixes and gateways come from the provider. An endpoint attachment's address, prefix length, gateway and allocation handle come from the provider, one per allocated family, plus a delegated prefix per family when one was requested and the provider declares `delegated_prefixes`.
+For External VPCs, the provider's allocations are authoritative. A segment's prefixes come from the provider, and so does a bridged segment's gateway. An endpoint attachment's address, prefix length, gateway and allocation handle come from the provider, one per allocated family, plus a delegated prefix per family when one was requested and the provider declares `delegated_prefixes`. On a routed segment they describe the attachment's own link (section 3.3).
 
 NICo records the allocations on the instance interface and serves them to the host. It never allocates from an External segment itself. Allocations are released through the provider when the attachment is removed, which is the only way they are released.
 
@@ -466,7 +468,7 @@ sequenceDiagram
     A-->>M: handle, PENDING
     Note over M,A: a later pass
     M->>A: ListVpcs, ListSegments
-    A-->>M: READY at 1, prefix<br/>and gateway
+    A-->>M: READY at 1,<br/>prefix
     M->>C: handles, state,<br/>network_prefixes
     Note over C: segment Ready
     C-->>T: Ready, with the<br/>provider's prefix
@@ -560,7 +562,7 @@ v1 carries no security groups in the contract, matching [#9843](https://github.c
 
 ### 3.12 Conformance Suite and Reference Provider
 
-The `network-provider` crate ships an in-memory provider that models VPCs, segments, endpoints and allocations, and can delay realization, which is how the suite checks ordering and superseding. The conformance suite runs the same checks against the in-memory provider, against the gRPC client talking to the reference agent, and against any provider an adapter author points it at. It covers invariants 3 to 6, generation fencing, the status codes in section 3.5 and the fixed-field rule for segments. Lost responses, restarts and agent outages are covered by the manager's tests in milestones 7 and 8, which fail calls at the client and repeat them with the same generation.
+The `network-provider` crate ships an in-memory provider that models VPCs, segments, endpoints and allocations, and can delay realization, which is how the suite checks ordering and superseding. The conformance suite runs the same checks against the in-memory provider, against the gRPC client talking to the reference agent, and against any provider an adapter author points it at. It covers invariants 3 to 6, generation fencing, the status codes in section 3.5, the fixed-field rule for segments, and the addresses of each segment mode from section 3.3, including that no two attachments on a routed segment share a link. Lost responses, restarts and agent outages are covered by the manager's tests in milestones 7 and 8, which fail calls at the client and repeat them with the same generation.
 
 ### 3.13 Compatibility and Migration
 
