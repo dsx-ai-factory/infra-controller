@@ -51,9 +51,9 @@ use crate::cfg::file::{CarbideConfig, MaxConcurrentUpdates};
 use crate::{CarbideError, CarbideResult};
 
 /// `MachineUpdateManager` periodically starts upgrades of machine components.
-/// Each iteration counts outstanding module and NIC updates, then runs the
-/// [modules](machine_update_module::MachineUpdateModule) followed by the initial
-/// NIC update pass. Both use the shared automatic-update capacity limit.
+/// Each iteration counts outstanding updates and prepares idle NIC requests,
+/// then runs the [modules](machine_update_module::MachineUpdateModule) followed
+/// by NIC admission. Both use the shared automatic-update capacity limit.
 ///
 /// Config from [CarbideConfig]:
 /// * `max_concurrent_machine_updates` limits automatic updates across modules and NICs.
@@ -68,6 +68,10 @@ pub(crate) struct MachineUpdateManager {
     metrics: Option<MachineUpdateManagerMetrics>,
     host_health: HostHealthConfig,
     work_lock_manager_handle: WorkLockManagerHandle,
+    firmware_artifact_cache: Option<carbide_firmware::FirmwareArtifactCache>,
+    nic_firmware_warming: std::sync::Mutex<nic_firmware::Warming>,
+    nic_firmware_warm_requests: Arc<tokio::sync::Semaphore>,
+    nic_warm_cursor: std::sync::atomic::AtomicUsize,
 }
 
 impl MachineUpdateManager {
@@ -92,6 +96,10 @@ impl MachineUpdateManager {
             metrics: None,
             host_health: config.host_health,
             work_lock_manager_handle,
+            firmware_artifact_cache: None,
+            nic_firmware_warming: Default::default(),
+            nic_firmware_warm_requests: Arc::new(tokio::sync::Semaphore::new(2)),
+            nic_warm_cursor: std::sync::atomic::AtomicUsize::new(0),
             config,
         }
     }
@@ -134,8 +142,25 @@ impl MachineUpdateManager {
             metrics: Some(machine_update_metrics),
             host_health: config.host_health,
             work_lock_manager_handle,
+            firmware_artifact_cache: None,
+            nic_firmware_warming: Default::default(),
+            nic_firmware_warm_requests: Arc::new(tokio::sync::Semaphore::new(2)),
+            nic_warm_cursor: std::sync::atomic::AtomicUsize::new(0),
             config,
         }
+    }
+
+    /// Share the listener's cache and transfer pool for idle-update preparation.
+    /// Two preparation permits bound cache workers independently of host slots.
+    ///
+    /// # Arguments
+    /// * `cache` - Existing content cache used by authenticated Scout downloads.
+    pub(crate) fn with_firmware_artifact_cache(
+        mut self,
+        cache: carbide_firmware::FirmwareArtifactCache,
+    ) -> Self {
+        self.firmware_artifact_cache = Some(cache);
+        self
     }
 
     #[cfg(test)]
@@ -171,6 +196,7 @@ impl MachineUpdateManager {
                 _ = tick.sleep() => {},
                 _ = cancel_token.cancelled() => {
                     tracing::info!("Machine update manager stop was requested");
+                    self.shutdown_nic_warming().await;
                     return;
                 }
             }
@@ -262,6 +288,16 @@ impl MachineUpdateManager {
             .max_concurrent_machine_updates
             .max_concurrent_updates(unhealthy_count, all_count)
             .unwrap_or(MachineUpdateManager::DEFAULT_MAX_CONCURRENT_MACHINE_UPDATES); // XXX
+        // Pending idle NIC work remains allocatable and reserves no slot. Save
+        // it before DPU requests so unassigned maintenance can retain the host
+        // through both updates without an intermediate return to Ready.
+        let idle_candidates = if self.config.firmware_global.nic_firmware_updates_enabled {
+            self.prepare_idle_nic_updates(&work_lock, &snapshots)
+                .await?
+        } else {
+            self.clear_nic_warming();
+            None
+        };
         for update_module in self.update_modules.iter() {
             if (current_updating_machines.len() as i32) >= max_concurrent_updates {
                 break;
@@ -293,15 +329,18 @@ impl MachineUpdateManager {
                 .copied()
                 .collect();
         }
-        // Initial preparation may use the candidate's own queued reprovision,
-        // even when every slot is already reserved.
-        if self.config.firmware_global.nic_firmware_updates_enabled && max_concurrent_updates > 0 {
+        // Existing idle windows must finish even if their shared limit is now
+        // zero. The locked capacity check still refuses every new reservation.
+        // A shared catalog timeout defers NIC work only. Existing modules above
+        // and the metrics refresh below still run during that contention.
+        if let Some(idle_candidates) = idle_candidates {
             updates_started_count += self
-                .start_initial_nic_updates(
+                .start_nic_updates(
                     &work_lock,
                     max_concurrent_updates,
                     &mut current_updating_machines,
                     &snapshots,
+                    idle_candidates,
                 )
                 .await?;
         }

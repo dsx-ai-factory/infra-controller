@@ -687,13 +687,16 @@ pub(super) async fn persist(
                 kind: "machine",
                 id: host_id.to_string(),
             })?;
-        if let ManagedHostState::HostInit {
-            machine_state: MachineState::CheckingNicFirmware { preparation },
-        } = machine.current_state() {
+        if matches!(
+            machine.current_state(),
+            ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { .. },
+            } | ManagedHostState::Ready
+        ) {
             // Preflight has no accepted firmware operation to update. Only the
             // requested lockdown status can apply; firmware receipts cannot
             // complete this read-only check.
-            return initial::persist_status(api, &machine, preparation, &access_results).await;
+            return initial::persist_status(api, &machine, &access_results).await;
         }
         let ManagedHostState::NicFirmwareUpdating { mut operation } =
             machine.current_state().clone()

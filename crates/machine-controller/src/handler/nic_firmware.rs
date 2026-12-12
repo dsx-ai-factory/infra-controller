@@ -35,6 +35,7 @@ use state_controller::state_handler::{
 
 use crate::context::MachineStateHandlerContextObjects;
 
+pub(super) mod idle;
 pub(super) mod initial;
 
 // One attempt includes client/credential lookup and the power request. A timeout

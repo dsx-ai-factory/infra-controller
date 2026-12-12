@@ -29,6 +29,7 @@ use config_version::ConfigVersion;
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
+use super::idle::NicFirmwareIdleUpdate;
 use super::initial::{InitialNicFirmwareStage, merge_verified_card_selectors};
 use super::{NicFirmwareLockdownStep, NicFirmwareTarget};
 use crate::nic_firmware::{
@@ -52,6 +53,10 @@ pub struct NicFirmwareBaseline {
     /// including unresolved writes while new updates are disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_preparation: Option<InitialNicFirmwareStage>,
+    /// Pending read-only preparation, or a reserved maintenance window retained
+    /// through DPU updates and NIC firmware recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_update: Option<NicFirmwareIdleUpdate>,
 }
 
 /// One whole-host collection already checked against the operation's frozen targets.
@@ -970,6 +975,7 @@ mod tests {
         let legacy = serde_json::json!({"cards": [], "writes": [], "restoring": null});
         let mut baseline: NicFirmwareBaseline = serde_json::from_value(legacy.clone()).unwrap();
         assert_eq!(baseline.initial_preparation, None);
+        assert_eq!(baseline.idle_update, None);
         assert_eq!(serde_json::to_value(&baseline).unwrap(), legacy);
 
         // Rediscovery must retain the physical card from this update across a process restart.

@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Read-only NIC firmware preflight and target checks before Scout receives
-//! commands for an accepted initial update.
+//! commands for an accepted initial or idle update.
 
 use carbide_uuid::machine::HostMachineId;
 use chrono::{DateTime, Utc};
 use db::ConditionalWrite;
+use db::db_read::DbReader;
 use model::machine::nic_firmware::baseline::NicFirmwareBaseline;
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::{InitialNicFirmwareStage, NicFirmwarePreparation};
 use model::machine::nic_firmware::{
     NicFirmwareBaselineContinuation, NicFirmwareLockdownResult, NicFirmwareLockdownStep,
@@ -19,6 +21,31 @@ use rpc::forge_agent_control_response as fac;
 use super::{FirmwareLockdown, device_action, observe_request, observed_card_matches};
 use crate::api::Api;
 use crate::{CarbideError, CarbideResult};
+
+/// Read the current preparation without enrolling an otherwise idle host.
+/// The caller holds the host row when the result authorizes a Scout action or write.
+///
+/// # Arguments
+/// * `db` - Reader in the caller's transaction when the host must remain stable.
+/// * `host` - Current host state, reloaded after taking that transaction's row lock.
+pub(in crate::handlers) async fn preparation(
+    db: impl DbReader<'_>,
+    host: &HostMachine,
+) -> CarbideResult<Option<NicFirmwarePreparation>> {
+    match host.current_state() {
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } => Ok(Some(preparation.clone())),
+        ManagedHostState::Ready => {
+            let baseline = db::nic_firmware::baseline::find(db, host.id).await?;
+            Ok(match baseline.and_then(|baseline| baseline.idle_update) {
+                Some(NicFirmwareIdleUpdate::Pending { preparation, .. }) => Some(preparation),
+                _ => None,
+            })
+        }
+        _ => Ok(None),
+    }
+}
 
 /// Ask Scout first for whole-host inventory, then for the next selected card's
 /// lockdown status. Neither request changes the NIC or takes an update slot.
@@ -56,12 +83,49 @@ pub(in crate::handlers) fn action(
 /// Match the one status read that this state revision requested. Report
 /// publication and hardware dispatch can replace its inputs without advancing
 /// the state version, so read them again under the same lock as the status write.
+/// Pending idle requests stay Ready; both preparation paths advance the revision
+/// after saving a result so a delayed reply cannot qualify the next read.
+///
+/// # Arguments
+/// * `api` - Database and rollout configuration for this bounded report attempt.
+/// * `snapshot` - Host revision observed before locking; a changed revision defers the report.
+/// * `results` - Read-only lockdown results from the authenticated host report.
 pub(super) async fn persist_status(
     api: &Api,
     snapshot: &HostMachine,
-    preparation: &NicFirmwarePreparation,
     results: &[FirmwareLockdown],
 ) -> CarbideResult<bool> {
+    if matches!(snapshot.current_state(), ManagedHostState::Ready)
+        && !api
+            .runtime_config
+            .firmware_global
+            .nic_firmware_updates_enabled
+    {
+        return Ok(false);
+    }
+    let version = snapshot.current_version();
+    let version_text = version.to_string();
+    if !results.iter().any(|result| result.version == version_text) {
+        return Ok(false);
+    }
+    let mut txn = api.txn_begin().await?;
+    if matches!(
+        db::machine::lock_controller_state(&mut txn, &snapshot.id, version).await?,
+        ConditionalWrite::NotApplied(_)
+    ) {
+        return Ok(false);
+    }
+    let host = db::machine::find_one(&mut txn, &snapshot.id, Default::default())
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: snapshot.id.to_string(),
+        })?;
+    let idle = matches!(host.current_state(), ManagedHostState::Ready);
+    let Some(mut preparation) = preparation(&mut txn, &host).await? else {
+        // Allocation can withdraw an idle request without waiting for Scout's reply.
+        return Ok(false);
+    };
     let Some(index) = preparation
         .targets
         .iter()
@@ -70,8 +134,6 @@ pub(super) async fn persist_status(
         return Ok(false);
     };
     let target = &preparation.targets[index];
-    let version = snapshot.current_version();
-    let version_text = version.to_string();
     let mut matching = results.iter().filter(|r| {
         r.version == version_text
             && r.pci_name == target.pci_name
@@ -87,19 +149,6 @@ pub(super) async fn persist_status(
         ));
     }
 
-    let mut txn = api.txn_begin().await?;
-    if matches!(
-        db::machine::lock_controller_state(&mut txn, &snapshot.id, version).await?,
-        ConditionalWrite::NotApplied(_)
-    ) {
-        return Ok(false);
-    }
-    let host = db::machine::find_one(&mut txn, &snapshot.id, Default::default())
-        .await?
-        .ok_or_else(|| CarbideError::NotFoundError {
-            kind: "machine",
-            id: snapshot.id.to_string(),
-        })?;
     let dispatch = host.status.hardware_dispatch.as_ref();
     if dispatch.is_some_and(|d| d.is_pending())
         || preparation.observed_dispatch != dispatch.map(|d| d.token)
@@ -128,7 +177,6 @@ pub(super) async fn persist_status(
                 .as_ref()
                 .is_none_or(|psid| psid == &firmware.psid)
     });
-    let mut preparation = preparation.clone();
     let diagnostic = match &result.result {
         NicFirmwareLockdownResult::Status(status) if same_card => {
             if result
@@ -162,8 +210,21 @@ pub(super) async fn persist_status(
         return Ok(false);
     }
     preparation.diagnostic = diagnostic;
-    let next = ManagedHostState::HostInit {
-        machine_state: MachineState::CheckingNicFirmware { preparation },
+    let next = if idle {
+        db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+            if let Some(NicFirmwareIdleUpdate::Pending {
+                preparation: saved, ..
+            }) = &mut baseline.idle_update
+            {
+                *saved = preparation;
+            }
+        })
+        .await?;
+        ManagedHostState::Ready
+    } else {
+        ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        }
     };
     match db::machine::try_update_controller_state(
         &mut txn,

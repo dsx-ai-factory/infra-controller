@@ -432,14 +432,14 @@ fn host_card<'a>(
     Some((device, selector, pci))
 }
 
-struct CardEvidence {
+pub(super) struct CardEvidence {
     current: Vec<VerifiedNicFirmware>,
-    changes: Vec<NicFirmwarePreparationTarget>,
+    pub(super) changes: Vec<NicFirmwarePreparationTarget>,
 }
 
 /// Identify cards that need a write after comparing both live inventory and
 /// Core's saved image. Reuse lockdown readbacks only for identical candidates.
-fn card_evidence(
+pub(super) fn card_evidence(
     cards: &[SelectedCard],
     baseline: &NicFirmwareBaseline,
     report: &MlxDeviceObservation,
@@ -507,7 +507,7 @@ fn applicable_approvals<'a>(
 /// which writer last changed a card after its verification.
 /// On first discovery, matching installed and running versions suffice when
 /// Core has no saved image or possible write for the card.
-fn firmware_is_current(
+pub(super) fn firmware_is_current(
     card: &SelectedCard,
     device: &MlxDeviceInfo,
     baseline: &NicFirmwareBaseline,

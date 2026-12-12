@@ -747,6 +747,8 @@ impl InternalRBACRules {
         x.perm("GetTenantNicFirmwareConfig", vec![ForgeAdminCLI]);
         x.perm("SetTenantNicFirmwareConfig", vec![ForgeAdminCLI]);
         x.perm("GetDesiredNicFirmware", vec![ForgeAdminCLI]);
+        x.perm("RequestNicFirmwareUpdate", vec![ForgeAdminCLI]);
+        x.perm("GetNicFirmwareUpdateStatus", vec![ForgeAdminCLI]);
         x.perm("CreateSku", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GenerateSkuFromMachine", vec![ForgeAdminCLI]);
         x.perm("AssignSkuToMachine", vec![ForgeAdminCLI]);
@@ -1538,10 +1540,15 @@ mod rbac_rule_tests {
     /// that ordinary tenant callers must neither read nor change.
     #[test]
     fn nic_firmware_profile_operator_permissions() {
-        // Check the complete grant set for the tenant NIC firmware methods so
+        // Check the complete grant set for tenant configuration and idle updates so
         // service or anonymous grants cannot hide behind the sampled callers below.
         let operator_principals = RuleInfo::new(vec![ForgeAdminCLI]).principals;
-        for method in ["GetTenantNicFirmwareConfig", "SetTenantNicFirmwareConfig"] {
+        for method in [
+            "GetTenantNicFirmwareConfig",
+            "SetTenantNicFirmwareConfig",
+            "RequestNicFirmwareUpdate",
+            "GetNicFirmwareUpdateStatus",
+        ] {
             assert_eq!(
                 INTERNAL_RBAC_RULES.perms[method].principals, operator_principals,
                 "{method} must remain operator-only"
@@ -1575,6 +1582,8 @@ mod rbac_rule_tests {
                 "GetTenantNicFirmwareConfig",
                 "SetTenantNicFirmwareConfig",
                 "GetDesiredNicFirmware",
+                "RequestNicFirmwareUpdate",
+                "GetNicFirmwareUpdateStatus",
             ] {
                 assert_eq!(
                     InternalRBACRules::allowed_from_static(

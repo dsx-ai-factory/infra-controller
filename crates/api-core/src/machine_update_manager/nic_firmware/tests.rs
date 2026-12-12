@@ -8,6 +8,17 @@ use model::machine::nic_firmware::NicFirmwarePhase;
 
 use super::*;
 
+/// Candidate inspection rotates independently of update capacity. The cache
+/// tests separately exercise the two-task bound and origin-failure recovery.
+#[test]
+fn warming_budget_rotates_past_unavailable_candidates() {
+    let first: Vec<_> = warming_indices(6, 0).collect();
+    assert_eq!(first, [0, 1, 2, 3]);
+    let second: Vec<_> = warming_indices(6, first.last().unwrap() + 1).collect();
+    assert_eq!(second, [4, 5, 0, 1]);
+    assert!(warming_indices(0, 0).next().is_none());
+}
+
 // Failed workflows no longer retain artifacts, but still own their host's
 // update slot until another lifecycle state takes over.
 #[crate::sqlx_test]

@@ -2882,6 +2882,10 @@ pub(crate) async fn batch_allocate_instances(
         db::instance::nic_firmware::persist(txn.as_mut(), instance_id, &snapshot).await?;
     }
 
+    // The allocation owns these Machine rows. A queued idle update never
+    // becomes this tenant's preparation or survives to replay after release.
+    db::nic_firmware::idle::withdraw_pending(&mut txn, &machine_ids).await?;
+
     // ==== Phase 9: Load final instances ====
     let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_ids).await?;
     let mut final_instance_map: HashMap<_, _> = final_instances
