@@ -3994,6 +3994,36 @@ async fn set_host_hardware_vendor(env: &TestEnv, mh: &TestManagedHost, vendor: &
     txn.commit().await.unwrap();
 }
 
+/// Replaces the controller handler with one that waits `uefi_boot_wait` for a
+/// restarted host to finish UEFI boot. The fixture handler does not wait.
+async fn set_uefi_boot_wait(env: &TestEnv, uefi_boot_wait: Duration) {
+    let mut reachability = env.reachability_params;
+    reachability.uefi_boot_wait = uefi_boot_wait;
+    let handler = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
+        .hardware_models(env.config.get_firmware_config())
+        .reachability_params(reachability)
+        .attestation_enabled(env.attestation_enabled)
+        .dpu_enable_secure_boot(env.config.dpu_config.dpu_enable_secure_boot)
+        .power_options_config(env.config.power_manager_options.clone().into())
+        .build();
+    env.override_machine_state_controller_handler(handler).await;
+}
+
+/// Moves the host's recorded restart request `age` into the past.
+async fn age_restart_request(env: &TestEnv, mh: &TestManagedHost, age: Duration) {
+    let mut txn = env.db_txn().await;
+    let host = mh.host().db_machine(&mut txn).await;
+    let mut restart_request = host
+        .status
+        .last_reboot_requested
+        .expect("the host restart should be recorded");
+    restart_request.time -= age;
+    db::machine::record_reboot_request(&mh.host().id, txn.as_mut(), &restart_request)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+}
+
 /// A zero-DPU host skips the DPU reachability wait. Disable still polls before
 /// platform configuration, while Enable preserves the established direct
 /// validation path even when reported lockdown status is stale.
@@ -4318,6 +4348,9 @@ async fn test_supermicro_ready_boot_config_stale_dpu_status_returns_to_prepare_a
     host_config.vendor = Some(bmc_vendor::BMCVendor::Supermicro);
     let mh = create_managed_host_with_config(&env, host_config).await;
     set_host_hardware_vendor(&env, &mh, "Supermicro").await;
+    // Lockdown restoration must not be held for the UEFI boot wait that
+    // follows the restart request this test records while in `LockHost`.
+    set_uefi_boot_wait(&env, Duration::minutes(1)).await;
     let pending = set_pending_boot_interface(&env, &mh).await;
     let boot_configuring = |boot_config_state| ManagedHostState::BootConfiguring {
         desired_version: pending.version,
@@ -4521,6 +4554,201 @@ async fn test_supermicro_ready_boot_config_uses_unlocked_verification(pool: sqlx
     );
 }
 
+/// A Supermicro boot-order read is exact only after the host boots with
+/// lockdown disabled. Whichever repair restarts the host during Ready
+/// convergence, the read that verifies the target, and the lockdown
+/// restoration behind it, must be given the UEFI boot wait; otherwise the
+/// target is published as verified, and the host returned to Ready, while it is
+/// still in POST.
+#[crate::sqlx_test]
+async fn test_supermicro_ready_boot_config_waits_for_uefi_boot_before_verification(
+    pool: sqlx::PgPool,
+) {
+    struct RestartRoute {
+        scenario: &'static str,
+        /// What the exact read after the unlock choreography finds.
+        bios_setup: bool,
+        boot_order_setup: bool,
+        /// The substate persisted by the iteration that restarts the host.
+        restarted: ReadyBootConfigState,
+    }
+
+    let env = create_zero_dpu_test_env(pool).await;
+    let mut host_config = ManagedHostConfig::zero_dpu();
+    host_config.vendor = Some(bmc_vendor::BMCVendor::Supermicro);
+    let mh = create_managed_host_with_config(&env, host_config).await;
+    set_host_hardware_vendor(&env, &mh, "Supermicro").await;
+    set_uefi_boot_wait(&env, Duration::minutes(1)).await;
+
+    for RestartRoute {
+        scenario,
+        bios_setup,
+        boot_order_setup,
+        restarted,
+    } in [
+        RestartRoute {
+            scenario: "boot-order write",
+            bios_setup: true,
+            boot_order_setup: false,
+            restarted: ReadyBootConfigState::SetBootOrder {
+                set_boot_order_info: SetBootOrderInfo {
+                    set_boot_order_jid: None,
+                    set_boot_order_state: SetBootOrderState::WaitForSetBootOrderJobCompletion,
+                    retry_count: 0,
+                },
+            },
+        },
+        RestartRoute {
+            scenario: "BIOS repair",
+            bios_setup: false,
+            boot_order_setup: true,
+            restarted: ReadyBootConfigState::PollingBiosSetup { retry_count: 0 },
+        },
+    ] {
+        let pending = set_pending_boot_interface(&env, &mh).await;
+        let boot_configuring = |boot_config_state| ManagedHostState::BootConfiguring {
+            desired_version: pending.version,
+            desired_boot_interface: pending.value.clone(),
+            post_lock_verification_retry_count: 0,
+            boot_config_state,
+        };
+        let verifying = boot_configuring(ReadyBootConfigState::SetBootOrder {
+            set_boot_order_info: SetBootOrderInfo {
+                set_boot_order_jid: None,
+                set_boot_order_state: SetBootOrderState::CheckBootOrder,
+                retry_count: 0,
+            },
+        });
+
+        // The unlock choreography is complete: its restart has had the UEFI
+        // boot wait, and the exact read that follows finds the drift.
+        age_restart_request(&env, &mh, Duration::minutes(2)).await;
+        set_host_controller_state_stuck_in(
+            &env,
+            mh.host().id,
+            &boot_configuring(ReadyBootConfigState::CheckHostConfig),
+            0,
+        )
+        .await;
+        env.redfish_sim.set_is_bios_setup(bios_setup);
+        env.redfish_sim.set_is_boot_order_setup(boot_order_setup);
+        env.redfish_sim
+            .set_lockdown(libredfish::EnabledDisabled::Disabled);
+
+        env.run_machine_state_controller_iteration_until_state_matches(
+            &mh.id,
+            10,
+            boot_configuring(restarted),
+        )
+        .await;
+
+        // The BMC reports the repair in effect while the host is still in POST.
+        env.redfish_sim.set_is_bios_setup(true);
+        env.run_machine_state_controller_iteration_until_state_matches(
+            &mh.id,
+            10,
+            verifying.clone(),
+        )
+        .await;
+        let verification_checkpoint = env.redfish_sim.timepoint();
+
+        // Three iterations are enough to verify the target, restore lockdown,
+        // and return to Ready once nothing holds the controller in this substate.
+        for _ in 0..3 {
+            env.run_machine_state_controller_iteration().await;
+        }
+
+        let host = mh.host().db_machine(&env.pool).await;
+        assert_eq!(
+            host.current_state(),
+            &verifying,
+            "{scenario}: the restart that applies the repair must be given the UEFI boot wait"
+        );
+        assert!(
+            matches!(
+                host.controller_state_outcome.as_ref(),
+                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                    if reason.contains("before verifying boot configuration")
+            ),
+            "{scenario}: {:?}",
+            host.controller_state_outcome
+        );
+        assert_eq!(
+            host.pending_boot_interface_config_version(),
+            Some(pending.version),
+            "{scenario}: a boot configuration UEFI has not booted with must not be published as verified"
+        );
+        let waiting_actions = env
+            .redfish_sim
+            .actions_since(&verification_checkpoint)
+            .all_hosts();
+        assert!(
+            !waiting_actions
+                .iter()
+                .any(|action| matches!(action, RedfishSimAction::IsBootOrderSetup { .. })),
+            "{scenario}: the verification read must wait for UEFI boot: {waiting_actions:?}"
+        );
+
+        age_restart_request(&env, &mh, Duration::minutes(2)).await;
+        env.run_machine_state_controller_iteration_until_state_matches(
+            &mh.id,
+            10,
+            ManagedHostState::Ready,
+        )
+        .await;
+    }
+}
+
+/// `CheckHostConfig` takes the lock proof too, so its read must be given the
+/// same UEFI boot wait while the latest restart request is still recent.
+#[crate::sqlx_test]
+async fn test_supermicro_ready_boot_config_check_host_config_waits_for_uefi_boot(
+    pool: sqlx::PgPool,
+) {
+    let env = create_zero_dpu_test_env(pool).await;
+    let mut host_config = ManagedHostConfig::zero_dpu();
+    host_config.vendor = Some(bmc_vendor::BMCVendor::Supermicro);
+    let mh = create_managed_host_with_config(&env, host_config).await;
+    set_host_hardware_vendor(&env, &mh, "Supermicro").await;
+    set_uefi_boot_wait(&env, Duration::minutes(1)).await;
+
+    // Ingestion restarted the host within the wait, and the BMC already
+    // reports the desired configuration in effect.
+    let pending = set_pending_boot_interface(&env, &mh).await;
+    let checking = ManagedHostState::BootConfiguring {
+        desired_version: pending.version,
+        desired_boot_interface: pending.value.clone(),
+        post_lock_verification_retry_count: 0,
+        boot_config_state: ReadyBootConfigState::CheckHostConfig,
+    };
+    set_host_controller_state_stuck_in(&env, mh.host().id, &checking, 0).await;
+    env.redfish_sim.set_is_bios_setup(true);
+    env.redfish_sim.set_is_boot_order_setup(true);
+
+    // Three iterations would verify the target, restore lockdown, and return
+    // to Ready if nothing held the controller in this substate.
+    for _ in 0..3 {
+        env.run_machine_state_controller_iteration().await;
+    }
+
+    let host = mh.host().db_machine(&env.pool).await;
+    assert_eq!(host.current_state(), &checking);
+    assert!(
+        matches!(
+            host.controller_state_outcome.as_ref(),
+            Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+                if reason.contains("before verifying boot configuration")
+        ),
+        "{:?}",
+        host.controller_state_outcome
+    );
+    assert_eq!(
+        host.pending_boot_interface_config_version(),
+        Some(pending.version),
+        "a boot configuration UEFI has not booted with must not be published as verified"
+    );
+}
+
 /// A pending desired version on an unassigned Ready host is fully owned by the
 /// state controller: it persists each convergence phase, repairs Redfish,
 /// restores lockdown, and only then records the exact desired version verified.
@@ -4530,6 +4758,9 @@ async fn test_ready_converges_pending_desired_boot_interface(pool: sqlx::PgPool)
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
     let pending = set_pending_boot_interface(&env, &mh).await;
     let expected_mac = pending.value.mac_address().to_string();
+    // This host is not Supermicro, so a configured UEFI boot wait must not
+    // hold its boot verification. If it did, the host would not reach Ready.
+    set_uefi_boot_wait(&env, Duration::minutes(1)).await;
 
     env.redfish_sim.set_is_bios_setup(true);
     env.redfish_sim.set_is_boot_order_setup(false);
@@ -5889,16 +6120,7 @@ async fn ready_boot_config_waits_for_observed_lockdown_before_verifying(
     let mh = create_managed_host_with_config(&env, ManagedHostConfig::zero_dpu()).await;
     set_ready_lockdown_platform(&env, &mh, Some(vendor), Some(model)).await;
     let pending = set_pending_boot_interface(&env, &mh).await;
-    let mut reachability = env.reachability_params;
-    reachability.uefi_boot_wait = Duration::minutes(1);
-    let handler = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
-        .hardware_models(env.config.get_firmware_config())
-        .reachability_params(reachability)
-        .attestation_enabled(env.attestation_enabled)
-        .dpu_enable_secure_boot(env.config.dpu_config.dpu_enable_secure_boot)
-        .power_options_config(env.config.power_manager_options.clone().into())
-        .build();
-    env.override_machine_state_controller_handler(handler).await;
+    set_uefi_boot_wait(&env, Duration::minutes(1)).await;
     let locking = ManagedHostState::BootConfiguring {
         desired_version: pending.version,
         desired_boot_interface: pending.value.clone(),
@@ -6543,16 +6765,7 @@ async fn test_ready_boot_full_lockdown_captures_new_failure_without_skipping_res
         Some("HG635N_V2"),
     )
     .await;
-    let mut reachability = env.reachability_params;
-    reachability.uefi_boot_wait = Duration::minutes(1);
-    let handler = MachineStateHandlerBuilder::builder(env.api.instrumentation.clone())
-        .hardware_models(env.config.get_firmware_config())
-        .reachability_params(reachability)
-        .attestation_enabled(env.attestation_enabled)
-        .dpu_enable_secure_boot(env.config.dpu_config.dpu_enable_secure_boot)
-        .power_options_config(env.config.power_manager_options.clone().into())
-        .build();
-    env.override_machine_state_controller_handler(handler).await;
+    set_uefi_boot_wait(&env, Duration::minutes(1)).await;
 
     for (scenario, failure_stage) in [
         ("before restart", ReadyBootLockdownStage::Reboot),
