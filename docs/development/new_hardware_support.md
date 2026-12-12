@@ -36,6 +36,8 @@ This checklist is the guide to the rest of this page:
 
 1. Implement the changes for your situation in [The Three Scenarios](#the-three-scenarios), along with the matching [Changes in NICo](#changes-in-nico) and any [optional BMC mock coverage](#optional-bmc-mock-coverage).
 
+1. If you have a Redfish capture, run the read-only checks in [Testing BMC Drivers with a Redfish Capture](#testing-bmc-drivers-with-a-redfish-capture) before testing the live BMC.
+
 1. Complete the live-BMC validation described in [Testing Site Explorer with the BMC Explorer Tool](#testing-site-explorer-with-the-bmc-explorer-tool) and [Testing with `nico-admin-cli redfish`](#testing-with-nico-admin-cli-redfish).
 
 1. Validate every affected lifecycle transition through a running NICo deployment (if possible). A complete new host integration normally covers discovery and ingestion, inventory and health monitoring, BIOS and Secure Boot setup, boot order, power control, serial-over-LAN, lockdown, credential rotation, instance creation and termination, reprovisioning, and affected firmware update paths. See the [Quick Start Guide](../getting-started/quick-start.md), [Ingesting Hosts](../provisioning/ingesting-hosts.md), [Managed Host State Diagrams](../architecture/state_machines/managedhost.md), [DPU Lifecycle Management](../dpu-management/dpu-lifecycle-management.md), and [Firmware Updates](../operations/firmware-updates.md).
@@ -51,6 +53,7 @@ Include the following evidence in the NICo pull request:
 - The commands and lifecycle paths tested, with results
 - Any operation that could not be tested and why
 - Any difference between the live Redfish surface and optional mock coverage
+- If you ran `bmc-validate` against a capture, the detected platform, selected drivers, and any failed or skipped checks
 
 ## Overview
 
@@ -185,6 +188,41 @@ The state controller (`crates/api/src/state_controller/machine/handler.rs`) has 
 - **Lockdown**: Dell requires BMC lockdown to be disabled separately before UEFI password changes.
 
 Review `handler.rs` for `bmc_vendor().is_*()` calls and add branches for the new vendor where its behavior differs.
+
+## Testing BMC Drivers with a Redfish Capture
+
+Use `bmc-validate` with a local `bmc-mock` to check platform detection, driver selection, and read operations against a Redfish capture.
+
+The archive must contain `redfish/v1/index.json` for the service root and a corresponding `index.json` for each captured resource. Archive paths must start with `redfish/`. If the capture is a directory that contains `redfish/`, package it as follows:
+
+```bash
+COPYFILE_DISABLE=1 tar -czf capture.tar.gz -C /path/to/capture redfish
+```
+
+From the NICo workspace root, start the mock:
+
+```bash
+cargo run -p bmc-mock -- --targz capture.tar.gz --port 1266
+```
+
+In a second terminal, verify that the mock serves the Redfish service root:
+
+```bash
+curl --fail --silent --show-error --insecure https://127.0.0.1:1266/redfish/v1
+```
+
+From the NICo workspace root, run the read-only checks:
+
+```bash
+BMC_PASSWORD=password RUST_LOG=warn cargo run -p bmc-driver-validator -- \
+  127.0.0.1 --port 1266 --username root
+```
+
+Archive mode serves only GET requests. Omit `--validate` and `--check`, which can run operations that change BMC or host state.
+
+Review the detected platform and selected drivers. Record any failed or skipped checks and any known cause, such as a missing resource in the capture. Stop the mock with `Ctrl+C` when finished.
+
+Use the live BMC and NICo lifecycle tests to verify behavior on the physical device.
 
 ## Testing Site Explorer with the BMC Explorer Tool
 
