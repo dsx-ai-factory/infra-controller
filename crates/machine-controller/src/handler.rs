@@ -167,6 +167,7 @@ mod power;
 mod reset;
 mod rotation;
 mod sku;
+mod uefi_settings;
 
 use bios_config::{
     handle_bios_setup_failed_recovery, platform_settings_in_effect, vendor_job_status,
@@ -1443,6 +1444,7 @@ impl MachineStateHandler {
                 // reconciliation. Allocation locks the machine row, while its
                 // eligibility check rejects an earlier pending desired version.
                 if mh_snapshot.instance.is_some() {
+                    uefi_settings::record_drift(ctx, mh_snapshot, None);
                     return Ok(StateHandlerOutcome::transition(
                         ManagedHostState::PreAssignedMeasuring {
                             spdm_measuring_state: SpdmMeasuringState::TriggerMeasurements,
@@ -15718,7 +15720,9 @@ async fn set_host_boot_order(
             // lifecycle's inspection, return to the shared BIOS/job stages
             // before attempting the order write.
             let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+                platform_settings_in_effect(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?
+                    .in_effect;
 
             if !is_bios_setup {
                 // The HTTP-boot device drifted after the owning lifecycle's
@@ -15850,7 +15854,9 @@ async fn set_host_boot_order(
             };
 
             let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+                platform_settings_in_effect(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?
+                    .in_effect;
 
             if is_bios_setup {
                 tracing::info!(
@@ -16157,7 +16163,9 @@ async fn set_host_boot_order(
             // every platform and return to the shared job-aware repair before
             // declaring the overall boot configuration complete.
             let is_bios_setup =
-                platform_settings_in_effect(ctx.services, bmc, Some(&boot_interface)).await?;
+                platform_settings_in_effect(ctx.services, bmc, mh_snapshot, Some(&boot_interface))
+                    .await?
+                    .in_effect;
 
             if !is_bios_setup {
                 tracing::warn!(

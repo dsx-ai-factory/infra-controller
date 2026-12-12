@@ -203,7 +203,7 @@ async fn desired_boot_interface_target(
 /// Predicted, assigned, and otherwise in-flight hosts keep the new generation
 /// pending. An unassigned `Ready` host is safe to wake only when no instance is
 /// attached.
-async fn boot_interface_reconciliation_eligible(
+pub(crate) async fn boot_interface_reconciliation_eligible(
     txn: &mut PgConnection,
     machine_id: Option<HostMachineId>,
 ) -> Result<bool, CarbideError> {
@@ -727,9 +727,14 @@ pub(crate) async fn machine_setup(
                 oem_manager_profiles: Default::default(),
                 ..api.runtime_config.machine_state_handler_site_config()
             };
-            platform_config::apply_through_drivers(&bmc, &site_config, boot_interface.as_ref())
-                .await
-                .map_err(|e| CarbideError::internal(e.to_string()))?;
+            platform_config::apply_through_drivers(
+                &bmc,
+                &site_config,
+                boot_interface.as_ref(),
+                None,
+            )
+            .await
+            .map_err(|e| CarbideError::internal(e.to_string()))?;
         }
         None => {
             api.bmc_client
