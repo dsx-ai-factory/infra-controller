@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: Site Manager operator identity
+templates:
+  - operator-certificate.yaml
+release:
+  namespace: registration
+set:
+  global.certificate.issuerRef:
+    name: nico-rest-ca-issuer
+    kind: ClusterIssuer
+    group: cert-manager.io
+tests:
+  # On by default, because the scripts that read it are break-glass and the
+  # default mode would otherwise reject them.
+  - it: issues a client-only certificate on an operator path by default
+    asserts:
+      - equal:
+          path: spec.secretName
+          value: site-manager-operator-tls
+      - equal:
+          path: spec.usages
+          value: [client auth]
+      # Not an /sa/ path, because a person presents it rather than a workload.
+      - equal:
+          path: spec.uris
+          value: [spiffe://nico.local/registration/operator/site-roll]
+      - equal:
+          path: spec.issuerRef
+          value: {name: nico-rest-ca-issuer, kind: ClusterIssuer, group: cert-manager.io}
+      - isNull:
+          path: spec.dnsNames
+
+  # Site Manager reads its allowlist once at startup and checks no CRL, so the
+  # lifetime is what bounds a stolen copy. Overridable, but not by accident.
+  - it: lives for a week rather than the workload certificates' 90 days
+    asserts:
+      - equal:
+          path: spec.duration
+          value: 168h
+      - equal:
+          path: spec.renewBefore
+          value: 48h
+
+  - it: accepts an overridden lifetime
+    set:
+      operatorCertificate:
+        duration: 24h
+        renewBefore: 8h
+    asserts:
+      - equal:
+          path: spec.duration
+          value: 24h
+      - equal:
+          path: spec.renewBefore
+          value: 8h
+
+  - it: follows the trust domain
+    set:
+      global.spiffe.trustDomain: example.org
+    asserts:
+      - equal:
+          path: spec.uris
+          value: [spiffe://example.org/registration/operator/site-roll]
+
+  - it: accepts an explicit SPIFFE identity
+    set:
+      operatorCertificate.spiffeID: spiffe://nico.local/registration/operator/custom
+    asserts:
+      - equal:
+          path: spec.uris
+          value: [spiffe://nico.local/registration/operator/custom]
+
+  - it: overrides only the operator issuer
+    set:
+      operatorCertificate.issuerRef:
+        name: operator-ca
+        kind: Issuer
+        group: cert-manager.io
+    asserts:
+      - equal:
+          path: spec.issuerRef
+          value: {name: operator-ca, kind: Issuer, group: cert-manager.io}
+
+  - it: issues nothing where no operator runs the scripts
+    set:
+      operatorCertificate.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

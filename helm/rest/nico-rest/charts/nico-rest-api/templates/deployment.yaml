@@ -86,6 +86,16 @@ spec:
             - name: temporal-tls-certs
               mountPath: /var/secrets/temporal/certs
               readOnly: true
+            {{- if and .Values.siteManagerCa.secretName .Values.config.siteManager.enabled }}
+            - name: site-manager-ca
+              mountPath: {{ dir .Values.config.siteManager.tls.caPath }}
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled }}
+            - name: site-manager-client
+              mountPath: {{ include "nico-rest-api.siteManagerClientDir" . }}
+              readOnly: true
+            {{- end }}
             {{- if .Values.secrets.dbCreds }}
             - name: db-creds
               mountPath: /var/secrets/db
@@ -143,6 +153,28 @@ spec:
         - name: temporal-tls-certs
           secret:
             secretName: {{ .Values.secrets.temporalClientCerts }}
+        {{- if and .Values.siteManagerCa.secretName .Values.config.siteManager.enabled }}
+        # The CA that signs Site Manager's listener, which is what verifies
+        # that endpoint. Only the certificate is projected.
+        - name: site-manager-ca
+          secret:
+            secretName: {{ .Values.siteManagerCa.secretName }}
+            items:
+              - key: {{ .Values.siteManagerCa.key }}
+                path: {{ base .Values.config.siteManager.tls.caPath }}
+        {{- end }}
+        {{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled }}
+        # This service's identity for Site Manager, under the names the
+        # configmap writes into config.siteManager.tls.
+        - name: site-manager-client
+          secret:
+            secretName: {{ .Values.clientCertificate.secretName }}
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- end }}
         {{- if .Values.secrets.dbCreds }}
         - name: db-creds
           secret:

@@ -115,6 +115,18 @@ config:
   # Site Manager endpoint the cloud worker calls to rotate Site Agent Temporal certificates.
   siteManager:
     svcEndpoint: "https://nico-rest-site-manager:8100/v1/site"
+    tls:
+      # -- CA bundle used to verify Site Manager, read from the siteManagerCa
+      # mount below, which is projected into this directory under this name.
+      # Point it elsewhere only if you also arrange for a bundle to exist at
+      # that path. Its directory becomes a mountPath on the cloud worker, so it
+      # has to be one no other mount there already uses.
+      caPath: /var/secrets/site-manager-ca/ca.crt
+      # The client identity presented to Site Manager is always read from
+      # /var/secrets/site-manager-client/tls.crt and tls.key, where the cloud
+      # worker mounts clientCertificate.secretName. certPath and keyPath are
+      # written into the rendered config from that mount rather than configured
+      # here, so the two cannot drift; setting either is rejected.
   ngc:
     api:
       baseUrl: ""
@@ -136,3 +148,29 @@ config:
 # replaces it. Write that value as a quoted string, for example "1500MiB", or
 # "off" for no limit.
 extraEnv: {}
+
+# A client-only identity presented to Site Manager, which authorizes its
+# callers by the SPIFFE workload URI in their client certificate. This is only
+# the identity; the CA that verifies Site Manager is siteManagerCa below, so a
+# deployment can verify that endpoint without presenting an identity to it.
+clientCertificate:
+  enabled: true
+  # -- Empty uses global.certificate.issuerRef for the chart.
+  issuerRef: {}
+  secretName: nico-rest-workflow-client-tls
+  duration: 2160h
+  renewBefore: 360h
+  # -- Empty derives spiffe://<global.spiffe.trustDomain>/<namespace>/sa/<chart name>.
+  spiffeID: ""
+
+# -- CA that signs Site Manager's HTTPS listener, which is what these workers
+# have to trust to verify it. The default is the Secret backing the
+# nico-rest-ca-issuer ClusterIssuer, which is what issues that listener's
+# certificate. Only the certificate is projected; the signing key stays in the
+# Secret. It is mounted wherever config.siteManager.tls.caPath names, so the
+# two cannot drift. Empty mounts nothing, for a deployment that supplies the
+# bundle another way; repoint that caPath to it, or set it to "", since the
+# default path then has nothing behind it.
+siteManagerCa:
+  secretName: ca-signing-secret
+  key: tls.crt

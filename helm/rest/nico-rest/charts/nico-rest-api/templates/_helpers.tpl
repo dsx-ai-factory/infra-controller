@@ -28,6 +28,15 @@ app.kubernetes.io/component: api
 {{ .Values.global.image.repository }}/{{ .Values.image.name }}:{{ .Values.global.image.tag }}
 {{- end }}
 
+{{/*
+The SPIFFE identity this service presents to Site Manager, which authorizes its
+callers by the workload URI in their client certificate. Derived from the
+shared trust domain so it matches the allowlist the parent chart builds.
+*/}}
+{{- define "nico-rest-api.clientIdentity" -}}
+{{- default (printf "spiffe://%s/%s/sa/%s" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) (include "nico-rest-api.namespace" .) (include "nico-rest-api.name" .)) .Values.clientCertificate.spiffeID -}}
+{{- end -}}
+
 {{- define "nico-rest-api.validateAuth" -}}
 {{- if and (not .Values.config.keycloak.enabled) (not .Values.config.issuers) -}}
 {{- fail "Either keycloak must be enabled or at least one JWT issuer must be configured in config.issuers" -}}
@@ -125,6 +134,59 @@ covered
 covered
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Where the client identity this chart issues is mounted. The Secret is the
+chart's own and nothing outside the pod reads it, so the location is fixed
+rather than configured: the config and the mount cannot drift, and the key
+cannot be named into a directory the chart never mounts. config.siteManager
+.tls.caPath stays configurable, since that bundle can come from elsewhere.
+*/}}
+{{- define "nico-rest-api.siteManagerClientDir" -}}
+/var/secrets/site-manager-client
+{{- end -}}
+
+{{- define "nico-rest-api.validateSiteManagerTLS" -}}
+{{- $tls := .Values.config.siteManager.tls | default dict -}}
+{{- $clientDir := include "nico-rest-api.siteManagerClientDir" . -}}
+{{- range $path := list "certPath" "keyPath" -}}
+{{- if get $tls $path -}}
+{{- fail (printf "nico-rest-api: config.siteManager.tls.%s is chart-managed and must not be set; the client identity is always mounted at %s, and clientCertificate.secretName is what chooses the Secret behind it" $path $clientDir) -}}
+{{- end -}}
+{{- end -}}
+{{/*
+caPath is configurable, and its directory becomes a mountPath. Two volumes
+cannot share one, so it has to be unique vs every mount the container already
+declares. Nesting is fine and already used, which is why this compares
+directories rather than testing containment.
+*/}}
+{{- $mounts := dict
+    "/app/config.yaml" "config"
+    "/var/secrets/temporal" "temporal-encryption-key"
+    "/var/secrets/temporal/certs" "temporal-tls-certs"
+    "/tmp" "tmp" -}}
+{{- if .Values.config.keycloak.enabled -}}
+{{- $_ := set $mounts "/var/secrets/keycloak" "keycloak-secret" -}}
+{{- end -}}
+{{- if and .Values.clientCertificate.enabled .Values.config.siteManager.enabled -}}
+{{- $_ := set $mounts $clientDir "site-manager-client" -}}
+{{- end -}}
+{{- if .Values.secrets.dbCreds -}}
+{{- $_ := set $mounts "/var/secrets/db" "db-creds" -}}
+{{- end -}}
+{{- if .Values.caBundle -}}
+{{- $_ := set $mounts "/etc/ssl/certs/ca-bundle.crt" "ca-bundle" -}}
+{{- end -}}
+{{- if .Values.config.powerProvisioning.dps.enabled -}}
+{{- $_ := set $mounts "/var/secrets/dps" "dps-creds" -}}
+{{- end -}}
+{{- if and .Values.config.siteManager.enabled .Values.siteManagerCa.secretName -}}
+{{- $caDir := clean (dir ($tls.caPath | default "")) -}}
+{{- if hasKey $mounts $caDir -}}
+{{- fail (printf "nico-rest-api: config.siteManager.tls.caPath is %q, whose directory %s is already the mountPath of the %q volume. Two volumes cannot share a mountPath, so the API server would reject the Deployment. Give caPath a directory of its own, or clear siteManagerCa.secretName if the bundle is supplied another way" $tls.caPath $caDir (get $mounts $caDir)) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

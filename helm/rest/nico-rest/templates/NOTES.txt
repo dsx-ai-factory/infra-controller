@@ -64,3 +64,20 @@ Prerequisites (must exist before install):
 Site Agent:
   Site agent is deployed as a separate chart (nico-rest-site-agent).
   See helm/rest/nico-rest-site-agent/ for details.
+{{- if $siteManager.enabled }}
+{{- $authMode := ($siteManager.authorization | default dict).mode | default "ENFORCE" }}
+
+Site route authorization: {{ $authMode }}
+{{- if eq $authMode "ENFORCE" }}
+  Site Manager rejects callers whose client certificate carries a SPIFFE identity
+  outside its allowlist:
+{{- range $identity := include "nico-rest-site-manager.allowedIdentities" (dict "Values" $siteManager "Release" $.Release) | fromYamlArray }}
+    - {{ $identity }}
+{{- end }}
+  Callers outside this release need nico-rest-site-manager.authorization.additionalIdentities.
+  One is known not to be covered by the list above: a nico-rest-site-agent in
+  another namespace, since this release derives only its own.
+  Set authorization.mode=AUDIT to log rejections and serve them anyway while you
+  find callers this chart does not know about.
+{{- end }}
+{{- end }}

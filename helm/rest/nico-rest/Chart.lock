@@ -13,9 +13,9 @@ dependencies:
   version: 0.1.0
 - name: nico-rest-site-manager
   repository: ""
-  version: 0.1.1
+  version: 0.2.0
 - name: nico-rest-db
   repository: ""
   version: 0.1.0
-digest: sha256:241b9c676f1c73361c20c25df6901b76de1e5e349cc305a6670c14a2652a6759
-generated: "2026-05-19T16:45:16.67864-07:00"
+digest: sha256:57cf1199d4055ff16acdc2f96ab71fcec12781af42aa96790e3a2502a19fa54d
+generated: "2026-12-10T17:36:08.085945-08:00"

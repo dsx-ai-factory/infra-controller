@@ -58,3 +58,27 @@ tests:
     asserts:
       - matchRegexRaw:
           pattern: 'Prerequisites \(must exist before install\):'
+
+  # The default rejects callers, so the notes have to say which identities are
+  # allowed and name the one caller the allowlist cannot cover on its own.
+  - it: lists the allowed identities and the caller that needs configuring
+    asserts:
+      - matchRegexRaw:
+          pattern: 'Site route authorization: ENFORCE'
+      - matchRegexRaw:
+          pattern: '- spiffe://nico\.local/nico-rest/sa/nico-rest-api'
+      - matchRegexRaw:
+          pattern: '- spiffe://nico\.local/nico-rest/sa/nico-rest-site-agent-bootstrap'
+      - matchRegexRaw:
+          pattern: '- spiffe://nico\.local/nico-rest/operator/site-roll'
+      - matchRegexRaw:
+          pattern: 'a nico-rest-site-agent in\n  another namespace'
+
+  - it: says nothing about enforcement when authorization is disabled
+    set:
+      nico-rest-site-manager.authorization.mode: DISABLED
+    asserts:
+      - matchRegexRaw:
+          pattern: 'Site route authorization: DISABLED'
+      - notMatchRegexRaw:
+          pattern: 'additionalIdentities'
