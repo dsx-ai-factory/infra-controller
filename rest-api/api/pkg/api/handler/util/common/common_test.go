@@ -3951,7 +3951,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "power on",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOn, &ruleIDArg, false, workflowID, entityName, cutil.GetPtr("BestEffort"))
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOn, &ruleIDArg, false, workflowID, entityName, cutil.GetPtr("BestEffort"), nil, "")
 			},
 			wantWorkflowID: workflowID + "-best-effort",
 			wantFullMethod: flowv1.Flow_PowerOnRack_FullMethodName,
@@ -3965,7 +3965,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "power on with explicit opt out",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOn, nil, false, workflowID, entityName, cutil.GetPtr("Strict"))
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOn, nil, false, workflowID, entityName, cutil.GetPtr("Strict"), nil, "")
 			},
 			wantFullMethod: flowv1.Flow_PowerOnRack_FullMethodName,
 			wantRequest: &flowv1.PowerOnRackRequest{
@@ -3978,7 +3978,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "power off",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOff, nil, false, workflowID, entityName, nil)
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateOff, nil, false, workflowID, entityName, nil, nil, "")
 			},
 			wantFullMethod: flowv1.Flow_PowerOffRack_FullMethodName,
 			wantRequest: &flowv1.PowerOffRackRequest{
@@ -3989,7 +3989,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "power cycle",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateCycle, nil, false, workflowID, entityName, nil)
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateCycle, nil, false, workflowID, entityName, nil, nil, "")
 			},
 			wantFullMethod: flowv1.Flow_PowerResetRack_FullMethodName,
 			wantRequest: &flowv1.PowerResetRackRequest{
@@ -4002,7 +4002,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 			// the only thing separating them on the wire.
 			name: "force power off",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateForceOff, nil, true, workflowID, entityName, nil)
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateForceOff, nil, true, workflowID, entityName, nil, nil, "")
 			},
 			wantFullMethod: flowv1.Flow_PowerOffRack_FullMethodName,
 			wantRequest: &flowv1.PowerOffRackRequest{
@@ -4015,7 +4015,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "force power cycle",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateForceCycle, nil, false, workflowID, entityName, nil)
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateForceCycle, nil, false, workflowID, entityName, nil, nil, "")
 			},
 			wantFullMethod: flowv1.Flow_PowerResetRack_FullMethodName,
 			wantRequest: &flowv1.PowerResetRackRequest{
@@ -4027,7 +4027,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "AC power cycle",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateACCycle, nil, true, workflowID, entityName, nil)
+				return ExecutePowerControlWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), cam.PowerControlStateACCycle, nil, true, workflowID, entityName, nil, nil, "")
 			},
 			wantFullMethod: flowv1.Flow_ACPowerCycleRack_FullMethodName,
 			wantRequest: &flowv1.ACPowerCycleRackRequest{
@@ -4054,7 +4054,7 @@ func testExecuteFlowMutationWorkflow(t *testing.T, operation string) {
 		{
 			name: "firmware update",
 			execute: func(ctx context.Context, stc tclient.Client) (*flowv1.SubmitTaskResponse, *cutil.APIError) {
-				return ExecuteFirmwareUpdateWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), &version, []string{"bmc", "nvos"}, nil, nil, siteID, nil, false, true, workflowID, entityName, cutil.GetPtr("BestEffort"))
+				return ExecuteFirmwareUpdateWorkflow(ctx, zerolog.Nop(), stc, testMutationTargetSpec(rackID), &version, []string{"bmc", "nvos"}, nil, nil, siteID, nil, false, true, workflowID, entityName, cutil.GetPtr("BestEffort"), false)
 			},
 			wantFullMethod:       flowv1.Flow_UpgradeFirmware_FullMethodName,
 			wantWorkflowIDPrefix: workflowID + "-best-effort-override-version-check-targets-",
@@ -4137,7 +4137,7 @@ func testExecuteFirmwareUpdateWorkflowEncryptsAuthenticationData(t *testing.T) {
 		context.Background(), zerolog.Nop(), temporalClient,
 		testMutationTargetSpec(rackID), nil, nil, authenticationData, nil, siteID, nil, false, false,
 		workflowID, "rack r1",
-		nil,
+		nil, false,
 	)
 
 	require.Nil(t, apiErr)
@@ -4163,7 +4163,7 @@ func testExecuteFirmwareUpdateWorkflowEncryptsAuthenticationData(t *testing.T) {
 func testExecutePowerControlWorkflowRejectsUnknownState(t *testing.T) {
 	temporalClient := &tmocks.Client{}
 
-	got, apiErr := ExecutePowerControlWorkflow(context.Background(), zerolog.Nop(), temporalClient, testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), "hibernate", nil, false, "rack-power-1", "rack r1", nil)
+	got, apiErr := ExecutePowerControlWorkflow(context.Background(), zerolog.Nop(), temporalClient, testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), "hibernate", nil, false, "rack-power-1", "rack r1", nil, nil, "")
 
 	assert.Nil(t, got)
 	require.NotNil(t, apiErr)
@@ -4177,14 +4177,17 @@ func testExecuteFirmwareUpdateWorkflowDeviceCredentials(t *testing.T) {
 	credentials := &flowv1.DeviceCredentialOverrides{Bmc: &flowv1.DeviceLogin{Username: "operator", Password: "device-secret-value"}}
 	target := &flowv1.OperationTargetSpec{Targets: &flowv1.OperationTargetSpec_Components{Components: &flowv1.ComponentTargets{Targets: []*flowv1.ComponentTarget{{Identifier: &flowv1.ComponentTarget_External{External: &flowv1.ExternalRef{Id: "aa:bb:cc:dd:ee:01"}}}}}}}
 	for _, tc := range []struct {
-		name   string
-		target *flowv1.OperationTargetSpec
+		name       string
+		target     *flowv1.OperationTargetSpec
+		singleTray bool
 	}{
-		{"tray credentials encrypted", target}, {"rack-filtered tray selection", testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04")},
+		{"single tray enables reuse", target, true},
+		{"batch resolving to one tray keeps reuse off", target, false},
+		{"rack-filtered tray selection", testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
-			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, tc.target, nil, nil, nil, credentials, siteID, nil, true, false, "tray-fw", "Tray", nil)
+			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, tc.target, nil, nil, nil, credentials, siteID, nil, true, false, "tray-fw", "Tray", nil, tc.singleTray)
 			require.Nil(t, apiErr)
 			require.NotContains(t, string(call.request.RequestJSON), "device-secret-value")
 			require.NotContains(t, string(call.request.RequestJSON), "operator")
@@ -4194,6 +4197,7 @@ func testExecuteFirmwareUpdateWorkflowDeviceCredentials(t *testing.T) {
 			require.NoError(t, protojson.Unmarshal(restored, &request))
 			require.True(t, proto.Equal(credentials, request.GetDeviceCredentialOverrides()))
 			require.True(t, request.GetOverrideReadinessCheck())
+			require.Equal(t, tc.singleTray, request.GetReuseCredentialsForTargetPower())
 		})
 	}
 }
@@ -4203,7 +4207,7 @@ func TestExecuteFirmwareUpdateWorkflow(t *testing.T) {
 		var ids []string
 		for _, mode := range []*string{nil, cutil.GetPtr(cam.ExecutionModeStrict)} {
 			client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
-			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, testMutationTargetSpec("550e8400-e29b-41d4-a716-446655440000"), nil, []string{"bmc"}, nil, nil, "site", nil, false, false, "firmware", "rack", mode)
+			_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), client, testMutationTargetSpec("550e8400-e29b-41d4-a716-446655440000"), nil, []string{"bmc"}, nil, nil, "site", nil, false, false, "firmware", "rack", mode, false)
 			require.Nil(t, apiErr)
 			ids = append(ids, call.options.ID)
 		}
@@ -4219,6 +4223,52 @@ func TestExecuteFirmwareUpdateWorkflow(t *testing.T) {
 func TestExecutePowerControlWorkflow(t *testing.T) {
 	t.Run("proxy requests", func(t *testing.T) { testExecuteFlowMutationWorkflow(t, "power") })
 	t.Run("unknown state", testExecutePowerControlWorkflowRejectsUnknownState)
+	t.Run("credential submissions use existing methods and independent protected requests", func(t *testing.T) {
+		const siteID = "58fe7a29-58b7-4d61-9b64-e355eaff6024"
+		var requestIDs []string
+		for _, tc := range []struct {
+			state   string
+			method  string
+			request interface {
+				proto.Message
+				GetDeviceCredentialOverrides() *flowv1.DeviceCredentialOverrides
+				GetOverrideReadinessCheck() bool
+			}
+			forced bool
+		}{
+			{cam.PowerControlStateOn, flowv1.Flow_PowerOnRack_FullMethodName, &flowv1.PowerOnRackRequest{}, false},
+			{cam.PowerControlStateOff, flowv1.Flow_PowerOffRack_FullMethodName, &flowv1.PowerOffRackRequest{}, false},
+			{cam.PowerControlStateCycle, flowv1.Flow_PowerResetRack_FullMethodName, &flowv1.PowerResetRackRequest{}, false},
+			{cam.PowerControlStateForceOff, flowv1.Flow_PowerOffRack_FullMethodName, &flowv1.PowerOffRackRequest{}, true},
+			{cam.PowerControlStateForceCycle, flowv1.Flow_PowerResetRack_FullMethodName, &flowv1.PowerResetRackRequest{}, true},
+			{cam.PowerControlStateACCycle, flowv1.Flow_ACPowerCycleRack_FullMethodName, &flowv1.ACPowerCycleRackRequest{}, false},
+		} {
+			t.Run(tc.state, func(t *testing.T) {
+				for _, password := range []string{"first-device-secret", "second-device-secret"} {
+					client, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
+					credentials := &flowv1.DeviceCredentialOverrides{Bmc: &flowv1.DeviceLogin{Username: "operator", Password: password}}
+					_, apiErr := ExecutePowerControlWorkflow(context.Background(), zerolog.Nop(), client,
+						testMutationTargetSpec("6f1b7c4e-9c2a-4d1e-8f3b-2a5c7d9e1b04"), tc.state, nil, true, "tray-power", "Tray", nil, credentials, siteID)
+					require.Nil(t, apiErr)
+					require.NotContains(t, requestIDs, call.options.ID)
+					requestIDs = append(requestIDs, call.options.ID)
+					require.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_UNSPECIFIED, call.options.WorkflowIDConflictPolicy)
+					require.Contains(t, string(call.request.RequestJSON), `"deviceCredentialOverrides":"[REDACTED]"`)
+					require.NotContains(t, string(call.request.RequestJSON), password)
+					require.NotContains(t, string(call.request.RequestJSON), "operator")
+					restored, err := grpcproxy.MergeSecrets(call.request.RequestJSON, cutil.DecryptData(call.request.EncryptedSecrets, siteID))
+					require.NoError(t, err)
+					require.Equal(t, tc.method, call.request.FullMethod)
+					require.NoError(t, protojson.Unmarshal(restored, tc.request))
+					require.True(t, tc.request.GetOverrideReadinessCheck())
+					require.True(t, proto.Equal(credentials, tc.request.GetDeviceCredentialOverrides()))
+					if request, ok := tc.request.(interface{ GetForced() bool }); ok {
+						require.Equal(t, tc.forced, request.GetForced())
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestExecuteBringUpRackWorkflow(t *testing.T) {
@@ -4258,7 +4308,7 @@ func testExecuteFirmwareUpdateWorkflowIdentity(t *testing.T) {
 				temporalClient, call := testNewMutationProxyClient(t, &flowv1.SubmitTaskResponse{})
 				_, apiErr := ExecuteFirmwareUpdateWorkflow(context.Background(), zerolog.Nop(), temporalClient,
 					testMutationTargetSpec(rackID), &request.version, request.targets, nil, nil, siteID, nil, false, false,
-					workflowID, "rack r1", nil)
+					workflowID, "rack r1", nil, false)
 				require.Nil(t, apiErr)
 				assert.Equal(t, temporalEnums.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, call.options.WorkflowIDConflictPolicy)
 				ids = append(ids, call.options.ID)

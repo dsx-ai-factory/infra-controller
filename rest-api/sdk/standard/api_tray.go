@@ -884,6 +884,8 @@ Updating NVOS on a selected NVSwitch also schedules a graceful restart of comput
 
 Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
+When deviceCredentialOverrides are supplied, an existing power action after successful firmware work on the same tray also uses the supplied login pairs for direct dispatch. Related compute restarts use those compute trays' configured credentials.
+
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
 	@param id Component ID or component MAC address
@@ -2260,15 +2262,15 @@ func (a *TrayAPIService) GetTrayTasksExecute(r ApiGetTrayTasksRequest) ([]Task, 
 }
 
 type ApiPowerControlTrayRequest struct {
-	ctx                     context.Context
-	ApiService              *TrayAPIService
-	org                     string
-	id                      string
-	updatePowerStateRequest *UpdatePowerStateRequest
+	ctx                         context.Context
+	ApiService                  *TrayAPIService
+	org                         string
+	id                          string
+	updateTrayPowerStateRequest *UpdateTrayPowerStateRequest
 }
 
-func (r ApiPowerControlTrayRequest) UpdatePowerStateRequest(updatePowerStateRequest UpdatePowerStateRequest) ApiPowerControlTrayRequest {
-	r.updatePowerStateRequest = &updatePowerStateRequest
+func (r ApiPowerControlTrayRequest) UpdateTrayPowerStateRequest(updateTrayPowerStateRequest UpdateTrayPowerStateRequest) ApiPowerControlTrayRequest {
+	r.updateTrayPowerStateRequest = &updateTrayPowerStateRequest
 	return r
 }
 
@@ -2323,8 +2325,8 @@ func (a *TrayAPIService) PowerControlTrayExecute(r ApiPowerControlTrayRequest) (
 	localVarHeaderParams := make(map[string]string)
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
-	if r.updatePowerStateRequest == nil {
-		return localVarReturnValue, nil, reportError("updatePowerStateRequest is required and must be specified")
+	if r.updateTrayPowerStateRequest == nil {
+		return localVarReturnValue, nil, reportError("updateTrayPowerStateRequest is required and must be specified")
 	}
 
 	// to determine the Content-Type header
@@ -2345,7 +2347,7 @@ func (a *TrayAPIService) PowerControlTrayExecute(r ApiPowerControlTrayRequest) (
 		localVarHeaderParams["Accept"] = localVarHTTPHeaderAccept
 	}
 	// body params
-	localVarPostBody = r.updatePowerStateRequest
+	localVarPostBody = r.updateTrayPowerStateRequest
 	req, err := a.client.prepareRequest(r.ctx, localVarPath, localVarHTTPMethod, localVarPostBody, localVarHeaderParams, localVarQueryParams, localVarFormParams, formFiles)
 	if err != nil {
 		return localVarReturnValue, nil, err

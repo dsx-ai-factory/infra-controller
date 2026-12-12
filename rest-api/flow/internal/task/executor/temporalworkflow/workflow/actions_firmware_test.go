@@ -281,3 +281,46 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestGenericComponentStepWorkflowPowerCredentialOverrides(t *testing.T) {
+	envelope := &secret.EncryptedData{Version: 1, KeyID: "test-key", Ciphertext: []byte("ciphertext-only")}
+	for _, tc := range []struct {
+		name            string
+		info            any
+		wantCredentials *secret.EncryptedData
+		activityName    string
+	}{
+		{"power task", &operations.PowerControlTaskInfo{
+			Operation: operations.PowerOperationRestart, OverrideReadinessCheck: true, DeviceCredentials: envelope,
+		}, envelope, activitypkg.NamePowerControlWithCredentials},
+		{"firmware task before scoped restart support", &operations.FirmwareControlTaskInfo{
+			Operation: operations.FirmwareOperationUpgrade, OverrideReadinessCheck: true, DeviceCredentials: envelope,
+		}, nil, activitypkg.NamePowerControl},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, Identifiers: []string{"switch-1"}}
+			dispatch := func(_ context.Context, _ common.Target, info operations.PowerControlTaskInfo) error {
+				require.Equal(t, operations.PowerOperationPowerOff, info.Operation)
+				require.Equal(t, tc.wantCredentials, info.DeviceCredentials)
+				require.True(t, info.OverrideReadinessCheck)
+				require.Nil(t, info.CredentialOverrides)
+				return nil
+			}
+			env.RegisterActivityWithOptions(dispatch, activity.RegisterOptions{Name: tc.activityName})
+			env.ExecuteWorkflow(genericComponentStepWorkflow,
+				operationrules.SequenceStep{
+					ComponentType: devicetypes.ComponentTypeNVSwitch,
+					Timeout:       time.Second,
+					MainOperation: operationrules.ActionConfig{
+						Name:       operationrules.ActionPowerControl,
+						Parameters: map[string]any{operationrules.ParamOperation: "power_off"},
+					},
+				},
+				target, tc.info, map[devicetypes.ComponentType]common.Target{target.Type: target},
+			)
+			require.NoError(t, env.GetWorkflowError())
+		})
+	}
+}

@@ -190,6 +190,9 @@ type ActionConfig struct {
 	Timeout      time.Duration  `json:"timeout,omitempty"`       // Optional override
 	PollInterval time.Duration  `json:"poll_interval,omitempty"` // For polling actions
 	Parameters   map[string]any `json:"parameters,omitempty"`    // Action-specific params
+	// UseTargetFirmwareCredentials is set by the executing firmware workflow
+	// for Power actions ordered after firmware on its sole dispatch target.
+	UseTargetFirmwareCredentials bool `json:"use_target_firmware_credentials,omitempty"`
 }
 
 // SequenceStep defines a single step in the execution sequence

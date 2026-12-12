@@ -5466,8 +5466,11 @@ type UpgradeFirmwareRequest struct {
 	// All exclusions and failures remain in the task report. Tenant readiness
 	// and task conflict checks remain enforced. Omitted means Strict.
 	ExecutionMode ExecutionMode `protobuf:"varint,13,opt,name=execution_mode,json=executionMode,proto3,enum=v1.ExecutionMode" json:"execution_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Reuses supplied logins for later power actions on one explicit component.
+	// Requires device_credential_overrides and a single component selector.
+	ReuseCredentialsForTargetPower bool `protobuf:"varint,14,opt,name=reuse_credentials_for_target_power,json=reuseCredentialsForTargetPower,proto3" json:"reuse_credentials_for_target_power,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *UpgradeFirmwareRequest) Reset() {
@@ -5589,6 +5592,13 @@ func (x *UpgradeFirmwareRequest) GetExecutionMode() ExecutionMode {
 		return x.ExecutionMode
 	}
 	return ExecutionMode_EXECUTION_MODE_UNSPECIFIED
+}
+
+func (x *UpgradeFirmwareRequest) GetReuseCredentialsForTargetPower() bool {
+	if x != nil {
+		return x.ReuseCredentialsForTargetPower
+	}
+	return false
 }
 
 // FirmwareAuthenticationData selects either one value shared by every target
@@ -6845,8 +6855,11 @@ type PowerOnRackRequest struct {
 	// All exclusions and failures remain in the task report. Tenant readiness
 	// and task conflict checks remain enforced. Omitted means Strict.
 	ExecutionMode ExecutionMode `protobuf:"varint,7,opt,name=execution_mode,json=executionMode,proto3,enum=v1.ExecutionMode" json:"execution_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional device logins for direct dispatch. Requires override_readiness_check.
+	// Omitted pairs retain configured credential lookup.
+	DeviceCredentialOverrides *DeviceCredentialOverrides `protobuf:"bytes,9,opt,name=device_credential_overrides,json=deviceCredentialOverrides,proto3" json:"device_credential_overrides,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *PowerOnRackRequest) Reset() {
@@ -6919,6 +6932,13 @@ func (x *PowerOnRackRequest) GetExecutionMode() ExecutionMode {
 		return x.ExecutionMode
 	}
 	return ExecutionMode_EXECUTION_MODE_UNSPECIFIED
+}
+
+func (x *PowerOnRackRequest) GetDeviceCredentialOverrides() *DeviceCredentialOverrides {
+	if x != nil {
+		return x.DeviceCredentialOverrides
+	}
+	return nil
 }
 
 // Targets must resolve exclusively to ingested switches. Domain selectors must
@@ -7005,8 +7025,11 @@ type PowerOffRackRequest struct {
 	// All exclusions and failures remain in the task report. Tenant readiness
 	// and task conflict checks remain enforced. Omitted means Strict.
 	ExecutionMode ExecutionMode `protobuf:"varint,8,opt,name=execution_mode,json=executionMode,proto3,enum=v1.ExecutionMode" json:"execution_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional device logins for direct dispatch. Requires override_readiness_check.
+	// Omitted pairs retain configured credential lookup.
+	DeviceCredentialOverrides *DeviceCredentialOverrides `protobuf:"bytes,10,opt,name=device_credential_overrides,json=deviceCredentialOverrides,proto3" json:"device_credential_overrides,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *PowerOffRackRequest) Reset() {
@@ -7088,6 +7111,13 @@ func (x *PowerOffRackRequest) GetExecutionMode() ExecutionMode {
 	return ExecutionMode_EXECUTION_MODE_UNSPECIFIED
 }
 
+func (x *PowerOffRackRequest) GetDeviceCredentialOverrides() *DeviceCredentialOverrides {
+	if x != nil {
+		return x.DeviceCredentialOverrides
+	}
+	return nil
+}
+
 type PowerResetRackRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	TargetSpec   *OperationTargetSpec   `protobuf:"bytes,1,opt,name=target_spec,json=targetSpec,proto3" json:"target_spec,omitempty"` // Target racks or NVLink domains with an optional type filter, or specific components
@@ -7109,8 +7139,11 @@ type PowerResetRackRequest struct {
 	// All exclusions and failures remain in the task report. Tenant readiness
 	// and task conflict checks remain enforced. Omitted means Strict.
 	ExecutionMode ExecutionMode `protobuf:"varint,8,opt,name=execution_mode,json=executionMode,proto3,enum=v1.ExecutionMode" json:"execution_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional device logins for direct dispatch. Requires override_readiness_check.
+	// Omitted pairs retain configured credential lookup.
+	DeviceCredentialOverrides *DeviceCredentialOverrides `protobuf:"bytes,10,opt,name=device_credential_overrides,json=deviceCredentialOverrides,proto3" json:"device_credential_overrides,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *PowerResetRackRequest) Reset() {
@@ -7192,6 +7225,13 @@ func (x *PowerResetRackRequest) GetExecutionMode() ExecutionMode {
 	return ExecutionMode_EXECUTION_MODE_UNSPECIFIED
 }
 
+func (x *PowerResetRackRequest) GetDeviceCredentialOverrides() *DeviceCredentialOverrides {
+	if x != nil {
+		return x.DeviceCredentialOverrides
+	}
+	return nil
+}
+
 type ACPowerCycleRackRequest struct {
 	state        protoimpl.MessageState `protogen:"open.v1"`
 	TargetSpec   *OperationTargetSpec   `protobuf:"bytes,1,opt,name=target_spec,json=targetSpec,proto3" json:"target_spec,omitempty"` // Target racks or NVLink domains with an optional type filter, or specific components
@@ -7212,8 +7252,11 @@ type ACPowerCycleRackRequest struct {
 	// All exclusions and failures remain in the task report. Tenant readiness
 	// and task conflict checks remain enforced. Omitted means Strict.
 	ExecutionMode ExecutionMode `protobuf:"varint,7,opt,name=execution_mode,json=executionMode,proto3,enum=v1.ExecutionMode" json:"execution_mode,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Optional device logins for direct dispatch. Requires override_readiness_check.
+	// Omitted pairs retain configured credential lookup.
+	DeviceCredentialOverrides *DeviceCredentialOverrides `protobuf:"bytes,9,opt,name=device_credential_overrides,json=deviceCredentialOverrides,proto3" json:"device_credential_overrides,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *ACPowerCycleRackRequest) Reset() {
@@ -7286,6 +7329,13 @@ func (x *ACPowerCycleRackRequest) GetExecutionMode() ExecutionMode {
 		return x.ExecutionMode
 	}
 	return ExecutionMode_EXECUTION_MODE_UNSPECIFIED
+}
+
+func (x *ACPowerCycleRackRequest) GetDeviceCredentialOverrides() *DeviceCredentialOverrides {
+	if x != nil {
+		return x.DeviceCredentialOverrides
+	}
+	return nil
 }
 
 type BringUpRackRequest struct {
@@ -18963,7 +19013,7 @@ const file_flow_proto_rawDesc = "" +
 	"\x1bGetRacksForNVLDomainRequest\x12B\n" +
 	"\x15nvl_domain_identifier\x18\x01 \x01(\v2\x0e.v1.IdentifierR\x13nvlDomainIdentifier\">\n" +
 	"\x1cGetRacksForNVLDomainResponse\x12\x1e\n" +
-	"\x05racks\x18\x01 \x03(\v2\b.v1.RackR\x05racks\"\xc8\x06\n" +
+	"\x05racks\x18\x01 \x03(\v2\b.v1.RackR\x05racks\"\x94\a\n" +
 	"\x16UpgradeFirmwareRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12*\n" +
@@ -18981,7 +19031,8 @@ const file_flow_proto_rawDesc = "" +
 	" \x01(\v2\x1e.v1.FirmwareAuthenticationDataR\x12authenticationData\x124\n" +
 	"\x16override_version_check\x18\v \x01(\bR\x14overrideVersionCheck\x12]\n" +
 	"\x1bdevice_credential_overrides\x18\f \x01(\v2\x1d.v1.DeviceCredentialOverridesR\x19deviceCredentialOverrides\x128\n" +
-	"\x0eexecution_mode\x18\r \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionModeB\x11\n" +
+	"\x0eexecution_mode\x18\r \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionMode\x12J\n" +
+	"\"reuse_credentials_for_target_power\x18\x0e \x01(\bR\x1ereuseCredentialsForTargetPowerB\x11\n" +
 	"\x0f_target_versionB\r\n" +
 	"\v_start_timeB\v\n" +
 	"\t_end_timeB\x10\n" +
@@ -19090,7 +19141,7 @@ const file_flow_proto_rawDesc = "" +
 	"\btask_ids\x18\x01 \x03(\v2\b.v1.UUIDR\ataskIds\"\x85\x01\n" +
 	"\fQueueOptions\x12A\n" +
 	"\x11conflict_strategy\x18\x01 \x01(\x0e2\x14.v1.ConflictStrategyR\x10conflictStrategy\x122\n" +
-	"\x15queue_timeout_seconds\x18\x02 \x01(\x05R\x13queueTimeoutSeconds\"\xe6\x02\n" +
+	"\x15queue_timeout_seconds\x18\x02 \x01(\x05R\x13queueTimeoutSeconds\"\xc5\x03\n" +
 	"\x12PowerOnRackRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12 \n" +
@@ -19098,7 +19149,8 @@ const file_flow_proto_rawDesc = "" +
 	"\rqueue_options\x18\x03 \x01(\v2\x10.v1.QueueOptionsH\x00R\fqueueOptions\x88\x01\x01\x12&\n" +
 	"\arule_id\x18\x04 \x01(\v2\b.v1.UUIDH\x01R\x06ruleId\x88\x01\x01\x128\n" +
 	"\x18override_readiness_check\x18\x05 \x01(\bR\x16overrideReadinessCheck\x128\n" +
-	"\x0eexecution_mode\x18\a \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionModeB\x10\n" +
+	"\x0eexecution_mode\x18\a \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionMode\x12]\n" +
+	"\x1bdevice_credential_overrides\x18\t \x01(\v2\x1d.v1.DeviceCredentialOverridesR\x19deviceCredentialOverridesB\x10\n" +
 	"\x0e_queue_optionsB\n" +
 	"\n" +
 	"\b_rule_id\"\x9c\x01\n" +
@@ -19106,7 +19158,7 @@ const file_flow_proto_rawDesc = "" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12 \n" +
 	"\vdescription\x18\x02 \x01(\tR\vdescription\x12!\n" +
-	"\freset_target\x18\x03 \x01(\tR\vresetTarget\"\xff\x02\n" +
+	"\freset_target\x18\x03 \x01(\tR\vresetTarget\"\xde\x03\n" +
 	"\x13PowerOffRackRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12\x16\n" +
@@ -19115,10 +19167,12 @@ const file_flow_proto_rawDesc = "" +
 	"\rqueue_options\x18\x04 \x01(\v2\x10.v1.QueueOptionsH\x00R\fqueueOptions\x88\x01\x01\x12&\n" +
 	"\arule_id\x18\x05 \x01(\v2\b.v1.UUIDH\x01R\x06ruleId\x88\x01\x01\x128\n" +
 	"\x18override_readiness_check\x18\x06 \x01(\bR\x16overrideReadinessCheck\x128\n" +
-	"\x0eexecution_mode\x18\b \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionModeB\x10\n" +
+	"\x0eexecution_mode\x18\b \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionMode\x12]\n" +
+	"\x1bdevice_credential_overrides\x18\n" +
+	" \x01(\v2\x1d.v1.DeviceCredentialOverridesR\x19deviceCredentialOverridesB\x10\n" +
 	"\x0e_queue_optionsB\n" +
 	"\n" +
-	"\b_rule_id\"\x81\x03\n" +
+	"\b_rule_id\"\xe0\x03\n" +
 	"\x15PowerResetRackRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12\x16\n" +
@@ -19127,10 +19181,12 @@ const file_flow_proto_rawDesc = "" +
 	"\rqueue_options\x18\x04 \x01(\v2\x10.v1.QueueOptionsH\x00R\fqueueOptions\x88\x01\x01\x12&\n" +
 	"\arule_id\x18\x05 \x01(\v2\b.v1.UUIDH\x01R\x06ruleId\x88\x01\x01\x128\n" +
 	"\x18override_readiness_check\x18\x06 \x01(\bR\x16overrideReadinessCheck\x128\n" +
-	"\x0eexecution_mode\x18\b \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionModeB\x10\n" +
+	"\x0eexecution_mode\x18\b \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionMode\x12]\n" +
+	"\x1bdevice_credential_overrides\x18\n" +
+	" \x01(\v2\x1d.v1.DeviceCredentialOverridesR\x19deviceCredentialOverridesB\x10\n" +
 	"\x0e_queue_optionsB\n" +
 	"\n" +
-	"\b_rule_id\"\xeb\x02\n" +
+	"\b_rule_id\"\xca\x03\n" +
 	"\x17ACPowerCycleRackRequest\x128\n" +
 	"\vtarget_spec\x18\x01 \x01(\v2\x17.v1.OperationTargetSpecR\n" +
 	"targetSpec\x12 \n" +
@@ -19138,7 +19194,8 @@ const file_flow_proto_rawDesc = "" +
 	"\rqueue_options\x18\x03 \x01(\v2\x10.v1.QueueOptionsH\x00R\fqueueOptions\x88\x01\x01\x12&\n" +
 	"\arule_id\x18\x04 \x01(\v2\b.v1.UUIDH\x01R\x06ruleId\x88\x01\x01\x128\n" +
 	"\x18override_readiness_check\x18\x05 \x01(\bR\x16overrideReadinessCheck\x128\n" +
-	"\x0eexecution_mode\x18\a \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionModeB\x10\n" +
+	"\x0eexecution_mode\x18\a \x01(\x0e2\x11.v1.ExecutionModeR\rexecutionMode\x12]\n" +
+	"\x1bdevice_credential_overrides\x18\t \x01(\v2\x1d.v1.DeviceCredentialOverridesR\x19deviceCredentialOverridesB\x10\n" +
 	"\x0e_queue_optionsB\n" +
 	"\n" +
 	"\b_rule_id\"\x98\x02\n" +
@@ -20747,522 +20804,526 @@ var file_flow_proto_depIdxs = []int32{
 	110, // 126: v1.PowerOnRackRequest.queue_options:type_name -> v1.QueueOptions
 	36,  // 127: v1.PowerOnRackRequest.rule_id:type_name -> v1.UUID
 	13,  // 128: v1.PowerOnRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	47,  // 129: v1.FactoryResetSwitchesRequest.target_spec:type_name -> v1.OperationTargetSpec
-	47,  // 130: v1.PowerOffRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	110, // 131: v1.PowerOffRackRequest.queue_options:type_name -> v1.QueueOptions
-	36,  // 132: v1.PowerOffRackRequest.rule_id:type_name -> v1.UUID
-	13,  // 133: v1.PowerOffRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	47,  // 134: v1.PowerResetRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	110, // 135: v1.PowerResetRackRequest.queue_options:type_name -> v1.QueueOptions
-	36,  // 136: v1.PowerResetRackRequest.rule_id:type_name -> v1.UUID
-	13,  // 137: v1.PowerResetRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	47,  // 138: v1.ACPowerCycleRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	110, // 139: v1.ACPowerCycleRackRequest.queue_options:type_name -> v1.QueueOptions
-	36,  // 140: v1.ACPowerCycleRackRequest.rule_id:type_name -> v1.UUID
-	13,  // 141: v1.ACPowerCycleRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	47,  // 142: v1.BringUpRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	36,  // 143: v1.BringUpRackRequest.rule_id:type_name -> v1.UUID
-	13,  // 144: v1.BringUpRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	47,  // 145: v1.IngestRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	60,  // 146: v1.IngestRackRequest.filters:type_name -> v1.Filter
-	36,  // 147: v1.IngestRackRequest.rule_id:type_name -> v1.UUID
-	13,  // 148: v1.IngestRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	47,  // 149: v1.DecommissionRackRequest.target_spec:type_name -> v1.OperationTargetSpec
-	110, // 150: v1.DecommissionRackRequest.queue_options:type_name -> v1.QueueOptions
-	36,  // 151: v1.DecommissionRackRequest.rule_id:type_name -> v1.UUID
-	13,  // 152: v1.DecommissionRackRequest.execution_mode:type_name -> v1.ExecutionMode
-	36,  // 153: v1.ListTasksRequest.rack_id:type_name -> v1.UUID
-	58,  // 154: v1.ListTasksRequest.pagination:type_name -> v1.Pagination
-	36,  // 155: v1.ListTasksRequest.component_id:type_name -> v1.UUID
-	62,  // 156: v1.ListTasksResponse.tasks:type_name -> v1.Task
-	36,  // 157: v1.GetTasksByIDsRequest.task_ids:type_name -> v1.UUID
-	62,  // 158: v1.GetTasksByIDsResponse.tasks:type_name -> v1.Task
-	36,  // 159: v1.CancelTaskRequest.task_id:type_name -> v1.UUID
-	62,  // 160: v1.CancelTaskResponse.task:type_name -> v1.Task
-	128, // 161: v1.TaskOperation.power_control:type_name -> v1.PowerControlTaskOperation
-	129, // 162: v1.TaskOperation.firmware_control:type_name -> v1.FirmwareControlTaskOperation
-	16,  // 163: v1.PowerControlTaskOperation.operation:type_name -> v1.PowerControlOperation
-	17,  // 164: v1.FirmwareControlTaskOperation.operation:type_name -> v1.FirmwareControlOperation
-	291, // 165: v1.FirmwareControlTaskOperation.start_time:type_name -> google.protobuf.Timestamp
-	291, // 166: v1.FirmwareControlTaskOperation.end_time:type_name -> google.protobuf.Timestamp
-	36,  // 167: v1.OperationRule.id:type_name -> v1.UUID
-	15,  // 168: v1.OperationRule.operation_type:type_name -> v1.OperationType
-	291, // 169: v1.OperationRule.created_at:type_name -> google.protobuf.Timestamp
-	291, // 170: v1.OperationRule.updated_at:type_name -> google.protobuf.Timestamp
-	15,  // 171: v1.CreateOperationRuleRequest.operation_type:type_name -> v1.OperationType
-	36,  // 172: v1.CreateOperationRuleResponse.id:type_name -> v1.UUID
-	36,  // 173: v1.UpdateOperationRuleRequest.rule_id:type_name -> v1.UUID
-	36,  // 174: v1.DeleteOperationRuleRequest.rule_id:type_name -> v1.UUID
-	36,  // 175: v1.SetRuleAsDefaultRequest.rule_id:type_name -> v1.UUID
-	36,  // 176: v1.GetOperationRuleRequest.rule_id:type_name -> v1.UUID
-	15,  // 177: v1.ListOperationRulesRequest.operation_type:type_name -> v1.OperationType
-	130, // 178: v1.ListOperationRulesResponse.rules:type_name -> v1.OperationRule
-	18,  // 179: v1.EventRuleActionCondition.severities:type_name -> v1.EventRuleSeverity
-	1,   // 180: v1.EventRuleActionCondition.component_types:type_name -> v1.ComponentType
-	19,  // 181: v1.EventRuleSubmitTaskAction.target_strategy:type_name -> v1.EventRuleTargetStrategy
-	20,  // 182: v1.EventRuleSubmitTaskAction.conflict_strategy:type_name -> v1.EventRuleConflictStrategy
-	127, // 183: v1.EventRuleSubmitTaskAction.operation:type_name -> v1.TaskOperation
-	18,  // 184: v1.EventRuleSendAlertAction.severity:type_name -> v1.EventRuleSeverity
-	139, // 185: v1.EventRuleAction.condition:type_name -> v1.EventRuleActionCondition
-	140, // 186: v1.EventRuleAction.submit_task:type_name -> v1.EventRuleSubmitTaskAction
-	141, // 187: v1.EventRuleAction.send_alert:type_name -> v1.EventRuleSendAlertAction
-	142, // 188: v1.EventRuleAction.noop:type_name -> v1.EventRuleNoopAction
-	36,  // 189: v1.EventRule.id:type_name -> v1.UUID
-	143, // 190: v1.EventRule.actions:type_name -> v1.EventRuleAction
-	291, // 191: v1.EventRule.created_at:type_name -> google.protobuf.Timestamp
-	291, // 192: v1.EventRule.updated_at:type_name -> google.protobuf.Timestamp
-	143, // 193: v1.CreateEventRuleRequest.actions:type_name -> v1.EventRuleAction
-	36,  // 194: v1.GetEventRuleRequest.rule_id:type_name -> v1.UUID
-	36,  // 195: v1.GetEffectiveEventRuleRequest.rack_id:type_name -> v1.UUID
-	36,  // 196: v1.GetEffectiveEventRuleRequest.component_id:type_name -> v1.UUID
-	58,  // 197: v1.ListEventRulesRequest.pagination:type_name -> v1.Pagination
-	144, // 198: v1.ListEventRulesResponse.rules:type_name -> v1.EventRule
-	143, // 199: v1.EventRuleActionsUpdate.actions:type_name -> v1.EventRuleAction
-	36,  // 200: v1.UpdateEventRuleRequest.rule_id:type_name -> v1.UUID
-	150, // 201: v1.UpdateEventRuleRequest.metadata:type_name -> v1.EventRuleMetadataUpdate
-	151, // 202: v1.UpdateEventRuleRequest.actions:type_name -> v1.EventRuleActionsUpdate
-	36,  // 203: v1.EnableEventRuleRequest.rule_id:type_name -> v1.UUID
-	36,  // 204: v1.DisableEventRuleRequest.rule_id:type_name -> v1.UUID
-	36,  // 205: v1.DeleteEventRuleRequest.rule_id:type_name -> v1.UUID
-	21,  // 206: v1.EventRuleScope.type:type_name -> v1.EventRuleScopeType
-	36,  // 207: v1.EventRuleScope.id:type_name -> v1.UUID
-	36,  // 208: v1.EventRuleBinding.id:type_name -> v1.UUID
-	36,  // 209: v1.EventRuleBinding.rule_id:type_name -> v1.UUID
-	156, // 210: v1.EventRuleBinding.scope:type_name -> v1.EventRuleScope
-	36,  // 211: v1.CreateEventRuleBindingRequest.rule_id:type_name -> v1.UUID
-	156, // 212: v1.CreateEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
-	156, // 213: v1.GetEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
-	156, // 214: v1.DeleteEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
-	36,  // 215: v1.AssociateRuleWithRackRequest.rack_id:type_name -> v1.UUID
-	36,  // 216: v1.AssociateRuleWithRackRequest.rule_id:type_name -> v1.UUID
-	36,  // 217: v1.DisassociateRuleFromRackRequest.rack_id:type_name -> v1.UUID
-	15,  // 218: v1.DisassociateRuleFromRackRequest.operation_type:type_name -> v1.OperationType
-	36,  // 219: v1.GetRackRuleAssociationRequest.rack_id:type_name -> v1.UUID
-	15,  // 220: v1.GetRackRuleAssociationRequest.operation_type:type_name -> v1.OperationType
-	36,  // 221: v1.GetRackRuleAssociationResponse.rule_id:type_name -> v1.UUID
-	36,  // 222: v1.ListRackRuleAssociationsRequest.rack_id:type_name -> v1.UUID
-	36,  // 223: v1.RackRuleAssociation.rack_id:type_name -> v1.UUID
-	15,  // 224: v1.RackRuleAssociation.operation_type:type_name -> v1.OperationType
-	36,  // 225: v1.RackRuleAssociation.rule_id:type_name -> v1.UUID
-	291, // 226: v1.RackRuleAssociation.created_at:type_name -> google.protobuf.Timestamp
-	291, // 227: v1.RackRuleAssociation.updated_at:type_name -> google.protobuf.Timestamp
-	166, // 228: v1.ListRackRuleAssociationsResponse.associations:type_name -> v1.RackRuleAssociation
-	22,  // 229: v1.ScheduleSpec.type:type_name -> v1.ScheduleSpecType
-	168, // 230: v1.ScheduleConfig.spec:type_name -> v1.ScheduleSpec
-	23,  // 231: v1.ScheduleConfig.overlap_policy:type_name -> v1.OverlapPolicy
-	36,  // 232: v1.TaskSchedule.id:type_name -> v1.UUID
-	168, // 233: v1.TaskSchedule.spec:type_name -> v1.ScheduleSpec
-	23,  // 234: v1.TaskSchedule.overlap_policy:type_name -> v1.OverlapPolicy
-	291, // 235: v1.TaskSchedule.next_run_at:type_name -> google.protobuf.Timestamp
-	291, // 236: v1.TaskSchedule.last_run_at:type_name -> google.protobuf.Timestamp
-	291, // 237: v1.TaskSchedule.created_at:type_name -> google.protobuf.Timestamp
-	291, // 238: v1.TaskSchedule.updated_at:type_name -> google.protobuf.Timestamp
-	111, // 239: v1.ScheduledOperation.power_on:type_name -> v1.PowerOnRackRequest
-	113, // 240: v1.ScheduledOperation.power_off:type_name -> v1.PowerOffRackRequest
-	114, // 241: v1.ScheduledOperation.power_reset:type_name -> v1.PowerResetRackRequest
-	116, // 242: v1.ScheduledOperation.bring_up:type_name -> v1.BringUpRackRequest
-	88,  // 243: v1.ScheduledOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
-	117, // 244: v1.ScheduledOperation.ingest:type_name -> v1.IngestRackRequest
-	169, // 245: v1.CreateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
-	171, // 246: v1.CreateTaskScheduleRequest.operation:type_name -> v1.ScheduledOperation
-	36,  // 247: v1.GetTaskScheduleRequest.id:type_name -> v1.UUID
-	36,  // 248: v1.ListTaskSchedulesRequest.rack_id:type_name -> v1.UUID
-	58,  // 249: v1.ListTaskSchedulesRequest.pagination:type_name -> v1.Pagination
-	170, // 250: v1.ListTaskSchedulesResponse.task_schedules:type_name -> v1.TaskSchedule
-	36,  // 251: v1.UpdateTaskScheduleRequest.id:type_name -> v1.UUID
-	169, // 252: v1.UpdateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
-	292, // 253: v1.UpdateTaskScheduleRequest.update_mask:type_name -> google.protobuf.FieldMask
-	36,  // 254: v1.PauseTaskScheduleRequest.id:type_name -> v1.UUID
-	36,  // 255: v1.ResumeTaskScheduleRequest.id:type_name -> v1.UUID
-	36,  // 256: v1.DeleteTaskScheduleRequest.id:type_name -> v1.UUID
-	36,  // 257: v1.TriggerTaskScheduleRequest.id:type_name -> v1.UUID
-	36,  // 258: v1.TaskScheduleScope.id:type_name -> v1.UUID
-	36,  // 259: v1.TaskScheduleScope.schedule_id:type_name -> v1.UUID
-	36,  // 260: v1.TaskScheduleScope.rack_id:type_name -> v1.UUID
-	50,  // 261: v1.TaskScheduleScope.types:type_name -> v1.ComponentTypes
-	49,  // 262: v1.TaskScheduleScope.components:type_name -> v1.ComponentTargets
-	36,  // 263: v1.TaskScheduleScope.last_task_id:type_name -> v1.UUID
-	291, // 264: v1.TaskScheduleScope.created_at:type_name -> google.protobuf.Timestamp
-	36,  // 265: v1.AddTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
-	47,  // 266: v1.AddTaskScheduleScopeRequest.target_spec:type_name -> v1.OperationTargetSpec
-	181, // 267: v1.AddTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
-	36,  // 268: v1.RemoveTaskScheduleScopeRequest.scope_id:type_name -> v1.UUID
-	36,  // 269: v1.UpdateTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
-	47,  // 270: v1.UpdateTaskScheduleScopeRequest.desired_scope:type_name -> v1.OperationTargetSpec
-	181, // 271: v1.UpdateTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
-	36,  // 272: v1.ListTaskScheduleScopesRequest.schedule_id:type_name -> v1.UUID
-	181, // 273: v1.ListTaskScheduleScopesResponse.scopes:type_name -> v1.TaskScheduleScope
-	171, // 274: v1.CheckScheduleConflictsRequest.operation:type_name -> v1.ScheduledOperation
-	36,  // 275: v1.CheckScheduleConflictsRequest.exclude_schedule_id:type_name -> v1.UUID
-	170, // 276: v1.CheckScheduleConflictsResponse.conflicts:type_name -> v1.TaskSchedule
-	193, // 277: v1.CreateOperationRunRequest.configuration:type_name -> v1.OperationRunConfiguration
-	36,  // 278: v1.CreateOperationRunResponse.id:type_name -> v1.UUID
-	206, // 279: v1.OperationRunConfiguration.selector:type_name -> v1.OperationRunSelector
-	208, // 280: v1.OperationRunConfiguration.options:type_name -> v1.OperationRunOptions
-	226, // 281: v1.OperationRunConfiguration.operation:type_name -> v1.OperationRunOperation
-	36,  // 282: v1.GetOperationRunRequest.id:type_name -> v1.UUID
-	229, // 283: v1.GetOperationRunResponse.operation_run:type_name -> v1.OperationRun
-	198, // 284: v1.ListOperationRunsRequest.filter:type_name -> v1.OperationRunFilter
-	58,  // 285: v1.ListOperationRunsRequest.pagination:type_name -> v1.Pagination
-	230, // 286: v1.ListOperationRunsResponse.operation_runs:type_name -> v1.OperationRunSummary
-	59,  // 287: v1.OperationRunFilter.name:type_name -> v1.StringQueryInfo
-	199, // 288: v1.OperationRunFilter.states:type_name -> v1.OperationRunStateFilter
-	228, // 289: v1.OperationRunFilter.operation_kinds:type_name -> v1.OperationKind
-	26,  // 290: v1.OperationRunStateFilter.status:type_name -> v1.OperationRunStatus
-	27,  // 291: v1.OperationRunStateFilter.reason:type_name -> v1.OperationRunStatusReason
-	36,  // 292: v1.ListOperationRunTargetsRequest.operation_run_id:type_name -> v1.UUID
-	28,  // 293: v1.ListOperationRunTargetsRequest.status:type_name -> v1.OperationRunTargetStatus
-	58,  // 294: v1.ListOperationRunTargetsRequest.pagination:type_name -> v1.Pagination
-	24,  // 295: v1.ListOperationRunTargetsRequest.phase_scope:type_name -> v1.OperationRunTargetPhaseScope
-	234, // 296: v1.ListOperationRunTargetsResponse.targets:type_name -> v1.OperationRunTarget
-	36,  // 297: v1.PauseOperationRunRequest.id:type_name -> v1.UUID
-	36,  // 298: v1.ResumeOperationRunRequest.id:type_name -> v1.UUID
-	36,  // 299: v1.AdvanceOperationRunPhaseRequest.id:type_name -> v1.UUID
-	36,  // 300: v1.CancelOperationRunRequest.id:type_name -> v1.UUID
-	207, // 301: v1.OperationRunSelector.percentage:type_name -> v1.PercentageSelector
-	209, // 302: v1.OperationRunOptions.safety_policy:type_name -> v1.OperationRunSafetyPolicy
-	223, // 303: v1.OperationRunOptions.conflict_policy:type_name -> v1.OperationRunConflictPolicy
-	213, // 304: v1.OperationRunOptions.ordering_policy:type_name -> v1.OperationRunOrderingPolicy
-	216, // 305: v1.OperationRunOptions.phase_policy:type_name -> v1.OperationRunPhasePolicy
-	210, // 306: v1.OperationRunSafetyPolicy.gates:type_name -> v1.OperationRunSafetyGate
-	211, // 307: v1.OperationRunSafetyGate.failure_rate:type_name -> v1.OperationRunFailureRateGate
-	212, // 308: v1.OperationRunSafetyGate.failure_count:type_name -> v1.OperationRunFailureCountGate
-	25,  // 309: v1.OperationRunFailureRateGate.scope:type_name -> v1.OperationRunSafetyGateScope
-	25,  // 310: v1.OperationRunFailureCountGate.scope:type_name -> v1.OperationRunSafetyGateScope
-	214, // 311: v1.OperationRunOrderingPolicy.random:type_name -> v1.OperationRunRandomOrdering
-	215, // 312: v1.OperationRunOrderingPolicy.physical_location:type_name -> v1.OperationRunPhysicalLocationOrdering
-	35,  // 313: v1.OperationRunPhysicalLocationOrdering.strategy:type_name -> v1.OperationRunPhysicalLocationOrdering.Strategy
-	217, // 314: v1.OperationRunPhasePolicy.equal:type_name -> v1.EqualOperationRunPhases
-	218, // 315: v1.OperationRunPhasePolicy.percentage:type_name -> v1.PercentageOperationRunPhases
-	220, // 316: v1.OperationRunPhasePolicy.count:type_name -> v1.CountOperationRunPhases
-	222, // 317: v1.OperationRunPhasePolicy.advance_policy:type_name -> v1.OperationRunPhaseAdvancePolicy
-	219, // 318: v1.PercentageOperationRunPhases.phases:type_name -> v1.OperationRunPercentagePhase
-	221, // 319: v1.CountOperationRunPhases.phases:type_name -> v1.OperationRunCountPhase
-	224, // 320: v1.OperationRunConflictPolicy.retry:type_name -> v1.OperationRunConflictRetryPolicy
-	293, // 321: v1.OperationRunConflictRetryPolicy.retry_timeout:type_name -> google.protobuf.Duration
-	293, // 322: v1.OperationRunConflictRetryPolicy.initial_retry_delay:type_name -> google.protobuf.Duration
-	293, // 323: v1.OperationRunConflictRetryPolicy.max_retry_delay:type_name -> google.protobuf.Duration
-	36,  // 324: v1.OperationRunTargetScope.exclude_operation_run_ids:type_name -> v1.UUID
-	51,  // 325: v1.OperationRunTargetScope.default_scope_component_filter:type_name -> v1.ComponentFilter
-	88,  // 326: v1.OperationRunOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
-	225, // 327: v1.OperationRunOperation.target_scope:type_name -> v1.OperationRunTargetScope
-	26,  // 328: v1.OperationRunState.status:type_name -> v1.OperationRunStatus
-	27,  // 329: v1.OperationRunState.reason:type_name -> v1.OperationRunStatusReason
-	15,  // 330: v1.OperationKind.type:type_name -> v1.OperationType
-	230, // 331: v1.OperationRun.summary:type_name -> v1.OperationRunSummary
-	193, // 332: v1.OperationRun.configuration:type_name -> v1.OperationRunConfiguration
-	231, // 333: v1.OperationRun.stats:type_name -> v1.OperationRunStats
-	36,  // 334: v1.OperationRunSummary.id:type_name -> v1.UUID
-	228, // 335: v1.OperationRunSummary.operation_kind:type_name -> v1.OperationKind
-	227, // 336: v1.OperationRunSummary.state:type_name -> v1.OperationRunState
-	291, // 337: v1.OperationRunSummary.created_at:type_name -> google.protobuf.Timestamp
-	291, // 338: v1.OperationRunSummary.updated_at:type_name -> google.protobuf.Timestamp
-	291, // 339: v1.OperationRunSummary.started_at:type_name -> google.protobuf.Timestamp
-	291, // 340: v1.OperationRunSummary.finished_at:type_name -> google.protobuf.Timestamp
-	232, // 341: v1.OperationRunStats.current_phase_stats:type_name -> v1.OperationRunPhaseStats
-	232, // 342: v1.OperationRunStats.cumulative_phase_stats:type_name -> v1.OperationRunPhaseStats
-	233, // 343: v1.OperationRunPhaseStats.outcome_counts:type_name -> v1.OperationRunTargetOutcomeCounts
-	36,  // 344: v1.OperationRunTarget.id:type_name -> v1.UUID
-	36,  // 345: v1.OperationRunTarget.operation_run_id:type_name -> v1.UUID
-	36,  // 346: v1.OperationRunTarget.rack_id:type_name -> v1.UUID
-	36,  // 347: v1.OperationRunTarget.task_id:type_name -> v1.UUID
-	28,  // 348: v1.OperationRunTarget.status:type_name -> v1.OperationRunTargetStatus
-	52,  // 349: v1.OperationRunTarget.components_by_type:type_name -> v1.ComponentsByType
-	291, // 350: v1.OperationRunTarget.created_at:type_name -> google.protobuf.Timestamp
-	291, // 351: v1.OperationRunTarget.updated_at:type_name -> google.protobuf.Timestamp
-	236, // 352: v1.NVLDomainTargets.targets:type_name -> v1.NVLDomainTarget
-	36,  // 353: v1.NVLDomainTarget.id:type_name -> v1.UUID
-	1,   // 354: v1.NVLDomainTarget.component_types:type_name -> v1.ComponentType
-	291, // 355: v1.HealthReport.observed_at:type_name -> google.protobuf.Timestamp
-	238, // 356: v1.HealthReport.successes:type_name -> v1.HealthProbeSuccess
-	239, // 357: v1.HealthReport.alerts:type_name -> v1.HealthProbeAlert
-	291, // 358: v1.HealthProbeAlert.in_alert_since:type_name -> google.protobuf.Timestamp
-	242, // 359: v1.GetTrayPowerDetailsResponse.details:type_name -> v1.TrayPowerDetails
-	1,   // 360: v1.TrayPowerDetails.component_type:type_name -> v1.ComponentType
-	36,  // 361: v1.TrayPowerDetails.rack_id:type_name -> v1.UUID
-	243, // 362: v1.TrayPowerDetails.actual:type_name -> v1.PowerActualDetails
-	244, // 363: v1.TrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
-	245, // 364: v1.TrayPowerDetails.operations:type_name -> v1.PowerOperations
-	294, // 365: v1.PowerActualDetails.value:type_name -> forge.ComponentPowerObservation
-	29,  // 366: v1.PowerActualDetails.error:type_name -> v1.PowerDetailsReadError
-	295, // 367: v1.PowerDesiredDetails.value:type_name -> forge.ComponentPowerPolicy
-	29,  // 368: v1.PowerDesiredDetails.error:type_name -> v1.PowerDetailsReadError
-	246, // 369: v1.PowerOperations.actions:type_name -> v1.PowerActionDetails
-	247, // 370: v1.PowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
-	296, // 371: v1.PowerActionDetails.value:type_name -> forge.ComponentPowerActionDetails
-	29,  // 372: v1.PowerActionDetails.error:type_name -> v1.PowerDetailsReadError
-	248, // 373: v1.PowerTaskDetailsList.entries:type_name -> v1.PowerTaskDetails
-	29,  // 374: v1.PowerTaskDetailsList.error:type_name -> v1.PowerDetailsReadError
-	36,  // 375: v1.PowerTaskDetails.id:type_name -> v1.UUID
-	36,  // 376: v1.PowerTaskDetails.rack_id:type_name -> v1.UUID
-	127, // 377: v1.PowerTaskDetails.operation:type_name -> v1.TaskOperation
-	52,  // 378: v1.PowerTaskDetails.targets:type_name -> v1.ComponentsByType
-	7,   // 379: v1.PowerTaskDetails.status:type_name -> v1.TaskStatus
-	291, // 380: v1.PowerTaskDetails.created_at:type_name -> google.protobuf.Timestamp
-	291, // 381: v1.PowerTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
-	291, // 382: v1.PowerTaskDetails.started_at:type_name -> google.protobuf.Timestamp
-	30,  // 383: v1.PowerTaskDetails.relevance:type_name -> v1.PowerTaskRelevance
-	250, // 384: v1.PowerTaskDetails.waiting_context:type_name -> v1.PowerTaskWaitingContext
-	249, // 385: v1.PowerTaskDetails.external_targets:type_name -> v1.PowerTaskExternalTargets
-	56,  // 386: v1.PowerTaskExternalTargets.targets:type_name -> v1.ExternalRef
-	29,  // 387: v1.PowerTaskExternalTargets.error:type_name -> v1.PowerDetailsReadError
-	251, // 388: v1.PowerTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
-	251, // 389: v1.PowerTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
-	29,  // 390: v1.PowerTaskWaitingContext.error:type_name -> v1.PowerDetailsReadError
-	36,  // 391: v1.TaskBrief.id:type_name -> v1.UUID
-	31,  // 392: v1.TaskBrief.kind:type_name -> v1.TaskKind
-	7,   // 393: v1.TaskBrief.status:type_name -> v1.TaskStatus
-	254, // 394: v1.GetRackPowerDetailsResponse.details:type_name -> v1.RackPowerDetails
-	36,  // 395: v1.RackPowerDetails.rack_id:type_name -> v1.UUID
-	255, // 396: v1.RackPowerDetails.actual:type_name -> v1.RackPowerSummary
-	255, // 397: v1.RackPowerDetails.desired:type_name -> v1.RackPowerSummary
-	258, // 398: v1.RackPowerDetails.operations:type_name -> v1.RackPowerOperations
-	257, // 399: v1.RackPowerDetails.trays:type_name -> v1.RackTrayPowerDetails
-	32,  // 400: v1.RackPowerSummary.state:type_name -> v1.RackPowerState
-	256, // 401: v1.RackPowerSummary.coverage:type_name -> v1.RackPowerCoverage
-	36,  // 402: v1.RackTrayPowerDetails.internal_component_id:type_name -> v1.UUID
-	1,   // 403: v1.RackTrayPowerDetails.component_type:type_name -> v1.ComponentType
-	243, // 404: v1.RackTrayPowerDetails.actual:type_name -> v1.PowerActualDetails
-	244, // 405: v1.RackTrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
-	260, // 406: v1.RackTrayPowerDetails.operations:type_name -> v1.RackTrayPowerOperations
-	259, // 407: v1.RackPowerOperations.actions:type_name -> v1.RackMemberPowerActions
-	247, // 408: v1.RackPowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
-	36,  // 409: v1.RackMemberPowerActions.internal_component_id:type_name -> v1.UUID
-	1,   // 410: v1.RackMemberPowerActions.component_type:type_name -> v1.ComponentType
-	246, // 411: v1.RackMemberPowerActions.details:type_name -> v1.PowerActionDetails
-	246, // 412: v1.RackTrayPowerOperations.actions:type_name -> v1.PowerActionDetails
-	261, // 413: v1.RackTrayPowerOperations.tasks:type_name -> v1.PowerTaskReferenceList
-	262, // 414: v1.PowerTaskReferenceList.entries:type_name -> v1.PowerTaskReference
-	29,  // 415: v1.PowerTaskReferenceList.error:type_name -> v1.PowerDetailsReadError
-	36,  // 416: v1.PowerTaskReference.id:type_name -> v1.UUID
-	30,  // 417: v1.PowerTaskReference.relevance:type_name -> v1.PowerTaskRelevance
-	264, // 418: v1.RackOperationStatusDetails.tray_counts_by_type:type_name -> v1.TrayStatusCountsByType
-	265, // 419: v1.TrayStatusCountsByType.compute:type_name -> v1.TrayStatusCounts
-	265, // 420: v1.TrayStatusCountsByType.nv_switch:type_name -> v1.TrayStatusCounts
-	265, // 421: v1.TrayStatusCountsByType.power_shelf:type_name -> v1.TrayStatusCounts
-	267, // 422: v1.DeviceCredentialOverrides.bmc:type_name -> v1.DeviceLogin
-	267, // 423: v1.DeviceCredentialOverrides.nvos:type_name -> v1.DeviceLogin
-	270, // 424: v1.GetTrayFirmwareDetailsResponse.details:type_name -> v1.TrayFirmwareDetails
-	1,   // 425: v1.TrayFirmwareDetails.component_type:type_name -> v1.ComponentType
-	36,  // 426: v1.TrayFirmwareDetails.rack_id:type_name -> v1.UUID
-	271, // 427: v1.TrayFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
-	272, // 428: v1.TrayFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
-	273, // 429: v1.TrayFirmwareDetails.operations:type_name -> v1.FirmwareOperations
-	297, // 430: v1.FirmwareActualDetails.value:type_name -> forge.ComponentFirmwareInstalled
-	33,  // 431: v1.FirmwareActualDetails.error:type_name -> v1.FirmwareDetailsReadError
-	298, // 432: v1.FirmwareDesiredDetails.value:type_name -> forge.ComponentFirmwareExpected
-	33,  // 433: v1.FirmwareDesiredDetails.error:type_name -> v1.FirmwareDetailsReadError
-	274, // 434: v1.FirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
-	275, // 435: v1.FirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
-	299, // 436: v1.FirmwareActionDetails.value:type_name -> forge.ComponentFirmwareActions
-	33,  // 437: v1.FirmwareActionDetails.error:type_name -> v1.FirmwareDetailsReadError
-	276, // 438: v1.FirmwareTaskDetailsList.entries:type_name -> v1.FirmwareTaskDetails
-	33,  // 439: v1.FirmwareTaskDetailsList.error:type_name -> v1.FirmwareDetailsReadError
-	36,  // 440: v1.FirmwareTaskDetails.id:type_name -> v1.UUID
-	36,  // 441: v1.FirmwareTaskDetails.rack_id:type_name -> v1.UUID
-	17,  // 442: v1.FirmwareTaskDetails.operation:type_name -> v1.FirmwareControlOperation
-	52,  // 443: v1.FirmwareTaskDetails.targets:type_name -> v1.ComponentsByType
-	7,   // 444: v1.FirmwareTaskDetails.status:type_name -> v1.TaskStatus
-	291, // 445: v1.FirmwareTaskDetails.created_at:type_name -> google.protobuf.Timestamp
-	291, // 446: v1.FirmwareTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
-	291, // 447: v1.FirmwareTaskDetails.started_at:type_name -> google.protobuf.Timestamp
-	277, // 448: v1.FirmwareTaskDetails.requested_targets:type_name -> v1.FirmwareRequestedTargets
-	281, // 449: v1.FirmwareTaskDetails.waiting_context:type_name -> v1.FirmwareTaskWaitingContext
-	282, // 450: v1.FirmwareTaskDetails.external_targets:type_name -> v1.FirmwareTaskExternalTargets
-	280, // 451: v1.FirmwareRequestedTargets.shared:type_name -> v1.FirmwareTargetMetadata
-	278, // 452: v1.FirmwareRequestedTargets.by_type:type_name -> v1.FirmwareTargetsByType
-	279, // 453: v1.FirmwareTargetsByType.entries:type_name -> v1.FirmwareTargetForType
-	1,   // 454: v1.FirmwareTargetForType.component_type:type_name -> v1.ComponentType
-	280, // 455: v1.FirmwareTargetForType.target:type_name -> v1.FirmwareTargetMetadata
-	34,  // 456: v1.FirmwareTargetMetadata.kind:type_name -> v1.FirmwareTargetKind
-	251, // 457: v1.FirmwareTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
-	251, // 458: v1.FirmwareTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
-	33,  // 459: v1.FirmwareTaskWaitingContext.error:type_name -> v1.FirmwareDetailsReadError
-	56,  // 460: v1.FirmwareTaskExternalTargets.targets:type_name -> v1.ExternalRef
-	33,  // 461: v1.FirmwareTaskExternalTargets.error:type_name -> v1.FirmwareDetailsReadError
-	285, // 462: v1.GetRackFirmwareDetailsResponse.details:type_name -> v1.RackFirmwareDetails
-	36,  // 463: v1.RackFirmwareDetails.rack_id:type_name -> v1.UUID
-	286, // 464: v1.RackFirmwareDetails.actual:type_name -> v1.RackFirmwareCoverage
-	286, // 465: v1.RackFirmwareDetails.desired:type_name -> v1.RackFirmwareCoverage
-	287, // 466: v1.RackFirmwareDetails.operations:type_name -> v1.RackFirmwareOperations
-	288, // 467: v1.RackFirmwareDetails.components:type_name -> v1.RackComponentFirmwareDetails
-	275, // 468: v1.RackFirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
-	36,  // 469: v1.RackComponentFirmwareDetails.internal_component_id:type_name -> v1.UUID
-	1,   // 470: v1.RackComponentFirmwareDetails.component_type:type_name -> v1.ComponentType
-	271, // 471: v1.RackComponentFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
-	272, // 472: v1.RackComponentFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
-	289, // 473: v1.RackComponentFirmwareDetails.operations:type_name -> v1.RackComponentFirmwareOperations
-	274, // 474: v1.RackComponentFirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
-	290, // 475: v1.RackComponentFirmwareOperations.tasks:type_name -> v1.FirmwareTaskReferenceList
-	36,  // 476: v1.FirmwareTaskReferenceList.ids:type_name -> v1.UUID
-	33,  // 477: v1.FirmwareTaskReferenceList.error:type_name -> v1.FirmwareDetailsReadError
-	125, // 478: v1.Flow.Version:input_type -> v1.VersionRequest
-	172, // 479: v1.Flow.CreateTaskSchedule:input_type -> v1.CreateTaskScheduleRequest
-	173, // 480: v1.Flow.GetTaskSchedule:input_type -> v1.GetTaskScheduleRequest
-	174, // 481: v1.Flow.ListTaskSchedules:input_type -> v1.ListTaskSchedulesRequest
-	176, // 482: v1.Flow.UpdateTaskSchedule:input_type -> v1.UpdateTaskScheduleRequest
-	177, // 483: v1.Flow.PauseTaskSchedule:input_type -> v1.PauseTaskScheduleRequest
-	178, // 484: v1.Flow.ResumeTaskSchedule:input_type -> v1.ResumeTaskScheduleRequest
-	179, // 485: v1.Flow.DeleteTaskSchedule:input_type -> v1.DeleteTaskScheduleRequest
-	180, // 486: v1.Flow.TriggerTaskSchedule:input_type -> v1.TriggerTaskScheduleRequest
-	182, // 487: v1.Flow.AddTaskScheduleScope:input_type -> v1.AddTaskScheduleScopeRequest
-	184, // 488: v1.Flow.RemoveTaskScheduleScope:input_type -> v1.RemoveTaskScheduleScopeRequest
-	185, // 489: v1.Flow.UpdateTaskScheduleScope:input_type -> v1.UpdateTaskScheduleScopeRequest
-	187, // 490: v1.Flow.ListTaskScheduleScopes:input_type -> v1.ListTaskScheduleScopesRequest
-	189, // 491: v1.Flow.CheckScheduleConflicts:input_type -> v1.CheckScheduleConflictsRequest
-	63,  // 492: v1.Flow.CreateExpectedRack:input_type -> v1.CreateExpectedRackRequest
-	65,  // 493: v1.Flow.GetRackInfoByID:input_type -> v1.GetRackInfoByIDRequest
-	66,  // 494: v1.Flow.GetRackInfoBySerial:input_type -> v1.GetRackInfoBySerialRequest
-	73,  // 495: v1.Flow.GetListOfRacks:input_type -> v1.GetListOfRacksRequest
-	68,  // 496: v1.Flow.PatchRack:input_type -> v1.PatchRackRequest
-	101, // 497: v1.Flow.DeleteRack:input_type -> v1.DeleteRackRequest
-	103, // 498: v1.Flow.PurgeRack:input_type -> v1.PurgeRackRequest
-	88,  // 499: v1.Flow.UpgradeFirmware:input_type -> v1.UpgradeFirmwareRequest
-	116, // 500: v1.Flow.BringUpRack:input_type -> v1.BringUpRackRequest
-	117, // 501: v1.Flow.IngestRack:input_type -> v1.IngestRackRequest
-	118, // 502: v1.Flow.DecommissionRack:input_type -> v1.DecommissionRackRequest
-	111, // 503: v1.Flow.PowerOnRack:input_type -> v1.PowerOnRackRequest
-	113, // 504: v1.Flow.PowerOffRack:input_type -> v1.PowerOffRackRequest
-	114, // 505: v1.Flow.PowerResetRack:input_type -> v1.PowerResetRackRequest
-	115, // 506: v1.Flow.ACPowerCycleRack:input_type -> v1.ACPowerCycleRackRequest
-	112, // 507: v1.Flow.FactoryResetSwitches:input_type -> v1.FactoryResetSwitchesRequest
-	70,  // 508: v1.Flow.GetComponentInfoByID:input_type -> v1.GetComponentInfoByIDRequest
-	71,  // 509: v1.Flow.GetComponentInfoBySerial:input_type -> v1.GetComponentInfoBySerialRequest
-	91,  // 510: v1.Flow.GetComponents:input_type -> v1.GetComponentsRequest
-	93,  // 511: v1.Flow.ValidateComponents:input_type -> v1.ValidateComponentsRequest
-	97,  // 512: v1.Flow.AddComponent:input_type -> v1.AddComponentRequest
-	107, // 513: v1.Flow.PatchComponent:input_type -> v1.PatchComponentRequest
-	99,  // 514: v1.Flow.DeleteComponent:input_type -> v1.DeleteComponentRequest
-	105, // 515: v1.Flow.PurgeComponent:input_type -> v1.PurgeComponentRequest
-	75,  // 516: v1.Flow.CreateNVLDomain:input_type -> v1.CreateNVLDomainRequest
-	77,  // 517: v1.Flow.AttachRacksToNVLDomain:input_type -> v1.AttachRacksToNVLDomainRequest
-	78,  // 518: v1.Flow.DetachRacksFromNVLDomain:input_type -> v1.DetachRacksFromNVLDomainRequest
-	79,  // 519: v1.Flow.GetListOfNVLDomains:input_type -> v1.GetListOfNVLDomainsRequest
-	86,  // 520: v1.Flow.GetRacksForNVLDomain:input_type -> v1.GetRacksForNVLDomainRequest
-	81,  // 521: v1.Flow.GetNVLinkDomain:input_type -> v1.GetNVLinkDomainRequest
-	84,  // 522: v1.Flow.GetListOfNVLinkDomains:input_type -> v1.GetListOfNVLinkDomainsRequest
-	119, // 523: v1.Flow.ListTasks:input_type -> v1.ListTasksRequest
-	121, // 524: v1.Flow.GetTasksByIDs:input_type -> v1.GetTasksByIDsRequest
-	123, // 525: v1.Flow.CancelTask:input_type -> v1.CancelTaskRequest
-	131, // 526: v1.Flow.CreateOperationRule:input_type -> v1.CreateOperationRuleRequest
-	133, // 527: v1.Flow.UpdateOperationRule:input_type -> v1.UpdateOperationRuleRequest
-	134, // 528: v1.Flow.DeleteOperationRule:input_type -> v1.DeleteOperationRuleRequest
-	136, // 529: v1.Flow.GetOperationRule:input_type -> v1.GetOperationRuleRequest
-	137, // 530: v1.Flow.ListOperationRules:input_type -> v1.ListOperationRulesRequest
-	135, // 531: v1.Flow.SetRuleAsDefault:input_type -> v1.SetRuleAsDefaultRequest
-	145, // 532: v1.Flow.CreateEventRule:input_type -> v1.CreateEventRuleRequest
-	146, // 533: v1.Flow.GetEventRule:input_type -> v1.GetEventRuleRequest
-	147, // 534: v1.Flow.GetEffectiveEventRule:input_type -> v1.GetEffectiveEventRuleRequest
-	148, // 535: v1.Flow.ListEventRules:input_type -> v1.ListEventRulesRequest
-	152, // 536: v1.Flow.UpdateEventRule:input_type -> v1.UpdateEventRuleRequest
-	153, // 537: v1.Flow.EnableEventRule:input_type -> v1.EnableEventRuleRequest
-	154, // 538: v1.Flow.DisableEventRule:input_type -> v1.DisableEventRuleRequest
-	155, // 539: v1.Flow.DeleteEventRule:input_type -> v1.DeleteEventRuleRequest
-	158, // 540: v1.Flow.CreateEventRuleBinding:input_type -> v1.CreateEventRuleBindingRequest
-	159, // 541: v1.Flow.GetEventRuleBinding:input_type -> v1.GetEventRuleBindingRequest
-	160, // 542: v1.Flow.DeleteEventRuleBinding:input_type -> v1.DeleteEventRuleBindingRequest
-	161, // 543: v1.Flow.AssociateRuleWithRack:input_type -> v1.AssociateRuleWithRackRequest
-	162, // 544: v1.Flow.DisassociateRuleFromRack:input_type -> v1.DisassociateRuleFromRackRequest
-	163, // 545: v1.Flow.GetRackRuleAssociation:input_type -> v1.GetRackRuleAssociationRequest
-	165, // 546: v1.Flow.ListRackRuleAssociations:input_type -> v1.ListRackRuleAssociationsRequest
-	191, // 547: v1.Flow.CreateOperationRun:input_type -> v1.CreateOperationRunRequest
-	194, // 548: v1.Flow.GetOperationRun:input_type -> v1.GetOperationRunRequest
-	196, // 549: v1.Flow.ListOperationRuns:input_type -> v1.ListOperationRunsRequest
-	200, // 550: v1.Flow.ListOperationRunTargets:input_type -> v1.ListOperationRunTargetsRequest
-	202, // 551: v1.Flow.PauseOperationRun:input_type -> v1.PauseOperationRunRequest
-	203, // 552: v1.Flow.ResumeOperationRun:input_type -> v1.ResumeOperationRunRequest
-	204, // 553: v1.Flow.AdvanceOperationRunPhase:input_type -> v1.AdvanceOperationRunPhaseRequest
-	205, // 554: v1.Flow.CancelOperationRun:input_type -> v1.CancelOperationRunRequest
-	240, // 555: v1.Flow.GetTrayPowerDetails:input_type -> v1.GetTrayPowerDetailsRequest
-	268, // 556: v1.Flow.GetTrayFirmwareDetails:input_type -> v1.GetTrayFirmwareDetailsRequest
-	252, // 557: v1.Flow.GetRackPowerDetails:input_type -> v1.GetRackPowerDetailsRequest
-	283, // 558: v1.Flow.GetRackFirmwareDetails:input_type -> v1.GetRackFirmwareDetailsRequest
-	126, // 559: v1.Flow.Version:output_type -> v1.BuildInfo
-	170, // 560: v1.Flow.CreateTaskSchedule:output_type -> v1.TaskSchedule
-	170, // 561: v1.Flow.GetTaskSchedule:output_type -> v1.TaskSchedule
-	175, // 562: v1.Flow.ListTaskSchedules:output_type -> v1.ListTaskSchedulesResponse
-	170, // 563: v1.Flow.UpdateTaskSchedule:output_type -> v1.TaskSchedule
-	170, // 564: v1.Flow.PauseTaskSchedule:output_type -> v1.TaskSchedule
-	170, // 565: v1.Flow.ResumeTaskSchedule:output_type -> v1.TaskSchedule
-	300, // 566: v1.Flow.DeleteTaskSchedule:output_type -> google.protobuf.Empty
-	109, // 567: v1.Flow.TriggerTaskSchedule:output_type -> v1.SubmitTaskResponse
-	183, // 568: v1.Flow.AddTaskScheduleScope:output_type -> v1.AddTaskScheduleScopeResponse
-	300, // 569: v1.Flow.RemoveTaskScheduleScope:output_type -> google.protobuf.Empty
-	186, // 570: v1.Flow.UpdateTaskScheduleScope:output_type -> v1.UpdateTaskScheduleScopeResponse
-	188, // 571: v1.Flow.ListTaskScheduleScopes:output_type -> v1.ListTaskScheduleScopesResponse
-	190, // 572: v1.Flow.CheckScheduleConflicts:output_type -> v1.CheckScheduleConflictsResponse
-	64,  // 573: v1.Flow.CreateExpectedRack:output_type -> v1.CreateExpectedRackResponse
-	67,  // 574: v1.Flow.GetRackInfoByID:output_type -> v1.GetRackInfoResponse
-	67,  // 575: v1.Flow.GetRackInfoBySerial:output_type -> v1.GetRackInfoResponse
-	74,  // 576: v1.Flow.GetListOfRacks:output_type -> v1.GetListOfRacksResponse
-	69,  // 577: v1.Flow.PatchRack:output_type -> v1.PatchRackResponse
-	102, // 578: v1.Flow.DeleteRack:output_type -> v1.DeleteRackResponse
-	104, // 579: v1.Flow.PurgeRack:output_type -> v1.PurgeRackResponse
-	109, // 580: v1.Flow.UpgradeFirmware:output_type -> v1.SubmitTaskResponse
-	109, // 581: v1.Flow.BringUpRack:output_type -> v1.SubmitTaskResponse
-	109, // 582: v1.Flow.IngestRack:output_type -> v1.SubmitTaskResponse
-	109, // 583: v1.Flow.DecommissionRack:output_type -> v1.SubmitTaskResponse
-	109, // 584: v1.Flow.PowerOnRack:output_type -> v1.SubmitTaskResponse
-	109, // 585: v1.Flow.PowerOffRack:output_type -> v1.SubmitTaskResponse
-	109, // 586: v1.Flow.PowerResetRack:output_type -> v1.SubmitTaskResponse
-	109, // 587: v1.Flow.ACPowerCycleRack:output_type -> v1.SubmitTaskResponse
-	109, // 588: v1.Flow.FactoryResetSwitches:output_type -> v1.SubmitTaskResponse
-	72,  // 589: v1.Flow.GetComponentInfoByID:output_type -> v1.GetComponentInfoResponse
-	72,  // 590: v1.Flow.GetComponentInfoBySerial:output_type -> v1.GetComponentInfoResponse
-	92,  // 591: v1.Flow.GetComponents:output_type -> v1.GetComponentsResponse
-	94,  // 592: v1.Flow.ValidateComponents:output_type -> v1.ValidateComponentsResponse
-	98,  // 593: v1.Flow.AddComponent:output_type -> v1.AddComponentResponse
-	108, // 594: v1.Flow.PatchComponent:output_type -> v1.PatchComponentResponse
-	100, // 595: v1.Flow.DeleteComponent:output_type -> v1.DeleteComponentResponse
-	106, // 596: v1.Flow.PurgeComponent:output_type -> v1.PurgeComponentResponse
-	76,  // 597: v1.Flow.CreateNVLDomain:output_type -> v1.CreateNVLDomainResponse
-	300, // 598: v1.Flow.AttachRacksToNVLDomain:output_type -> google.protobuf.Empty
-	300, // 599: v1.Flow.DetachRacksFromNVLDomain:output_type -> google.protobuf.Empty
-	80,  // 600: v1.Flow.GetListOfNVLDomains:output_type -> v1.GetListOfNVLDomainsResponse
-	87,  // 601: v1.Flow.GetRacksForNVLDomain:output_type -> v1.GetRacksForNVLDomainResponse
-	83,  // 602: v1.Flow.GetNVLinkDomain:output_type -> v1.GetNVLinkDomainResponse
-	85,  // 603: v1.Flow.GetListOfNVLinkDomains:output_type -> v1.GetListOfNVLinkDomainsResponse
-	120, // 604: v1.Flow.ListTasks:output_type -> v1.ListTasksResponse
-	122, // 605: v1.Flow.GetTasksByIDs:output_type -> v1.GetTasksByIDsResponse
-	124, // 606: v1.Flow.CancelTask:output_type -> v1.CancelTaskResponse
-	132, // 607: v1.Flow.CreateOperationRule:output_type -> v1.CreateOperationRuleResponse
-	300, // 608: v1.Flow.UpdateOperationRule:output_type -> google.protobuf.Empty
-	300, // 609: v1.Flow.DeleteOperationRule:output_type -> google.protobuf.Empty
-	130, // 610: v1.Flow.GetOperationRule:output_type -> v1.OperationRule
-	138, // 611: v1.Flow.ListOperationRules:output_type -> v1.ListOperationRulesResponse
-	300, // 612: v1.Flow.SetRuleAsDefault:output_type -> google.protobuf.Empty
-	144, // 613: v1.Flow.CreateEventRule:output_type -> v1.EventRule
-	144, // 614: v1.Flow.GetEventRule:output_type -> v1.EventRule
-	144, // 615: v1.Flow.GetEffectiveEventRule:output_type -> v1.EventRule
-	149, // 616: v1.Flow.ListEventRules:output_type -> v1.ListEventRulesResponse
-	144, // 617: v1.Flow.UpdateEventRule:output_type -> v1.EventRule
-	144, // 618: v1.Flow.EnableEventRule:output_type -> v1.EventRule
-	144, // 619: v1.Flow.DisableEventRule:output_type -> v1.EventRule
-	300, // 620: v1.Flow.DeleteEventRule:output_type -> google.protobuf.Empty
-	157, // 621: v1.Flow.CreateEventRuleBinding:output_type -> v1.EventRuleBinding
-	157, // 622: v1.Flow.GetEventRuleBinding:output_type -> v1.EventRuleBinding
-	300, // 623: v1.Flow.DeleteEventRuleBinding:output_type -> google.protobuf.Empty
-	300, // 624: v1.Flow.AssociateRuleWithRack:output_type -> google.protobuf.Empty
-	300, // 625: v1.Flow.DisassociateRuleFromRack:output_type -> google.protobuf.Empty
-	164, // 626: v1.Flow.GetRackRuleAssociation:output_type -> v1.GetRackRuleAssociationResponse
-	167, // 627: v1.Flow.ListRackRuleAssociations:output_type -> v1.ListRackRuleAssociationsResponse
-	192, // 628: v1.Flow.CreateOperationRun:output_type -> v1.CreateOperationRunResponse
-	195, // 629: v1.Flow.GetOperationRun:output_type -> v1.GetOperationRunResponse
-	197, // 630: v1.Flow.ListOperationRuns:output_type -> v1.ListOperationRunsResponse
-	201, // 631: v1.Flow.ListOperationRunTargets:output_type -> v1.ListOperationRunTargetsResponse
-	229, // 632: v1.Flow.PauseOperationRun:output_type -> v1.OperationRun
-	229, // 633: v1.Flow.ResumeOperationRun:output_type -> v1.OperationRun
-	229, // 634: v1.Flow.AdvanceOperationRunPhase:output_type -> v1.OperationRun
-	229, // 635: v1.Flow.CancelOperationRun:output_type -> v1.OperationRun
-	241, // 636: v1.Flow.GetTrayPowerDetails:output_type -> v1.GetTrayPowerDetailsResponse
-	269, // 637: v1.Flow.GetTrayFirmwareDetails:output_type -> v1.GetTrayFirmwareDetailsResponse
-	253, // 638: v1.Flow.GetRackPowerDetails:output_type -> v1.GetRackPowerDetailsResponse
-	284, // 639: v1.Flow.GetRackFirmwareDetails:output_type -> v1.GetRackFirmwareDetailsResponse
-	559, // [559:640] is the sub-list for method output_type
-	478, // [478:559] is the sub-list for method input_type
-	478, // [478:478] is the sub-list for extension type_name
-	478, // [478:478] is the sub-list for extension extendee
-	0,   // [0:478] is the sub-list for field type_name
+	266, // 129: v1.PowerOnRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 130: v1.FactoryResetSwitchesRequest.target_spec:type_name -> v1.OperationTargetSpec
+	47,  // 131: v1.PowerOffRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	110, // 132: v1.PowerOffRackRequest.queue_options:type_name -> v1.QueueOptions
+	36,  // 133: v1.PowerOffRackRequest.rule_id:type_name -> v1.UUID
+	13,  // 134: v1.PowerOffRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	266, // 135: v1.PowerOffRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 136: v1.PowerResetRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	110, // 137: v1.PowerResetRackRequest.queue_options:type_name -> v1.QueueOptions
+	36,  // 138: v1.PowerResetRackRequest.rule_id:type_name -> v1.UUID
+	13,  // 139: v1.PowerResetRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	266, // 140: v1.PowerResetRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 141: v1.ACPowerCycleRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	110, // 142: v1.ACPowerCycleRackRequest.queue_options:type_name -> v1.QueueOptions
+	36,  // 143: v1.ACPowerCycleRackRequest.rule_id:type_name -> v1.UUID
+	13,  // 144: v1.ACPowerCycleRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	266, // 145: v1.ACPowerCycleRackRequest.device_credential_overrides:type_name -> v1.DeviceCredentialOverrides
+	47,  // 146: v1.BringUpRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	36,  // 147: v1.BringUpRackRequest.rule_id:type_name -> v1.UUID
+	13,  // 148: v1.BringUpRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	47,  // 149: v1.IngestRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	60,  // 150: v1.IngestRackRequest.filters:type_name -> v1.Filter
+	36,  // 151: v1.IngestRackRequest.rule_id:type_name -> v1.UUID
+	13,  // 152: v1.IngestRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	47,  // 153: v1.DecommissionRackRequest.target_spec:type_name -> v1.OperationTargetSpec
+	110, // 154: v1.DecommissionRackRequest.queue_options:type_name -> v1.QueueOptions
+	36,  // 155: v1.DecommissionRackRequest.rule_id:type_name -> v1.UUID
+	13,  // 156: v1.DecommissionRackRequest.execution_mode:type_name -> v1.ExecutionMode
+	36,  // 157: v1.ListTasksRequest.rack_id:type_name -> v1.UUID
+	58,  // 158: v1.ListTasksRequest.pagination:type_name -> v1.Pagination
+	36,  // 159: v1.ListTasksRequest.component_id:type_name -> v1.UUID
+	62,  // 160: v1.ListTasksResponse.tasks:type_name -> v1.Task
+	36,  // 161: v1.GetTasksByIDsRequest.task_ids:type_name -> v1.UUID
+	62,  // 162: v1.GetTasksByIDsResponse.tasks:type_name -> v1.Task
+	36,  // 163: v1.CancelTaskRequest.task_id:type_name -> v1.UUID
+	62,  // 164: v1.CancelTaskResponse.task:type_name -> v1.Task
+	128, // 165: v1.TaskOperation.power_control:type_name -> v1.PowerControlTaskOperation
+	129, // 166: v1.TaskOperation.firmware_control:type_name -> v1.FirmwareControlTaskOperation
+	16,  // 167: v1.PowerControlTaskOperation.operation:type_name -> v1.PowerControlOperation
+	17,  // 168: v1.FirmwareControlTaskOperation.operation:type_name -> v1.FirmwareControlOperation
+	291, // 169: v1.FirmwareControlTaskOperation.start_time:type_name -> google.protobuf.Timestamp
+	291, // 170: v1.FirmwareControlTaskOperation.end_time:type_name -> google.protobuf.Timestamp
+	36,  // 171: v1.OperationRule.id:type_name -> v1.UUID
+	15,  // 172: v1.OperationRule.operation_type:type_name -> v1.OperationType
+	291, // 173: v1.OperationRule.created_at:type_name -> google.protobuf.Timestamp
+	291, // 174: v1.OperationRule.updated_at:type_name -> google.protobuf.Timestamp
+	15,  // 175: v1.CreateOperationRuleRequest.operation_type:type_name -> v1.OperationType
+	36,  // 176: v1.CreateOperationRuleResponse.id:type_name -> v1.UUID
+	36,  // 177: v1.UpdateOperationRuleRequest.rule_id:type_name -> v1.UUID
+	36,  // 178: v1.DeleteOperationRuleRequest.rule_id:type_name -> v1.UUID
+	36,  // 179: v1.SetRuleAsDefaultRequest.rule_id:type_name -> v1.UUID
+	36,  // 180: v1.GetOperationRuleRequest.rule_id:type_name -> v1.UUID
+	15,  // 181: v1.ListOperationRulesRequest.operation_type:type_name -> v1.OperationType
+	130, // 182: v1.ListOperationRulesResponse.rules:type_name -> v1.OperationRule
+	18,  // 183: v1.EventRuleActionCondition.severities:type_name -> v1.EventRuleSeverity
+	1,   // 184: v1.EventRuleActionCondition.component_types:type_name -> v1.ComponentType
+	19,  // 185: v1.EventRuleSubmitTaskAction.target_strategy:type_name -> v1.EventRuleTargetStrategy
+	20,  // 186: v1.EventRuleSubmitTaskAction.conflict_strategy:type_name -> v1.EventRuleConflictStrategy
+	127, // 187: v1.EventRuleSubmitTaskAction.operation:type_name -> v1.TaskOperation
+	18,  // 188: v1.EventRuleSendAlertAction.severity:type_name -> v1.EventRuleSeverity
+	139, // 189: v1.EventRuleAction.condition:type_name -> v1.EventRuleActionCondition
+	140, // 190: v1.EventRuleAction.submit_task:type_name -> v1.EventRuleSubmitTaskAction
+	141, // 191: v1.EventRuleAction.send_alert:type_name -> v1.EventRuleSendAlertAction
+	142, // 192: v1.EventRuleAction.noop:type_name -> v1.EventRuleNoopAction
+	36,  // 193: v1.EventRule.id:type_name -> v1.UUID
+	143, // 194: v1.EventRule.actions:type_name -> v1.EventRuleAction
+	291, // 195: v1.EventRule.created_at:type_name -> google.protobuf.Timestamp
+	291, // 196: v1.EventRule.updated_at:type_name -> google.protobuf.Timestamp
+	143, // 197: v1.CreateEventRuleRequest.actions:type_name -> v1.EventRuleAction
+	36,  // 198: v1.GetEventRuleRequest.rule_id:type_name -> v1.UUID
+	36,  // 199: v1.GetEffectiveEventRuleRequest.rack_id:type_name -> v1.UUID
+	36,  // 200: v1.GetEffectiveEventRuleRequest.component_id:type_name -> v1.UUID
+	58,  // 201: v1.ListEventRulesRequest.pagination:type_name -> v1.Pagination
+	144, // 202: v1.ListEventRulesResponse.rules:type_name -> v1.EventRule
+	143, // 203: v1.EventRuleActionsUpdate.actions:type_name -> v1.EventRuleAction
+	36,  // 204: v1.UpdateEventRuleRequest.rule_id:type_name -> v1.UUID
+	150, // 205: v1.UpdateEventRuleRequest.metadata:type_name -> v1.EventRuleMetadataUpdate
+	151, // 206: v1.UpdateEventRuleRequest.actions:type_name -> v1.EventRuleActionsUpdate
+	36,  // 207: v1.EnableEventRuleRequest.rule_id:type_name -> v1.UUID
+	36,  // 208: v1.DisableEventRuleRequest.rule_id:type_name -> v1.UUID
+	36,  // 209: v1.DeleteEventRuleRequest.rule_id:type_name -> v1.UUID
+	21,  // 210: v1.EventRuleScope.type:type_name -> v1.EventRuleScopeType
+	36,  // 211: v1.EventRuleScope.id:type_name -> v1.UUID
+	36,  // 212: v1.EventRuleBinding.id:type_name -> v1.UUID
+	36,  // 213: v1.EventRuleBinding.rule_id:type_name -> v1.UUID
+	156, // 214: v1.EventRuleBinding.scope:type_name -> v1.EventRuleScope
+	36,  // 215: v1.CreateEventRuleBindingRequest.rule_id:type_name -> v1.UUID
+	156, // 216: v1.CreateEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
+	156, // 217: v1.GetEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
+	156, // 218: v1.DeleteEventRuleBindingRequest.scope:type_name -> v1.EventRuleScope
+	36,  // 219: v1.AssociateRuleWithRackRequest.rack_id:type_name -> v1.UUID
+	36,  // 220: v1.AssociateRuleWithRackRequest.rule_id:type_name -> v1.UUID
+	36,  // 221: v1.DisassociateRuleFromRackRequest.rack_id:type_name -> v1.UUID
+	15,  // 222: v1.DisassociateRuleFromRackRequest.operation_type:type_name -> v1.OperationType
+	36,  // 223: v1.GetRackRuleAssociationRequest.rack_id:type_name -> v1.UUID
+	15,  // 224: v1.GetRackRuleAssociationRequest.operation_type:type_name -> v1.OperationType
+	36,  // 225: v1.GetRackRuleAssociationResponse.rule_id:type_name -> v1.UUID
+	36,  // 226: v1.ListRackRuleAssociationsRequest.rack_id:type_name -> v1.UUID
+	36,  // 227: v1.RackRuleAssociation.rack_id:type_name -> v1.UUID
+	15,  // 228: v1.RackRuleAssociation.operation_type:type_name -> v1.OperationType
+	36,  // 229: v1.RackRuleAssociation.rule_id:type_name -> v1.UUID
+	291, // 230: v1.RackRuleAssociation.created_at:type_name -> google.protobuf.Timestamp
+	291, // 231: v1.RackRuleAssociation.updated_at:type_name -> google.protobuf.Timestamp
+	166, // 232: v1.ListRackRuleAssociationsResponse.associations:type_name -> v1.RackRuleAssociation
+	22,  // 233: v1.ScheduleSpec.type:type_name -> v1.ScheduleSpecType
+	168, // 234: v1.ScheduleConfig.spec:type_name -> v1.ScheduleSpec
+	23,  // 235: v1.ScheduleConfig.overlap_policy:type_name -> v1.OverlapPolicy
+	36,  // 236: v1.TaskSchedule.id:type_name -> v1.UUID
+	168, // 237: v1.TaskSchedule.spec:type_name -> v1.ScheduleSpec
+	23,  // 238: v1.TaskSchedule.overlap_policy:type_name -> v1.OverlapPolicy
+	291, // 239: v1.TaskSchedule.next_run_at:type_name -> google.protobuf.Timestamp
+	291, // 240: v1.TaskSchedule.last_run_at:type_name -> google.protobuf.Timestamp
+	291, // 241: v1.TaskSchedule.created_at:type_name -> google.protobuf.Timestamp
+	291, // 242: v1.TaskSchedule.updated_at:type_name -> google.protobuf.Timestamp
+	111, // 243: v1.ScheduledOperation.power_on:type_name -> v1.PowerOnRackRequest
+	113, // 244: v1.ScheduledOperation.power_off:type_name -> v1.PowerOffRackRequest
+	114, // 245: v1.ScheduledOperation.power_reset:type_name -> v1.PowerResetRackRequest
+	116, // 246: v1.ScheduledOperation.bring_up:type_name -> v1.BringUpRackRequest
+	88,  // 247: v1.ScheduledOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
+	117, // 248: v1.ScheduledOperation.ingest:type_name -> v1.IngestRackRequest
+	169, // 249: v1.CreateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
+	171, // 250: v1.CreateTaskScheduleRequest.operation:type_name -> v1.ScheduledOperation
+	36,  // 251: v1.GetTaskScheduleRequest.id:type_name -> v1.UUID
+	36,  // 252: v1.ListTaskSchedulesRequest.rack_id:type_name -> v1.UUID
+	58,  // 253: v1.ListTaskSchedulesRequest.pagination:type_name -> v1.Pagination
+	170, // 254: v1.ListTaskSchedulesResponse.task_schedules:type_name -> v1.TaskSchedule
+	36,  // 255: v1.UpdateTaskScheduleRequest.id:type_name -> v1.UUID
+	169, // 256: v1.UpdateTaskScheduleRequest.schedule:type_name -> v1.ScheduleConfig
+	292, // 257: v1.UpdateTaskScheduleRequest.update_mask:type_name -> google.protobuf.FieldMask
+	36,  // 258: v1.PauseTaskScheduleRequest.id:type_name -> v1.UUID
+	36,  // 259: v1.ResumeTaskScheduleRequest.id:type_name -> v1.UUID
+	36,  // 260: v1.DeleteTaskScheduleRequest.id:type_name -> v1.UUID
+	36,  // 261: v1.TriggerTaskScheduleRequest.id:type_name -> v1.UUID
+	36,  // 262: v1.TaskScheduleScope.id:type_name -> v1.UUID
+	36,  // 263: v1.TaskScheduleScope.schedule_id:type_name -> v1.UUID
+	36,  // 264: v1.TaskScheduleScope.rack_id:type_name -> v1.UUID
+	50,  // 265: v1.TaskScheduleScope.types:type_name -> v1.ComponentTypes
+	49,  // 266: v1.TaskScheduleScope.components:type_name -> v1.ComponentTargets
+	36,  // 267: v1.TaskScheduleScope.last_task_id:type_name -> v1.UUID
+	291, // 268: v1.TaskScheduleScope.created_at:type_name -> google.protobuf.Timestamp
+	36,  // 269: v1.AddTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
+	47,  // 270: v1.AddTaskScheduleScopeRequest.target_spec:type_name -> v1.OperationTargetSpec
+	181, // 271: v1.AddTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
+	36,  // 272: v1.RemoveTaskScheduleScopeRequest.scope_id:type_name -> v1.UUID
+	36,  // 273: v1.UpdateTaskScheduleScopeRequest.schedule_id:type_name -> v1.UUID
+	47,  // 274: v1.UpdateTaskScheduleScopeRequest.desired_scope:type_name -> v1.OperationTargetSpec
+	181, // 275: v1.UpdateTaskScheduleScopeResponse.scopes:type_name -> v1.TaskScheduleScope
+	36,  // 276: v1.ListTaskScheduleScopesRequest.schedule_id:type_name -> v1.UUID
+	181, // 277: v1.ListTaskScheduleScopesResponse.scopes:type_name -> v1.TaskScheduleScope
+	171, // 278: v1.CheckScheduleConflictsRequest.operation:type_name -> v1.ScheduledOperation
+	36,  // 279: v1.CheckScheduleConflictsRequest.exclude_schedule_id:type_name -> v1.UUID
+	170, // 280: v1.CheckScheduleConflictsResponse.conflicts:type_name -> v1.TaskSchedule
+	193, // 281: v1.CreateOperationRunRequest.configuration:type_name -> v1.OperationRunConfiguration
+	36,  // 282: v1.CreateOperationRunResponse.id:type_name -> v1.UUID
+	206, // 283: v1.OperationRunConfiguration.selector:type_name -> v1.OperationRunSelector
+	208, // 284: v1.OperationRunConfiguration.options:type_name -> v1.OperationRunOptions
+	226, // 285: v1.OperationRunConfiguration.operation:type_name -> v1.OperationRunOperation
+	36,  // 286: v1.GetOperationRunRequest.id:type_name -> v1.UUID
+	229, // 287: v1.GetOperationRunResponse.operation_run:type_name -> v1.OperationRun
+	198, // 288: v1.ListOperationRunsRequest.filter:type_name -> v1.OperationRunFilter
+	58,  // 289: v1.ListOperationRunsRequest.pagination:type_name -> v1.Pagination
+	230, // 290: v1.ListOperationRunsResponse.operation_runs:type_name -> v1.OperationRunSummary
+	59,  // 291: v1.OperationRunFilter.name:type_name -> v1.StringQueryInfo
+	199, // 292: v1.OperationRunFilter.states:type_name -> v1.OperationRunStateFilter
+	228, // 293: v1.OperationRunFilter.operation_kinds:type_name -> v1.OperationKind
+	26,  // 294: v1.OperationRunStateFilter.status:type_name -> v1.OperationRunStatus
+	27,  // 295: v1.OperationRunStateFilter.reason:type_name -> v1.OperationRunStatusReason
+	36,  // 296: v1.ListOperationRunTargetsRequest.operation_run_id:type_name -> v1.UUID
+	28,  // 297: v1.ListOperationRunTargetsRequest.status:type_name -> v1.OperationRunTargetStatus
+	58,  // 298: v1.ListOperationRunTargetsRequest.pagination:type_name -> v1.Pagination
+	24,  // 299: v1.ListOperationRunTargetsRequest.phase_scope:type_name -> v1.OperationRunTargetPhaseScope
+	234, // 300: v1.ListOperationRunTargetsResponse.targets:type_name -> v1.OperationRunTarget
+	36,  // 301: v1.PauseOperationRunRequest.id:type_name -> v1.UUID
+	36,  // 302: v1.ResumeOperationRunRequest.id:type_name -> v1.UUID
+	36,  // 303: v1.AdvanceOperationRunPhaseRequest.id:type_name -> v1.UUID
+	36,  // 304: v1.CancelOperationRunRequest.id:type_name -> v1.UUID
+	207, // 305: v1.OperationRunSelector.percentage:type_name -> v1.PercentageSelector
+	209, // 306: v1.OperationRunOptions.safety_policy:type_name -> v1.OperationRunSafetyPolicy
+	223, // 307: v1.OperationRunOptions.conflict_policy:type_name -> v1.OperationRunConflictPolicy
+	213, // 308: v1.OperationRunOptions.ordering_policy:type_name -> v1.OperationRunOrderingPolicy
+	216, // 309: v1.OperationRunOptions.phase_policy:type_name -> v1.OperationRunPhasePolicy
+	210, // 310: v1.OperationRunSafetyPolicy.gates:type_name -> v1.OperationRunSafetyGate
+	211, // 311: v1.OperationRunSafetyGate.failure_rate:type_name -> v1.OperationRunFailureRateGate
+	212, // 312: v1.OperationRunSafetyGate.failure_count:type_name -> v1.OperationRunFailureCountGate
+	25,  // 313: v1.OperationRunFailureRateGate.scope:type_name -> v1.OperationRunSafetyGateScope
+	25,  // 314: v1.OperationRunFailureCountGate.scope:type_name -> v1.OperationRunSafetyGateScope
+	214, // 315: v1.OperationRunOrderingPolicy.random:type_name -> v1.OperationRunRandomOrdering
+	215, // 316: v1.OperationRunOrderingPolicy.physical_location:type_name -> v1.OperationRunPhysicalLocationOrdering
+	35,  // 317: v1.OperationRunPhysicalLocationOrdering.strategy:type_name -> v1.OperationRunPhysicalLocationOrdering.Strategy
+	217, // 318: v1.OperationRunPhasePolicy.equal:type_name -> v1.EqualOperationRunPhases
+	218, // 319: v1.OperationRunPhasePolicy.percentage:type_name -> v1.PercentageOperationRunPhases
+	220, // 320: v1.OperationRunPhasePolicy.count:type_name -> v1.CountOperationRunPhases
+	222, // 321: v1.OperationRunPhasePolicy.advance_policy:type_name -> v1.OperationRunPhaseAdvancePolicy
+	219, // 322: v1.PercentageOperationRunPhases.phases:type_name -> v1.OperationRunPercentagePhase
+	221, // 323: v1.CountOperationRunPhases.phases:type_name -> v1.OperationRunCountPhase
+	224, // 324: v1.OperationRunConflictPolicy.retry:type_name -> v1.OperationRunConflictRetryPolicy
+	293, // 325: v1.OperationRunConflictRetryPolicy.retry_timeout:type_name -> google.protobuf.Duration
+	293, // 326: v1.OperationRunConflictRetryPolicy.initial_retry_delay:type_name -> google.protobuf.Duration
+	293, // 327: v1.OperationRunConflictRetryPolicy.max_retry_delay:type_name -> google.protobuf.Duration
+	36,  // 328: v1.OperationRunTargetScope.exclude_operation_run_ids:type_name -> v1.UUID
+	51,  // 329: v1.OperationRunTargetScope.default_scope_component_filter:type_name -> v1.ComponentFilter
+	88,  // 330: v1.OperationRunOperation.upgrade_firmware:type_name -> v1.UpgradeFirmwareRequest
+	225, // 331: v1.OperationRunOperation.target_scope:type_name -> v1.OperationRunTargetScope
+	26,  // 332: v1.OperationRunState.status:type_name -> v1.OperationRunStatus
+	27,  // 333: v1.OperationRunState.reason:type_name -> v1.OperationRunStatusReason
+	15,  // 334: v1.OperationKind.type:type_name -> v1.OperationType
+	230, // 335: v1.OperationRun.summary:type_name -> v1.OperationRunSummary
+	193, // 336: v1.OperationRun.configuration:type_name -> v1.OperationRunConfiguration
+	231, // 337: v1.OperationRun.stats:type_name -> v1.OperationRunStats
+	36,  // 338: v1.OperationRunSummary.id:type_name -> v1.UUID
+	228, // 339: v1.OperationRunSummary.operation_kind:type_name -> v1.OperationKind
+	227, // 340: v1.OperationRunSummary.state:type_name -> v1.OperationRunState
+	291, // 341: v1.OperationRunSummary.created_at:type_name -> google.protobuf.Timestamp
+	291, // 342: v1.OperationRunSummary.updated_at:type_name -> google.protobuf.Timestamp
+	291, // 343: v1.OperationRunSummary.started_at:type_name -> google.protobuf.Timestamp
+	291, // 344: v1.OperationRunSummary.finished_at:type_name -> google.protobuf.Timestamp
+	232, // 345: v1.OperationRunStats.current_phase_stats:type_name -> v1.OperationRunPhaseStats
+	232, // 346: v1.OperationRunStats.cumulative_phase_stats:type_name -> v1.OperationRunPhaseStats
+	233, // 347: v1.OperationRunPhaseStats.outcome_counts:type_name -> v1.OperationRunTargetOutcomeCounts
+	36,  // 348: v1.OperationRunTarget.id:type_name -> v1.UUID
+	36,  // 349: v1.OperationRunTarget.operation_run_id:type_name -> v1.UUID
+	36,  // 350: v1.OperationRunTarget.rack_id:type_name -> v1.UUID
+	36,  // 351: v1.OperationRunTarget.task_id:type_name -> v1.UUID
+	28,  // 352: v1.OperationRunTarget.status:type_name -> v1.OperationRunTargetStatus
+	52,  // 353: v1.OperationRunTarget.components_by_type:type_name -> v1.ComponentsByType
+	291, // 354: v1.OperationRunTarget.created_at:type_name -> google.protobuf.Timestamp
+	291, // 355: v1.OperationRunTarget.updated_at:type_name -> google.protobuf.Timestamp
+	236, // 356: v1.NVLDomainTargets.targets:type_name -> v1.NVLDomainTarget
+	36,  // 357: v1.NVLDomainTarget.id:type_name -> v1.UUID
+	1,   // 358: v1.NVLDomainTarget.component_types:type_name -> v1.ComponentType
+	291, // 359: v1.HealthReport.observed_at:type_name -> google.protobuf.Timestamp
+	238, // 360: v1.HealthReport.successes:type_name -> v1.HealthProbeSuccess
+	239, // 361: v1.HealthReport.alerts:type_name -> v1.HealthProbeAlert
+	291, // 362: v1.HealthProbeAlert.in_alert_since:type_name -> google.protobuf.Timestamp
+	242, // 363: v1.GetTrayPowerDetailsResponse.details:type_name -> v1.TrayPowerDetails
+	1,   // 364: v1.TrayPowerDetails.component_type:type_name -> v1.ComponentType
+	36,  // 365: v1.TrayPowerDetails.rack_id:type_name -> v1.UUID
+	243, // 366: v1.TrayPowerDetails.actual:type_name -> v1.PowerActualDetails
+	244, // 367: v1.TrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
+	245, // 368: v1.TrayPowerDetails.operations:type_name -> v1.PowerOperations
+	294, // 369: v1.PowerActualDetails.value:type_name -> forge.ComponentPowerObservation
+	29,  // 370: v1.PowerActualDetails.error:type_name -> v1.PowerDetailsReadError
+	295, // 371: v1.PowerDesiredDetails.value:type_name -> forge.ComponentPowerPolicy
+	29,  // 372: v1.PowerDesiredDetails.error:type_name -> v1.PowerDetailsReadError
+	246, // 373: v1.PowerOperations.actions:type_name -> v1.PowerActionDetails
+	247, // 374: v1.PowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
+	296, // 375: v1.PowerActionDetails.value:type_name -> forge.ComponentPowerActionDetails
+	29,  // 376: v1.PowerActionDetails.error:type_name -> v1.PowerDetailsReadError
+	248, // 377: v1.PowerTaskDetailsList.entries:type_name -> v1.PowerTaskDetails
+	29,  // 378: v1.PowerTaskDetailsList.error:type_name -> v1.PowerDetailsReadError
+	36,  // 379: v1.PowerTaskDetails.id:type_name -> v1.UUID
+	36,  // 380: v1.PowerTaskDetails.rack_id:type_name -> v1.UUID
+	127, // 381: v1.PowerTaskDetails.operation:type_name -> v1.TaskOperation
+	52,  // 382: v1.PowerTaskDetails.targets:type_name -> v1.ComponentsByType
+	7,   // 383: v1.PowerTaskDetails.status:type_name -> v1.TaskStatus
+	291, // 384: v1.PowerTaskDetails.created_at:type_name -> google.protobuf.Timestamp
+	291, // 385: v1.PowerTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
+	291, // 386: v1.PowerTaskDetails.started_at:type_name -> google.protobuf.Timestamp
+	30,  // 387: v1.PowerTaskDetails.relevance:type_name -> v1.PowerTaskRelevance
+	250, // 388: v1.PowerTaskDetails.waiting_context:type_name -> v1.PowerTaskWaitingContext
+	249, // 389: v1.PowerTaskDetails.external_targets:type_name -> v1.PowerTaskExternalTargets
+	56,  // 390: v1.PowerTaskExternalTargets.targets:type_name -> v1.ExternalRef
+	29,  // 391: v1.PowerTaskExternalTargets.error:type_name -> v1.PowerDetailsReadError
+	251, // 392: v1.PowerTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
+	251, // 393: v1.PowerTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
+	29,  // 394: v1.PowerTaskWaitingContext.error:type_name -> v1.PowerDetailsReadError
+	36,  // 395: v1.TaskBrief.id:type_name -> v1.UUID
+	31,  // 396: v1.TaskBrief.kind:type_name -> v1.TaskKind
+	7,   // 397: v1.TaskBrief.status:type_name -> v1.TaskStatus
+	254, // 398: v1.GetRackPowerDetailsResponse.details:type_name -> v1.RackPowerDetails
+	36,  // 399: v1.RackPowerDetails.rack_id:type_name -> v1.UUID
+	255, // 400: v1.RackPowerDetails.actual:type_name -> v1.RackPowerSummary
+	255, // 401: v1.RackPowerDetails.desired:type_name -> v1.RackPowerSummary
+	258, // 402: v1.RackPowerDetails.operations:type_name -> v1.RackPowerOperations
+	257, // 403: v1.RackPowerDetails.trays:type_name -> v1.RackTrayPowerDetails
+	32,  // 404: v1.RackPowerSummary.state:type_name -> v1.RackPowerState
+	256, // 405: v1.RackPowerSummary.coverage:type_name -> v1.RackPowerCoverage
+	36,  // 406: v1.RackTrayPowerDetails.internal_component_id:type_name -> v1.UUID
+	1,   // 407: v1.RackTrayPowerDetails.component_type:type_name -> v1.ComponentType
+	243, // 408: v1.RackTrayPowerDetails.actual:type_name -> v1.PowerActualDetails
+	244, // 409: v1.RackTrayPowerDetails.desired:type_name -> v1.PowerDesiredDetails
+	260, // 410: v1.RackTrayPowerDetails.operations:type_name -> v1.RackTrayPowerOperations
+	259, // 411: v1.RackPowerOperations.actions:type_name -> v1.RackMemberPowerActions
+	247, // 412: v1.RackPowerOperations.tasks:type_name -> v1.PowerTaskDetailsList
+	36,  // 413: v1.RackMemberPowerActions.internal_component_id:type_name -> v1.UUID
+	1,   // 414: v1.RackMemberPowerActions.component_type:type_name -> v1.ComponentType
+	246, // 415: v1.RackMemberPowerActions.details:type_name -> v1.PowerActionDetails
+	246, // 416: v1.RackTrayPowerOperations.actions:type_name -> v1.PowerActionDetails
+	261, // 417: v1.RackTrayPowerOperations.tasks:type_name -> v1.PowerTaskReferenceList
+	262, // 418: v1.PowerTaskReferenceList.entries:type_name -> v1.PowerTaskReference
+	29,  // 419: v1.PowerTaskReferenceList.error:type_name -> v1.PowerDetailsReadError
+	36,  // 420: v1.PowerTaskReference.id:type_name -> v1.UUID
+	30,  // 421: v1.PowerTaskReference.relevance:type_name -> v1.PowerTaskRelevance
+	264, // 422: v1.RackOperationStatusDetails.tray_counts_by_type:type_name -> v1.TrayStatusCountsByType
+	265, // 423: v1.TrayStatusCountsByType.compute:type_name -> v1.TrayStatusCounts
+	265, // 424: v1.TrayStatusCountsByType.nv_switch:type_name -> v1.TrayStatusCounts
+	265, // 425: v1.TrayStatusCountsByType.power_shelf:type_name -> v1.TrayStatusCounts
+	267, // 426: v1.DeviceCredentialOverrides.bmc:type_name -> v1.DeviceLogin
+	267, // 427: v1.DeviceCredentialOverrides.nvos:type_name -> v1.DeviceLogin
+	270, // 428: v1.GetTrayFirmwareDetailsResponse.details:type_name -> v1.TrayFirmwareDetails
+	1,   // 429: v1.TrayFirmwareDetails.component_type:type_name -> v1.ComponentType
+	36,  // 430: v1.TrayFirmwareDetails.rack_id:type_name -> v1.UUID
+	271, // 431: v1.TrayFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
+	272, // 432: v1.TrayFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
+	273, // 433: v1.TrayFirmwareDetails.operations:type_name -> v1.FirmwareOperations
+	297, // 434: v1.FirmwareActualDetails.value:type_name -> forge.ComponentFirmwareInstalled
+	33,  // 435: v1.FirmwareActualDetails.error:type_name -> v1.FirmwareDetailsReadError
+	298, // 436: v1.FirmwareDesiredDetails.value:type_name -> forge.ComponentFirmwareExpected
+	33,  // 437: v1.FirmwareDesiredDetails.error:type_name -> v1.FirmwareDetailsReadError
+	274, // 438: v1.FirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
+	275, // 439: v1.FirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
+	299, // 440: v1.FirmwareActionDetails.value:type_name -> forge.ComponentFirmwareActions
+	33,  // 441: v1.FirmwareActionDetails.error:type_name -> v1.FirmwareDetailsReadError
+	276, // 442: v1.FirmwareTaskDetailsList.entries:type_name -> v1.FirmwareTaskDetails
+	33,  // 443: v1.FirmwareTaskDetailsList.error:type_name -> v1.FirmwareDetailsReadError
+	36,  // 444: v1.FirmwareTaskDetails.id:type_name -> v1.UUID
+	36,  // 445: v1.FirmwareTaskDetails.rack_id:type_name -> v1.UUID
+	17,  // 446: v1.FirmwareTaskDetails.operation:type_name -> v1.FirmwareControlOperation
+	52,  // 447: v1.FirmwareTaskDetails.targets:type_name -> v1.ComponentsByType
+	7,   // 448: v1.FirmwareTaskDetails.status:type_name -> v1.TaskStatus
+	291, // 449: v1.FirmwareTaskDetails.created_at:type_name -> google.protobuf.Timestamp
+	291, // 450: v1.FirmwareTaskDetails.updated_at:type_name -> google.protobuf.Timestamp
+	291, // 451: v1.FirmwareTaskDetails.started_at:type_name -> google.protobuf.Timestamp
+	277, // 452: v1.FirmwareTaskDetails.requested_targets:type_name -> v1.FirmwareRequestedTargets
+	281, // 453: v1.FirmwareTaskDetails.waiting_context:type_name -> v1.FirmwareTaskWaitingContext
+	282, // 454: v1.FirmwareTaskDetails.external_targets:type_name -> v1.FirmwareTaskExternalTargets
+	280, // 455: v1.FirmwareRequestedTargets.shared:type_name -> v1.FirmwareTargetMetadata
+	278, // 456: v1.FirmwareRequestedTargets.by_type:type_name -> v1.FirmwareTargetsByType
+	279, // 457: v1.FirmwareTargetsByType.entries:type_name -> v1.FirmwareTargetForType
+	1,   // 458: v1.FirmwareTargetForType.component_type:type_name -> v1.ComponentType
+	280, // 459: v1.FirmwareTargetForType.target:type_name -> v1.FirmwareTargetMetadata
+	34,  // 460: v1.FirmwareTargetMetadata.kind:type_name -> v1.FirmwareTargetKind
+	251, // 461: v1.FirmwareTaskWaitingContext.active_conflicts:type_name -> v1.TaskBrief
+	251, // 462: v1.FirmwareTaskWaitingContext.earlier_waiting:type_name -> v1.TaskBrief
+	33,  // 463: v1.FirmwareTaskWaitingContext.error:type_name -> v1.FirmwareDetailsReadError
+	56,  // 464: v1.FirmwareTaskExternalTargets.targets:type_name -> v1.ExternalRef
+	33,  // 465: v1.FirmwareTaskExternalTargets.error:type_name -> v1.FirmwareDetailsReadError
+	285, // 466: v1.GetRackFirmwareDetailsResponse.details:type_name -> v1.RackFirmwareDetails
+	36,  // 467: v1.RackFirmwareDetails.rack_id:type_name -> v1.UUID
+	286, // 468: v1.RackFirmwareDetails.actual:type_name -> v1.RackFirmwareCoverage
+	286, // 469: v1.RackFirmwareDetails.desired:type_name -> v1.RackFirmwareCoverage
+	287, // 470: v1.RackFirmwareDetails.operations:type_name -> v1.RackFirmwareOperations
+	288, // 471: v1.RackFirmwareDetails.components:type_name -> v1.RackComponentFirmwareDetails
+	275, // 472: v1.RackFirmwareOperations.tasks:type_name -> v1.FirmwareTaskDetailsList
+	36,  // 473: v1.RackComponentFirmwareDetails.internal_component_id:type_name -> v1.UUID
+	1,   // 474: v1.RackComponentFirmwareDetails.component_type:type_name -> v1.ComponentType
+	271, // 475: v1.RackComponentFirmwareDetails.actual:type_name -> v1.FirmwareActualDetails
+	272, // 476: v1.RackComponentFirmwareDetails.desired:type_name -> v1.FirmwareDesiredDetails
+	289, // 477: v1.RackComponentFirmwareDetails.operations:type_name -> v1.RackComponentFirmwareOperations
+	274, // 478: v1.RackComponentFirmwareOperations.actions:type_name -> v1.FirmwareActionDetails
+	290, // 479: v1.RackComponentFirmwareOperations.tasks:type_name -> v1.FirmwareTaskReferenceList
+	36,  // 480: v1.FirmwareTaskReferenceList.ids:type_name -> v1.UUID
+	33,  // 481: v1.FirmwareTaskReferenceList.error:type_name -> v1.FirmwareDetailsReadError
+	125, // 482: v1.Flow.Version:input_type -> v1.VersionRequest
+	172, // 483: v1.Flow.CreateTaskSchedule:input_type -> v1.CreateTaskScheduleRequest
+	173, // 484: v1.Flow.GetTaskSchedule:input_type -> v1.GetTaskScheduleRequest
+	174, // 485: v1.Flow.ListTaskSchedules:input_type -> v1.ListTaskSchedulesRequest
+	176, // 486: v1.Flow.UpdateTaskSchedule:input_type -> v1.UpdateTaskScheduleRequest
+	177, // 487: v1.Flow.PauseTaskSchedule:input_type -> v1.PauseTaskScheduleRequest
+	178, // 488: v1.Flow.ResumeTaskSchedule:input_type -> v1.ResumeTaskScheduleRequest
+	179, // 489: v1.Flow.DeleteTaskSchedule:input_type -> v1.DeleteTaskScheduleRequest
+	180, // 490: v1.Flow.TriggerTaskSchedule:input_type -> v1.TriggerTaskScheduleRequest
+	182, // 491: v1.Flow.AddTaskScheduleScope:input_type -> v1.AddTaskScheduleScopeRequest
+	184, // 492: v1.Flow.RemoveTaskScheduleScope:input_type -> v1.RemoveTaskScheduleScopeRequest
+	185, // 493: v1.Flow.UpdateTaskScheduleScope:input_type -> v1.UpdateTaskScheduleScopeRequest
+	187, // 494: v1.Flow.ListTaskScheduleScopes:input_type -> v1.ListTaskScheduleScopesRequest
+	189, // 495: v1.Flow.CheckScheduleConflicts:input_type -> v1.CheckScheduleConflictsRequest
+	63,  // 496: v1.Flow.CreateExpectedRack:input_type -> v1.CreateExpectedRackRequest
+	65,  // 497: v1.Flow.GetRackInfoByID:input_type -> v1.GetRackInfoByIDRequest
+	66,  // 498: v1.Flow.GetRackInfoBySerial:input_type -> v1.GetRackInfoBySerialRequest
+	73,  // 499: v1.Flow.GetListOfRacks:input_type -> v1.GetListOfRacksRequest
+	68,  // 500: v1.Flow.PatchRack:input_type -> v1.PatchRackRequest
+	101, // 501: v1.Flow.DeleteRack:input_type -> v1.DeleteRackRequest
+	103, // 502: v1.Flow.PurgeRack:input_type -> v1.PurgeRackRequest
+	88,  // 503: v1.Flow.UpgradeFirmware:input_type -> v1.UpgradeFirmwareRequest
+	116, // 504: v1.Flow.BringUpRack:input_type -> v1.BringUpRackRequest
+	117, // 505: v1.Flow.IngestRack:input_type -> v1.IngestRackRequest
+	118, // 506: v1.Flow.DecommissionRack:input_type -> v1.DecommissionRackRequest
+	111, // 507: v1.Flow.PowerOnRack:input_type -> v1.PowerOnRackRequest
+	113, // 508: v1.Flow.PowerOffRack:input_type -> v1.PowerOffRackRequest
+	114, // 509: v1.Flow.PowerResetRack:input_type -> v1.PowerResetRackRequest
+	115, // 510: v1.Flow.ACPowerCycleRack:input_type -> v1.ACPowerCycleRackRequest
+	112, // 511: v1.Flow.FactoryResetSwitches:input_type -> v1.FactoryResetSwitchesRequest
+	70,  // 512: v1.Flow.GetComponentInfoByID:input_type -> v1.GetComponentInfoByIDRequest
+	71,  // 513: v1.Flow.GetComponentInfoBySerial:input_type -> v1.GetComponentInfoBySerialRequest
+	91,  // 514: v1.Flow.GetComponents:input_type -> v1.GetComponentsRequest
+	93,  // 515: v1.Flow.ValidateComponents:input_type -> v1.ValidateComponentsRequest
+	97,  // 516: v1.Flow.AddComponent:input_type -> v1.AddComponentRequest
+	107, // 517: v1.Flow.PatchComponent:input_type -> v1.PatchComponentRequest
+	99,  // 518: v1.Flow.DeleteComponent:input_type -> v1.DeleteComponentRequest
+	105, // 519: v1.Flow.PurgeComponent:input_type -> v1.PurgeComponentRequest
+	75,  // 520: v1.Flow.CreateNVLDomain:input_type -> v1.CreateNVLDomainRequest
+	77,  // 521: v1.Flow.AttachRacksToNVLDomain:input_type -> v1.AttachRacksToNVLDomainRequest
+	78,  // 522: v1.Flow.DetachRacksFromNVLDomain:input_type -> v1.DetachRacksFromNVLDomainRequest
+	79,  // 523: v1.Flow.GetListOfNVLDomains:input_type -> v1.GetListOfNVLDomainsRequest
+	86,  // 524: v1.Flow.GetRacksForNVLDomain:input_type -> v1.GetRacksForNVLDomainRequest
+	81,  // 525: v1.Flow.GetNVLinkDomain:input_type -> v1.GetNVLinkDomainRequest
+	84,  // 526: v1.Flow.GetListOfNVLinkDomains:input_type -> v1.GetListOfNVLinkDomainsRequest
+	119, // 527: v1.Flow.ListTasks:input_type -> v1.ListTasksRequest
+	121, // 528: v1.Flow.GetTasksByIDs:input_type -> v1.GetTasksByIDsRequest
+	123, // 529: v1.Flow.CancelTask:input_type -> v1.CancelTaskRequest
+	131, // 530: v1.Flow.CreateOperationRule:input_type -> v1.CreateOperationRuleRequest
+	133, // 531: v1.Flow.UpdateOperationRule:input_type -> v1.UpdateOperationRuleRequest
+	134, // 532: v1.Flow.DeleteOperationRule:input_type -> v1.DeleteOperationRuleRequest
+	136, // 533: v1.Flow.GetOperationRule:input_type -> v1.GetOperationRuleRequest
+	137, // 534: v1.Flow.ListOperationRules:input_type -> v1.ListOperationRulesRequest
+	135, // 535: v1.Flow.SetRuleAsDefault:input_type -> v1.SetRuleAsDefaultRequest
+	145, // 536: v1.Flow.CreateEventRule:input_type -> v1.CreateEventRuleRequest
+	146, // 537: v1.Flow.GetEventRule:input_type -> v1.GetEventRuleRequest
+	147, // 538: v1.Flow.GetEffectiveEventRule:input_type -> v1.GetEffectiveEventRuleRequest
+	148, // 539: v1.Flow.ListEventRules:input_type -> v1.ListEventRulesRequest
+	152, // 540: v1.Flow.UpdateEventRule:input_type -> v1.UpdateEventRuleRequest
+	153, // 541: v1.Flow.EnableEventRule:input_type -> v1.EnableEventRuleRequest
+	154, // 542: v1.Flow.DisableEventRule:input_type -> v1.DisableEventRuleRequest
+	155, // 543: v1.Flow.DeleteEventRule:input_type -> v1.DeleteEventRuleRequest
+	158, // 544: v1.Flow.CreateEventRuleBinding:input_type -> v1.CreateEventRuleBindingRequest
+	159, // 545: v1.Flow.GetEventRuleBinding:input_type -> v1.GetEventRuleBindingRequest
+	160, // 546: v1.Flow.DeleteEventRuleBinding:input_type -> v1.DeleteEventRuleBindingRequest
+	161, // 547: v1.Flow.AssociateRuleWithRack:input_type -> v1.AssociateRuleWithRackRequest
+	162, // 548: v1.Flow.DisassociateRuleFromRack:input_type -> v1.DisassociateRuleFromRackRequest
+	163, // 549: v1.Flow.GetRackRuleAssociation:input_type -> v1.GetRackRuleAssociationRequest
+	165, // 550: v1.Flow.ListRackRuleAssociations:input_type -> v1.ListRackRuleAssociationsRequest
+	191, // 551: v1.Flow.CreateOperationRun:input_type -> v1.CreateOperationRunRequest
+	194, // 552: v1.Flow.GetOperationRun:input_type -> v1.GetOperationRunRequest
+	196, // 553: v1.Flow.ListOperationRuns:input_type -> v1.ListOperationRunsRequest
+	200, // 554: v1.Flow.ListOperationRunTargets:input_type -> v1.ListOperationRunTargetsRequest
+	202, // 555: v1.Flow.PauseOperationRun:input_type -> v1.PauseOperationRunRequest
+	203, // 556: v1.Flow.ResumeOperationRun:input_type -> v1.ResumeOperationRunRequest
+	204, // 557: v1.Flow.AdvanceOperationRunPhase:input_type -> v1.AdvanceOperationRunPhaseRequest
+	205, // 558: v1.Flow.CancelOperationRun:input_type -> v1.CancelOperationRunRequest
+	240, // 559: v1.Flow.GetTrayPowerDetails:input_type -> v1.GetTrayPowerDetailsRequest
+	268, // 560: v1.Flow.GetTrayFirmwareDetails:input_type -> v1.GetTrayFirmwareDetailsRequest
+	252, // 561: v1.Flow.GetRackPowerDetails:input_type -> v1.GetRackPowerDetailsRequest
+	283, // 562: v1.Flow.GetRackFirmwareDetails:input_type -> v1.GetRackFirmwareDetailsRequest
+	126, // 563: v1.Flow.Version:output_type -> v1.BuildInfo
+	170, // 564: v1.Flow.CreateTaskSchedule:output_type -> v1.TaskSchedule
+	170, // 565: v1.Flow.GetTaskSchedule:output_type -> v1.TaskSchedule
+	175, // 566: v1.Flow.ListTaskSchedules:output_type -> v1.ListTaskSchedulesResponse
+	170, // 567: v1.Flow.UpdateTaskSchedule:output_type -> v1.TaskSchedule
+	170, // 568: v1.Flow.PauseTaskSchedule:output_type -> v1.TaskSchedule
+	170, // 569: v1.Flow.ResumeTaskSchedule:output_type -> v1.TaskSchedule
+	300, // 570: v1.Flow.DeleteTaskSchedule:output_type -> google.protobuf.Empty
+	109, // 571: v1.Flow.TriggerTaskSchedule:output_type -> v1.SubmitTaskResponse
+	183, // 572: v1.Flow.AddTaskScheduleScope:output_type -> v1.AddTaskScheduleScopeResponse
+	300, // 573: v1.Flow.RemoveTaskScheduleScope:output_type -> google.protobuf.Empty
+	186, // 574: v1.Flow.UpdateTaskScheduleScope:output_type -> v1.UpdateTaskScheduleScopeResponse
+	188, // 575: v1.Flow.ListTaskScheduleScopes:output_type -> v1.ListTaskScheduleScopesResponse
+	190, // 576: v1.Flow.CheckScheduleConflicts:output_type -> v1.CheckScheduleConflictsResponse
+	64,  // 577: v1.Flow.CreateExpectedRack:output_type -> v1.CreateExpectedRackResponse
+	67,  // 578: v1.Flow.GetRackInfoByID:output_type -> v1.GetRackInfoResponse
+	67,  // 579: v1.Flow.GetRackInfoBySerial:output_type -> v1.GetRackInfoResponse
+	74,  // 580: v1.Flow.GetListOfRacks:output_type -> v1.GetListOfRacksResponse
+	69,  // 581: v1.Flow.PatchRack:output_type -> v1.PatchRackResponse
+	102, // 582: v1.Flow.DeleteRack:output_type -> v1.DeleteRackResponse
+	104, // 583: v1.Flow.PurgeRack:output_type -> v1.PurgeRackResponse
+	109, // 584: v1.Flow.UpgradeFirmware:output_type -> v1.SubmitTaskResponse
+	109, // 585: v1.Flow.BringUpRack:output_type -> v1.SubmitTaskResponse
+	109, // 586: v1.Flow.IngestRack:output_type -> v1.SubmitTaskResponse
+	109, // 587: v1.Flow.DecommissionRack:output_type -> v1.SubmitTaskResponse
+	109, // 588: v1.Flow.PowerOnRack:output_type -> v1.SubmitTaskResponse
+	109, // 589: v1.Flow.PowerOffRack:output_type -> v1.SubmitTaskResponse
+	109, // 590: v1.Flow.PowerResetRack:output_type -> v1.SubmitTaskResponse
+	109, // 591: v1.Flow.ACPowerCycleRack:output_type -> v1.SubmitTaskResponse
+	109, // 592: v1.Flow.FactoryResetSwitches:output_type -> v1.SubmitTaskResponse
+	72,  // 593: v1.Flow.GetComponentInfoByID:output_type -> v1.GetComponentInfoResponse
+	72,  // 594: v1.Flow.GetComponentInfoBySerial:output_type -> v1.GetComponentInfoResponse
+	92,  // 595: v1.Flow.GetComponents:output_type -> v1.GetComponentsResponse
+	94,  // 596: v1.Flow.ValidateComponents:output_type -> v1.ValidateComponentsResponse
+	98,  // 597: v1.Flow.AddComponent:output_type -> v1.AddComponentResponse
+	108, // 598: v1.Flow.PatchComponent:output_type -> v1.PatchComponentResponse
+	100, // 599: v1.Flow.DeleteComponent:output_type -> v1.DeleteComponentResponse
+	106, // 600: v1.Flow.PurgeComponent:output_type -> v1.PurgeComponentResponse
+	76,  // 601: v1.Flow.CreateNVLDomain:output_type -> v1.CreateNVLDomainResponse
+	300, // 602: v1.Flow.AttachRacksToNVLDomain:output_type -> google.protobuf.Empty
+	300, // 603: v1.Flow.DetachRacksFromNVLDomain:output_type -> google.protobuf.Empty
+	80,  // 604: v1.Flow.GetListOfNVLDomains:output_type -> v1.GetListOfNVLDomainsResponse
+	87,  // 605: v1.Flow.GetRacksForNVLDomain:output_type -> v1.GetRacksForNVLDomainResponse
+	83,  // 606: v1.Flow.GetNVLinkDomain:output_type -> v1.GetNVLinkDomainResponse
+	85,  // 607: v1.Flow.GetListOfNVLinkDomains:output_type -> v1.GetListOfNVLinkDomainsResponse
+	120, // 608: v1.Flow.ListTasks:output_type -> v1.ListTasksResponse
+	122, // 609: v1.Flow.GetTasksByIDs:output_type -> v1.GetTasksByIDsResponse
+	124, // 610: v1.Flow.CancelTask:output_type -> v1.CancelTaskResponse
+	132, // 611: v1.Flow.CreateOperationRule:output_type -> v1.CreateOperationRuleResponse
+	300, // 612: v1.Flow.UpdateOperationRule:output_type -> google.protobuf.Empty
+	300, // 613: v1.Flow.DeleteOperationRule:output_type -> google.protobuf.Empty
+	130, // 614: v1.Flow.GetOperationRule:output_type -> v1.OperationRule
+	138, // 615: v1.Flow.ListOperationRules:output_type -> v1.ListOperationRulesResponse
+	300, // 616: v1.Flow.SetRuleAsDefault:output_type -> google.protobuf.Empty
+	144, // 617: v1.Flow.CreateEventRule:output_type -> v1.EventRule
+	144, // 618: v1.Flow.GetEventRule:output_type -> v1.EventRule
+	144, // 619: v1.Flow.GetEffectiveEventRule:output_type -> v1.EventRule
+	149, // 620: v1.Flow.ListEventRules:output_type -> v1.ListEventRulesResponse
+	144, // 621: v1.Flow.UpdateEventRule:output_type -> v1.EventRule
+	144, // 622: v1.Flow.EnableEventRule:output_type -> v1.EventRule
+	144, // 623: v1.Flow.DisableEventRule:output_type -> v1.EventRule
+	300, // 624: v1.Flow.DeleteEventRule:output_type -> google.protobuf.Empty
+	157, // 625: v1.Flow.CreateEventRuleBinding:output_type -> v1.EventRuleBinding
+	157, // 626: v1.Flow.GetEventRuleBinding:output_type -> v1.EventRuleBinding
+	300, // 627: v1.Flow.DeleteEventRuleBinding:output_type -> google.protobuf.Empty
+	300, // 628: v1.Flow.AssociateRuleWithRack:output_type -> google.protobuf.Empty
+	300, // 629: v1.Flow.DisassociateRuleFromRack:output_type -> google.protobuf.Empty
+	164, // 630: v1.Flow.GetRackRuleAssociation:output_type -> v1.GetRackRuleAssociationResponse
+	167, // 631: v1.Flow.ListRackRuleAssociations:output_type -> v1.ListRackRuleAssociationsResponse
+	192, // 632: v1.Flow.CreateOperationRun:output_type -> v1.CreateOperationRunResponse
+	195, // 633: v1.Flow.GetOperationRun:output_type -> v1.GetOperationRunResponse
+	197, // 634: v1.Flow.ListOperationRuns:output_type -> v1.ListOperationRunsResponse
+	201, // 635: v1.Flow.ListOperationRunTargets:output_type -> v1.ListOperationRunTargetsResponse
+	229, // 636: v1.Flow.PauseOperationRun:output_type -> v1.OperationRun
+	229, // 637: v1.Flow.ResumeOperationRun:output_type -> v1.OperationRun
+	229, // 638: v1.Flow.AdvanceOperationRunPhase:output_type -> v1.OperationRun
+	229, // 639: v1.Flow.CancelOperationRun:output_type -> v1.OperationRun
+	241, // 640: v1.Flow.GetTrayPowerDetails:output_type -> v1.GetTrayPowerDetailsResponse
+	269, // 641: v1.Flow.GetTrayFirmwareDetails:output_type -> v1.GetTrayFirmwareDetailsResponse
+	253, // 642: v1.Flow.GetRackPowerDetails:output_type -> v1.GetRackPowerDetailsResponse
+	284, // 643: v1.Flow.GetRackFirmwareDetails:output_type -> v1.GetRackFirmwareDetailsResponse
+	563, // [563:644] is the sub-list for method output_type
+	482, // [482:563] is the sub-list for method input_type
+	482, // [482:482] is the sub-list for extension type_name
+	482, // [482:482] is the sub-list for extension extendee
+	0,   // [0:482] is the sub-list for field type_name
 }
 
 func init() { file_flow_proto_init() }

@@ -185,26 +185,59 @@ func executeSleepAction(actx actionExecutionContext) error {
 // override_readiness_check at the API does not have it silently dropped by
 // the sub-action's fresh PowerControlTaskInfo.
 func executePowerControlAction(actx actionExecutionContext) error {
+	info := actx.operationInfo
+	activityName := activity.NamePowerControl
+	var powerInfo *operations.PowerControlTaskInfo
+	switch value := info.(type) {
+	case *operations.PowerControlTaskInfo:
+		powerInfo = value
+	case operations.PowerControlTaskInfo:
+		powerInfo = &value
+	case map[string]any:
+		// A child workflow receives the operation as untyped JSON.
+		_, hasCredentials := value["power_device_credentials"]
+		if hasCredentials {
+			data, err := json.Marshal(value)
+			if err != nil {
+				return fmt.Errorf("encode power task payload: %w", err)
+			}
+			powerInfo = &operations.PowerControlTaskInfo{}
+			err = json.Unmarshal(data, powerInfo)
+			if err != nil {
+				return fmt.Errorf("decode power task payload: %w", err)
+			}
+		}
+	}
+	if powerInfo != nil && powerInfo.DeviceCredentials != nil {
+		activityName = activity.NamePowerControlWithCredentials
+	}
 	if opParam, ok := actx.config.Parameters[operationrules.ParamOperation]; ok {
 		opStr, _ := opParam.(string)
 		op := operations.PowerOperationFromString(opStr)
 		if op == operations.PowerOperationUnknown {
-			return fmt.Errorf(
-				"PowerControl action: unrecognized operation %q", opStr,
-			)
+			return fmt.Errorf("PowerControl action: unrecognized operation %q", opStr)
 		}
-		info := operations.PowerControlTaskInfo{
+		override := operations.PowerControlTaskInfo{
 			Operation:              op,
 			OverrideReadinessCheck: extractOverrideReadinessCheck(actx.operationInfo),
 		}
-		return executeGenericActivity(
-			actx.workflowContext, activity.NamePowerControl, actx.target, info,
-		)
+		if powerInfo != nil {
+			override.DeviceCredentials = powerInfo.DeviceCredentials
+		}
+		if actx.config.UseTargetFirmwareCredentials {
+			credentials, err := scopedFirmwarePowerCredentials(actx.operationInfo, actx.target)
+			if err != nil {
+				return err
+			}
+			if credentials != nil {
+				override.DeviceCredentials = credentials
+				activityName = activity.NamePowerControlWithCredentials
+			}
+		}
+		info = override
 	}
 
-	return executeGenericActivity(
-		actx.workflowContext, activity.NamePowerControl, actx.target, actx.operationInfo,
-	)
+	return executeGenericActivity(actx.workflowContext, activityName, actx.target, info)
 }
 
 // executeVerifyPowerStatusAction handles VerifyPowerStatus action
