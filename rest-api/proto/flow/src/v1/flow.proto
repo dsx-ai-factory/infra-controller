@@ -797,7 +797,57 @@ message PatchComponentResponse {
 }
 
 message SubmitTaskResponse {
-    repeated UUID task_ids = 1;  // Multiple task IDs (1 task per rack)
+    // Multiple task IDs (1 task per rack). Empty for a dry run, which creates no tasks.
+    repeated UUID task_ids = 1;
+    // True when the request was a dry run: nothing was persisted, locked, or
+    // dispatched, and would_be_tasks describes what a real submission would do.
+    bool dry_run = 2;
+    // One entry per rack, ordered by rack ID. Populated only for a dry run.
+    repeated WouldBeTask would_be_tasks = 3;
+}
+
+// TaskAdmission is the conflict outcome a task would have if it were submitted.
+enum TaskAdmission {
+    TASK_ADMISSION_UNSPECIFIED = 0;
+    // No conflicting active task, so admission would neither queue nor reject.
+    TASK_ADMISSION_RUN = 1;
+    // A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE;
+    // the task would wait until the rack is available.
+    TASK_ADMISSION_QUEUE = 2;
+    // The task would not be admitted (conflicting task with
+    // CONFLICT_STRATEGY_REJECT, or the rack's waiting queue is full).
+    // A real submission of the same request fails as a whole.
+    TASK_ADMISSION_REJECT = 3;
+}
+
+// WouldBeTaskComponent identifies a component a would-be task targets or skips.
+message WouldBeTaskComponent {
+    ComponentType type = 1;
+    UUID id = 2;
+    // Why the component is excluded. Set only on skipped components.
+    string reason = 3;
+}
+
+// WouldBeTask describes the task a real submission would create for one rack.
+// It is a point-in-time snapshot: a later real submission can still be
+// rejected or queued if rack state changes in between. Checks that run at
+// execution time, such as component readiness, are not evaluated.
+message WouldBeTask {
+    UUID rack_id = 1;
+    string rack_name = 2;
+    // Components the operation rule would operate on.
+    repeated WouldBeTaskComponent components = 3;
+    // Components selected by the request but not operated on: excluded
+    // before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the
+    // operation rule has no step for.
+    repeated WouldBeTaskComponent skipped_components = 4;
+    // The operation rule that would be applied. rule_id is unset when the
+    // built-in default rule applies.
+    optional UUID rule_id = 5;
+    string rule_name = 6;
+    TaskAdmission admission = 7;
+    // Human-readable explanation when admission is REJECT or QUEUE.
+    string admission_reason = 8;
 }
 
 // ExecutionMode controls admission and per-target failure handling.
@@ -853,6 +903,10 @@ message PowerOnRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+    // When true, run target resolution, rule selection, validation, and conflict
+    // evaluation without creating, locking, or dispatching any task. The
+    // response carries would_be_tasks instead of task_ids.
+    bool dry_run = 8;
 }
 
 // Targets must resolve exclusively to ingested switches. Domain selectors must
@@ -884,6 +938,10 @@ message PowerOffRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
+    // When true, run target resolution, rule selection, validation, and conflict
+    // evaluation without creating, locking, or dispatching any task. The
+    // response carries would_be_tasks instead of task_ids.
+    bool dry_run = 9;
 }
 
 message PowerResetRackRequest {
@@ -906,6 +964,10 @@ message PowerResetRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
+    // When true, run target resolution, rule selection, validation, and conflict
+    // evaluation without creating, locking, or dispatching any task. The
+    // response carries would_be_tasks instead of task_ids.
+    bool dry_run = 9;
 }
 
 message ACPowerCycleRackRequest {
@@ -927,6 +989,10 @@ message ACPowerCycleRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
+    // When true, run target resolution, rule selection, validation, and conflict
+    // evaluation without creating, locking, or dispatching any task. The
+    // response carries would_be_tasks instead of task_ids.
+    bool dry_run = 8;
 }
 
 message BringUpRackRequest {

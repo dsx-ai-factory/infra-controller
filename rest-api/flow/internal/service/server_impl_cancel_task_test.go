@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	taskstore "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/store"
@@ -99,4 +100,8 @@ func TestFlowServerImpl_CancelTask(t *testing.T) {
 			require.Equal(t, pb.TaskStatus_TASK_STATUS_TERMINATED, response.GetTask().GetStatus())
 		})
 	}
+}
+
+func (*cancelTaskManager) PreviewTask(context.Context, *operation.Request) ([]taskmanager.TaskPreview, error) {
+	return nil, nil
 }
