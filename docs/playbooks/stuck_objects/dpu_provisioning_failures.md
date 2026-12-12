@@ -59,6 +59,25 @@ Check:
 - DPF operator status.
 - `nico-dpu-agent` startup logs once the OS boots.
 
+When a DPU's power state blocks a `DPUInit` restart, the host's retry error
+names the DPU and its power state, including `Sleeping` and `PoweringOff`.
+For `PoweringOn`, the error also gives the last recorded power request when
+available. If the DPU is in `DPUInitializing/Init`, the `PoweringOn` error
+reports whether discovery completed after the last host state transition.
+A peer DPU changing substate also advances that timestamp. The libredfish
+backend maps both Redfish `Reset` and `PoweringOn` to the controller's
+`PoweringOn` state.
+
+For a persistent stall, collect the raw Redfish `PowerState`, the BMC firmware
+version, `BootProgress` if available, and timestamped boot console output.
+The controller logs `trigger_location` with `DPU restart failed` or
+`DPU restart blocked`. In `DPUInitializing/Init`, after all DPUs have completed
+discovery, NICo checks each peer before the group restart on a multi-DPU host.
+If a peer blocks the restart, NICo defers the entire group. For a BMC connection
+or power-state read failure, the `dpu_machine_id` field in the
+`DPU restart blocked` log identifies the peer.
+Refer to [issue #9539](https://github.com/dsx-ai-factory/infra-controller/issues/9539).
+
 If an NVIDIA BlueField-2 DPU remains in `DPUInitializing/Init` and exposes
 `ib0` and `ib1` instead of Ethernet interfaces, use
 [Machine Stuck in DPUInitializing/Init During Ingestion](dpu_initializing_init.md).
