@@ -19,7 +19,7 @@ version = "0.1.0"
 license = "Apache-2.0"
 requires-python = "==3.12.*"
 dependencies = [
-    "bcrypt>=5.0.0",
+    "bcrypt>=5.1.0",
     "cryptography>=51.0.1",
     "paramiko>=5.1.0",
     "hvac>=2.4.0",
