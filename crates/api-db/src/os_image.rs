@@ -275,6 +275,54 @@ mod tests {
     }
 
     #[crate::sqlx_test]
+    async fn name_length_migration_preserves_existing_image(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        sqlx::query("ALTER TABLE os_images ALTER COLUMN name TYPE VARCHAR(64)")
+            .execute(&pool)
+            .await?;
+        let id = Uuid::new_v4();
+        let original_name = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO os_images (id, name, source_url, digest, organization_id, capacity)
+             VALUES ($1, $2, 'https://example.invalid/image', 'sha256:test', 'test-organization', 0)",
+        )
+        .bind(id)
+        .bind(&original_name)
+        .execute(&pool)
+        .await?;
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261211180954_os_image_name_length.sql"
+        ))
+        .execute(&pool)
+        .await?;
+
+        let mut txn = pool.txn_begin().await?;
+        let image = get(&mut txn, id).await?;
+        assert_eq!(image.attributes.name.as_ref(), Some(&original_name));
+        let long_name = "b".repeat(256);
+        let mut attrs = image.attributes.clone();
+        attrs.name = Some(long_name.clone());
+        update(&image, &mut txn, attrs).await?;
+        txn.commit().await?;
+
+        let error = sqlx::query("UPDATE os_images SET name = $1 WHERE id = $2")
+            .bind("c".repeat(257))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22001")
+        );
+        let mut txn = pool.txn_begin().await?;
+        assert_eq!(get(&mut txn, id).await?.attributes.name, Some(long_name));
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
     async fn boot_disk_migration_preserves_existing_value_and_accepts_long_path(pool: PgPool) {
         sqlx::query("ALTER TABLE os_images ALTER COLUMN boot_disk TYPE varchar(64)")
             .execute(&pool)
