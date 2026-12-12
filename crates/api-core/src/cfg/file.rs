@@ -906,6 +906,13 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub rack_profiles: model::rack_type::RackProfileConfig,
 
+    /// domain_profiles contains the NVLink Domain profile definitions, keyed by
+    /// DomainProfileId. A Domain profile configures topology and member
+    /// requirements for a Domain independently of the Rack profiles that
+    /// describe physical inventory.
+    #[serde(default)]
+    pub domain_profiles: model::domain_profile::DomainProfileConfig,
+
     /// SPDM (Security Protocol and Data Model) configuration for hardware attestation.
     #[serde(default)]
     pub spdm: SpdmConfig,
@@ -3906,6 +3913,18 @@ impl CarbideConfig {
                     }
                 }
             }
+        }
+        // Profile firmware-object URLs may carry credentials.
+        for firmware in config
+            .rack_profiles
+            .rack_profiles
+            .values_mut()
+            .filter_map(|profile| profile.firmware_object.as_mut())
+        {
+            *firmware = firmware.redacted();
+        }
+        for profile in config.domain_profiles.domain_profiles.values_mut() {
+            *profile = profile.redacted();
         }
         if let Some(host_index) = config.database_url.find('@') {
             let host = config.database_url.split_at(host_index).1;
@@ -7741,6 +7760,58 @@ path = "credentials.yaml"
                 .as_deref(),
             Some(url)
         );
+    }
+
+    /// Rack and Domain profile firmware URLs are redacted in the diagnostic copy only.
+    #[test]
+    fn redact_config_profile_firmware_urls() {
+        let url =
+            "https://user:private-password@example.com/sot.json?private-token#private-fragment";
+        let source = Figment::new()
+            .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+            .merge(Toml::string(&format!(
+                r#"
+                [rack_profiles.NVL72]
+                product_family = "gb200"
+                [rack_profiles.NVL72.rack_capabilities.compute]
+                count = 18
+                [rack_profiles.NVL72.rack_capabilities.switch]
+                count = 9
+                [rack_profiles.NVL72.rack_capabilities.power_shelf]
+                count = 8
+                [rack_profiles.NVL72.firmware_object]
+                url = "{url}"
+                [domain_profiles.NVL72]
+                topology = "gb200_nvl72r1_c2g4_topology"
+                [domain_profiles.NVL72.members.compute]
+                count = 18
+                [domain_profiles.NVL72.members.switch]
+                count = 9
+                [domain_profiles.NVL72.firmware_object]
+                url = "{url}"
+            "#
+            )));
+        let mut config: CarbideConfig = source.extract().unwrap();
+        config.config_ctx = Some(source);
+
+        let diagnostic = config.redacted();
+        assert!(!format!("{diagnostic:?}").contains("private-"));
+        let json = serde_json::to_value(&diagnostic).unwrap();
+        assert!(!json.to_string().contains("private-"));
+        for profile in [
+            &json["rack_profiles"]["NVL72"],
+            &json["domain_profiles"]["NVL72"],
+        ] {
+            assert_eq!(
+                profile["firmware_object"]["url"],
+                "https://example.com/sot.json"
+            );
+        }
+        // Consumers still read the original configuration.
+        let rack = config.rack_profiles.get("NVL72").unwrap();
+        assert_eq!(rack.firmware_object.as_ref().unwrap().url.as_str(), url);
+        let domain = config.domain_profiles.get("NVL72").unwrap();
+        assert_eq!(domain.firmware_object.as_ref().unwrap().url.as_str(), url);
     }
 
     /// Verifies omitted configuration retains shipping defaults so service-VPC admission stays restrictive.
