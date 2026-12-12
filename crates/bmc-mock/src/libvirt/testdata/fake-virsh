@@ -20,11 +20,21 @@ case "$1" in
   # A media change runs until the test removes hold-media, as an import would.
   update-device)
     xml=$(cat)
+    printf 'media %s\n' "$xml" >> "$directory/log"
     while [ -e "$directory/hold-media" ]; do sleep 0.01; done
     # An image named *fail* cannot be read, as an import of a missing image fails.
     case "$xml" in *fail*) exit 1 ;; esac
+    # With fail-media, no image can be read, but a drive can still be emptied.
+    case "$xml" in *'<source'*) [ ! -e "$directory/fail-media" ] || exit 1 ;; esac
     ;;
-  dumpxml) printf '<domain><name>test-domain</name><os><type>hvm</type><boot dev="hd"/></os><devices/></domain>\n' ;;
+  dumpxml)
+    # With media-devices, the domain has the backend's virtual media CD-ROMs.
+    devices='<devices/>'
+    if [ -e "$directory/media-devices" ]; then
+      devices='<devices><disk type="file" device="cdrom"><target dev="sdb" bus="sata"/><alias name="ua-bmc-mock-vmedia-Cd"/></disk><disk type="file" device="cdrom"><target dev="sdc" bus="sata"/><alias name="ua-bmc-mock-vmedia-ConfigCd"/></disk></devices>'
+    fi
+    printf '<domain><name>test-domain</name><os><type>hvm</type><boot dev="hd"/></os>%s</domain>\n' "$devices"
+    ;;
   reset)
     touch "$directory/started"
     while [ ! -e "$directory/release" ]; do sleep 0.01; done

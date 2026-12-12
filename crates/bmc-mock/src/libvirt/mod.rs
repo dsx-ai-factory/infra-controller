@@ -38,7 +38,7 @@ use crate::redfish::computer_system::{SingleSystemState, SystemState};
 use crate::state::boot::source_override::BootSourceOverride;
 use crate::{
     ActionError, BmcEvent, BmcResetUpdate, BmcState, BootOptionKind, Callbacks, DeviceEffect,
-    ResourceResetType, VirtualMediaUpdate, validate_power_reset,
+    ResourceResetType, VirtualMediaContents, VirtualMediaUpdate, validate_power_reset,
 };
 
 mod commands;
@@ -192,6 +192,18 @@ pub struct Config {
     /// connection that imports the whole image when it is inserted, where a large image takes
     /// longer than a Redfish client waits.
     pub virtual_media_returns_when_queued: bool,
+    /// Fetch inserted HTTP(S) media from their URLs again whenever a power command starts the
+    /// guest, as a BMC that streams remote media while its host boots. Before each `start`,
+    /// `reset` or `reboot` of a power command that applies the BMC's boot order (every Redfish
+    /// `ComputerSystem.Reset`), the backend applies each inserted URL medium again, in drive
+    /// order, with the same media change and deadline as `InsertMedia`; a power cycle does so
+    /// after it has stopped the guest. A restart keeps the guest running meanwhile: its media
+    /// change runs before the restart, never during it. The Reset response does not wait for
+    /// it. If a medium cannot be applied again, the backend ejects it and reports the drive
+    /// empty, so the guest cannot boot a stale copy unreported, and runs the power command; if
+    /// the eject fails too, the power command fails. For a connection that imports the whole
+    /// image when it is inserted.
+    pub reinsert_virtual_media_on_start: bool,
 }
 
 /// Backend handle that sends operations to one sequential libvirt actor.
@@ -579,6 +591,16 @@ fn override_boot_devices(
     ))
 }
 
+/// Whether the drive holds a medium read from an HTTP(S) URL.
+fn is_url_medium(contents: &VirtualMediaContents) -> bool {
+    match contents {
+        VirtualMediaContents::Inserted { image, .. } => {
+            url::Url::parse(image).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        }
+        VirtualMediaContents::Empty => false,
+    }
+}
+
 fn boot_source_override_is_active(boot_source_override: &BootSourceOverride) -> bool {
     boot_source_override.duration != Some(BootSourceOverrideEnabled::Disabled)
         && !matches!(boot_source_override.target.as_deref(), None | Some("None"))
@@ -683,6 +705,12 @@ impl LibvirtBackend {
                 VirshCommand::Reset | VirshCommand::Reboot => Some(BootKind::Warm),
                 _ => None,
             };
+            if boot.is_some()
+                && boot_order == SessionBootOrder::Apply
+                && self.config.reinsert_virtual_media_on_start
+            {
+                self.reinsert_virtual_media().await?;
+            }
             self.virsh()
                 .execute(command)
                 .await
@@ -692,6 +720,42 @@ impl LibvirtBackend {
             if boot.is_some() {
                 self.boot_pending = boot;
             }
+        }
+        Ok(())
+    }
+
+    /// Applies each inserted HTTP(S) medium again, in drive order, so the connection fetches it
+    /// from its URL for the boot that follows; see [`Config::reinsert_virtual_media_on_start`].
+    async fn reinsert_virtual_media(&self) -> Result<(), ActionError> {
+        let Some(state) = self.system_state.as_ref().and_then(Weak::upgrade) else {
+            return Ok(());
+        };
+        let Some(media) = state
+            .controlled_system()
+            .and_then(SingleSystemState::virtual_media)
+        else {
+            return Ok(());
+        };
+        let lifecycle = MediaLifecycle::new(self.virsh(), &self.config.virtual_media_targets);
+        for device_id in media.device_ids() {
+            // A drive that is locked has a change queued behind this command, which applies
+            // its own contents.
+            let Some(guard) = media.drive(device_id).and_then(|drive| drive.try_lock()) else {
+                continue;
+            };
+            let contents = guard.contents();
+            if !is_url_medium(&contents) {
+                continue;
+            }
+            let Err(error) = lifecycle.apply(device_id, &contents).await else {
+                continue;
+            };
+            tracing::warn!(domain = %self.config.domain, device = device_id, %error, "could not fetch virtual media again; ejecting it");
+            // The connection may still hold the copy it fetched before.
+            lifecycle
+                .apply(device_id, &VirtualMediaContents::Empty)
+                .await?;
+            guard.clear();
         }
         Ok(())
     }

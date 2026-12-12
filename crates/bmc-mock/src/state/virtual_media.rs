@@ -156,6 +156,11 @@ impl VirtualMediaGuard {
     pub fn contents(&self) -> VirtualMediaContents {
         self.device.contents()
     }
+
+    /// Publishes an empty drive after the backend ejected its medium.
+    pub(crate) fn clear(&self) {
+        *self.device.media.lock().expect("mutex poisoned") = VirtualMediaContents::Empty;
+    }
 }
 
 #[derive(Debug)]
