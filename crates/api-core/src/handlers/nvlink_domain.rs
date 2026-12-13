@@ -16,7 +16,9 @@
  */
 
 use carbide_uuid::nvlink::NvLinkDomainId;
-use db::nvlink_domain as domains;
+use db::db_read::PgPoolReader;
+use db::nvlink_domain::members::NvLinkDomainTray;
+use db::{DatabaseError, nvlink_domain as domains};
 use health_report::HealthReportApplyMode;
 use model::health::HealthReportSources;
 use model::nvlink_domain::{NvLinkDomain, NvLinkDomainRecord, NvLinkDomainState};
@@ -93,7 +95,7 @@ pub(crate) async fn get(
             kind: "nvlink_domain",
             id: id.to_string(),
         })?;
-    Ok(Response::new(domain.into()))
+    Ok(Response::new(with_members(api, domain).await?))
 }
 
 pub(crate) async fn find_ids(
@@ -132,9 +134,46 @@ pub(crate) async fn find_by_ids(
     let domains = domains::find_by_ids(api.pg_pool(), &ids)
         .await
         .map_err(CarbideError::from)?;
-    Ok(Response::new(forge::NvLinkDomainList {
-        domains: domains.into_iter().map(Into::into).collect(),
-    }))
+    let mut list = Vec::with_capacity(domains.len());
+    for domain in domains {
+        list.push(with_members(api, domain).await?);
+    }
+    Ok(Response::new(forge::NvLinkDomainList { domains: list }))
+}
+
+/// Converts a record and reports the hosts and switches discovered at its
+/// declared positions, so consumers can target Domain members.
+async fn with_members(
+    api: &Api,
+    record: NvLinkDomainRecord,
+) -> Result<forge::NvLinkDomain, Status> {
+    let resolved = match db::nvlink_domain::members::resolve_domain_members(
+        &mut PgPoolReader::from(api.pg_pool().clone()),
+        &record.domain,
+    )
+    .await
+    {
+        Ok(members) => members,
+        Err(DatabaseError::NotFoundError { .. } | DatabaseError::FailedPrecondition(_)) => {
+            Vec::new()
+        }
+        Err(e) => return Err(CarbideError::from(e).into()),
+    };
+    let mut domain = forge::NvLinkDomain::from(record);
+    if let Some(status) = domain.status.as_mut() {
+        for member in resolved {
+            match member.tray {
+                Some(NvLinkDomainTray::Compute { machine_id, .. }) => {
+                    status.compute_machine_ids.push(machine_id.into());
+                }
+                Some(NvLinkDomainTray::Switch { switch_id, .. }) => {
+                    status.switch_ids.push(switch_id);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(domain)
 }
 
 pub(crate) async fn list_nv_link_domain_health_reports(

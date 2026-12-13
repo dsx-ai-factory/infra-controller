@@ -136,6 +136,8 @@ async fn public_commands_and_output() {
                         state: state.to_owned(),
                         ..Default::default()
                     }),
+                    compute_machine_ids: Vec::new(),
+                    switch_ids: Vec::new(),
                 }),
                 deleted: deleted_at.map(|value| {
                     value

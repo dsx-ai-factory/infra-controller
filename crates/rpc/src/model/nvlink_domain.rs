@@ -101,6 +101,8 @@ impl From<NvLinkDomainRecord> for forge::NvLinkDomain {
                     state_reason: record.controller_state_outcome.map(Into::into),
                     sla: None,
                 }),
+                compute_machine_ids: Vec::new(),
+                switch_ids: Vec::new(),
             });
         domain.deleted = record.deleted.map(Into::into);
         domain

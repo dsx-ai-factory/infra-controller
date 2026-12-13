@@ -13660,6 +13660,12 @@ message NvLinkDomain {
 message NvLinkDomainStatus {
   // State JSON, state version and last controller outcome, as in RackStatus.
   LifecycleStatus lifecycle = 1;
+  // Discovered compute hosts at the declared positions, in declaration order.
+  // Empty when no host is discovered yet or the positions cannot be resolved.
+  repeated common.MachineId compute_machine_ids = 2;
+  // Discovered switches at the declared positions, in declaration order.
+  // Empty when no switch is discovered yet or the positions cannot be resolved.
+  repeated common.SwitchId switch_ids = 3;
 }
 
 message NvLinkDomainMember {
