@@ -456,8 +456,10 @@ service Forge {
   // acknowledgement unless wait_for_instance_dpu was recorded. Set that option
   // when an Instance exists to require every attached DPU to acknowledge Admin
   // networking. It also applies when allowing orphaned DPF resources.
-  // While cleanup or acknowledgement is pending, return all_done=false; callers
-  // must poll to finish deletion. Unavailable DPUs or DPF observers can block
+  // Successful polls return all_done=false while cleanup or acknowledgement is
+  // pending; callers must poll to finish deletion. A conflicting owner can still
+  // cause FailedPrecondition during this wait once DPU and interface admission
+  // succeeds. Unavailable DPUs or DPF observers can block
   // Service VPC cleanup indefinitely. An unavailable DPU can also block the
   // optional Admin wait indefinitely. Omitting wait_for_instance_dpu on a retry
   // does not cancel an already-recorded wait.
@@ -476,11 +478,18 @@ service Forge {
   //
   // AdminForceDeleteMachine is a lower level admin tool for cases where there is no
   // appropriate customer-facing workflow available or where those workflows fail.
-  // Machine database preparation is limited to 300 seconds, or a shorter valid
-  // grpc-timeout measured from request receipt, including earlier queue waits.
-  // Detected row or advisory contention on Machine, history, interface, or
-  // network-group locks releases the attempt before waiting and rechecking
-  // host_query and deletion options. Relation-lock waits can still retain earlier
+  // Machine database preparation is limited to 300 seconds from handler entry,
+  // or a shorter valid grpc-timeout measured from listener receipt, including
+  // earlier queue waits.
+  // Except for the terminal pending poll below, detected row or advisory contention
+  // on Machine, history, interface, or network-group locks releases the attempt
+  // before waiting and rechecking host_query and deletion options.
+  // After consent and host-interface checks, if the host and DPUs are already in
+  // ForceDeletion with Admin selected and a recorded acknowledgement still pending,
+  // busy DPU/reference admission or a changed reference set can instead return
+  // all_done=false. This response performs no DPU state or network write and cannot
+  // start cleanup, even if acknowledgement arrives later; preparation bookkeeping
+  // can still commit. Relation-lock waits can still retain earlier
   // locks until the preparation deadline. Cleanup requires current DPU row locks
   // even when wait_for_instance_dpu=false; that flag controls acknowledgement.
   // When the preparation timer expires, it returns DeadlineExceeded with
@@ -488,7 +497,18 @@ service Forge {
   // on the whole request, including later cleanup, and can return DeadlineExceeded
   // without that code. A commit already in flight can still succeed; inspect
   // current state before retrying after a timeout.
-  // Preparation may mark an Instance deleted to request graceful service removal.
+  // Preparation may mark an Instance deleted to request graceful service removal
+  // before checking DPU ownership on a later poll. Before marking a DPU for deletion,
+  // and again before final database cleanup, the RPC rejects non-BMC interface
+  // references owned by a machine other than the DPU itself or the selected host
+  // whose captured lifetime is still current, with FailedPrecondition. Orphan
+  // deletion permits no host owner. Neither allow_delete_with_instance nor
+  // allow_delete_with_instance_type overrides this check. Reconcile conflicting
+  // host associations before retrying. Final cleanup also returns FailedPrecondition
+  // if a newly attached interface changes or is busy. Before retrying either
+  // failure, inspect persisted state and verify host_query still selects the
+  // intended target: a DPU query can resolve to a different host after reassignment.
+  // Use the verified original host ID when retrying deletion of that host.
   // Final Instance removal, external work, and resource cleanup follow commit.
   // Those later steps are outside the preparation cap and can fail after
   // ForceDeletion commits. This operation is not atomic across external work

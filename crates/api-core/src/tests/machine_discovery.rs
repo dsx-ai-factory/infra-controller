@@ -4577,10 +4577,11 @@ mod force_delete_history {
         }
     }
 
+    /// Discovery that passed its initial identity check must recheck after an
+    /// attachment waits for deletion. The insecure test adapter omits the caller
+    /// interface lock, so this exercises the foreign-key fence and later check.
     #[crate::sqlx_test]
-    async fn force_delete_and_distinct_host_discovery_preserve_dpu_history_order(
-        pool: sqlx::PgPool,
-    ) {
+    async fn force_delete_fences_distinct_host_discovery_before_dpu_history(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let config = env.managed_host_config();
         let managed = create_managed_host_with_config(&env, config.clone()).await;
@@ -4623,6 +4624,9 @@ mod force_delete_history {
             model::machine::machine_id::host_id_from_dpu_hardware_info(&hardware).unwrap();
         assert_ne!(predicted_id, MachineId::from(managed.id));
         let new_link = dpu_discover_dhcp(&env, &changed.host_mac_address.to_string()).await;
+        let link_before = db::machine_interface::find_one(&env.pool, new_link)
+            .await
+            .unwrap();
         let history_before = state_history(&env.pool, dpu_id).await;
         assert!(!history_before.is_empty());
         let dpu_before = db::machine::find_one(&env.pool, &dpu_id, Default::default())
@@ -4651,7 +4655,8 @@ mod force_delete_history {
             .unwrap();
         let delete = maybe_done(env.api.admin_force_delete_machine(Request::new(
             rpc::forge::AdminForceDeleteMachineRequest {
-                host_query: managed.id.to_string(),
+                // A directly queried DPU must upgrade its initial non-key lock too.
+                host_query: dpu.to_string(),
                 allow_delete_with_instance: true,
                 wait_for_instance_dpu: true,
                 ..Default::default()
@@ -4680,7 +4685,7 @@ mod force_delete_history {
             discovery.as_mut(),
             &env.pool,
             delete_pid,
-            "INSERT INTO machine_state_history",
+            "UPDATE machine_interfaces SET attached_dpu_machine_id",
         )
         .await;
         let mut probe = env.pool.begin().await.unwrap();
@@ -4704,15 +4709,12 @@ mod force_delete_history {
         let deleted = delete.as_mut().take_output().unwrap().unwrap().into_inner();
         assert!(!deleted.all_done);
         assert_eq!(deleted.instance_id, instance.id.to_string());
-        assert_eq!(
-            discovery
-                .as_mut()
-                .take_output()
-                .unwrap()
-                .unwrap()
-                .get_ref()
-                .machine_id,
-            Some(dpu_id)
+        let error = discovery.as_mut().take_output().unwrap().unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            error
+                .message()
+                .contains(&format!("machine {dpu_id} is being force deleted"))
         );
         let mut read = env.pool.begin().await.unwrap();
         let saved = managed.snapshot(read.as_mut()).await;
@@ -4724,8 +4726,11 @@ mod force_delete_history {
         let link = db::machine_interface::find_one(read.as_mut(), new_link)
             .await
             .unwrap();
-        assert_eq!(link.machine_id, Some(predicted_id));
-        assert_eq!(link.attached_dpu_machine_id, Some(dpu));
+        assert_eq!(link.machine_id, link_before.machine_id);
+        assert_eq!(
+            link.attached_dpu_machine_id,
+            link_before.attached_dpu_machine_id
+        );
         assert_eq!(
             db::machine_interface::find_one(read.as_mut(), old_link.id)
                 .await
@@ -4744,39 +4749,28 @@ mod force_delete_history {
             .await
             .unwrap()
             .unwrap();
-        let predicted = db::machine::find_one(read.as_mut(), &predicted_id, Default::default())
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(
+            db::machine::find_one(read.as_mut(), &predicted_id, Default::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
         read.rollback().await.unwrap();
         let history = entries
             .iter()
             .map(|entry| serde_json::from_str::<ManagedHostState>(&entry.state).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(history.len(), history_before.len() + 2);
+        assert_eq!(history.len(), history_before.len() + 1);
         assert_eq!(&history[..history_before.len()], &history_before);
-        // History IDs are allocated before the AFTER INSERT advisory wait, so
-        // Discovery's record sorts before ForceDeletion even though it commits
-        // afterward. Check each writer's version instead of assuming ID order
-        // is commit order. Discovery's terminal-state policy remains issue #8788.
-        assert!(matches!(
-            &history[history_before.len()],
-            ManagedHostState::DPUInit { .. }
-        ));
         assert_eq!(history.last(), Some(&ManagedHostState::ForceDeletion));
         assert_eq!(
             entries.last().unwrap().state_version.version_nr(),
             dpu_before.state.version.version_nr() + 1
         );
+        assert_eq!(saved_dpu.state.value, ManagedHostState::ForceDeletion);
         assert_eq!(
-            entries[history_before.len()].state_version,
-            predicted.state.version
+            saved_dpu.state.version,
+            entries.last().unwrap().state_version
         );
-        assert!(matches!(
-            predicted.state.value,
-            ManagedHostState::DPUInit { .. }
-        ));
-        assert_eq!(saved_dpu.state.value, predicted.state.value);
-        assert_eq!(saved_dpu.state.version, predicted.state.version);
     }
 }

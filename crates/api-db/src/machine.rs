@@ -543,7 +543,7 @@ async fn try_lock_interface_references(
 /// A dependency force-delete preparation waits for after rolling back its attempt.
 #[derive(Debug)]
 pub enum ForceDeleteLock {
-    /// A host, orphan DPU, or current/retained service endpoint DPU whose
+    /// A host, a DPU selected for deletion, or a current/retained service endpoint DPU whose
     /// references must remain stable under a strong row lock.
     Machine(MachineId),
     /// A Machine whose non-key fields will be updated.
@@ -1415,6 +1415,48 @@ pub async fn lookup_host_state_by_dpu_machine_id(
             .await?
             .map(|(_, state)| state),
     )
+}
+
+/// Rejects deletion of a DPU referenced by a machine outside the selected host.
+///
+/// Only non-BMC references establish host ownership. Unowned interfaces and
+/// the DPU's own interfaces are allowed. This takes no row locks:
+/// retain each DPU's `FOR UPDATE` lock and all its attachment-interface locks
+/// through the deletion writes or commit, including BMC rows that could be reclassified.
+///
+/// # Arguments
+///
+/// * `txn` - The transaction retaining those locks.
+/// * `dpu_ids` - DPUs this transaction intends to delete.
+/// * `host_id` - The selected host whose captured lifetime is still current.
+///   `None` permits no host owner, including for orphan deletion or cleanup after
+///   the selected host was removed or replaced.
+pub async fn check_force_delete_dpu_ownership(
+    txn: &mut Transaction<'_>,
+    dpu_ids: &[DpuMachineId],
+    host_id: Option<HostMachineId>,
+) -> DatabaseResult<()> {
+    if dpu_ids.is_empty() {
+        return Ok(());
+    }
+    let query = "SELECT attached_dpu_machine_id, machine_id FROM machine_interfaces
+        WHERE attached_dpu_machine_id = ANY($1)
+          AND interface_type != 'Bmc'
+          AND machine_id != attached_dpu_machine_id
+          AND machine_id IS DISTINCT FROM $2
+        ORDER BY attached_dpu_machine_id, machine_id LIMIT 1";
+    let conflict: Option<(DpuMachineId, MachineId)> = sqlx::query_as(query)
+        .bind(dpu_ids)
+        .bind(host_id)
+        .fetch_optional(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    if let Some((dpu_id, owner_id)) = conflict {
+        return Err(DatabaseError::FailedPrecondition(format!(
+            "cannot delete DPU {dpu_id}: an interface belongs to another machine {owner_id}; reconcile its host associations before retrying"
+        )));
+    }
+    Ok(())
 }
 
 /// DPU-to-host attachments found for one requested set of DPUs.

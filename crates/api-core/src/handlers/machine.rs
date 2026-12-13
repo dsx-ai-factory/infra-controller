@@ -623,6 +623,32 @@ async fn force_delete_cleanup_txn(
         }
     }
 
+    let current_dpu_ids = dpu_machines
+        .iter()
+        .filter(|dpu| current_machine_ids.contains(dpu.id.as_machine_id()))
+        .map(|dpu| dpu.id)
+        .collect::<Vec<_>>();
+    // A reference may commit after lock_for_machine_cleanup scans interfaces but
+    // before lock_force_deleting locks the DPU. Lock those late references too;
+    // fail for retry instead of waiting on an interface while holding its DPU.
+    for dpu_id in &current_dpu_ids {
+        if db::machine::try_lock_dpu_attachment_interfaces(txn.as_mut(), dpu_id).await?
+            != db::machine::InterfaceAdmission::Acquired
+        {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "DPU {dpu_id} interfaces changed or are busy; retry force deletion"
+            )));
+        }
+    }
+    db::machine::check_force_delete_dpu_ownership(
+        &mut txn,
+        &current_dpu_ids,
+        host_machine
+            .filter(|host| current_machine_ids.contains(host.id.as_machine_id()))
+            .map(|host| host.id),
+    )
+    .await?;
+
     if let Some(machine) = host_machine {
         response.host_bmc_interface_associated =
             request.delete_bmc_interfaces && machine.status.bmc_info.ip.is_some();
@@ -1406,6 +1432,20 @@ async fn prepare_force_delete_attempt(
     }
 
     dpu_machines.sort_unstable_by_key(|machine| machine.id);
+    // A committed pending observation permits a prompt response when row
+    // admission is busy. Free rows must still be checked for conflicting owners.
+    let mut observed_pending_admin_ack = service_instance_id.is_none()
+        && host_machine.as_ref().is_some_and(|host| {
+            host.force_delete_requires_admin_ack == Some(true)
+                && matches!(host.state.value, ManagedHostState::ForceDeletion)
+                && host.network_config.use_admin_network.unwrap_or(true)
+                && dpu_machines
+                    .iter()
+                    .all(|dpu| matches!(dpu.state.value, ManagedHostState::ForceDeletion))
+                && dpu_machines.iter().any(|dpu| {
+                    !dpu.managed_host_network_config_version_synced(host.network_config.version)
+                })
+        });
     let mut pending_admin_ack = false;
     // Service removal acquires the DPU locks in its write helpers. Polling
     // already requested removal does not need to wait for unchanged DPUs.
@@ -1415,41 +1455,28 @@ async fn prepare_force_delete_attempt(
         // Reports can hold the DPU row before a host interface. Never block
         // on that row while retaining the host and its interfaces.
         for dpu in &dpu_machines {
-            if Some(dpu.id) == queried_dpu_id {
-                continue; // Already admitted for the queried target's consent.
-            }
-            if !db::machine::try_lock_by_id_for_no_key_update(txn.as_mut(), &dpu.id.into()).await? {
-                // A committed pending observation can answer a terminal poll.
-                // This path cannot advance a DPU, change Admin or start cleanup.
-                if host_machine.force_delete_requires_admin_ack == Some(true)
-                    && matches!(host_machine.state.value, ManagedHostState::ForceDeletion)
-                    && host_machine
-                        .network_config
-                        .use_admin_network
-                        .unwrap_or(true)
-                    && dpu_machines
-                        .iter()
-                        .all(|dpu| matches!(dpu.state.value, ManagedHostState::ForceDeletion))
-                    && dpu_machines.iter().any(|dpu| {
-                        !dpu.managed_host_network_config_version_synced(
-                            host_machine.network_config.version,
-                        )
-                    })
-                {
+            // Upgrade the queried DPU too: its earlier non-key lock protects
+            // type consent, but permits a new attachment's foreign-key lock.
+            if !db::machine::try_lock_by_id_for_update(txn.as_mut(), &dpu.id.into()).await? {
+                if observed_pending_admin_ack {
                     pending_admin_ack = true;
                     break;
                 }
                 return Ok(ForceDeleteAttempt::Retry(Some(
-                    db::machine::ForceDeleteLock::MachineNonKey(dpu.id.into()),
+                    db::machine::ForceDeleteLock::Machine(dpu.id.into()),
                 )));
             }
         }
-        // The selected host's interfaces keep its cohort stable. Refresh state
-        // after admission and retain ID order for the later history acquisitions.
         if !pending_admin_ack {
+            // The selected host's interfaces keep its cohort stable. Refresh state
+            // after admission and retain ID order for the later history acquisitions.
             dpu_machines =
                 db::machine::find_dpus_by_host_machine_id(&mut *txn, &host_machine.id).await?;
             dpu_machines.sort_unstable_by_key(|machine| machine.id);
+            // A refreshed nonterminal DPU needs ordinary admission before writes.
+            observed_pending_admin_ack &= dpu_machines
+                .iter()
+                .all(|dpu| matches!(dpu.state.value, ManagedHostState::ForceDeletion));
         }
     }
 
@@ -1601,6 +1628,44 @@ async fn prepare_force_delete_attempt(
                 network_ready: false,
             },
         ))));
+    }
+
+    if !pending_admin_ack {
+        // Strong DPU locks fence new attachment FKs. Existing references also
+        // need row locks: another host can acquire one without changing its DPU
+        // reference. Refuse shared ownership before recording ForceDeletion.
+        // Orphan selection already locked these references before resolving ownership.
+        if host_machine.is_some() {
+            for dpu in &dpu_machines {
+                match db::machine::try_lock_dpu_attachment_interfaces(txn.as_mut(), &dpu.id).await?
+                {
+                    db::machine::InterfaceAdmission::Acquired => {}
+                    db::machine::InterfaceAdmission::Contended(_)
+                    | db::machine::InterfaceAdmission::Changed
+                        if observed_pending_admin_ack =>
+                    {
+                        pending_admin_ack = true;
+                        break;
+                    }
+                    db::machine::InterfaceAdmission::Contended(interface_id) => {
+                        return Ok(ForceDeleteAttempt::Retry(Some(
+                            db::machine::ForceDeleteLock::Interface(interface_id),
+                        )));
+                    }
+                    db::machine::InterfaceAdmission::Changed => {
+                        return Ok(ForceDeleteAttempt::Retry(None));
+                    }
+                }
+            }
+        }
+        if !pending_admin_ack {
+            db::machine::check_force_delete_dpu_ownership(
+                &mut *txn,
+                &dpu_machines.iter().map(|dpu| dpu.id).collect::<Vec<_>>(),
+                host_machine.as_ref().map(|host| host.id),
+            )
+            .await?;
+        }
     }
 
     // Only rows that will advance need the history advisory. Graceful removal

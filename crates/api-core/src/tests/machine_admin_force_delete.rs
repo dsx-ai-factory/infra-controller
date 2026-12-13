@@ -2910,12 +2910,14 @@ async fn force_delete_without_an_instance_wait_requirement_cleans_up_offline(poo
 
 /// An opted-in deletion retains every receiver until Admin is acknowledged and
 /// rechecks that acknowledgement under the routing lock before releasing resources.
+/// Busy pending polls stay responsive, while free rows still expose another owner.
 #[crate::sqlx_test]
 async fn force_delete_retains_instance_until_every_dpu_acknowledges_admin(pool: sqlx::PgPool) {
     let mut config = get_config();
     config.dpu_config.restart_ovs_on_use_admin_network_change = true;
     let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
     let managed_host = create_managed_host_multi_dpu(&env, 2).await;
+    let other_host = create_managed_host(&env).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let instance = managed_host
         .instance_builer(&env)
@@ -2988,8 +2990,9 @@ async fn force_delete_retains_instance_until_every_dpu_acknowledges_admin(pool: 
                 .await
                 .unwrap();
         }
-        // Pending acknowledgement needs neither a DPU write nor state history.
-        // Keep both kinds of locks held until the response arrives.
+        // Pending acknowledgement needs neither DPU writes nor state history.
+        // The second poll keeps DPU rows free while only their interfaces are
+        // busy, so a row-lock fallback cannot hide unnecessary interface waits.
         let mut history_blocker = env.pool.begin().await.unwrap();
         for id in managed_host
             .dpu_ids
@@ -3002,12 +3005,24 @@ async fn force_delete_retains_instance_until_every_dpu_acknowledges_admin(pool: 
                 .await
                 .unwrap();
         }
-        for id in &managed_host.dpu_ids {
-            sqlx::query("SELECT id FROM machines WHERE id = $1 FOR NO KEY UPDATE")
-                .bind(id)
-                .execute(history_blocker.as_mut())
-                .await
-                .unwrap();
+        if acknowledged_dpus == 0 {
+            for id in &managed_host.dpu_ids {
+                sqlx::query("SELECT id FROM machines WHERE id = $1 FOR NO KEY UPDATE")
+                    .bind(id)
+                    .execute(history_blocker.as_mut())
+                    .await
+                    .unwrap();
+            }
+        } else {
+            let interfaces: Vec<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT id FROM machine_interfaces WHERE machine_id = ANY($1)
+                 AND attached_dpu_machine_id = ANY($1) FOR UPDATE",
+            )
+            .bind(&managed_host.dpu_ids)
+            .fetch_all(history_blocker.as_mut())
+            .await
+            .unwrap();
+            assert!(!interfaces.is_empty());
         }
         let mut request = Request::new(force_delete_request(&managed_host.id));
         request.set_timeout(std::time::Duration::from_secs(5));
@@ -3018,7 +3033,7 @@ async fn force_delete_retains_instance_until_every_dpu_acknowledges_admin(pool: 
         .await;
         history_blocker.rollback().await.unwrap();
         let waiting = result
-            .expect("pending acknowledgement must not wait for DPU rows or history")
+            .expect("pending acknowledgement must not wait for DPU rows, interfaces or history")
             .unwrap()
             .into_inner();
         assert!(!waiting.all_done);
@@ -3098,6 +3113,80 @@ async fn force_delete_retains_instance_until_every_dpu_acknowledges_admin(pool: 
             );
         }
     }
+
+    // A committed conflict must be diagnosed even before the final Admin
+    // acknowledgement. All rows are free, so the pending shortcut cannot hide it.
+    let other_snapshot = other_host.snapshot(&mut env.db_reader()).await;
+    let other_link = other_snapshot
+        .host_snapshot
+        .status
+        .interfaces
+        .iter()
+        .find(|interface| {
+            interface.attached_dpu_machine_id == Some(other_host.dpu_ids[0])
+                && interface.interface_type != InterfaceType::Bmc
+        })
+        .unwrap();
+    sqlx::query("UPDATE machine_interfaces SET attached_dpu_machine_id = $1 WHERE id = $2")
+        .bind(managed_host.dpu_ids[1])
+        .bind(other_link.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    // Read stored rows and history before repair so a refusal cannot hide a
+    // partial controller/network update or an early Instance deletion.
+    let target_ids: Vec<MachineId> = managed_host
+        .dpu_ids
+        .iter()
+        .copied()
+        .map(MachineId::from)
+        .chain([managed_host.id.into()])
+        .collect();
+    let persisted_state = || async {
+        let machines: Vec<serde_json::Value> =
+            sqlx::query_scalar("SELECT to_jsonb(m) FROM machines m WHERE id = ANY($1) ORDER BY id")
+                .bind(&target_ids)
+                .fetch_all(&env.pool)
+                .await
+                .unwrap();
+        let history = machine_preparation::histories(&env.pool, &target_ids).await;
+        let retained_instance: serde_json::Value =
+            sqlx::query_scalar("SELECT to_jsonb(i) FROM instances i WHERE id = $1")
+                .bind(instance.id)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        (machines, history, retained_instance)
+    };
+    let before_refusal = persisted_state().await;
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        env.api
+            .admin_force_delete_machine(Request::new(force_delete_request(&managed_host.id))),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        error
+            .message()
+            .contains(&format!("belongs to another machine {}", other_host.id))
+    );
+    assert_eq!(persisted_state().await, before_refusal);
+    assert_eq!(
+        db::machine_interface::find_one(&env.pool, other_link.id)
+            .await
+            .unwrap()
+            .attached_dpu_machine_id,
+        Some(managed_host.dpu_ids[1]),
+    );
+    sqlx::query("UPDATE machine_interfaces SET attached_dpu_machine_id = $1 WHERE id = $2")
+        .bind(other_host.dpu_ids[0])
+        .bind(other_link.id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
 
     network_configured_with_health(&env, &managed_host.dpu_ids[1], None).await;
     let mut address_guard = env.pool.txn_begin().await.unwrap();
@@ -3987,7 +4076,7 @@ pub(crate) async fn check_force_delete_admission_timeout(
                 .execute(gate.as_mut())
                 .await
                 .unwrap();
-            "SELECT id FROM machines WHERE id = $1 FOR NO KEY UPDATE"
+            "SELECT id FROM machines WHERE id = $1 FOR UPDATE"
         };
         let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(gate.as_mut())
@@ -4892,7 +4981,17 @@ mod machine_preparation {
                     "UPDATE machines SET network_status_observation",
                 )
                 .await;
-                pending_at(delete.as_mut(), &env.pool, pid, NONKEY_WAIT).await;
+                pending_at(
+                    delete.as_mut(),
+                    &env.pool,
+                    pid,
+                    if matches!(first, First::BmcPeerReport) {
+                        NONKEY_WAIT
+                    } else {
+                        STRONG_WAIT
+                    },
+                )
+                .await;
                 let released_rows = if matches!(first, First::BmcPeerReport) {
                     vec![host.id.into(), state_dpu.into()]
                 } else {
@@ -5023,8 +5122,13 @@ mod machine_preparation {
         assert_eq!(histories(&env.pool, &ids).await, history_before);
     }
 
+    /// Interface classification must remain stable through preparation. If a
+    /// BMC reference becomes a host attachment afterward, final cleanup refuses
+    /// that new owner and remains retryable after its association is repaired.
     #[crate::sqlx_test]
-    async fn force_delete_admits_existing_orphan_interface_classification(pool: sqlx::PgPool) {
+    async fn force_delete_fences_orphan_interface_classification_through_cleanup(
+        pool: sqlx::PgPool,
+    ) {
         let env = create_test_env(pool).await;
         let segment = env.create_vpc_and_tenant_segment().await;
         for producer_first in [true, false] {
@@ -5070,6 +5174,15 @@ mod machine_preparation {
                 !all_addresses.is_empty(),
                 "fixture owns interface addresses"
             );
+            let cleanup_gate = if producer_first {
+                None
+            } else {
+                let mut gate = env.pool.txn_begin().await.unwrap();
+                db::machine_interface::lock_all_admin_segments(&mut gate)
+                    .await
+                    .unwrap();
+                Some(gate)
+            };
             let mut writer = env.pool.begin().await.unwrap();
             let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
                 .fetch_one(writer.as_mut())
@@ -5143,12 +5256,49 @@ mod machine_preparation {
                 .await;
                 assert_eq!(histories(&env.pool, &ids).await, history_before);
                 gate.rollback().await.unwrap();
-                timeout(COMPLETION, async {
-                    tokio::join!(&mut producer, &mut delete);
-                })
+                tokio::select! {
+                    _ = &mut delete => panic!("deletion passed the cleanup gate"),
+                    result = timeout(COMPLETION, &mut producer) => result.unwrap(),
+                }
+                cleanup_gate.unwrap().rollback().await.unwrap();
+                timeout(COMPLETION, &mut delete).await.unwrap();
+                let error = delete.as_mut().take_output().unwrap().unwrap_err();
+                assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                assert!(
+                    error
+                        .message()
+                        .contains(&format!("belongs to another machine {}", host.id))
+                );
+                assert_eq!(
+                    db::machine::find_one(&env.pool, &dpu, Default::default())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .state
+                        .value,
+                    ManagedHostState::ForceDeletion
+                );
+                let saved_link = db::machine_interface::find_one(&env.pool, link.id)
+                    .await
+                    .unwrap();
+                assert_eq!(saved_link.attached_dpu_machine_id, Some(dpu));
+                assert_eq!(saved_link.interface_type, InterfaceType::Data);
+                remove_gate(&env.pool).await;
+                // Repair the conflicting association, then resume the committed
+                // orphan deletion without deleting this host or its Instance.
+                sqlx::query(
+                    "UPDATE machine_interfaces SET attached_dpu_machine_id = NULL WHERE id = $1",
+                )
+                .bind(link.id)
+                .execute(&env.pool)
                 .await
-                .expect("classification and admitted orphan deletion complete");
-                let response = delete.as_mut().take_output().unwrap().unwrap().into_inner();
+                .unwrap();
+                let response = env
+                    .api
+                    .admin_force_delete_machine(Request::new(force_delete_request(&dpu)))
+                    .await
+                    .unwrap()
+                    .into_inner();
                 assert!(response.all_done);
                 assert!(response.managed_host_machine_id.is_empty());
                 assert!(
@@ -5157,7 +5307,6 @@ mod machine_preparation {
                         .unwrap()
                         .is_none()
                 );
-                remove_gate(&env.pool).await;
             }
             let saved = db::machine::find_one(&env.pool, &host.id, Default::default())
                 .await
@@ -5524,6 +5673,598 @@ mod machine_preparation {
         }
     }
 
+    /// Authenticated cross-host Discovery must serialize with deletion. A committed
+    /// second owner prevents deletion even with Instance consent; a late conflict
+    /// must also survive the separate cleanup transaction and remain repairable.
+    #[crate::sqlx_test]
+    async fn force_delete_preserves_another_hosts_dpu_link(pool: sqlx::PgPool) {
+        use carbide_authn::middleware::ConnectionAttributes;
+        use model::hardware_info::HardwareInfo;
+        use model::resource_pool::common::LOOPBACK_IP_V6;
+
+        use crate::test_support::builder::TestApiBuilder;
+        use crate::tests::common::api_fixtures::create_managed_host_with_config;
+        use crate::tests::common::api_fixtures::dpu::dpu_discover_dhcp;
+
+        #[derive(Clone, Copy)]
+        enum Schedule {
+            // Discovery waits for preparation, then sees committed ForceDeletion.
+            DeleteFirst,
+            // Discovery commits while deletion waits; no deletion writes may follow.
+            DiscoveryFirst,
+            // A reference commits after cleanup scans interfaces; its busy
+            // classification refuses cleanup, then rollback permits a plain retry.
+            CleanupConflict,
+            // A BMC reference must be admitted during preparation and rechecked
+            // if it becomes a host attachment before the separate cleanup.
+            OwnershipChanges,
+        }
+        // Compare persisted state, versions and configuration together, including
+        // columns a snapshot might omit.
+        async fn machine_rows(pool: &sqlx::PgPool, ids: &[MachineId]) -> Vec<serde_json::Value> {
+            sqlx::query_scalar("SELECT to_jsonb(m) FROM machines m WHERE id = ANY($1) ORDER BY id")
+                .bind(ids)
+                .fetch_all(pool)
+                .await
+                .unwrap()
+        }
+        // Verify loopback and ASN reservations themselves, not only Machine config.
+        async fn pool_allocations(
+            pool: &sqlx::PgPool,
+            dpu: DpuMachineId,
+        ) -> Vec<serde_json::Value> {
+            sqlx::query_scalar(
+                "SELECT to_jsonb(r) FROM resource_pool r WHERE state->>'owner' = $1
+                 ORDER BY name, value",
+            )
+            .bind(dpu.to_string())
+            .fetch_all(pool)
+            .await
+            .unwrap()
+        }
+        let env = create_test_env(pool).await;
+        let mut setup = env.pool.begin().await.unwrap();
+        db::resource_pool::define(
+            setup.as_mut(),
+            LOOPBACK_IP_V6,
+            &ResourcePoolDef {
+                pool_type: ResourcePoolType::Ipv6,
+                prefix: Some("2001:db8::/120".to_string()),
+                ranges: vec![],
+                delegate_prefix_len: None,
+            },
+        )
+        .await
+        .unwrap();
+        setup.commit().await.unwrap();
+        let segment = env.create_vpc_and_tenant_segment().await;
+        let mut secure_config = get_config();
+        secure_config.allow_insecure_discovery = false;
+        let secure_api = TestApiBuilder::new(
+            env.pool.clone(),
+            env.api.common_pools.clone(),
+            env.api.work_lock_manager_handle.clone(),
+        )
+        .with_runtime_config(Arc::new(secure_config))
+        .build();
+
+        for schedule in [
+            Schedule::DeleteFirst,
+            Schedule::DiscoveryFirst,
+            Schedule::CleanupConflict,
+            Schedule::OwnershipChanges,
+        ] {
+            let config = env.managed_host_config();
+            let first = create_managed_host_with_config(&env, config.clone()).await;
+            let (second, instance_id) = assigned(&env, segment).await;
+            let dpu = first.dpu_ids[0];
+            let before = first.snapshot(&mut env.db_reader()).await;
+            assert!(before.dpu_snapshots[0].network_config.loopback_ip.is_some());
+            assert!(
+                before.dpu_snapshots[0]
+                    .network_config
+                    .loopback_ip_v6
+                    .is_some()
+            );
+            assert!(before.dpu_snapshots[0].asn.is_some());
+            let second_before = second.snapshot(&mut env.db_reader()).await;
+            let link = second_before
+                .host_snapshot
+                .status
+                .interfaces
+                .iter()
+                .find(|interface| interface.attached_dpu_machine_id == Some(second.dpu_ids[0]))
+                .unwrap();
+            let ids = [MachineId::from(first.id), dpu.into()];
+            let history_before = histories(&env.pool, &ids).await;
+            let rows_before = machine_rows(&env.pool, &ids).await;
+            let protected_ids = [MachineId::from(second.id), second.dpu_ids[0].into()];
+            let protected_history = histories(&env.pool, &protected_ids).await;
+            let protected_rows = machine_rows(&env.pool, &protected_ids).await;
+            let allocations_before = pool_allocations(&env.pool, dpu).await;
+            // A retry of committed ForceDeletion must not append another transition.
+            let mut prepared_history_to_preserve = None;
+            let protected_allocations = pool_allocations(&env.pool, second.dpu_ids[0]).await;
+            assert!(
+                allocations_before.len() >= 3,
+                "IPv4, IPv6 and ASN are reserved"
+            );
+            assert!(protected_allocations.len() >= 3);
+            let instance_before: serde_json::Value =
+                sqlx::query_scalar("SELECT to_jsonb(i) FROM instances i WHERE id = $1")
+                    .bind(instance_id)
+                    .fetch_one(&env.pool)
+                    .await
+                    .unwrap();
+
+            // Only the reported factory MAC changes. Existing loopbacks and ASN
+            // let Discovery finish without an unrelated DPU configuration write.
+            let mut reported = config.get_and_assert_single_dpu().clone();
+            reported.host_mac_address = link.mac_address;
+            let caller = dpu_discover_dhcp(&env, &reported.oob_mac_address.to_string()).await;
+            let caller = db::machine_interface::find_one(&env.pool, caller)
+                .await
+                .unwrap();
+            assert_eq!(caller.machine_id, Some(dpu.into()));
+            let hardware = HardwareInfo::from(&reported);
+            assert_eq!(
+                model::machine::machine_id::from_hardware_info(&hardware).unwrap(),
+                dpu.into()
+            );
+            let mut request = Request::new(rpc::forge::MachineDiscoveryInfo {
+                create_machine: false,
+                discovery_data: Some(rpc::DiscoveryData::Info(
+                    rpc::DiscoveryInfo::try_from(hardware).unwrap(),
+                )),
+                ..Default::default()
+            });
+            request
+                .extensions_mut()
+                .insert(Arc::new(ConnectionAttributes {
+                    peer_address: std::net::SocketAddr::from((caller.addresses[0], 0)),
+                    peer_certificates: vec![],
+                }));
+            let discovery = maybe_done(secure_api.discover_machine(request));
+            let delete = maybe_done(env.api.admin_force_delete_machine(Request::new(
+                AdminForceDeleteMachineRequest {
+                    // Consent does not extend the target to another host.
+                    allow_delete_with_instance: matches!(schedule, Schedule::DiscoveryFirst),
+                    allow_delete_with_instance_type: matches!(schedule, Schedule::DiscoveryFirst),
+                    ..force_delete_request(&first.id)
+                },
+            )));
+            tokio::pin!(discovery, delete);
+            match schedule {
+                Schedule::DiscoveryFirst => {
+                    let ddl = format!("CREATE FUNCTION pause_cross_host_discovery() RETURNS trigger LANGUAGE plpgsql AS $$
+                        BEGIN PERFORM pg_advisory_xact_lock(10066, 1); RETURN NEW; END; $$;
+                        CREATE TRIGGER pause_cross_host_discovery AFTER UPDATE OF attached_dpu_machine_id ON machine_interfaces
+                        FOR EACH ROW WHEN (NEW.id = '{}') EXECUTE FUNCTION pause_cross_host_discovery();", link.id);
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(ddl))
+                        .execute(&env.pool)
+                        .await
+                        .unwrap();
+                    let mut gate = env.pool.begin().await.unwrap();
+                    sqlx::query("SELECT pg_advisory_xact_lock(10066, 1)")
+                        .execute(gate.as_mut())
+                        .await
+                        .unwrap();
+                    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(gate.as_mut())
+                        .await
+                        .unwrap();
+                    let discovering = pending_at(
+                        discovery.as_mut(),
+                        &env.pool,
+                        pid,
+                        "UPDATE machine_interfaces SET attached_dpu_machine_id",
+                    )
+                    .await;
+                    pending_at(delete.as_mut(), &env.pool, discovering, STRONG_WAIT).await;
+                    assert_released(&env.pool, &[first.id.into()], &ids, &[]).await;
+                    assert_eq!(machine_rows(&env.pool, &ids).await, rows_before);
+                    assert_eq!(histories(&env.pool, &ids).await, history_before);
+                    gate.rollback().await.unwrap();
+                    timeout(COMPLETION, async {
+                        tokio::join!(&mut discovery, &mut delete);
+                    })
+                    .await
+                    .unwrap();
+                    sqlx::raw_sql("DROP TRIGGER pause_cross_host_discovery ON machine_interfaces; DROP FUNCTION pause_cross_host_discovery();")
+                        .execute(&env.pool).await.unwrap();
+                    assert_eq!(
+                        discovery
+                            .as_mut()
+                            .take_output()
+                            .unwrap()
+                            .unwrap()
+                            .get_ref()
+                            .machine_id,
+                        Some(dpu.into())
+                    );
+                    let hosts: Vec<MachineId> = sqlx::query_scalar(
+                        "SELECT DISTINCT machine_id FROM machine_interfaces
+                         WHERE attached_dpu_machine_id = $1 AND machine_id != $1 ORDER BY machine_id",
+                    ).bind(dpu).fetch_all(&env.pool).await.unwrap();
+                    assert_eq!(hosts.len(), 2);
+                    assert!(hosts.contains(first.id.as_machine_id()));
+                    assert!(hosts.contains(second.id.as_machine_id()));
+                    let error = delete.as_mut().take_output().unwrap().unwrap_err();
+                    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                    assert!(error.message().contains(&second.id.to_string()));
+                    assert_eq!(machine_rows(&env.pool, &ids).await, rows_before);
+                    assert_eq!(histories(&env.pool, &ids).await, history_before);
+                    assert_eq!(pool_allocations(&env.pool, dpu).await, allocations_before);
+                }
+                Schedule::DeleteFirst | Schedule::CleanupConflict | Schedule::OwnershipChanges => {
+                    // Hold only the final cleanup admission. Preparation commits
+                    // before this wait, leaving Discovery free to observe its state.
+                    let mut cleanup_gate = env.pool.txn_begin().await.unwrap();
+                    db::machine_interface::lock_all_admin_segments(&mut cleanup_gate)
+                        .await
+                        .unwrap();
+                    let cleanup_blocker = sqlx::query_scalar("SELECT pg_backend_pid()")
+                        .fetch_one(cleanup_gate.as_mut())
+                        .await
+                        .unwrap();
+                    if matches!(schedule, Schedule::DeleteFirst) {
+                        let (gate, pid) =
+                            gate_write(&env.pool, dpu.into(), "controller_state").await;
+                        let deleting = pending_at(
+                            delete.as_mut(),
+                            &env.pool,
+                            pid,
+                            "UPDATE machines SET controller_state_version",
+                        )
+                        .await;
+                        pending_at(discovery.as_mut(), &env.pool, deleting, "FOR UPDATE OF mi")
+                            .await;
+                        gate.rollback().await.unwrap();
+                        tokio::select! {
+                            _ = &mut delete => panic!("deletion passed the cleanup gate"),
+                            result = timeout(COMPLETION, &mut discovery) => result.unwrap(),
+                        }
+                        remove_gate(&env.pool).await;
+                    }
+                    if matches!(schedule, Schedule::OwnershipChanges) {
+                        // Keep the DPU FK unchanged while a foreign BMC row is
+                        // reclassified. A strong DPU lock alone cannot exclude it.
+                        sqlx::query(
+                            "UPDATE machine_interfaces SET attached_dpu_machine_id = $1,
+                             interface_type = 'Bmc' WHERE id = $2",
+                        )
+                        .bind(dpu)
+                        .bind(link.id)
+                        .execute(&env.pool)
+                        .await
+                        .unwrap();
+                        let mut writer = env.pool.begin().await.unwrap();
+                        let writer_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                            .fetch_one(writer.as_mut())
+                            .await
+                            .unwrap();
+                        sqlx::query(
+                            "UPDATE machine_interfaces SET interface_type = 'Data' WHERE id = $1",
+                        )
+                        .bind(link.id)
+                        .execute(writer.as_mut())
+                        .await
+                        .unwrap();
+                        pending_at(delete.as_mut(), &env.pool, writer_pid, INTERFACE_WAIT).await;
+                        assert_released(&env.pool, &ids, &ids, &[]).await;
+                        assert_eq!(machine_rows(&env.pool, &ids).await, rows_before);
+                        assert_eq!(histories(&env.pool, &ids).await, history_before);
+                        writer.rollback().await.unwrap();
+                    }
+                    tokio::select! {
+                        _ = &mut delete => panic!("deletion passed the cleanup gate"),
+                        result = timeout(COMPLETION, wait_for_advisory_waiter(&env.pool, cleanup_blocker, None)) => { result.unwrap(); },
+                    }
+                    let prepared = first.snapshot(&mut env.db_reader()).await;
+                    let prepared_rows = machine_rows(&env.pool, &ids).await;
+                    assert_eq!(
+                        prepared.host_snapshot.state.value,
+                        ManagedHostState::ForceDeletion
+                    );
+                    assert_eq!(
+                        prepared.dpu_snapshots[0].state.value,
+                        ManagedHostState::ForceDeletion
+                    );
+                    assert_ne!(
+                        prepared.dpu_snapshots[0].state.version,
+                        before.dpu_snapshots[0].state.version
+                    );
+                    for (id, version) in [
+                        (
+                            MachineId::from(first.id),
+                            prepared.host_snapshot.state.version,
+                        ),
+                        (
+                            MachineId::from(dpu),
+                            prepared.dpu_snapshots[0].state.version,
+                        ),
+                    ] {
+                        let mut read = env.pool.begin().await.unwrap();
+                        let history = db::state_history::for_object(
+                            read.as_mut(),
+                            db::state_history::StateHistoryTableId::Machine,
+                            &id,
+                        )
+                        .await
+                        .unwrap();
+                        let terminal = history
+                            .iter()
+                            .filter(|entry| {
+                                serde_json::from_str::<ManagedHostState>(&entry.state).unwrap()
+                                    == ManagedHostState::ForceDeletion
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(terminal.len(), 1);
+                        assert_eq!(terminal[0].state_version, version);
+                    }
+                    let prepared_history = histories(&env.pool, &ids).await;
+                    if matches!(
+                        schedule,
+                        Schedule::CleanupConflict | Schedule::OwnershipChanges
+                    ) {
+                        prepared_history_to_preserve = Some(prepared_history.clone());
+                    }
+                    if matches!(schedule, Schedule::DeleteFirst) {
+                        let error = discovery.as_mut().take_output().unwrap().unwrap_err();
+                        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                        assert!(
+                            error
+                                .message()
+                                .contains(&format!("machine {dpu} is being force deleted"))
+                        );
+                        assert_eq!(
+                            db::machine_interface::find_one(&env.pool, link.id)
+                                .await
+                                .unwrap()
+                                .attached_dpu_machine_id,
+                            Some(second.dpu_ids[0])
+                        );
+                    }
+                    if matches!(schedule, Schedule::CleanupConflict) {
+                        // The existing interface scan cannot see this uncommitted
+                        // reference. Keep the DPU busy while it commits, then hold
+                        // only the interface's classification past DPU admission.
+                        let mut dpu_gate = env.pool.begin().await.unwrap();
+                        sqlx::query(NONKEY_WAIT)
+                            .bind(dpu)
+                            .execute(dpu_gate.as_mut())
+                            .await
+                            .unwrap();
+                        let gate_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+                            .fetch_one(dpu_gate.as_mut())
+                            .await
+                            .unwrap();
+                        let mut attachment = env.pool.begin().await.unwrap();
+                        sqlx::query(
+                            "UPDATE machine_interfaces SET attached_dpu_machine_id = $1,
+                             interface_type = 'Bmc' WHERE id = $2",
+                        )
+                        .bind(dpu)
+                        .bind(link.id)
+                        .execute(attachment.as_mut())
+                        .await
+                        .unwrap();
+                        cleanup_gate.rollback().await.unwrap();
+                        pending_at(
+                            delete.as_mut(),
+                            &env.pool,
+                            gate_pid,
+                            "SELECT created, controller_state = $2::jsonb",
+                        )
+                        .await;
+                        attachment.commit().await.unwrap();
+                        let mut classification = env.pool.begin().await.unwrap();
+                        sqlx::query(
+                            "UPDATE machine_interfaces SET interface_type = 'Data' WHERE id = $1",
+                        )
+                        .bind(link.id)
+                        .execute(classification.as_mut())
+                        .await
+                        .unwrap();
+                        dpu_gate.rollback().await.unwrap();
+                        timeout(COMPLETION, &mut delete).await.unwrap();
+                        let error = delete.as_mut().take_output().unwrap().unwrap_err();
+                        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                        assert!(error.message().contains("interfaces changed or are busy"));
+                        assert_eq!(machine_rows(&env.pool, &ids).await, prepared_rows);
+                        assert_eq!(histories(&env.pool, &ids).await, prepared_history);
+                        assert_eq!(pool_allocations(&env.pool, dpu).await, allocations_before);
+                        // Clear only the contention. The BMC reference remains
+                        // attached; a normal retry must retain that foreign row.
+                        classification.rollback().await.unwrap();
+                        let retained = db::machine_interface::find_one(&env.pool, link.id)
+                            .await
+                            .unwrap();
+                        assert_eq!(retained.machine_id, Some(second.id.into()));
+                        assert_eq!(retained.interface_type, InterfaceType::Bmc);
+                        assert_eq!(retained.attached_dpu_machine_id, Some(dpu));
+                        let response = timeout(
+                            COMPLETION,
+                            env.api
+                                .admin_force_delete_machine(Request::new(force_delete_request(
+                                    &first.id,
+                                ))),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_inner();
+                        assert!(response.all_done);
+                    } else if matches!(schedule, Schedule::OwnershipChanges) {
+                        // Commit an unlocked foreign owner before final cleanup.
+                        // This must fail its ownership check, not its busy-row probe.
+                        sqlx::query(
+                            "UPDATE machine_interfaces SET interface_type = 'Data' WHERE id = $1",
+                        )
+                        .bind(link.id)
+                        .execute(&env.pool)
+                        .await
+                        .unwrap();
+                        cleanup_gate.rollback().await.unwrap();
+                        timeout(COMPLETION, &mut delete).await.unwrap();
+                        let error = delete.as_mut().take_output().unwrap().unwrap_err();
+                        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                        assert!(
+                            error
+                                .message()
+                                .contains(&format!("belongs to another machine {}", second.id))
+                        );
+                        assert_eq!(machine_rows(&env.pool, &ids).await, prepared_rows);
+                        assert_eq!(histories(&env.pool, &ids).await, prepared_history);
+                        assert_eq!(pool_allocations(&env.pool, dpu).await, allocations_before);
+                        // An unrepaired retry must refuse before external work.
+                        let timepoint = env.redfish_sim.timepoint();
+                        let clients = env.redfish_sim.create_client_calls();
+                        let history = histories(&env.pool, &ids).await;
+                        let error = timeout(
+                            COMPLETION,
+                            env.api
+                                .admin_force_delete_machine(Request::new(force_delete_request(
+                                    &first.id,
+                                ))),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap_err();
+                        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                        assert!(
+                            error
+                                .message()
+                                .contains(&format!("belongs to another machine {}", second.id))
+                        );
+                        assert_eq!(histories(&env.pool, &ids).await, history);
+                        assert!(
+                            env.redfish_sim
+                                .actions_since(&timepoint)
+                                .all_hosts()
+                                .is_empty()
+                        );
+                        assert_eq!(env.redfish_sim.create_client_calls(), clients);
+                    } else {
+                        cleanup_gate.rollback().await.unwrap();
+                        timeout(COMPLETION, &mut delete).await.unwrap();
+                        assert!(
+                            delete
+                                .as_mut()
+                                .take_output()
+                                .unwrap()
+                                .unwrap()
+                                .get_ref()
+                                .all_done
+                        );
+                    }
+                }
+            }
+            let retained = db::machine_interface::find_one(&env.pool, link.id)
+                .await
+                .unwrap();
+            assert_eq!(retained.machine_id, Some(second.id.into()));
+            assert_eq!(
+                retained.attached_dpu_machine_id,
+                match schedule {
+                    Schedule::DeleteFirst => Some(second.dpu_ids[0]),
+                    Schedule::CleanupConflict => None,
+                    Schedule::DiscoveryFirst | Schedule::OwnershipChanges => Some(dpu),
+                }
+            );
+            assert_eq!(
+                retained.interface_type,
+                if matches!(schedule, Schedule::CleanupConflict) {
+                    InterfaceType::Bmc
+                } else {
+                    InterfaceType::Data
+                }
+            );
+            assert_eq!(
+                machine_rows(&env.pool, &protected_ids).await,
+                protected_rows
+            );
+            assert_eq!(
+                histories(&env.pool, &protected_ids).await,
+                protected_history
+            );
+            let instance_after: serde_json::Value =
+                sqlx::query_scalar("SELECT to_jsonb(i) FROM instances i WHERE id = $1")
+                    .bind(instance_id)
+                    .fetch_one(&env.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(instance_after, instance_before);
+            assert_eq!(
+                pool_allocations(&env.pool, second.dpu_ids[0]).await,
+                protected_allocations
+            );
+            if matches!(
+                schedule,
+                Schedule::DiscoveryFirst | Schedule::OwnershipChanges
+            ) {
+                // Reconciliation removes the conflicting reference; ordinary retry
+                // then completes without dropping the second host's resources.
+                sqlx::query(
+                    "UPDATE machine_interfaces SET attached_dpu_machine_id = $1 WHERE id = $2",
+                )
+                .bind(second.dpu_ids[0])
+                .bind(link.id)
+                .execute(&env.pool)
+                .await
+                .unwrap();
+                let retried = timeout(
+                    COMPLETION,
+                    env.api
+                        .admin_force_delete_machine(Request::new(force_delete_request(&first.id))),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .into_inner();
+                assert!(retried.all_done);
+                assert_eq!(
+                    db::machine_interface::find_one(&env.pool, link.id)
+                        .await
+                        .unwrap()
+                        .attached_dpu_machine_id,
+                    Some(second.dpu_ids[0])
+                );
+            }
+            if let Some(prepared_history) = prepared_history_to_preserve {
+                assert_eq!(histories(&env.pool, &ids).await, prepared_history);
+            }
+            for id in ids {
+                assert!(
+                    db::machine::find_one(&env.pool, &id, Default::default())
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert!(pool_allocations(&env.pool, dpu).await.is_empty());
+            assert_eq!(
+                machine_rows(&env.pool, &protected_ids).await,
+                protected_rows
+            );
+            assert_eq!(
+                histories(&env.pool, &protected_ids).await,
+                protected_history
+            );
+            let instance_after: serde_json::Value =
+                sqlx::query_scalar("SELECT to_jsonb(i) FROM instances i WHERE id = $1")
+                    .bind(instance_id)
+                    .fetch_one(&env.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(instance_after, instance_before);
+            assert_eq!(
+                pool_allocations(&env.pool, second.dpu_ids[0]).await,
+                protected_allocations
+            );
+        }
+    }
+
     // Service termination writes shared selectors after locking current and retained DPUs.
     // A retained endpoint is outside the live group; KEY SHARE catches a missed strong-lock upgrade.
     #[crate::sqlx_test]
@@ -5872,7 +6613,7 @@ mod machine_preparation {
         request.set_timeout(Duration::from_secs(300));
         let delete = maybe_done(api.admin_force_delete_machine(request));
         tokio::pin!(delete);
-        pending_at(delete.as_mut(), &env.pool, pid, NONKEY_WAIT).await;
+        pending_at(delete.as_mut(), &env.pool, pid, STRONG_WAIT).await;
         assert_released(&env.pool, &[host.id.into()], &ids, &[]).await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(301)).await;
@@ -5897,7 +6638,7 @@ mod machine_preparation {
             COMPLETION,
             db::machine::wait_for_force_delete_lock(
                 &env.pool,
-                &db::machine::ForceDeleteLock::MachineNonKey(host.dpu_ids[0].into()),
+                &db::machine::ForceDeleteLock::Machine(host.dpu_ids[0].into()),
                 COMPLETION,
             ),
         )
