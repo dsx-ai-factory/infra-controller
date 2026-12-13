@@ -1,9 +1,9 @@
 # Machine Network Write Locks
 
 This reference covers network configuration persistence, VPC-DPU loopback
-rendering, Discovery, and IPv6 loopback backfill. Each caller retains its locks
-until its transaction commits or rolls back. These protocols do not establish a
-global order for all Machine lifecycle operations.
+rendering, Discovery, force deletion, and IPv6 loopback backfill. Each caller
+retains its locks until its transaction commits or rolls back. These protocols
+do not establish a global order for all Machine lifecycle operations.
 
 ## Network Configuration Persistence
 
@@ -142,8 +142,9 @@ possibly Machine writes.
 The history advisory uses the same Machine ID and table identity as the
 `machine_state_history_keep_limit` trigger. Successful admission retains its
 locks through the Discovery commit. It does not change Discovery's identity
-checks or the DPU set selected by `update_state`. An earlier host foreign-key
-check can still wait behind `FOR UPDATE` before these try-locks are reached.
+checks or the DPU set selected by `update_state`. An earlier host or DPU
+foreign-key check can still wait behind `FOR UPDATE` before these try-locks are
+reached, including the strong DPU locks taken by force-delete preparation.
 `update_state` also takes blocking row/history dependencies for attached DPUs.
 The standalone-DPU force-delete/history cycle is addressed by the
 [force-delete preparation protocol](#force-delete-machine-preparation);
@@ -249,32 +250,59 @@ Conclusive host refusals precede admission of queried and unrelated DPU rows.
 When a host interface is busy, the host row lock protects the type, Instance,
 and DPF checks before refusal. Mutable selectors and a queried DPU's host link
 are checked again before returning that error. Attempts that continue admit and
-refresh the queried DPU before rechecking its type consent and alias. For deletion
-state transitions, that queried DPU is locked first with `FOR NO KEY UPDATE`;
-remaining distinct non-BMC DPUs follow in Machine ID order. Their state versions
-are reloaded, and the refreshed cohort is sorted again for history acquisition.
+refresh the queried DPU before rechecking its type consent and alias. Outside
+graceful service-network removal, DPUs selected through non-BMC host interfaces
+take `FOR UPDATE` in Machine ID order to fence new attachment foreign keys. This
+upgrades the queried DPU's initial `FOR NO KEY UPDATE` lock too. Their state
+versions are reloaded, and the refreshed cohort is sorted again for history
+acquisition.
 A queried DPU that moved causes fresh selection. Only
 Machines that will advance to `ForceDeletion` need the history advisory;
 graceful removal and polls of terminal state do not write history.
 
-A terminal poll encountering a busy DPU can use the committed pending Admin
+A terminal poll tries strong DPU and attachment admission. If a row is busy or
+the references changed during admission, it can use the committed pending Admin
 observation when the host and all its DPUs are already in `ForceDeletion`, Admin
 networking is selected and the host has recorded its acknowledgement requirement.
-That attempt performs no DPU state or network write and returns pending even if
-an acknowledgement arrives later. Ordinary preparation bookkeeping still runs;
+When admission succeeds, the poll checks for conflicting owners even while
+acknowledgement is outstanding.
+An attempt using that pending observation performs no DPU state or network write
+and returns pending even if an acknowledgement arrives later. Ordinary preparation bookkeeping still runs;
 final cleanup requires a later attempt that acquires the required DPU locks.
 Even when no Admin acknowledgement is required, cleanup must first admit the
 current DPU rows and confirm their state. A busy DPU can therefore delay cleanup
 or exhaust the preparation deadline with `wait_for_instance_dpu=false`. That flag
 controls waiting for an acknowledgement; it does not bypass database exclusion.
 
-This freezes the selected host's attachment set, not every reference to its DPUs.
-Another host's attachment FK can acquire compatible `KEY SHARE` on an admitted
-DPU. Discovery's existing-host path can add that reference without a DPU state
-write, and later cleanup clears all references to the deleted DPU. Cross-host
-ownership through cleanup requires a separate policy and fence across those
-writers; this protocol does not establish that guarantee or change Discovery's
-state-transition policy.
+Attempts that record or resume `ForceDeletion`, except the committed pending
+Admin observation above, also call `try_lock_dpu_attachment_interfaces` for every
+selected DPU. This admits all existing interface references, including `Bmc`,
+after the DPU rows and before the history advisories. The interface locks prevent
+references from changing owner or classification until commit.
+`check_force_delete_dpu_ownership` then rejects a non-BMC reference owned by any
+Machine other than the selected host or the DPU itself with `FailedPrecondition`,
+even when the request permits Instance or instance-type deletion. Unowned
+interfaces do not establish ownership. References through `Bmc` interfaces are
+allowed and remain locked until commit. They do not select a DPU for deletion.
+Successful cleanup clears the DPU reference on surviving interfaces;
+`delete_bmc_interfaces` can instead remove eligible captured BMC rows.
+
+This protects against deleting a DPU that Discovery has also associated with a
+second host; see
+[DPU ownership during force deletion](https://github.com/dsx-ai-factory/infra-controller/issues/10066).
+Discovery rechecks the discovered DPU through `MachineCreationIdentity::check`
+after association. If preparation commits `ForceDeletion` before Discovery reaches
+that check and the same DPU lifetime still exists, the check rejects the
+association. Waiting for a preparation lock alone does not prove that state committed: preparation can
+roll back and release its locks. If Discovery commits a conflicting non-BMC link
+first, a preparation attempt that reaches the ownership check refuses deletion
+while that link remains. Graceful removal can return earlier, as described below.
+Before retrying, correct the unintended association and verify that `host_query`
+still selects the intended host or orphan DPU. A fresh request by DPU ID resolves
+its current host again and can select a different host and its DPUs.
+This does not settle Discovery's treatment of a host already in `ForceDeletion`
+or replacement DPUs; those remain in
+[the separate lifecycle follow-up](https://github.com/dsx-ai-factory/infra-controller/issues/8788).
 
 An orphan DPU requires a strong row lock to fence new attachment references.
 `try_lock_dpu_attachment_interfaces` also locks existing references, including
@@ -283,16 +311,22 @@ that DPU row while preparing history; force deletion releases its other locks
 before waiting for the row. DPU-owned OOB/BMC cleanup remains a later phase;
 these attachment locks do not promise a frozen snapshot of all cleanup inputs.
 
-Service termination tries the strong locks for its current and retained endpoint
-DPUs once, then writes with those locks held. A busy row or lock upgrade rejects
+Service termination tries the strong locks for its current network group,
+including BMC-only peers, and retained endpoint DPUs once, then writes with those
+locks held. A busy row or lock upgrade rejects
 the whole attempt. Already terminating attachments need no new service-termination
 locks. Graceful removal leaves DPU admission to these write helpers, so a poll
 by host ID does not acquire DPU locks merely to return the pending response. An
-actual Admin-network write also admits the exact network group, including BMC-only
-peers outside the state-transition set.
+actual Admin-network write separately admits the exact network group with
+`FOR NO KEY UPDATE`, including BMC-only peers outside the state-transition set.
+Graceful removal can commit service termination, IB retirement, an Instance
+soft-delete marker and Admin-network intent, then return `all_done=false` before
+a later poll reaches the DPU ownership check. An ownership refusal on that later
+poll does not undo these earlier changes.
 
-Detected row or advisory contention on a Machine, history, interface, Instance,
-or written network-group dependency causes full rollback, including pending state
+Outside the terminal pending fallback above, detected row or advisory contention
+on a Machine, history, interface, Instance or written network-group dependency
+causes full rollback, including pending state
 and configuration writes. Only then
 does `wait_for_force_delete_lock` wait for that one dependency in an isolated
 transaction. Non-key waits remain compatible with foreign-key `KEY SHARE`.
@@ -333,5 +367,34 @@ The Machine phase preserves creation identities, consent, Admin acknowledgement
 requirements, source-specific suppression cleanup and retired IB ownership.
 External, Instance and resource cleanup follow commit outside the preparation
 cap, but remain subject to their existing whole-request and operation limits.
-Inspect current state before retrying after an error. Later work and API restarts
-do not have an atomicity or exactly-once guarantee.
+
+## Final Force-Delete Cleanup
+
+`force_delete_cleanup_txn` takes its existing segment, exploration and interface
+locks, then uses `lock_force_deleting` to take `FOR UPDATE` on the captured Machine
+rows and check their creation identity and `ForceDeletion` state.
+These acquisitions can wait. With those locks held, it calls
+`try_lock_dpu_attachment_interfaces` for each DPU whose identity is still current.
+This catches references added between the interface scan and Machine admission
+without waiting on a busy interface while holding its DPU.
+A busy or changed reference returns `FailedPrecondition` and requires a retry.
+The transaction then repeats `check_force_delete_dpu_ownership`. Only the
+still-current captured host is allowed as an owner. If that host was removed or
+replaced, the check permits no host owner for a surviving captured DPU; a
+replacement with the same host ID can therefore cause a refusal. A conflicting
+owner requires association repair and target verification before retrying. This
+also catches a `Bmc` reference reclassified after preparation committed.
+
+Refusal rolls back the final transaction, preserving its Machine and interface
+rows. Earlier Instance removal, tenant loopback release, UFM unbinding, DPF
+cleanup, BIOS unlock, UEFI password clearing and any host restart are not undone. DPF host cleanup can
+remove devices listed on its DPUNode as well as the captured devices passed by
+Core. Optional `delete_bmc_credentials` processing follows a successful final
+transaction.
+
+These `FailedPrecondition` errors return to the caller. A fresh RPC repeats
+selection and preparation and revisits later cleanup only if preparation permits
+it; it does not resume at the failed statement. The handler's deadlock and
+serialization retries repeat only the final database transaction. Inspect current
+state and verify the intended target before retrying after an error. Later work
+and API restarts do not have an atomicity or exactly-once guarantee.
