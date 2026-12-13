@@ -464,7 +464,9 @@ impl ExploredEndpoint {
         MachineBootInterface::from_parts(self.boot_interface_mac, self.boot_interface_id.clone())
     }
 
-    /// Returns the boot interface selector Site Explorer should evaluate.
+    /// Returns the stored boot interface selector, without validating its owner.
+    /// IP-keyed reports can survive address reassignment; exploration callers
+    /// must validate this candidate against the current endpoint before reuse.
     ///
     /// A complete endpoint record yields [`MachineBootInterfaceTarget::Pair`].
     /// Older records with only `boot_interface_mac` remain usable as
@@ -2293,8 +2295,8 @@ pub struct MachineSetupStatus {
     /// MAC) while retaining the requested `Pair` identity. This lives inside
     /// `MachineSetupStatus` so the report's versioned JSON stores the
     /// observation and its target together. Reports written before target
-    /// capture leave it as `None`, which tells a later controller not to treat
-    /// the status as evidence for a newly selected interface.
+    /// capture, and probes with no validated target, leave it as `None`.
+    /// Such a status is not evidence for a newly selected interface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evaluated_boot_interface: Option<MachineBootInterfaceTarget>,
 }

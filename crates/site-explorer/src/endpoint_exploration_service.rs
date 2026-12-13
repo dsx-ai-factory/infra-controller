@@ -162,6 +162,25 @@ impl EndpointExplorationService {
             .await
             .expect("Semaphore can't be closed");
 
+        let boot_interface = match endpoint.last_explored {
+            Some(saved) => match db::explored_endpoints::boot_target_for_probe(
+                &self.database_connection,
+                saved,
+                endpoint.iface,
+            )
+            .await
+            {
+                Ok(target) => target.map(Into::into),
+                Err(error) => {
+                    // A failed identity lookup is not an absent target. Leave
+                    // this endpoint pending without discarding its peers' work.
+                    tracing::warn!(bmc_ip_address = %endpoint.target.ip(), %error,
+                        "Skipping periodic exploration: could not resolve boot target");
+                    return None;
+                }
+            },
+            None => None,
+        };
         let Some(probe) = self
             .try_explore_endpoint(
                 endpoint.target,
@@ -170,10 +189,7 @@ impl EndpointExplorationService {
                 endpoint
                     .last_explored
                     .and_then(|e| e.report.last_exploration_error.as_ref()),
-                endpoint
-                    .last_explored
-                    .and_then(ExploredEndpoint::boot_interface_target)
-                    .map(Into::into),
+                boot_interface,
                 Box::new(|| Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))),
             )
             .await
@@ -369,7 +385,13 @@ impl EndpointExplorationService {
         // The generated report is based on this row. Use its version for the eventual CAS so a
         // concurrent report update during the probe cannot be overwritten.
         let baseline_version = existing_endpoint.report_version;
-        let boot_interface = existing_endpoint.boot_interface_target().map(Into::into);
+        let boot_interface = db::explored_endpoints::boot_target_for_probe(
+            &self.database_connection,
+            &existing_endpoint,
+            &bmc_interface,
+        )
+        .await?
+        .map(Into::into);
         let existing_report = existing_endpoint.report;
 
         let instrumentation = instrumentation.clone();

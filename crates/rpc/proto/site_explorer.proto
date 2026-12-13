@@ -339,8 +339,8 @@ message MachineSetupStatus {
   repeated MachineSetupDiff diffs = 2;
   // The logical boot-interface target NICo asked the backend to assess. A
   // backend may match with a subset (NvRedfish currently uses the MAC) while
-  // retaining Pair identity. Reports written before target capture leave this
-  // unset.
+  // retaining Pair identity. Reports written before target capture, and probes
+  // with no validated target, leave this unset.
   MachineBootInterfaceTarget evaluated_boot_interface = 3;
 }
 

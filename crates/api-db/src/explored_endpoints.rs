@@ -23,20 +23,187 @@ use config_version::ConfigVersion;
 use const_format::concatcp;
 use mac_address::MacAddress;
 use model::firmware::FirmwareComponentType;
-use model::machine_boot_interface::MachineBootInterface;
+use model::machine::MachineInterfaceSnapshot;
+use model::machine_boot_interface::{
+    MachineBootInterface, MachineBootInterfaceTarget, canonical_redfish_boot_interface_id,
+};
+use model::machine_interface::InterfaceType;
 use model::site_explorer::{
     EndpointExplorationReport, ExploredEndpoint, GPU_CHASSIS_ID_PREFIX, GpuChassisSku,
     HardwareClassCount, InitialBmcResetPhase, InitialResetPhase, PowerDrainState,
     PreingestionState, TimeSyncResetPhase,
 };
 use sqlx::postgres::PgRow;
-use sqlx::{FromRow, PgConnection, Row};
+use sqlx::{FromRow, PgConnection, PgPool, Row};
 
 use crate::db_read::DbReader;
-use crate::{ConditionalWrite, DatabaseError};
+use crate::{ConditionalWrite, DatabaseError, DbSessionGuard};
 
 #[cfg(test)]
 mod test_explicit_columns;
+
+/// Validates a retained boot selector against the current endpoint assignment.
+/// The caller must supply the report and interface for the probed address, and
+/// reject any caller-supplied MAC that contradicts that assignment.
+///
+/// Anonymous leases need a matching manager and host NIC in the report. Managed
+/// endpoints also require the NIC in their current inventory. Missing historical
+/// identity permits inventory fallback, but contradictory identity returns `None`.
+/// Only an unambiguous slot observed in the matching report and not contradicted
+/// by inventory preserves a full pair; inventory alone preserves the MAC.
+/// Database failures, including the 30-second inventory lookup deadline, return
+/// an error rather than an absent target.
+pub async fn boot_target_for_probe(
+    pool: &PgPool,
+    endpoint: &ExploredEndpoint,
+    interface: &MachineInterfaceSnapshot,
+) -> Result<Option<MachineBootInterfaceTarget>, DatabaseError> {
+    let Some(target) = MachineBootInterfaceTarget::from_parts(
+        endpoint.boot_interface_mac,
+        endpoint
+            .boot_interface_id
+            .as_deref()
+            .and_then(canonical_redfish_boot_interface_id)
+            .map(str::to_owned),
+    ) else {
+        return Ok(None);
+    };
+    // Undeclared BMC leases remain Data until ingestion. They may use their
+    // attested report, but a managed data interface is not its owner's BMC,
+    // and a rack component cannot own a host boot target.
+    if interface.switch_id.is_some()
+        || interface.power_shelf_id.is_some()
+        || (interface.interface_type == InterfaceType::Data && interface.machine_id.is_some())
+    {
+        return Ok(None);
+    }
+    let mac = target.mac_address();
+    let report = &endpoint.report;
+    if interface
+        .machine_id
+        .zip(report.machine_id)
+        .is_some_and(|(current, reported)| current != reported)
+    {
+        return Ok(None);
+    }
+    let has_manager_identity = {
+        let mut manager_macs = report
+            .managers
+            .iter()
+            .flat_map(|manager| &manager.ethernet_interfaces)
+            .filter_map(|nic| nic.mac_address)
+            // Empty Redfish MAC strings deserialize as zero, not as identity.
+            .filter(|mac| mac.bytes() != [0; 6])
+            .peekable();
+        let present = manager_macs.peek().is_some();
+        if present && !manager_macs.any(|mac| mac == interface.mac_address) {
+            return Ok(None);
+        }
+        present
+    };
+    let report_proves_mac = has_manager_identity && report.all_mac_addresses().contains(&mac);
+    let mut slot_conflicts = false;
+    let mac_is_current = match interface.machine_id {
+        Some(owner) => {
+            let inventory =
+                inventory_boot_interfaces(pool, owner, std::time::Duration::from_secs(30)).await?;
+            // Another BMC address can refresh inventory while this address
+            // retains an older report. Conflicting IDs veto a pair; matching
+            // cached IDs still cannot attest it without report evidence. Keep
+            // other MACs in the query so an ID claimed by two NICs is ambiguous.
+            slot_conflicts = inventory.iter().any(|(inventory_mac, id)| {
+                let Some(id) = id.as_deref().and_then(canonical_redfish_boot_interface_id) else {
+                    return false;
+                };
+                if *inventory_mac == mac {
+                    Some(id) != target.interface_id()
+                } else {
+                    Some(id) == target.interface_id()
+                }
+            });
+            inventory
+                .iter()
+                .any(|(inventory_mac, _)| *inventory_mac == mac)
+        }
+        None => report_proves_mac,
+    };
+    if !mac_is_current {
+        return Ok(None);
+    }
+
+    // Inventory slot IDs can be restored by MAC after deletion, so matching
+    // cached IDs do not prove that a slot still belongs to this endpoint.
+    // Check both directions: one MAC must not name two slots, and one slot
+    // must not name another MAC. Collection order must not decide the result.
+    let mut slot_matches = false;
+    for nic in report.systems.iter().flat_map(|s| &s.ethernet_interfaces) {
+        let Some(id) = nic
+            .id
+            .as_deref()
+            .and_then(canonical_redfish_boot_interface_id)
+        else {
+            continue;
+        };
+        if nic.mac_address == Some(mac) {
+            slot_matches |= Some(id) == target.interface_id();
+            slot_conflicts |= Some(id) != target.interface_id();
+        } else if Some(id) == target.interface_id() {
+            slot_conflicts = true;
+        }
+    }
+    Ok(Some(
+        if report_proves_mac && slot_matches && !slot_conflicts {
+            target
+        } else {
+            MachineBootInterfaceTarget::MacOnly(mac)
+        },
+    ))
+}
+
+/// Return the owner's eligible NICs without letting a prediction override an
+/// assignment in its network type. All MACs are needed to detect a native ID
+/// claimed by another NIC; a row with no ID still proves MAC ownership.
+async fn inventory_boot_interfaces(
+    pool: &PgPool,
+    owner: MachineId,
+    timeout: std::time::Duration,
+) -> Result<Vec<(MacAddress, Option<String>)>, DatabaseError> {
+    const QUERY: &str = "SELECT mac_address, boot_interface_id FROM machine_interfaces
+        WHERE machine_id = $1 AND interface_type != 'Bmc'
+        UNION ALL
+        SELECT p.mac_address, p.boot_interface_id FROM predicted_machine_interfaces p
+        WHERE p.machine_id = $1 AND NOT EXISTS (
+            SELECT 1 FROM machine_interfaces i
+            JOIN network_segments s ON s.id = i.segment_id
+            WHERE i.mac_address = p.mac_address
+                AND s.network_segment_type = p.expected_network_segment_type
+                AND (i.interface_type = 'Bmc' OR i.power_shelf_id IS NOT NULL
+                    OR i.switch_id IS NOT NULL
+                    OR (i.machine_id IS NOT NULL AND i.machine_id != p.machine_id))
+        )";
+    // Share SQLx's 30-second acquisition budget with query execution. This
+    // optional preparation must not add an unbounded SQL wait before probing.
+    // Discard an unfinished checkout so SQLx's asynchronous cleanup cannot
+    // retain pool capacity while PostgreSQL is still blocked. This frees local
+    // capacity, not necessarily the server session, before callers retry.
+    tokio::time::timeout(timeout, async {
+        let mut session = DbSessionGuard::acquire(pool).await?;
+        let interfaces = sqlx::query_as(QUERY)
+            .bind(owner)
+            .fetch_all(session.as_pgconn())
+            .await
+            .map_err(|error| DatabaseError::query(QUERY, error))?;
+        session.return_to_pool();
+        Ok(interfaces)
+    })
+    .await
+    .map_err(|error| {
+        DatabaseError::query(
+            QUERY,
+            sqlx::Error::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, error)),
+        )
+    })?
+}
 
 // An in-flight exploration must retain requests queued while it was probing a
 // BMC that is now suppressed. Keep this check in the report write transaction.
@@ -1367,6 +1534,279 @@ mod tests {
 
     use super::*;
     use crate::TransactionVending as _;
+
+    /// Inventory fallback must prove the current host's data MAC. Predictions
+    /// cannot override an assigned owner or BMC, and either inventory source
+    /// can contradict a retained native ID without invalidating the MAC.
+    #[crate::sqlx_test]
+    async fn boot_target_inventory_respects_owner_and_prediction_conflicts(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use carbide_uuid::machine::{MachineIdSource, MachineType};
+        use carbide_uuid::network::NetworkSegmentId;
+        use model::machine::{CURRENT_STATE_MODEL_VERSION, ManagedHostState};
+        use model::machine_interface_address::InterfaceAssociationType;
+        use model::network_segment::NetworkSegmentType;
+        use model::predicted_machine_interface::NewPredictedMachineInterface;
+
+        let owner = MachineId::new(MachineIdSource::Tpm, [41; 32], MachineType::Host);
+        let other = MachineId::new(MachineIdSource::Tpm, [42; 32], MachineType::Host);
+        let mac = |suffix| MacAddress::new([2, 0, 0, 0, 41, suffix]);
+        let mut txn = pool.txn_begin().await?;
+        for machine_id in [owner, other] {
+            crate::machine::create(
+                txn.as_mut(),
+                None,
+                &machine_id,
+                ManagedHostState::Ready,
+                None,
+                CURRENT_STATE_MODEL_VERSION,
+            )
+            .await?;
+        }
+        let segment: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version, network_segment_type)
+             VALUES ('boot-target-admin', 'V1-T0', $1) RETURNING id",
+        )
+        .bind(NetworkSegmentType::HostInband)
+        .fetch_one(txn.as_mut())
+        .await?;
+        let underlay: NetworkSegmentId = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version, network_segment_type)
+             VALUES ('boot-target-underlay', 'V1-T0', $1) RETURNING id",
+        )
+        .bind(NetworkSegmentType::Underlay)
+        .fetch_one(txn.as_mut())
+        .await?;
+        for (suffix, machine_id, segment_id, interface_type) in [
+            // An assigned data interface is direct ownership evidence.
+            (1, Some(owner), segment, InterfaceType::Data),
+            // A BMC must not become a host boot NIC, even with a prediction.
+            (2, Some(owner), segment, InterfaceType::Bmc),
+            // Another machine's data interface is not evidence for this owner.
+            (3, Some(other), segment, InterfaceType::Data),
+            // A stale prediction must not hide a conflicting assigned owner.
+            (5, Some(other), segment, InterfaceType::Data),
+            // An unassigned lease can still be claimed by its owner's prediction.
+            (6, None, segment, InterfaceType::Data),
+            // MAC reuse in another network type does not contradict the prediction.
+            (7, Some(other), underlay, InterfaceType::Data),
+            // A second owned NIC can reveal a native ID reused across MACs.
+            (10, Some(owner), segment, InterfaceType::Data),
+        ] {
+            sqlx::query(
+                "INSERT INTO machine_interfaces (machine_id, association_type, segment_id,
+                    mac_address, hostname, interface_type, primary_interface, boot_interface_id)
+                 VALUES ($1, $2, $3, $4, $5, $6, false, 'NIC.Cached')",
+            )
+            .bind(machine_id)
+            .bind(if machine_id.is_some() {
+                InterfaceAssociationType::Machine
+            } else {
+                InterfaceAssociationType::None
+            })
+            .bind(segment_id)
+            .bind(mac(suffix))
+            .bind(format!("boot-target-{suffix}"))
+            .bind(interface_type)
+            .execute(txn.as_mut())
+            .await?;
+        }
+        // Include a prediction-only NIC and a foreign prediction; neither has
+        // an assigned row that could accidentally satisfy the other SQL arm.
+        for (suffix, machine_id) in [
+            (2, owner),
+            (4, owner),
+            (5, owner),
+            (6, owner),
+            (7, owner),
+            (9, other),
+        ] {
+            crate::predicted_machine_interface::create_many(
+                &[NewPredictedMachineInterface {
+                    machine_id: &machine_id,
+                    mac_address: mac(suffix),
+                    expected_network_segment_type: NetworkSegmentType::HostInband,
+                    boot_interface_id: Some("NIC.Cached"),
+                    primary_interface: false,
+                }],
+                txn.as_mut(),
+            )
+            .await?;
+        }
+        txn.commit().await?;
+
+        for (name, suffix, expected) in [
+            ("owned data", 1, true),
+            ("BMC plus prediction", 2, false),
+            ("foreign data", 3, false),
+            ("prediction only", 4, true),
+            ("prediction contradicts assigned owner", 5, false),
+            ("prediction with unassigned lease", 6, true),
+            ("foreign row in different network type", 7, true),
+            ("missing MAC", 8, false),
+            ("foreign prediction", 9, false),
+        ] {
+            assert_eq!(
+                inventory_boot_interfaces(&pool, owner, std::time::Duration::from_secs(30))
+                    .await?
+                    .iter()
+                    .any(|(inventory_mac, _)| *inventory_mac == mac(suffix)),
+                expected,
+                "{name}",
+            );
+        }
+
+        // This address retains an attested pair while a different BMC address
+        // can update another NIC's inventory. The retained MAC remains owned.
+        let address: IpAddr = "192.0.2.41".parse()?;
+        let mut bmc = MachineInterfaceSnapshot::mock_with_mac(mac(0));
+        bmc.interface_type = InterfaceType::Bmc;
+        bmc.machine_id = Some(owner);
+        let boot = MachineBootInterface {
+            mac_address: mac(1),
+            interface_id: "NIC.Retained".into(),
+        };
+        let report = EndpointExplorationReport {
+            managers: vec![model::site_explorer::Manager {
+                ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+                    mac_address: Some(bmc.mac_address),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            systems: vec![ComputerSystem {
+                ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+                    mac_address: Some(boot.mac_address),
+                    id: Some(boot.interface_id.clone()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut txn = pool.txn_begin().await?;
+        insert(address, &report, false, &mut txn).await?;
+        set_boot_interface(address, &boot, txn.as_mut()).await?;
+        sqlx::query("UPDATE machine_interfaces SET boot_interface_id = $1 WHERE mac_address = $2")
+            .bind(&boot.interface_id)
+            .bind(boot.mac_address)
+            .execute(txn.as_mut())
+            .await?;
+        txn.commit().await?;
+        let endpoint = find_by_ips(&pool, vec![address])
+            .await?
+            .pop()
+            .expect("persisted report and selector");
+        for (name, suffix, query) in [
+            // Assigned inventory must expose the reverse ID-to-MAC conflict.
+            (
+                "assigned NIC",
+                10,
+                "UPDATE machine_interfaces SET boot_interface_id = $1 WHERE machine_id = $2 AND mac_address = $3",
+            ),
+            // Predictions use a distinct SQL arm and must expose it too.
+            (
+                "predicted NIC",
+                4,
+                "UPDATE predicted_machine_interfaces SET boot_interface_id = $1 WHERE machine_id = $2 AND mac_address = $3",
+            ),
+        ] {
+            assert_eq!(
+                boot_target_for_probe(&pool, &endpoint, &bmc).await?,
+                Some(MachineBootInterfaceTarget::Pair(boot.clone())),
+                "{name}: unambiguous starting pair"
+            );
+            let updated = sqlx::query(query)
+                .bind(&boot.interface_id)
+                .bind(owner)
+                .bind(mac(suffix))
+                .execute(&pool)
+                .await?;
+            assert_eq!(
+                updated.rows_affected(),
+                1,
+                "{name}: mutate the intended NIC"
+            );
+            assert_eq!(
+                boot_target_for_probe(&pool, &endpoint, &bmc).await?,
+                Some(MachineBootInterfaceTarget::MacOnly(boot.mac_address)),
+                "{name}: another MAC claims the retained ID"
+            );
+            // Restore the first source so it cannot mask a missing second arm.
+            sqlx::query(query)
+                .bind("NIC.Cached")
+                .bind(owner)
+                .bind(mac(suffix))
+                .execute(&pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// A timed-out query must release local pool capacity while PostgreSQL is
+    /// still blocked, so unrelated queries can progress. Unlocking permits the same retry.
+    #[crate::sqlx_test]
+    async fn boot_target_inventory_deadline_and_retry(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Duration;
+
+        use carbide_uuid::machine::{MachineIdSource, MachineType};
+
+        use crate::db_read::PgPoolReader;
+
+        let owner = MachineId::new(MachineIdSource::Tpm, [41; 32], MachineType::Host);
+        let limited = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(pool.connect_options().as_ref().clone())
+            .await?;
+        let mut blocker = pool.txn_begin().await?;
+        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(blocker.as_mut())
+            .await?;
+        sqlx::query("LOCK TABLE machine_interfaces IN ACCESS EXCLUSIVE MODE")
+            .execute(blocker.as_mut())
+            .await?;
+        let mut lookup = Box::pin(inventory_boot_interfaces(
+            &limited,
+            owner,
+            Duration::from_secs(10),
+        ));
+        let mut observer = PgPoolReader::from(pool.clone());
+        // Observe a real checked-out query, not a timeout during acquisition.
+        let blocked_pid = tokio::select! {
+            result = &mut lookup => panic!("lookup finished before reaching the lock: {result:?}"),
+            pid = crate::test_support::postgres::wait_for_blocked_query(
+                &mut observer, blocker_pid, "FROM machine_interfaces",
+            ) => pid,
+        };
+        let error = lookup
+            .await
+            .expect_err("inventory lookup must expire while the table is locked");
+        assert!(matches!(error, DatabaseError::Sqlx(error)
+            if matches!(error.source, sqlx::Error::Io(ref source) if source.kind() == std::io::ErrorKind::TimedOut)));
+
+        // Keep the table lock held: normal SQLx return can retain the only
+        // pool slot until that lock clears. A discarded checkout permits a
+        // replacement to do unrelated publication work immediately.
+        let replacement_pid: i32 = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&limited),
+        )
+        .await
+        .expect("timeout must release pool capacity before the blocker commits")?;
+        assert_ne!(replacement_pid, blocked_pid);
+        blocker.rollback().await?;
+
+        assert!(
+            inventory_boot_interfaces(&limited, owner, Duration::from_secs(10))
+                .await?
+                .is_empty()
+        );
+        limited.close().await;
+        Ok(())
+    }
 
     #[crate::sqlx_test]
     async fn completed_endpoint_reads_filter_addresses_and_state_before_decoding(

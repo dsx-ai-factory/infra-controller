@@ -31,11 +31,14 @@ use ipnetwork::IpNetwork;
 use mac_address::MacAddress;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::hardware_info::HardwareInfo;
-use model::machine::ManagedHostStateSnapshot;
+use model::machine::{MachineInterfaceSnapshot, ManagedHostStateSnapshot};
 use model::machine_boot_interface::MachineBootInterfaceTarget;
+use model::machine_interface::InterfaceType;
+use model::machine_interface_address::InterfaceAssociationType;
 use model::site_explorer::{
     Chassis, ComputerSystem, EndpointExplorationError, EndpointExplorationReport, EndpointType,
-    ExploredDpu, ExploredManagedHost, MachineSetupStatus, Manager, PCIeDevice, ServiceRoot,
+    ExploredDpu, ExploredEndpoint, ExploredManagedHost, MachineSetupStatus, Manager, PCIeDevice,
+    ServiceRoot,
 };
 use model::test_support::{DpuConfig, HardwareInfoTemplate, ManagedHostConfig};
 use rpc::forge::forge_server::Forge;
@@ -1546,9 +1549,16 @@ async fn test_ad_hoc_explore_uses_stored_boot_interface_target(
             target,
             "{scenario}: ad-hoc exploration should evaluate the target stored with the endpoint"
         );
-        assert!(
-            response.machine_setup_status.is_some(),
-            "{scenario}: ad-hoc exploration should return the machine setup observation"
+        assert_eq!(
+            response
+                .machine_setup_status
+                .expect("returned setup observation")
+                .evaluated_boot_interface,
+            target
+                .as_ref()
+                .map(MachineBootInterfaceTarget::from)
+                .map(Into::into),
+            "{scenario}: ad-hoc exploration should return the correlated observation",
         );
     }
 
@@ -1591,6 +1601,664 @@ async fn test_periodic_exploration_uses_stored_boot_interface_target(
         );
     }
 
+    Ok(())
+}
+
+/// Supplies the identities captured before ingestion so anonymous-lease tests
+/// prove report attestation instead of accidentally using managed inventory.
+fn attest_endpoint_boot_target(endpoint: &mut ExploredEndpoint, bmc: &MachineInterfaceSnapshot) {
+    let boot = endpoint.boot_interface().expect("fixture boot pair");
+    // Host exploration does not assign a machine ID to the report.
+    endpoint.report.machine_id = None;
+    endpoint.report.managers = vec![Manager {
+        ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+            mac_address: Some(bmc.mac_address),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    let nic = endpoint
+        .report
+        .systems
+        .iter_mut()
+        .flat_map(|system| &mut system.ethernet_interfaces)
+        .find(|nic| nic.mac_address == Some(boot.mac_address))
+        .expect("fixture contains the selected boot NIC");
+    nic.id = Some(boot.interface_id);
+}
+
+/// Historical absence permits inventory fallback; contradictory identity must
+/// veto it even when the retained NIC still appears in that inventory.
+#[sqlx_test]
+async fn test_retained_boot_target_validates_identity_before_inventory(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let bmc = db::machine_interface::find_by_ip(&env.pool, bmc_ip)
+        .await?
+        .expect("managed BMC");
+    assert_eq!(bmc.interface_type, InterfaceType::Bmc);
+    let mut endpoint = explored_endpoint(&env, bmc_ip).await?;
+    attest_endpoint_boot_target(&mut endpoint, &bmc);
+    let pair = endpoint.boot_interface_target().expect("fixture boot pair");
+    let mac_only = MachineBootInterfaceTarget::MacOnly(pair.mac_address());
+    struct Case {
+        name: &'static str,
+        change: fn(&mut ExploredEndpoint, &mut MachineInterfaceSnapshot),
+        expected: Option<MachineBootInterfaceTarget>,
+    }
+    for case in [
+        // Inventory proves the MAC even without any report NIC evidence. Its
+        // saved slot may itself have been inherited, so it cannot prove a pair.
+        Case {
+            name: "missing historical identity",
+            change: |ep, _| {
+                ep.report.machine_id = None;
+                ep.report.managers.clear();
+                ep.report.systems.clear();
+                ep.report.chassis.clear();
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // A report from another owner cannot be repaired by matching inventory.
+        Case {
+            name: "contradictory owner",
+            change: |ep, _| {
+                ep.report.machine_id = Some(carbide_uuid::machine::MachineId::new(
+                    carbide_uuid::machine::MachineIdSource::Tpm,
+                    [42; 32],
+                    carbide_uuid::machine::MachineType::Host,
+                ));
+                ep.report.managers.clear();
+            },
+            expected: None,
+        },
+        // The right owner does not legitimize a different BMC's report.
+        Case {
+            name: "contradictory manager",
+            change: |ep, _| {
+                ep.report.managers[0].ethernet_interfaces[0].mac_address =
+                    Some(MacAddress::new([2, 0, 0, 0, 0, 99]));
+            },
+            expected: None,
+        },
+        // Data is also used for an undeclared BMC before it is ingested.
+        Case {
+            name: "anonymous Data with attested pair",
+            change: |_, iface| {
+                iface.interface_type = InterfaceType::Data;
+                iface.machine_id = None;
+                iface.association_type = Some(InterfaceAssociationType::None);
+            },
+            expected: Some(pair.clone()),
+        },
+        // An empty manager MAC is a parser placeholder, not a competing BMC.
+        Case {
+            name: "zero manager uses MAC inventory",
+            change: |ep, _| {
+                ep.report.managers[0].ethernet_interfaces[0].mac_address =
+                    Some(MacAddress::new([0; 6]));
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // A matching BMC alone cannot attest an anonymous host's retained NIC.
+        Case {
+            name: "anonymous manager without boot NIC",
+            change: |ep, iface| {
+                iface.machine_id = None;
+                iface.association_type = Some(InterfaceAssociationType::None);
+                ep.report.systems.clear();
+                ep.report.chassis.clear();
+            },
+            expected: None,
+        },
+        // A rack owner is not an anonymous host, even when manager MACs agree.
+        Case {
+            name: "switch owner",
+            change: |_, iface| {
+                iface.machine_id = None;
+                iface.switch_id = Some(uuid::Uuid::new_v4().into());
+                iface.association_type = Some(InterfaceAssociationType::Switch);
+            },
+            expected: None,
+        },
+        // Power shelves have the same host-target exclusion as switches.
+        Case {
+            name: "power shelf owner",
+            change: |_, iface| {
+                iface.machine_id = None;
+                iface.power_shelf_id = Some(uuid::Uuid::new_v4().into());
+                iface.association_type = Some(InterfaceAssociationType::PowerShelf);
+            },
+            expected: None,
+        },
+        // A managed data port cannot borrow its host's BMC boot check.
+        Case {
+            name: "managed Data",
+            change: |_, iface| iface.interface_type = InterfaceType::Data,
+            expected: None,
+        },
+        // Without an owner, no current-inventory fallback is available.
+        Case {
+            name: "anonymous without manager identity",
+            change: |ep, iface| {
+                iface.machine_id = None;
+                iface.association_type = Some(InterfaceAssociationType::None);
+                ep.report.managers.clear();
+            },
+            expected: None,
+        },
+        // A matching MAC does not authorize a slot ID absent from the report.
+        Case {
+            name: "report attests MAC but not slot",
+            change: |ep, _| ep.boot_interface_id = Some("NIC.PreviousHost.9".into()),
+            expected: Some(mac_only.clone()),
+        },
+        // The report can change before the saved selector and inventory IDs.
+        Case {
+            name: "report slot contradicts matching inventory",
+            change: |ep, _| {
+                for nic in ep
+                    .report
+                    .systems
+                    .iter_mut()
+                    .flat_map(|system| &mut system.ethernet_interfaces)
+                {
+                    if nic.mac_address == ep.boot_interface_mac {
+                        nic.id = Some("NIC.NewSlot".into());
+                    }
+                }
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // Adapter ports prove the anonymous host NIC's MAC, but provide no
+        // vendor-native system-interface ID to validate the retained slot.
+        Case {
+            name: "anonymous adapter-only NIC",
+            change: |ep, iface| {
+                iface.machine_id = None;
+                iface.association_type = Some(InterfaceAssociationType::None);
+                ep.report.systems.clear();
+                ep.report.chassis = vec![model::site_explorer::Chassis {
+                    network_adapters: vec![model::site_explorer::NetworkAdapter {
+                        port_mac_addresses: vec![ep.boot_interface_mac.expect("retained NIC")],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }];
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // Trim the stored ID before comparing it with the report's native ID.
+        Case {
+            name: "padded retained slot",
+            change: |ep, _| {
+                ep.boot_interface_id = ep.boot_interface_id.as_ref().map(|id| format!(" {id}\t"))
+            },
+            expected: Some(pair.clone()),
+        },
+        // A repeated MAC must not make slot validation depend on report order.
+        Case {
+            name: "conflicting slot follows matching slot",
+            change: |ep, _| {
+                ep.report
+                    .systems
+                    .push(model::site_explorer::ComputerSystem {
+                        ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+                            mac_address: ep.boot_interface_mac,
+                            id: Some("NIC.Conflicting".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // Checking only the last matching MAC has the opposite ordering bug.
+        Case {
+            name: "conflicting slot precedes matching slot",
+            change: |ep, _| {
+                ep.report.systems.insert(
+                    0,
+                    model::site_explorer::ComputerSystem {
+                        ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+                            mac_address: ep.boot_interface_mac,
+                            id: Some("NIC.Conflicting".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // Matching one MAC/ID pair must not hide another NIC claiming that ID.
+        Case {
+            name: "slot also names another MAC",
+            change: |ep, _| {
+                ep.report
+                    .systems
+                    .push(model::site_explorer::ComputerSystem {
+                        ethernet_interfaces: vec![model::site_explorer::EthernetInterface {
+                            mac_address: Some(MacAddress::new([2, 0, 0, 0, 0, 98])),
+                            id: ep.boot_interface_id.clone(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    });
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // The same restriction applies when current inventory supplies identity.
+        Case {
+            name: "inventory attests MAC but not slot",
+            change: |ep, _| {
+                ep.report.managers.clear();
+                ep.boot_interface_id = Some("NIC.PreviousHost.9".into());
+            },
+            expected: Some(mac_only.clone()),
+        },
+        // A report cannot assign its host NIC to a different current owner.
+        Case {
+            name: "report NIC without current owner inventory",
+            change: |_, iface| {
+                iface.machine_id = Some(carbide_uuid::machine::MachineId::new(
+                    carbide_uuid::machine::MachineIdSource::Tpm,
+                    [43; 32],
+                    carbide_uuid::machine::MachineType::Host,
+                ))
+            },
+            expected: None,
+        },
+        // Inventory for the host must actually contain the selected MAC.
+        Case {
+            name: "foreign boot NIC",
+            change: |ep, _| {
+                ep.report.managers.clear();
+                ep.boot_interface_mac = Some(MacAddress::new([2, 0, 0, 0, 0, 98]));
+            },
+            expected: None,
+        },
+    ] {
+        let mut saved = endpoint.clone();
+        let mut current = bmc.clone();
+        (case.change)(&mut saved, &mut current);
+        assert_eq!(
+            db::explored_endpoints::boot_target_for_probe(&env.pool, &saved, &current).await?,
+            case.expected,
+            "{}",
+            case.name,
+        );
+    }
+
+    // A different BMC address can refresh inventory while this address retains
+    // its old report and selector. Inventory disagreement must veto that pair
+    // without losing the proven MAC or borrowing inventory as positive ID proof.
+    let mut refreshed_rows = 0;
+    for query in [
+        "UPDATE machine_interfaces SET boot_interface_id = 'NIC.NewSlot'
+         WHERE machine_id = $1 AND mac_address = $2 AND interface_type != 'Bmc'",
+        "UPDATE predicted_machine_interfaces SET boot_interface_id = 'NIC.NewSlot'
+         WHERE machine_id = $1 AND mac_address = $2",
+    ] {
+        refreshed_rows += sqlx::query(query)
+            .bind(bmc.machine_id.expect("managed owner"))
+            .bind(pair.mac_address())
+            .execute(&env.pool)
+            .await?
+            .rows_affected();
+    }
+    assert!(
+        refreshed_rows > 0,
+        "fixture must have current NIC inventory"
+    );
+    assert_eq!(
+        db::explored_endpoints::boot_target_for_probe(&env.pool, &endpoint, &bmc).await?,
+        Some(mac_only),
+        "new inventory ID must veto the old report's otherwise matching pair",
+    );
+    Ok(())
+}
+
+/// Malformed caller input must retain its parse error even when assignment
+/// lookup is unavailable; database failure must not mask request validation.
+#[sqlx_test]
+async fn test_explore_rejects_malformed_mac_before_database_access(pool: PgPool) {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    env.pool.close().await;
+    let invalid_mac = "not-a-mac";
+    let expected: tonic::Status =
+        crate::CarbideError::from(invalid_mac.parse::<MacAddress>().expect_err("invalid MAC"))
+            .into();
+    let error = env
+        .api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: "192.0.2.1".into(),
+            mac_address: Some(invalid_mac.into()),
+        }))
+        .await
+        .expect_err("invalid MAC must fail before a closed-pool query");
+    assert_eq!(error.code(), expected.code());
+    assert_eq!(error.message(), expected.message());
+}
+
+/// All probe entry points must retain an identified anonymous BMC's check and
+/// drop it after reassignment. Persist and reload both identities at this seam.
+#[sqlx_test]
+async fn test_exploration_validates_retained_target_after_endpoint_reassignment(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let bmc = db::machine_interface::find_by_ip(&env.pool, bmc_ip)
+        .await?
+        .expect("managed BMC");
+    let mut endpoint = explored_endpoint(&env, bmc_ip).await?;
+    attest_endpoint_boot_target(&mut endpoint, &bmc);
+    let pair = BootInterfaceTarget::Pair(endpoint.boot_interface().expect("fixture pair"));
+    let mac_only = BootInterfaceTarget::MacOnly(endpoint.boot_interface_mac.expect("fixture MAC"));
+    let saved_id = endpoint.boot_interface_id.as_deref().expect("fixture slot");
+    let other_mac = MacAddress::new([2, 0, 0, 0, 0, 99]);
+
+    for (name, current_mac, owner, slot, target) in [
+        // Discovery knows the host before the Underlay lease is typed Bmc.
+        (
+            "same anonymous BMC",
+            bmc.mac_address,
+            None,
+            saved_id,
+            Some(&pair),
+        ),
+        // Each caller must pass the downgraded target, not the raw saved pair.
+        (
+            "anonymous BMC with stale slot",
+            bmc.mac_address,
+            None,
+            "NIC.Stale",
+            Some(&mac_only),
+        ),
+        // The IP now belongs to another BMC, but the old report remains.
+        ("reassigned anonymous BMC", other_mac, None, saved_id, None),
+        // Ad hoc validation must use the stored assignment, not its anonymous
+        // probe argument, which would accept this matching manager report.
+        (
+            "managed data port",
+            bmc.mac_address,
+            bmc.machine_id,
+            saved_id,
+            None,
+        ),
+    ] {
+        let mut txn = env.pool.txn_begin().await?;
+        sqlx::query("UPDATE machine_interfaces SET interface_type = 'Data', machine_id = $3, association_type = $4, mac_address = $1 WHERE id = $2")
+            .bind(current_mac)
+            .bind(bmc.id)
+            .bind(owner)
+            .bind(if owner.is_some() { InterfaceAssociationType::Machine } else { InterfaceAssociationType::None })
+            .execute(txn.as_mut())
+            .await?;
+        sqlx::query("UPDATE explored_endpoints SET boot_interface_id = $1 WHERE address = $2")
+            .bind(slot)
+            .bind(bmc_ip)
+            .execute(txn.as_mut())
+            .await?;
+        let version = explored_endpoint(&env, bmc_ip).await?.report_version;
+        assert_eq!(
+            db::explored_endpoints::try_update(bmc_ip, version, &endpoint.report, false, &mut txn)
+                .await?,
+            db::ConditionalWrite::Applied(()),
+        );
+        txn.commit().await?;
+        let current = db::machine_interface::find_by_ip(&env.pool, bmc_ip)
+            .await?
+            .expect("persisted anonymous lease");
+        assert_eq!(
+            (current.machine_id, current.mac_address),
+            (owner, current_mac)
+        );
+        assert_eq!(current.interface_type, InterfaceType::Data);
+        let saved = explored_endpoint(&env, bmc_ip).await?;
+        assert_eq!(
+            saved.report.machine_id, None,
+            "host reports have no generated owner"
+        );
+        assert_eq!(saved.report.managers, endpoint.report.managers);
+        env.endpoint_explorer.insert_endpoint_result(
+            bmc_ip,
+            Ok(report_with_evaluated_boot_interface(
+                endpoint.report.clone(),
+                target,
+            )),
+        );
+
+        // The ad hoc path must compare the caller with this lease before lookup.
+        let before = endpoint_explore_call_count(&env, bmc_ip);
+        env.api
+            .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                ip_address: bmc_ip.to_string(),
+                mac_address: None,
+            }))
+            .await?;
+        assert_eq!(
+            endpoint_explore_call_count(&env, bmc_ip),
+            before + 1,
+            "{name}"
+        );
+        assert_eq!(
+            endpoint_explore_target(&env, bmc_ip).as_ref(),
+            target,
+            "{name}"
+        );
+
+        // The mock records the actual argument; the canned payload separately
+        // proves publication, not the explorer's construction of that payload.
+        env.api
+            .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+                ip_address: bmc_ip.to_string(),
+            }))
+            .await?;
+        assert_eq!(
+            endpoint_explore_call_count(&env, bmc_ip),
+            before + 2,
+            "{name}"
+        );
+        assert_eq!(
+            endpoint_explore_target(&env, bmc_ip).as_ref(),
+            target,
+            "{name}"
+        );
+        let refreshed = explored_endpoint(&env, bmc_ip).await?;
+        assert!(refreshed.report_version.version_nr() > saved.report_version.version_nr());
+        assert_eq!(
+            refreshed
+                .report
+                .machine_setup_status
+                .as_ref()
+                .expect("refreshed status")
+                .evaluated_boot_interface,
+            target.map(MachineBootInterfaceTarget::from)
+        );
+
+        if owner.is_some() {
+            // Periodic discovery removes managed Data ports before probing.
+            // Only the two explicit paths above reach validation for this case.
+            continue;
+        }
+
+        // Use a distinct payload so a version bump cannot hide reuse of the
+        // refresh report, then prove that periodic publication consumes the queue.
+        let mut periodic_report =
+            report_with_evaluated_boot_interface(endpoint.report.clone(), target);
+        periodic_report.managers[0].firmware_version = Some("periodic-marker".into());
+        env.endpoint_explorer
+            .insert_endpoint_result(bmc_ip, Ok(periodic_report));
+        env.api
+            .re_explore_endpoint(Request::new(rpc::forge::ReExploreEndpointRequest {
+                ip_address: bmc_ip.to_string(),
+                if_version_match: None,
+            }))
+            .await?;
+        assert!(explored_endpoint(&env, bmc_ip).await?.exploration_requested);
+        env.run_site_explorer_iteration().await;
+        assert_eq!(
+            endpoint_explore_call_count(&env, bmc_ip),
+            before + 3,
+            "{name}"
+        );
+        assert_eq!(
+            endpoint_explore_target(&env, bmc_ip).as_ref(),
+            target,
+            "{name}"
+        );
+        let periodic = explored_endpoint(&env, bmc_ip).await?;
+        assert!(!periodic.exploration_requested);
+        assert_eq!(
+            periodic.report.managers[0].firmware_version.as_deref(),
+            Some("periodic-marker")
+        );
+        assert!(periodic.report_version.version_nr() > refreshed.report_version.version_nr());
+        assert_eq!(
+            periodic
+                .report
+                .machine_setup_status
+                .expect("periodic status")
+                .evaluated_boot_interface,
+            target.map(MachineBootInterfaceTarget::from)
+        );
+
+        if name == "same anonymous BMC" {
+            // The lease and report agree here: only the caller-MAC guard can
+            // reject reuse. A previous None call must not satisfy this assertion.
+            let before = endpoint_explore_call_count(&env, bmc_ip);
+            env.api
+                .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                    ip_address: bmc_ip.to_string(),
+                    mac_address: Some(other_mac.to_string()),
+                }))
+                .await?;
+            assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before + 1);
+            assert_eq!(endpoint_explore_target(&env, bmc_ip), None);
+        }
+        if name == "reassigned anonymous BMC" {
+            // Supplying the saved manager cannot override the new assignment.
+            let before = endpoint_explore_call_count(&env, bmc_ip);
+            env.api
+                .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                    ip_address: bmc_ip.to_string(),
+                    mac_address: Some(bmc.mac_address.to_string()),
+                }))
+                .await?;
+            assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before + 1);
+            assert_eq!(endpoint_explore_target(&env, bmc_ip), None);
+        }
+    }
+
+    // An explicit, attested manager remains usable when no assignment exists.
+    sqlx::query("DELETE FROM machine_interface_addresses WHERE interface_id = $1")
+        .bind(bmc.id)
+        .execute(&env.pool)
+        .await?;
+    let before = endpoint_explore_call_count(&env, bmc_ip);
+    env.api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: Some(bmc.mac_address.to_string()),
+        }))
+        .await?;
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before + 1);
+    assert_eq!(endpoint_explore_target(&env, bmc_ip), Some(pair));
+    Ok(())
+}
+
+/// A lookup failure is not an absent selector: explicit calls fail before the
+/// probe, while periodic exploration preserves the request and retries it later.
+#[sqlx_test]
+async fn test_boot_target_lookup_failure_preserves_requests_until_recovery(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let sibling_ip = mh.dpu().bmc_ip(&env.pool).await.expect("DPU BMC lease");
+    let saved = explored_endpoint(&env, bmc_ip).await?;
+    let mac = saved.boot_interface_mac.expect("retained host NIC");
+
+    // Only the host needs inventory validation. Its sibling's absent selector
+    // lets us prove that a lookup error does not prevent independent publication.
+    set_endpoint_boot_interface_target(&env, sibling_ip, None).await?;
+    let mut txn = env.pool.txn_begin().await?;
+    db::explored_endpoints::request_exploration_for_addresses(&[bmc_ip, sibling_ip], txn.as_mut())
+        .await?;
+    txn.commit().await?;
+    let saved = explored_endpoint(&env, bmc_ip).await?;
+    let sibling = explored_endpoint(&env, sibling_ip).await?;
+    let before = endpoint_explore_call_count(&env, bmc_ip);
+    let sibling_before = endpoint_explore_call_count(&env, sibling_ip);
+
+    // Hide the lookup's policy column in this private database. Report writes
+    // and ingestion's boot-ID updates still need the prediction table itself.
+    sqlx::query("ALTER TABLE predicted_machine_interfaces RENAME COLUMN expected_network_segment_type TO unavailable_network_type")
+        .execute(&env.pool)
+        .await?;
+    let ad_hoc = env
+        .api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: None,
+        }))
+        .await
+        .expect_err("ad hoc lookup failure");
+    let refresh = env
+        .api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await
+        .expect_err("refresh lookup failure");
+    for error in [ad_hoc, refresh] {
+        assert_eq!(error.code(), tonic::Code::Internal);
+        // Preserve the API's sanitization rather than exposing SQL details.
+        assert_eq!(error.message(), "internal database error");
+    }
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before);
+    assert_eq!(
+        explored_endpoint(&env, bmc_ip).await?.report_version,
+        saved.report_version
+    );
+
+    env.run_site_explorer_iteration().await;
+    let skipped = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(skipped.report, saved.report);
+    assert_eq!(skipped.report_version, saved.report_version);
+    assert!(skipped.exploration_requested);
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before);
+    let completed = explored_endpoint(&env, sibling_ip).await?;
+    assert!(completed.report_version.version_nr() > sibling.report_version.version_nr());
+    assert!(!completed.exploration_requested);
+    assert_eq!(
+        endpoint_explore_call_count(&env, sibling_ip),
+        sibling_before + 1
+    );
+
+    // Restore the same query dependency; the next iteration consumes the
+    // original queued request without an operator submitting another one.
+    sqlx::query("ALTER TABLE predicted_machine_interfaces RENAME COLUMN unavailable_network_type TO expected_network_segment_type")
+        .execute(&env.pool)
+        .await?;
+    env.run_site_explorer_iteration().await;
+    let recovered = explored_endpoint(&env, bmc_ip).await?;
+    assert!(recovered.report_version.version_nr() > saved.report_version.version_nr());
+    assert!(!recovered.exploration_requested);
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), before + 1);
+    assert_eq!(
+        endpoint_explore_target(&env, bmc_ip)
+            .expect("recovered target")
+            .mac_address(),
+        mac
+    );
     Ok(())
 }
 

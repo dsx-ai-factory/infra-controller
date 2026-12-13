@@ -3794,6 +3794,73 @@ mod tests {
         let _ = load_dell_ep_report();
     }
 
+    /// An unavailable ownership lookup skips only that endpoint, not its peers,
+    /// and must never be treated as permission to probe without a boot target.
+    #[tokio::test]
+    async fn periodic_probe_isolates_a_boot_target_lookup_failure() {
+        let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(Default::default());
+        pool.close().await;
+        let explorer = Arc::new(crate::test_support::MockEndpointExplorer::default());
+        let firmware = Arc::new(carbide_firmware::FirmwareConfig::default());
+        let snapshot = firmware.create_snapshot();
+        let service = EndpointExplorationService::new(pool, explorer.clone(), firmware);
+        let iface = scan_candidate(
+            InterfaceType::Bmc,
+            MacAddress::new([2, 0, 0, 0, 0, 1]),
+            true,
+        );
+        let mut prior = explored_endpoint(EndpointExplorationReport::default());
+        prior.address = "192.0.2.1".parse().expect("fixture BMC address");
+        prior.boot_interface_mac = Some(MacAddress::new([2, 0, 0, 0, 0, 2]));
+        let failed = Endpoint {
+            target: "192.0.2.1:443".parse().expect("fixture BMC"),
+            iface: &iface,
+            last_explored: Some(&prior),
+            pause_ingestion_and_poweron: false,
+            expected: None,
+        };
+        // Only the retained managed target needs the deliberately closed pool.
+        let sibling = Endpoint {
+            target: "192.0.2.2:443".parse().expect("sibling BMC"),
+            last_explored: None,
+            ..failed
+        };
+        let sibling_ip = sibling.target.ip();
+        explorer
+            .reports
+            .lock()
+            .expect("mock reports")
+            .insert(sibling_ip, Ok(EndpointExplorationReport::default()));
+        let password = explorer
+            .load_sitewide_bmc_password()
+            .await
+            .expect("fixture password");
+        let slots = tokio::sync::Semaphore::new(1);
+        let skipped = service
+            .probe_endpoint(failed, &slots, &snapshot, &password)
+            .await;
+        assert!(skipped.is_none());
+        // The failed lookup must release its sole slot for the next endpoint.
+        assert_eq!(slots.available_permits(), 1);
+        let completed = service
+            .probe_endpoint(sibling, &slots, &snapshot, &password)
+            .await;
+        assert!(
+            completed
+                .expect("sibling remains eligible for publication")
+                .result
+                .is_ok()
+        );
+        let calls = explorer
+            .explore_endpoint_calls
+            .lock()
+            .expect("recorded probes");
+        assert_eq!(
+            calls.iter().map(|call| call.ip_address).collect::<Vec<_>>(),
+            [sibling_ip]
+        );
+    }
+
     #[test]
     fn exploration_concurrency_is_at_least_one() {
         check_values(

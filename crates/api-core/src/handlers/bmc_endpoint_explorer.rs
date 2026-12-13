@@ -991,9 +991,31 @@ pub(crate) async fn explore(
 ) -> Result<Response<::rpc::site_explorer::EndpointExplorationReport>, Status> {
     log_request_data(&request);
     let req = request.into_inner();
-    let (bmc_addr, bmc_mac_address) = resolve_bmc_interface(api, &req).await?;
-
+    let bmc_addr = resolve_bmc_address(&req.ip_address).await?;
+    let requested_mac = req
+        .mac_address
+        .as_deref()
+        .map(str::parse::<MacAddress>)
+        .transpose()
+        .map_err(CarbideError::from)?;
+    let stored = find_by_ip(api.pg_pool(), bmc_addr.ip()).await?;
+    let bmc_mac_address = match (requested_mac, &stored) {
+        (Some(mac), _) => mac,
+        (None, Some(interface)) => interface.mac_address,
+        (None, None) => {
+            return Err(CarbideError::InvalidArgument(format!(
+                "could not find a mac address for the specified IP: {req:#?}"
+            ))
+            .into());
+        }
+    };
     let machine_interface = MachineInterfaceSnapshot::mock_with_mac(bmc_mac_address);
+    // Resolve an implicit MAC and validate ownership from the same assignment.
+    // Only an explicit MAC can probe an unassigned address. A contradictory
+    // caller MAC must not borrow the assigned BMC's retained target.
+    let can_use_report = stored
+        .as_ref()
+        .is_none_or(|interface| interface.mac_address == bmc_mac_address);
 
     // TODO(chet): Track down Vinod's Jira to optimize code for
     // existing sites where there is no nvswitch or power shelf.
@@ -1011,12 +1033,22 @@ pub(crate) async fn explore(
             .map(ExpectedEntity::PowerShelf)
     };
 
-    // Use the same stored boot-interface target as periodic exploration.
-    let boot_interface = db::explored_endpoints::find_by_ips(api.pg_pool(), vec![bmc_addr.ip()])
+    let boot_interface = if can_use_report
+        && let Some(endpoint) =
+            db::explored_endpoints::find_by_ips(api.pg_pool(), vec![bmc_addr.ip()])
+                .await?
+                .first()
+    {
+        db::explored_endpoints::boot_target_for_probe(
+            api.pg_pool(),
+            endpoint,
+            stored.as_ref().unwrap_or(&machine_interface),
+        )
         .await?
-        .first()
-        .and_then(|ep| ep.boot_interface_target())
-        .map(Into::into);
+        .map(Into::into)
+    } else {
+        None
+    };
 
     let report = api
         .endpoint_explorer
