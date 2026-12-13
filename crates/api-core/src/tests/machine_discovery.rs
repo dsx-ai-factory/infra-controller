@@ -4886,6 +4886,14 @@ async fn test_scout_actions_carry_host_nic_option_rom_choice(
             disable: false,
         },
         Case {
+            scenario: "service root without a vendor",
+            report: EndpointExplorationReport {
+                service_root: Some(ServiceRoot::default()),
+                ..platform("Lenovo", "Lenovo", "GB300 NVL")
+            },
+            disable: false,
+        },
+        Case {
             scenario: "Supermicro GB300 tray",
             report: platform("Supermicro", "Supermicro", "GB300 NVL"),
             disable: false,

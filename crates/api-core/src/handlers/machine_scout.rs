@@ -828,8 +828,15 @@ async fn disable_host_nic_option_rom(
         .await?
         .into_iter()
         .next();
-    // A report without the service root cannot tell vendors apart.
-    let Some(endpoint) = endpoint.filter(|endpoint| endpoint.report.service_root.is_some()) else {
+    // Every exempt rule matches on the service-root vendor, so a report
+    // without one cannot rule out an exempt tray.
+    let Some(endpoint) = endpoint.filter(|endpoint| {
+        endpoint
+            .report
+            .service_root
+            .as_ref()
+            .is_some_and(|root| root.vendor.is_some())
+    }) else {
         tracing::warn!(
             machine_id = %host.id,
             %bmc_ip,
