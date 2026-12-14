@@ -1033,7 +1033,9 @@ async fn release_enrolls_firmware_after_spdm_failure_is_waived(pool: sqlx::PgPoo
     )
     .bind(job_id)
     .bind(sqlx::types::Json(
-        model::attestation::spdm::SpdmAttestationState::Failed("release attestation failed".into()),
+        model::attestation::spdm::SpdmAttestationState::Failed(
+            model::attestation::spdm::SpdmFailure::unknown("release attestation failed"),
+        ),
     ))
     .execute(&env.pool)
     .await
