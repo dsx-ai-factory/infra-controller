@@ -1569,30 +1569,6 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 	return instanceLifecycleEvents, nil
 }
 
-// inTx runs fn in tx when the caller holds one, otherwise in a transaction of its own.
-func inTx[T any](ctx context.Context, dbSession *cdb.Session, tx *cdb.Tx, fn func(*cdb.Tx) (T, error)) (T, error) {
-	if tx != nil {
-		return fn(tx)
-	}
-	return cdb.WithTxResult(ctx, dbSession, fn)
-}
-
-// errInstanceChildNotRecovered rolls back an Instance recovery when one of the children the
-// Site reports cannot be recovered with it.
-var errInstanceChildNotRecovered = errors.New("a child the Site reports for the Instance was not recovered")
-
-// childRecovered returns the error that rolls back an Instance recovery for a child recovery
-// that failed or was skipped.
-func childRecovered[T any](child *T, err error) error {
-	if err != nil {
-		return err
-	}
-	if child == nil {
-		return errInstanceChildNotRecovered
-	}
-	return nil
-}
-
 // createOrUpdateDpuExtensionServiceDeploymentFromSite recovers a deployment reported
 // for an existing Instance. Site inventory owns deployment status, but the referenced
 // service, version, Site, and Tenant must already agree with REST state. A non-nil tx
@@ -1629,7 +1605,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 		Str("Version", version).
 		Logger()
 
-	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.DpuExtensionServiceDeployment, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.DpuExtensionServiceDeployment, error) {
 		// Instance updates write the Instance before reconciling deployments. Taking
 		// the same row lock prevents inventory recovery from racing an API update,
 		// and serializes recoveries for this Instance.
@@ -1737,7 +1713,11 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 			return nil, fmt.Errorf("unable to recover DPU Extension Service Deployment: failed to create deployment, DB error: %w", createErr)
 		}
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateInfiniBandInterfaceFromSite recovers an InfiniBand Interface the Site reports
@@ -1784,7 +1764,7 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		Int("Device Instance", input.DeviceInstance).
 		Logger()
 
-	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
 		// Instance updates write the Instance before changing its InfiniBand Interfaces. Taking
 		// the same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -1901,7 +1881,11 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		}
 		logger.Info().Str("InfiniBand Interface ID", created.ID.String()).Msg("created InfiniBand Interface from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateInterfaceFromSite recovers an Interface the Site reports for an existing
@@ -1930,7 +1914,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 	input := &ifc.input
 	input.InstanceID = instance.ID
 
-	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.Interface, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.Interface, error) {
 		// Instance updates write the Instance before changing its Interfaces. Taking the same
 		// row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2098,7 +2082,11 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 		}
 		logger.Info().Str("Interface ID", created.ID.String()).Msg("created Interface from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateSpectrumXAttachmentFromSite recovers a SpectrumX Attachment the Site reports
@@ -2139,7 +2127,7 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		Str("Attachment Type", string(reported.AttachmentType)).
 		Logger()
 
-	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
 		// Instance updates write the Instance before changing its SpectrumX Attachments. Taking
 		// the same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2261,7 +2249,11 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		}
 		logger.Info().Str("SpectrumX Attachment ID", created.ID.String()).Msg("created SpectrumX Attachment from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // createOrUpdateNVLinkInterfaceFromSite recovers an NVLink Interface the Site reports for an
@@ -2295,7 +2287,7 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 		Int("Device Instance", deviceInstance).
 		Logger()
 
-	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
+	recoverInTx := func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
 		// Instance updates write the Instance before changing its NVLink Interfaces. Taking the
 		// same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2398,7 +2390,11 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 		}
 		logger.Info().Str("NVLink Interface ID", created.ID.String()).Msg("created NVLink Interface from Site inventory")
 		return created, nil
-	})
+	}
+	if tx != nil {
+		return recoverInTx(tx)
+	}
+	return cdb.WithTxResult(ctx, mi.dbSession, recoverInTx)
 }
 
 // siteInterface is an Interface create input parsed from a Site Interface config. The Site
@@ -2752,6 +2748,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	// Recovered records have no REST user, so the Site is recorded as creator.
 	createdBy := site.ID
 
+	errInstanceRecoveryDeferred := errors.New("not recovering Instance yet")
 	instance, err := cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Instance, error) {
 		// REST Instance creation holds this lock while its transaction creates the Instance on
 		// Site, so a busy lock means the Instance is not an orphan yet. Waiting would stall the
@@ -3108,8 +3105,12 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 		// Instance, or the Instance is not recovered.
 		if !network.autoNetwork {
 			for _, interfaceConfig := range config.GetNetwork().GetInterfaces() {
-				if cerr := childRecovered(mi.createOrUpdateInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)); cerr != nil {
+				recovered, cerr := mi.createOrUpdateInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)
+				if cerr != nil {
 					return nil, cerr
+				}
+				if recovered == nil {
+					return nil, fmt.Errorf("%w: could not recover Site-reported Ethernet Interface", errInstanceRecoveryDeferred)
 				}
 			}
 		}
@@ -3117,24 +3118,36 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			if interfaceConfig == nil {
 				continue
 			}
-			if cerr := childRecovered(mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)); cerr != nil {
+			recovered, cerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)
+			if cerr != nil {
 				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported InfiniBand Interface", errInstanceRecoveryDeferred)
 			}
 		}
 		for _, attachmentConfig := range config.GetSpxconfig().GetSpxAttachments() {
 			if attachmentConfig == nil {
 				continue
 			}
-			if cerr := childRecovered(mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, tx, site, instance, attachmentConfig)); cerr != nil {
+			recovered, cerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, tx, site, instance, attachmentConfig)
+			if cerr != nil {
 				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported SpectrumX Attachment", errInstanceRecoveryDeferred)
 			}
 		}
 		for _, gpuConfig := range config.GetNvlink().GetGpuConfigs() {
 			if gpuConfig == nil {
 				continue
 			}
-			if cerr := childRecovered(mi.createOrUpdateNVLinkInterfaceFromSite(ctx, tx, site, instance, gpuConfig)); cerr != nil {
+			recovered, cerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, tx, site, instance, gpuConfig)
+			if cerr != nil {
 				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported NVLink Interface", errInstanceRecoveryDeferred)
 			}
 		}
 		configuredDeployments := map[string]*corev1.InstanceDpuExtensionServiceConfig{}
@@ -3150,15 +3163,19 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 			var serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
 			serviceVpcIDs.FromProto(serviceConfig.ServiceVpcIds)
-			if cerr := childRecovered(mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, tx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)); cerr != nil {
+			recovered, cerr := mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, tx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
+			if cerr != nil {
 				return nil, cerr
+			}
+			if recovered == nil {
+				return nil, fmt.Errorf("%w: could not recover Site-reported DPU Extension Service Deployment", errInstanceRecoveryDeferred)
 			}
 		}
 
 		return instance, nil
 	})
-	if errors.Is(err, errInstanceChildNotRecovered) {
-		logger.Info().Msg("not recovering Instance yet because a child the Site reports could not be recovered with it")
+	if errors.Is(err, errInstanceRecoveryDeferred) {
+		logger.Info().Msg(err.Error())
 		return nil
 	}
 	if err != nil {
