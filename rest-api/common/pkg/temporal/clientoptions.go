@@ -7,15 +7,19 @@
 package temporal
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
+	"strings"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	tsdkClient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/contrib/opentelemetry"
 	tsdkConverter "go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/interceptor"
 	tsdkLog "go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/workflow"
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 )
@@ -75,20 +79,55 @@ func ConfigureClientOptions(opts tsdkClient.Options) (tsdkClient.Options, error)
 // Bootstrap has enabled transport instrumentation, and nil otherwise. The
 // value satisfies both the client and the worker interceptor interfaces, so a
 // worker attaches the same instrumentation as the client it polls through.
+// Each run of a cron workflow starts its own trace.
 func TracingInterceptor() (interceptor.Interceptor, error) {
 	if !cotel.TransportEnabled() {
 		return nil, nil
 	}
 
-	otelInterceptor, err := opentelemetry.NewTracingInterceptor(opentelemetry.TracerOptions{
+	options := opentelemetry.TracerOptions{
 		TextMapPropagator: otel.GetTextMapPropagator(),
 		// Open workflows carry the tracing header written under the previous
 		// propagator configuration. A header the current propagator cannot
 		// read must start a new root, not fail the workflow task.
 		AllowInvalidParentSpans: true,
-	})
+	}
+	otelInterceptor, err := opentelemetry.NewTracingInterceptor(options)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Temporal tracing interceptor: %w", err)
 	}
-	return otelInterceptor, nil
+
+	// Temporal copies the start header to every run of a cron, so all runs
+	// would otherwise join the trace of the span that registered it. Clear the
+	// run span's parent rather than pass trace.WithNewRoot: a tracer without a
+	// recording provider ignores that option and would forward the stored
+	// trace. With a recording provider, activities still propagate the run's
+	// trace and baggage. Without one, the run forwards no trace context; crons
+	// are registered without baggage, so none is lost.
+	options.SpanStarter = func(ctx context.Context, tracer trace.Tracer, name string, opts ...trace.SpanStartOption) trace.Span {
+		if strings.HasPrefix(name, "RunWorkflow:") {
+			ctx = trace.ContextWithSpanContext(ctx, trace.SpanContext{})
+		}
+		_, span := tracer.Start(ctx, name, opts...)
+		return span
+	}
+	cronInterceptor, err := opentelemetry.NewTracingInterceptor(options)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Temporal cron tracing interceptor: %w", err)
+	}
+	return &tracingInterceptor{Interceptor: otelInterceptor, cron: cronInterceptor}, nil
+}
+
+// tracingInterceptor routes cron workflow runs to the interceptor that starts
+// a new trace per run.
+type tracingInterceptor struct {
+	interceptor.Interceptor
+	cron interceptor.WorkerInterceptor
+}
+
+func (t *tracingInterceptor) InterceptWorkflow(ctx workflow.Context, next interceptor.WorkflowInboundInterceptor) interceptor.WorkflowInboundInterceptor {
+	if workflow.GetInfo(ctx).CronSchedule != "" {
+		return t.cron.InterceptWorkflow(ctx, next)
+	}
+	return t.Interceptor.InterceptWorkflow(ctx, next)
 }
