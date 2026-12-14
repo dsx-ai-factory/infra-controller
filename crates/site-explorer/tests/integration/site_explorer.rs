@@ -4422,7 +4422,6 @@ async fn test_select_host_primary_interface(
     const NUM_DPUS: usize = 2;
 
     let env = Env::new(pool).await;
-    let mut oob_interfaces = Vec::new();
     let mut explored_dpus = Vec::new();
 
     for (i, mock_dpu) in mock_dpus.iter().enumerate() {
@@ -4438,7 +4437,6 @@ async fn test_select_host_primary_interface(
         assert!(!dpu_bmc.ip.is_empty());
         let oob_interface = db::machine_interface::find_by_mac_address(&env.pool, oob_mac).await?;
         assert!(oob_interface[0].primary_interface);
-        oob_interfaces.push(oob_interface[0].clone());
 
         let mut dpu_report: EndpointExplorationReport = mock_dpu.clone().into();
         dpu_report.generate_machine_id(false)?;

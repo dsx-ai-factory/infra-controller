@@ -23,6 +23,8 @@ rustflags = [
   "-D",
   "warnings",
   "-D",
+  "clippy::collection_is_never_read",
+  "-D",
   "unreachable-pub",
   "--cfg",
   "tokio_unstable",
