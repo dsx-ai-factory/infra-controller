@@ -6146,20 +6146,67 @@ mod machine_preparation {
                 .is_none()
         );
     }
-    /// The interface writer commits between selection and successful admission,
-    /// without making any row try-lock fail. Both mutable aliases and DPU-to-host
-    /// resolution must reject the old selection and check the new host's consent.
+
+    // Consent refusals read persisted Instance membership and return before
+    // network cleanup, so `assigned`'s progress to `Assigned/Ready` and tenant
+    // network reports are unnecessary. Discover every host before calling this:
+    // discovery's controller iterations would start provisioning earlier allocations.
+    async fn allocate_for_consent(
+        env: &TestEnv,
+        host: &TestManagedHost,
+        segment: NetworkSegmentId,
+    ) {
+        let instance_id = env
+            .api
+            .allocate_instance(
+                rpc::forge::InstanceAllocationRequest::builder(false)
+                    .machine_id(host.id)
+                    .config(
+                        rpc::forge::InstanceConfig::default_tenant_and_os()
+                            .network(single_interface_network_config(segment)),
+                    )
+                    .tonic_request(),
+            )
+            .await
+            .expect("allocate Instance for consent check")
+            .into_inner()
+            .id
+            .expect("allocation returned an Instance ID");
+        let instance = db::instance::find_by_id(&env.pool, instance_id)
+            .await
+            .expect("reload allocated consent Instance")
+            .expect("allocated consent Instance exists");
+        assert_eq!(instance.machine_id, *host.id);
+        assert!(instance.deleted.is_none());
+    }
+
+    /// The interface writer commits during the initial Instance lookup without
+    /// making any row try-lock fail. The MAC consent recheck and the DPU attachment
+    /// recheck must reject the old selection and check the new host's consent.
     #[crate::sqlx_test]
     async fn force_delete_rechecks_selection_after_an_uncontended_admission(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let segment = env.create_vpc_and_tenant_segment().await;
-        for query_by_mac in [true, false] {
-            let old = if query_by_mac {
-                assigned(&env, segment).await.0
-            } else {
-                create_managed_host(&env).await
-            };
-            let (new, _) = assigned(&env, segment).await;
+        // Discovery runs controller iterations over all managed hosts. Finish it
+        // before allocating so those iterations cannot start provisioning.
+        let cases = [
+            (
+                true,
+                create_managed_host(&env).await,
+                create_managed_host(&env).await,
+            ),
+            (
+                false,
+                create_managed_host(&env).await,
+                create_managed_host(&env).await,
+            ),
+        ];
+        for (query_by_mac, old, new) in cases {
+            // The MAC case needs an Instance on `old` to reach its consent recheck.
+            if query_by_mac {
+                allocate_for_consent(&env, &old, segment).await;
+            }
+            allocate_for_consent(&env, &new, segment).await;
             let mut read = env.pool.begin().await.unwrap();
             let snapshot = old.snapshot(read.as_mut()).await;
             let link = snapshot
@@ -6183,6 +6230,17 @@ mod machine_preparation {
                 new.dpu_ids[0].into(),
             ];
             let before = histories(&env.pool, &ids).await;
+            for (host, has_instance) in [(&old, query_by_mac), (&new, true)] {
+                assert_eq!(
+                    db::instance::find_id_by_machine_id(&env.pool, &host.id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    has_instance,
+                    "Instance membership for {}",
+                    host.id
+                );
+            }
             let mut gate = env.pool.begin().await.unwrap();
             sqlx::query("LOCK TABLE instances IN ACCESS EXCLUSIVE MODE")
                 .execute(gate.as_mut())
@@ -6225,12 +6283,18 @@ mod machine_preparation {
     async fn force_delete_rechecks_dpu_address_after_consent_read(pool: sqlx::PgPool) {
         let env = create_test_env(pool).await;
         let segment = env.create_vpc_and_tenant_segment().await;
-        // Seed both cases before moving an address used by fixture discovery.
+        // Finish discovery before allocation or moving a DPU address used by discovery.
         let unassigned = create_managed_host(&env).await;
-        let (with_instance, _) = assigned(&env, segment).await;
-        let (first_target, _) = assigned(&env, segment).await;
-        let (second_target, _) = assigned(&env, segment).await;
-        for (old, new) in [(unassigned, first_target), (with_instance, second_target)] {
+        let with_instance = create_managed_host(&env).await;
+        let first_target = create_managed_host(&env).await;
+        let second_target = create_managed_host(&env).await;
+        for host in [&with_instance, &first_target, &second_target] {
+            allocate_for_consent(&env, host, segment).await;
+        }
+        for (old, new, has_instance) in [
+            (unassigned, first_target, false),
+            (with_instance, second_target, true),
+        ] {
             let (old_interface, address): (MachineInterfaceId, IpAddr) = sqlx::query_as(
                 "SELECT i.id, a.address FROM machine_interfaces i
                  JOIN machine_interface_addresses a ON a.interface_id = i.id
@@ -6264,6 +6328,17 @@ mod machine_preparation {
                     .id,
                 old.dpu_ids[0].into()
             );
+            for (host, expected) in [(&old, has_instance), (&new, true)] {
+                assert_eq!(
+                    db::instance::find_id_by_machine_id(&env.pool, &host.id)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    expected,
+                    "Instance membership for {}",
+                    host.id
+                );
+            }
             let mut gate = env.pool.begin().await.unwrap();
             sqlx::query("LOCK TABLE instances IN ACCESS EXCLUSIVE MODE")
                 .execute(gate.as_mut())
