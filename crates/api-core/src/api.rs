@@ -3366,6 +3366,13 @@ impl Forge for Api {
         crate::handlers::firmware::delete_host_firmware_config(self, request).await
     }
 
+    async fn set_firmware_baseline(
+        &self,
+        request: Request<rpc::SetFirmwareBaselineRequest>,
+    ) -> Result<Response<rpc::SetFirmwareBaselineResponse>, Status> {
+        crate::handlers::firmware_baseline::set_firmware_baseline(self, request).await
+    }
+
     async fn create_nic_firmware_profile(
         &self,
         request: Request<rpc::CreateNicFirmwareProfileRequest>,
