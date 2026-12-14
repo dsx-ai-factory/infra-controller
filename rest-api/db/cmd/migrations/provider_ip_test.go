@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net/netip"
 	"testing"
 
 	"github.com/google/uuid"
@@ -30,26 +31,33 @@ func TestProviderIPExportCommand(t *testing.T) {
 	parentTenant := model.TestBuildTenant(t, session, "A", "org-a", user)
 	childTenant := model.TestBuildTenant(t, session, "B", "org-b", user)
 	sitePrefix := uuid.New()
-	createBlock := func(st *model.Site, tenant *uuid.UUID, managed bool, length int, link *uuid.UUID) *model.IPBlock {
+	createBlock := func(t *testing.T, st *model.Site, tenant *uuid.UUID, managed bool, cidr string, link *uuid.UUID) *model.IPBlock {
+		t.Helper()
+		prefix := netip.MustParsePrefix(cidr)
+		family := model.IPBlockProtocolVersionV4
+		if prefix.Addr().Is6() {
+			family = model.IPBlockProtocolVersionV6
+		}
 		block, err := model.NewIPBlockDAO(session).Create(ctx, nil, model.IPBlockCreateInput{
 			Name: uuid.NewString(), SiteID: st.ID, InfrastructureProviderID: provider.ID,
-			TenantID: tenant, Managed: &managed, Prefix: "10.2.0.0", PrefixLength: length,
-			RoutingType: model.IPBlockRoutingTypeDatacenterOnly, ProtocolVersion: model.IPBlockProtocolVersionV4,
+			TenantID: tenant, Managed: &managed, Prefix: prefix.Addr().String(), PrefixLength: prefix.Bits(),
+			RoutingType: model.IPBlockRoutingTypeDatacenterOnly, ProtocolVersion: family,
 			SitePrefixID: link, Status: model.IPBlockStatusReady, CreatedBy: &user.ID,
 		})
 		require.NoError(t, err)
 		return block
 	}
-	root := createBlock(site, nil, true, 24, &sitePrefix)
-	parent := createBlock(site, &parentTenant.ID, true, 24, nil)
-	child := createBlock(site, &childTenant.ID, true, 26, nil)
-	createBlock(site, &childTenant.ID, false, 24, new(uuid.New()))
-	otherRoot := createBlock(otherSite, nil, true, 24, nil)
-	retired := createBlock(site, nil, true, 24, nil)
+	root := createBlock(t, site, nil, true, "10.2.0.0/24", &sitePrefix)
+	parent := createBlock(t, site, &parentTenant.ID, true, "10.2.0.0/24", nil)
+	child := createBlock(t, site, &childTenant.ID, true, "10.2.0.0/26", nil)
+	createBlock(t, site, &childTenant.ID, false, "10.2.0.0/24", new(uuid.New()))
+	otherRoot := createBlock(t, otherSite, nil, true, "10.2.0.0/24", nil)
+	retired := createBlock(t, site, nil, true, "10.2.0.0/24", nil)
 	_, err := session.DB.NewDelete().Model(retired).WherePK().Exec(ctx)
 	require.NoError(t, err)
-	allocate := func(id string, owner *model.Tenant, source, grant *model.IPBlock) *model.AllocationConstraint {
-		a := &model.Allocation{ID: uuid.MustParse(id), InfrastructureProviderID: provider.ID, TenantID: owner.ID, SiteID: site.ID, CreatedBy: user.ID, Status: model.AllocationStatusRegistered}
+	allocate := func(t *testing.T, id string, owner *model.Tenant, source, grant *model.IPBlock) *model.AllocationConstraint {
+		t.Helper()
+		a := &model.Allocation{ID: uuid.MustParse(id), InfrastructureProviderID: provider.ID, TenantID: owner.ID, SiteID: source.SiteID, CreatedBy: user.ID, Status: model.AllocationStatusRegistered}
 		_, err := session.DB.NewInsert().Model(a).Exec(ctx)
 		require.NoError(t, err)
 		constraint, err := model.NewAllocationConstraintDAO(session).Create(ctx, nil, model.AllocationConstraintCreateInput{
@@ -59,8 +67,8 @@ func TestProviderIPExportCommand(t *testing.T) {
 		require.NoError(t, err)
 		return constraint
 	}
-	parentConstraint := allocate("ffffffff-0000-4000-8000-000000000001", parentTenant, root, parent)
-	childConstraint := allocate("00000001-0000-4000-8000-000000000002", childTenant, parent, child)
+	parentConstraint := allocate(t, "ffffffff-0000-4000-8000-000000000001", parentTenant, root, parent)
+	childConstraint := allocate(t, "00000001-0000-4000-8000-000000000002", childTenant, parent, child)
 	_, err = model.NewAllocationConstraintDAO(session).Create(ctx, nil, model.AllocationConstraintCreateInput{
 		AllocationID: childConstraint.AllocationID, ResourceType: model.AllocationResourceTypeInstanceType, ResourceTypeID: uuid.New(),
 		ConstraintType: model.AllocationConstraintTypeReserved, ConstraintValue: 2, CreatedBy: user.ID,
@@ -96,6 +104,22 @@ func TestProviderIPExportCommand(t *testing.T) {
 			data, err := run(site.ID)
 			require.ErrorContains(t, err, id.String())
 			require.ErrorContains(t, err, "missing on Site")
+			require.Empty(t, data)
+		}
+	}
+	checkConstraintError := func(row any, assignment string, value, original any, details ...string) func(*testing.T) {
+		return func(t *testing.T) {
+			_, err := session.DB.NewUpdate().Model(row).Set(assignment, value).WherePK().Exec(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := session.DB.NewUpdate().Model(row).Set(assignment, original).WherePK().Exec(ctx)
+				require.NoError(t, err)
+			})
+			data, err := run(site.ID)
+			require.ErrorContains(t, err, childConstraint.ID.String())
+			for _, detail := range details {
+				require.ErrorContains(t, err, detail)
+			}
 			require.Empty(t, data)
 		}
 	}
@@ -159,17 +183,70 @@ func TestProviderIPExportCommand(t *testing.T) {
 			require.ErrorContains(t, err, otherRoot.ID.String())
 			require.Empty(t, data)
 		}},
-		{"grant and Allocation disagree on the recipient tenant", func(t *testing.T) {
-			_, err := session.DB.NewUpdate().Model(child).Set("tenant_id = ?", parentTenant.ID).WherePK().Exec(ctx)
-			require.NoError(t, err)
-			t.Cleanup(func() {
-				_, err := session.DB.NewUpdate().Model(child).Set("tenant_id = ?", childTenant.ID).WherePK().Exec(ctx)
-				require.NoError(t, err)
+		{"constraint missing its derived block ID", checkConstraintError(childConstraint, "derived_resource_id = ?", nil, child.ID, "derived_resource_id")},
+		{"grant and Allocation disagree on the recipient tenant", checkConstraintError(child, "tenant_id = ?", parentTenant.ID, childTenant.ID, child.ID.String(), parentTenant.ID.String(), childTenant.ID.String())},
+		{"grant routing type differs from its source", checkConstraintError(child, "routing_type = ?", model.IPBlockRoutingTypePublic, parent.RoutingType, child.ID.String(), model.IPBlockRoutingTypePublic, parent.RoutingType)},
+		{"grant prefix length differs from its constraint", checkConstraintError(childConstraint, "constraint_value = ?", 27, child.PrefixLength, child.ID.String(), "/26", "/27")},
+		{"IPv6 grants support VPC Prefixes and reject funded Subnets", func(t *testing.T) {
+			st := model.TestBuildSite(t, session, provider, "ipv6", user)
+			v6Root := createBlock(t, st, nil, true, "fd42::/48", nil)
+			v6Grant := createBlock(t, st, &childTenant.ID, true, "fd42::/64", nil)
+			allocate(t, uuid.NewString(), childTenant, v6Root, v6Grant)
+			v4Root := createBlock(t, st, nil, true, "10.3.0.0/16", nil)
+			v4Grant := createBlock(t, st, &childTenant.ID, true, "10.3.0.0/24", nil)
+			allocate(t, uuid.NewString(), childTenant, v4Root, v4Grant)
+			vpc := model.TestBuildVPC(t, session, "ipv6-vpc", provider, childTenant, st, nil, nil, nil, model.VpcStatusReady, user, nil)
+			prefix, err := model.NewVpcPrefixDAO(session).Create(ctx, nil, model.VpcPrefixCreateInput{
+				Name: "v6-prefix", SiteID: st.ID, TenantID: childTenant.ID, TenantOrg: childTenant.Org, VpcID: vpc.ID,
+				IpBlockID: &v6Grant.ID, Prefix: "fd42::100/120", PrefixLength: 120, Status: model.VpcPrefixStatusReady, CreatedBy: user.ID,
 			})
-			data, err := run(site.ID)
-			require.ErrorContains(t, err, childConstraint.ID.String())
-			require.ErrorContains(t, err, child.ID.String())
-			require.Empty(t, data)
+			require.NoError(t, err)
+			for _, tc := range []struct {
+				name     string
+				v4Block  *uuid.UUID
+				v4Prefix *string
+				length   int
+			}{
+				{"IPv6 only", nil, nil, 120},
+				{"IPv4 and IPv6", &v4Grant.ID, new("10.3.0.0"), 28},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					s, err := model.NewSubnetDAO(session).Create(ctx, nil, model.SubnetCreateInput{
+						Name: "legacy", SiteID: st.ID, TenantID: childTenant.ID, Org: childTenant.Org, VpcID: vpc.ID,
+						IPv4BlockID: tc.v4Block, IPv4Prefix: tc.v4Prefix, IPv6BlockID: &v6Grant.ID, IPv6Prefix: new("fd42::"),
+						PrefixLength: tc.length, Status: model.SubnetStatusReady, CreatedBy: user.ID,
+					})
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						_, err := session.DB.NewDelete().Model(s).WherePK().Exec(ctx)
+						require.NoError(t, err)
+					})
+					data, err := run(st.ID)
+					require.ErrorContains(t, err, "IPv6")
+					require.ErrorContains(t, err, s.ID.String())
+					require.ErrorContains(t, err, v6Grant.ID.String())
+					require.Empty(t, data)
+				})
+			}
+			data, err := run(st.ID)
+			require.NoError(t, err)
+			var export providerIPExport
+			require.NoError(t, json.Unmarshal(data, &export))
+			require.Len(t, export.Calls, 3)
+			var imported corev1.ImportProviderIpAllocationsRequest
+			require.NoError(t, protojson.Unmarshal(export.Calls[2].Request, &imported))
+			var bound []string
+			for _, a := range imported.Allocations {
+				for _, g := range a.Grants {
+					if g.GetId().GetValue() == v6Grant.ID.String() {
+						require.Equal(t, "fd42::/64", g.GetSelection().GetExactPrefix())
+						for _, id := range g.ExistingVpcPrefixIds {
+							bound = append(bound, id.Value)
+						}
+					}
+				}
+			}
+			require.Equal(t, []string{prefix.ID.String()}, bound)
 		}},
 		{"incomplete Allocation fails without printing partial registration calls", func(t *testing.T) {
 			_, err := session.DB.NewDelete().Model(childConstraint).WherePK().Exec(ctx)

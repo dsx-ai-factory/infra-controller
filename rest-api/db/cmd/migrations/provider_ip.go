@@ -44,7 +44,7 @@ func providerIPExportCommand(session *db.Session) *cli.Command {
 	return &cli.Command{
 		Name:        "export-provider-ip-allocations",
 		Usage:       "print ordered Core source registration and grant import requests for one Site",
-		Description: "Exports live provider IP Blocks and their live child bindings from one REST database snapshot. Each calls[].request is protobuf JSON for its method. An empty Site returns an empty calls list. Quiesce allocation and child changes before taking the cutover snapshot. Resolve any child marked missing on its Site before exporting.",
+		Description: "Exports live provider IP Blocks and their live child bindings from one REST database snapshot. Each calls[].request is protobuf JSON for its method. An empty Site returns an empty calls list. Quiesce allocation and child changes before taking the cutover snapshot. Core can bind Subnets through IPv4 grants only. Resolve any child marked missing on its Site before exporting.",
 		Flags:       []cli.Flag{&cli.StringFlag{Name: "site", Usage: "REST Site UUID", Required: true}},
 		Action: func(c *cli.Context) error {
 			siteID, err := uuid.Parse(c.String("site"))
@@ -149,14 +149,36 @@ func readProviderIPGrants(ctx context.Context, tx *bun.Tx, site *model.Site, byI
 	for _, constraint := range constraints {
 		allocation := constraint.Allocation
 		parent := byID[constraint.ResourceTypeID]
-		if parent == nil || constraint.DerivedResourceID == nil || allocation.Tenant == nil || allocation.Tenant.Org == "" || allocation.InfrastructureProviderID != site.InfrastructureProviderID {
-			return nil, nil, fmt.Errorf("missing or inconsistent source, grant, provider or tenant on Allocation Constraint %s", constraint.ID)
+		switch {
+		case parent == nil:
+			return nil, nil, fmt.Errorf("constraint %s: source IP Block %s is absent from the live provider blocks on Site %s", constraint.ID, constraint.ResourceTypeID, site.ID)
+		case constraint.DerivedResourceID == nil:
+			return nil, nil, fmt.Errorf("constraint %s: derived_resource_id is missing", constraint.ID)
+		case allocation.Tenant == nil:
+			return nil, nil, fmt.Errorf("constraint %s: Allocation %s refers to missing tenant %s", constraint.ID, allocation.ID, allocation.TenantID)
+		case allocation.Tenant.Org == "":
+			return nil, nil, fmt.Errorf("constraint %s: tenant %s has no organization ID", constraint.ID, allocation.TenantID)
+		case allocation.InfrastructureProviderID != site.InfrastructureProviderID:
+			return nil, nil, fmt.Errorf("constraint %s: Allocation %s has provider %s, Site %s has provider %s", constraint.ID, allocation.ID, allocation.InfrastructureProviderID, site.ID, site.InfrastructureProviderID)
 		}
+
 		id := *constraint.DerivedResourceID
 		child := byID[id]
-		if child == nil || child.TenantID == nil || *child.TenantID != allocation.TenantID || grants[id] != nil ||
-			child.RoutingType != parent.RoutingType || child.PrefixLength != constraint.ConstraintValue || !parent.ContainsPrefix(prefixes[id]) {
-			return nil, nil, fmt.Errorf("inconsistent grant on Allocation Constraint %s: derived IP Block %s", constraint.ID, id)
+		switch {
+		case child == nil:
+			return nil, nil, fmt.Errorf("constraint %s: derived IP Block %s is absent from the live provider blocks on Site %s", constraint.ID, id, site.ID)
+		case child.TenantID == nil:
+			return nil, nil, fmt.Errorf("constraint %s: derived IP Block %s has no tenant", constraint.ID, id)
+		case *child.TenantID != allocation.TenantID:
+			return nil, nil, fmt.Errorf("constraint %s: grant %s belongs to tenant %s, Allocation %s belongs to tenant %s", constraint.ID, id, *child.TenantID, allocation.ID, allocation.TenantID)
+		case grants[id] != nil:
+			return nil, nil, fmt.Errorf("constraint %s: grant %s is already derived by constraint %s", constraint.ID, id, grants[id].ConstraintId.Value)
+		case child.RoutingType != parent.RoutingType:
+			return nil, nil, fmt.Errorf("constraint %s: grant %s has routing type %q, source %s has %q", constraint.ID, id, child.RoutingType, parent.ID, parent.RoutingType)
+		case child.PrefixLength != constraint.ConstraintValue:
+			return nil, nil, fmt.Errorf("constraint %s: grant %s has prefix length /%d, expected /%d", constraint.ID, id, child.PrefixLength, constraint.ConstraintValue)
+		case !parent.ContainsPrefix(prefixes[id]):
+			return nil, nil, fmt.Errorf("constraint %s: grant %s prefix %s falls outside source %s prefix %s", constraint.ID, id, prefixes[id], parent.ID, prefixes[parent.ID])
 		}
 		grant := &corev1.ProviderIpGrantRequest{
 			Id:           &corev1.UUID{Value: id.String()},
@@ -180,12 +202,15 @@ func readProviderIPGrants(ctx context.Context, tx *bun.Tx, site *model.Site, byI
 
 func readProviderIPChildren(ctx context.Context, tx *bun.Tx, siteID uuid.UUID, grantIDs []uuid.UUID, byID map[uuid.UUID]*model.IPBlock, grants map[uuid.UUID]*corev1.ProviderIpGrantRequest) error {
 	var subnets []model.Subnet
-	err := tx.NewSelect().Model(&subnets).Column("id", "controller_network_segment_id", "site_id", "tenant_id", "ipv4_block_id", "is_missing_on_site").
-		Where("su.ipv4_block_id IN (?)", bun.In(grantIDs)).Order("su.id").Scan(ctx)
+	err := tx.NewSelect().Model(&subnets).Column("id", "controller_network_segment_id", "site_id", "tenant_id", "ipv4_block_id", "ipv6_block_id", "is_missing_on_site").
+		Where("(su.ipv4_block_id IN (?) OR su.ipv6_block_id IN (?))", bun.In(grantIDs), bun.In(grantIDs)).Order("su.id").Scan(ctx)
 	if err != nil {
 		return err
 	}
 	for _, subnet := range subnets {
+		if subnet.IPv6BlockID != nil && grants[*subnet.IPv6BlockID] != nil {
+			return fmt.Errorf("cannot export Subnet %s: Core cannot bind its IPv6 grant %s", subnet.ID, *subnet.IPv6BlockID)
+		}
 		id := *subnet.IPv4BlockID
 		if subnet.SiteID != siteID || subnet.TenantID != *byID[id].TenantID {
 			return fmt.Errorf("site or tenant mismatch between Subnet %s and grant %s", subnet.ID, id)
