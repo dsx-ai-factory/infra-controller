@@ -14162,6 +14162,64 @@ paths:
         in: path
         required: true
         description: ID of the Machine
+    get:
+      summary: Get Machine power state
+      operationId: get-machine-power-state
+      tags:
+        - Machine
+      description: |-
+        Read the Machine's power state live from its BMC, together with its stored power policy. The read does not issue power commands.
+
+        Use it to confirm the result of a power control request: `202` from `PATCH` means the BMC accepted the request, not that the Machine reached the requested state.
+
+        A failed hardware read returns `actual.state: null` with `actual.error` and keeps the stored policy in `desired`. Treat a null state as unknown, not as `Off`. A Site without a configured component manager reports `Disabled`.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix. The Machine must belong to the Org's Infrastructure Provider, and its Site must be registered.
+      responses:
+        '200':
+          description: Machine power state, including a failed hardware read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachinePowerState'
+              examples:
+                powered-off:
+                  value:
+                    actual:
+                      state: 'Off'
+                      source: Redfish
+                      observed: '2026-12-14T10:00:02Z'
+                      error: null
+                    desired:
+                      status: Available
+                      state: 'Off'
+                      error: null
+                read-failed:
+                  value:
+                    actual:
+                      state: null
+                      source: null
+                      observed: null
+                      error: DeadlineExceeded
+                    desired:
+                      status: Available
+                      state: 'On'
+                      error: null
+        '400':
+          description: The Machine's Site is not registered.
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: The Machine does not exist or does not belong to the Org's Infrastructure Provider.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '502':
+          description: The Site returned a response without the Machine's power state.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
     patch:
       summary: Machine power control
       tags:
@@ -34133,6 +34191,29 @@ components:
       - Version
       - Manifest
       example: Unavailable
+    MachinePowerState:
+      title: MachinePowerState
+      type: object
+      description: A Machine's live power observation and its stored power policy. Each section is read independently,
+        so a failed hardware read does not hide the policy.
+      required:
+        - actual
+        - desired
+      properties:
+        actual:
+          $ref: '#/components/schemas/PowerObservation'
+        desired:
+          $ref: '#/components/schemas/PowerPolicy'
+      example:
+        actual:
+          state: 'Off'
+          source: Redfish
+          observed: '2026-12-14T10:00:02Z'
+          error: null
+        desired:
+          status: Available
+          state: 'Off'
+          error: null
     PowerObservation:
       title: PowerObservation
       type: object
