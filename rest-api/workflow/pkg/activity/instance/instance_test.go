@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -5178,6 +5179,7 @@ func TestSiteInstanceNetworkFromProto(t *testing.T) {
 	prefixID := uuid.New()
 	otherPrefixID := uuid.New()
 	device := "BlueField"
+	otherDevice := "ConnectX"
 	requestedIP := "192.0.2.10"
 	vpcSelection := func(familyMode corev1.InstanceInterfaceIpFamilyMode) *corev1.InstanceInterfaceConfig_Vpc {
 		return &corev1.InstanceInterfaceConfig_Vpc{Vpc: &corev1.InstanceInterfaceVpcSelection{
@@ -5238,6 +5240,21 @@ func TestSiteInstanceNetworkFromProto(t *testing.T) {
 				VpcPrefixID:    &prefixID,
 				IsPhysical:     true,
 				Device:         &device,
+				DeviceInstance: cutil.GetPtr(0),
+				Status:         cdbm.InterfaceStatusPending,
+			}}},
+		},
+		{
+			// REST creation keeps the last device instance 0 PF as the primary.
+			name: "takes the last physical Interface on device instance 0",
+			network: &corev1.InstanceNetworkConfig{Interfaces: []*corev1.InstanceInterfaceConfig{
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(otherPrefixID), Device: &device, DeviceInstance: 0},
+				{FunctionType: corev1.InterfaceFunctionType_PHYSICAL_FUNCTION, NetworkDetails: prefix(prefixID), Device: &otherDevice, DeviceInstance: 0},
+			}},
+			want: &siteInstanceNetwork{primary: &siteInterface{input: cdbm.InterfaceCreateInput{
+				VpcPrefixID:    &prefixID,
+				IsPhysical:     true,
+				Device:         &otherDevice,
 				DeviceInstance: cutil.GetPtr(0),
 				Status:         cdbm.InterfaceStatusPending,
 			}}},
@@ -5310,6 +5327,8 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 		wantCreatedBy uuid.UUID
 		// wantInstanceTypeID is the Instance Type the recovered Instance must carry.
 		wantInstanceTypeID *uuid.UUID
+		// wantDhcpOptionSetID is the DHCP Option Set the recovered Instance must boot from.
+		wantDhcpOptionSetID *uuid.UUID
 		// wantInterfaceNetworks are the Subnet or VPC IDs of the recovered Interfaces.
 		wantInterfaceNetworks []uuid.UUID
 		// oldInterfaceID is the Interface soft-deleted with the Instance.
@@ -5369,6 +5388,14 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			NetworkDetails: &corev1.InstanceInterfaceConfig_Vpc{Vpc: &corev1.InstanceInterfaceVpcSelection{
 				VpcId:      &corev1.VpcId{Value: vpc.ControllerVpcID.String()},
 				FamilyMode: corev1.InstanceInterfaceIpFamilyMode_INSTANCE_INTERFACE_IP_FAMILY_MODE_IPV4_ONLY,
+			}},
+		}
+	}
+
+	bootFromDhcpOptionSet := func(f *fixture, id uuid.UUID) {
+		f.reported.Config.Os = &corev1.InstanceOperatingSystemConfig{
+			Variant: &corev1.InstanceOperatingSystemConfig_External{External: &corev1.ExternalBoot{
+				DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: id.String()},
 			}},
 		}
 	}
@@ -5576,6 +5603,51 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			},
 			wantRecovered: true,
 		},
+		{
+			// The suffixed name must stay within the 256 characters Core accepts.
+			name: "trims a conflicting name of the maximum length to fit the suffix",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				longName := strings.Repeat("a", 256)
+				f.reported.Metadata.Name = longName
+				insertInstance(t, ctx, dbSession, f, uuid.New(), f.site.ID, longName, nil)
+				f.wantName = fmt.Sprintf("%s-recovered-%s", longName[:237], f.instanceID.String()[:8])
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "recovers the DHCP Option Set the Instance boots from",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				dos, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(ctx, nil, cdbm.DhcpOptionSetCreateInput{
+					Name: "boot-options", TenantOrg: f.tenant.Org, SiteID: f.site.ID, TenantID: f.tenant.ID,
+					Status: cdbm.DhcpOptionSetStatusReady, CreatedBy: f.user.ID,
+				})
+				require.NoError(t, err)
+				bootFromDhcpOptionSet(f, dos.ID)
+				f.wantDhcpOptionSetID = &dos.ID
+			},
+			wantRecovered: true,
+		},
+		{
+			// The DHCP Option Set inventory creates the set, so a later inventory retries.
+			name: "defers Instance whose DHCP Option Set is not in REST",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				bootFromDhcpOptionSet(f, uuid.New())
+			},
+		},
+		{
+			// Interface recovery cannot tell these apart, so the parent waits instead of
+			// being recovered without them.
+			name: "skips Instance with device-less Interfaces that select the same VPC",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Config.Network.Interfaces = []*corev1.InstanceInterfaceConfig{
+					vpcSelection(f.vpc, corev1.InterfaceFunctionType_PHYSICAL_FUNCTION),
+					vpcSelection(f.vpc, corev1.InterfaceFunctionType_VIRTUAL_FUNCTION),
+				}
+				f.reported.Status.Network.Interfaces = []*corev1.InstanceInterfaceStatus{
+					{MacAddress: &reportedMac}, {MacAddress: &reportedMac},
+				}
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -5681,6 +5753,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			assert.Equal(t, f.vpc.ID, recovered.VpcID)
 			assert.Equal(t, f.wantCreatedBy, recovered.CreatedBy)
 			assert.Equal(t, f.wantInstanceTypeID, recovered.InstanceTypeID)
+			assert.Equal(t, f.wantDhcpOptionSetID, recovered.DhcpOptionSetID)
 			assert.Equal(t, cdbm.InstanceStatusReady, recovered.Status)
 			require.NotNil(t, recovered.MachineID)
 			assert.Equal(t, f.machine.ID, *recovered.MachineID)

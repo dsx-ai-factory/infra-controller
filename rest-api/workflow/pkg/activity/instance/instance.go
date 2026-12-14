@@ -2501,6 +2501,21 @@ func (mi ManageInstance) resolveSiteInterfaceNetwork(
 	}
 }
 
+// maxInstanceNameLength is the longest Instance name REST and Core accept.
+const maxInstanceNameLength = 256
+
+// recoveredInstanceName suffixes a recovered Instance name that conflicts with an active
+// Instance. The prefix is trimmed so the result stays within maxInstanceNameLength, otherwise
+// the metadata sync would send Core a name it rejects. Core only stores ASCII names, so
+// trimming bytes cannot split a character.
+func recoveredInstanceName(name string, instanceID uuid.UUID) string {
+	suffix := "-recovered-" + instanceID.String()[:8]
+	if len(name)+len(suffix) > maxInstanceNameLength {
+		name = name[:maxInstanceNameLength-len(suffix)]
+	}
+	return name + suffix
+}
+
 // siteInstanceNetwork is the Site network config that decides a recovered Instance's VPC.
 type siteInstanceNetwork struct {
 	autoNetwork         bool
@@ -2510,7 +2525,7 @@ type siteInstanceNetwork struct {
 }
 
 // siteInstanceNetworkFromProto finds what decides the Instance VPC in a Site network config.
-// Like REST Instance creation, the primary Interface is the physical Interface on device
+// Like REST Instance creation, the primary Interface is the last physical Interface on device
 // instance 0, else the first physical Interface. Other Interfaces can use secondary or
 // cross-Tenant VPCs, so they are not checked here.
 func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteInstanceNetwork, error) {
@@ -2541,9 +2556,10 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 		if interfaceConfig.GetFunctionType() != corev1.InterfaceFunctionType_PHYSICAL_FUNCTION {
 			continue
 		}
+		// REST creation replaces its pick for each device instance 0 PF, so the last one wins.
 		if interfaceConfig.Device != nil && interfaceConfig.GetDeviceInstance() == 0 {
 			primary = interfaceConfig
-			break
+			continue
 		}
 		if primary == nil {
 			primary = interfaceConfig
@@ -2611,6 +2627,18 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 		logger.Warn().Msgf("unable to create Instance found on Site: %s", err)
 		return nil
 	}
+	// Interface recovery matches each config by its key and skips a shared key, such as two
+	// device-less Interfaces selecting one VPC. Recovering the parent then would leave it
+	// without Interfaces the Site reports.
+	siteInterfaceKeys := map[string]bool{}
+	for _, interfaceConfig := range config.GetNetwork().GetInterfaces() {
+		key := siteInterfaceKey(interfaceConfig)
+		if key == "" || siteInterfaceKeys[key] {
+			logger.Warn().Msg("unable to create Instance found on Site: an Interface does not have a key of its own to recover by")
+			return nil
+		}
+		siteInterfaceKeys[key] = true
+	}
 
 	var instanceTypeID *uuid.UUID
 	if controllerInstance.InstanceTypeId != nil {
@@ -2629,6 +2657,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 
 	osConfig := config.GetOs()
 	var osID *uuid.UUID
+	var dhcpOptionSetID *uuid.UUID
 	var ipxeScript *string
 	var userData *string
 	if osConfig != nil {
@@ -2652,6 +2681,13 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			return nil
 		}
 		osID = &id
+	case *corev1.InstanceOperatingSystemConfig_External:
+		id, perr := uuid.Parse(variant.External.GetDhcpOptionSetId().GetValue())
+		if perr != nil {
+			logger.Warn().Msgf("unable to create Instance found on Site: failed to parse DHCP Option Set ID, not a valid UUID %s", variant.External.GetDhcpOptionSetId().GetValue())
+			return nil
+		}
+		dhcpOptionSetID = &id
 	}
 
 	sshKeyGroupIDs := []uuid.UUID{}
@@ -2886,6 +2922,24 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 		}
 
+		// An undelete keeps the stored boot source. A new row references the DHCP Option Set,
+		// so it must already be in REST for this Tenant and Site. The DHCP Option Set inventory
+		// creates a missing set, so a later inventory retries.
+		if existingInstance == nil && dhcpOptionSetID != nil {
+			dhcpOptionSet, derr := cdbm.NewDhcpOptionSetDAO(mi.dbSession).GetByID(ctx, tx, *dhcpOptionSetID, nil)
+			if derr != nil {
+				if errors.Is(derr, cdb.ErrDoesNotExist) {
+					logger.Warn().Msgf("unable to create Instance found on Site: no DHCP Option Set was found for ID: %s", dhcpOptionSetID)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve DHCP Option Set, DB error: %w", derr)
+			}
+			if dhcpOptionSet.SiteID != site.ID || dhcpOptionSet.TenantID != tenant.ID {
+				logger.Warn().Msg("unable to create Instance found on Site: DHCP Option Set belongs to a different Site or Tenant")
+				return nil, nil
+			}
+		}
+
 		// An undelete restores the row as stored, so its stored name is the one to check. If an
 		// active Instance already uses the name for the Tenant/Site, append a recovered suffix.
 		if existingInstance != nil {
@@ -2898,7 +2952,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve Instance by name, DB error: %w", serr)
 		}
 		if len(nameConflicts) > 0 {
-			name = fmt.Sprintf("%s-recovered-%s", name, instanceID.String()[:8])
+			name = recoveredInstanceName(name, instanceID)
 		}
 
 		var instance *cdbm.Instance
@@ -2933,6 +2987,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 				ControllerInstanceID:     &instanceID,
 				Hostname:                 config.GetTenant().Hostname,
 				OperatingSystemID:        osID,
+				DhcpOptionSetID:          dhcpOptionSetID,
 				IpxeScript:               ipxeScript,
 				AlwaysBootWithCustomIpxe: osConfig.GetRunProvisioningInstructionsOnEveryBoot(),
 				PhoneHomeEnabled:         osConfig.GetPhoneHomeEnabled(),
