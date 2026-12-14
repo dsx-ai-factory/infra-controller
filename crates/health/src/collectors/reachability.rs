@@ -175,7 +175,7 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for ReachabilityCollector {
 }
 
 impl ReachabilityCollector {
-    /// Emits reachability, successful connect duration, and policy-selected logs.
+    /// Emits reachability, probe duration, and policy-selected logs.
     fn emit_result(&self, target: &ReachabilityTarget, outcome: &ProbeOutcome) {
         let labels = vec![
             (
@@ -186,42 +186,33 @@ impl ReachabilityCollector {
             (Cow::Borrowed("port"), target.address.port().to_string()),
         ];
 
-        let duration = MetricSample {
-            semantics: crate::sink::MetricSemantics::Gauge,
-            key: target.identity(),
-            name: METRIC_NAME.to_string(),
-            metric_type: "connect_duration".to_string(),
-            unit: "seconds".to_string(),
-            value: outcome.duration.as_secs_f64(),
-            labels: labels.clone(),
-            context: None,
-        };
-
-        // Withdraw an earlier success before reporting the failure, so no sink
-        // shows an unreachable port with a current-looking latency.
-        if !outcome.reachable {
-            self.sink.retire_metric(&self.event_context, &duration);
-        }
-
-        self.sink.handle_event(
-            &self.event_context,
-            &CollectorEvent::Metric(Box::new(MetricSample {
-                semantics: crate::sink::MetricSemantics::Gauge,
-                key: target.identity(),
-                name: METRIC_NAME.to_string(),
-                metric_type: "reachable".to_string(),
-                unit: "state".to_string(),
-                value: f64::from(outcome.reachable),
+        for (metric_type, unit, value, labels) in [
+            (
+                "reachable",
+                "state",
+                f64::from(outcome.reachable),
+                labels.clone(),
+            ),
+            (
+                "probe_duration",
+                "seconds",
+                outcome.duration.as_secs_f64(),
                 labels,
-                // This is a transport observation, not a health threshold.
-                context: None,
-            })),
-        );
-
-        if outcome.reachable {
+            ),
+        ] {
             self.sink.handle_event(
                 &self.event_context,
-                &CollectorEvent::Metric(Box::new(duration)),
+                &CollectorEvent::Metric(Box::new(MetricSample {
+                    semantics: crate::sink::MetricSemantics::Gauge,
+                    key: target.identity(),
+                    name: METRIC_NAME.to_string(),
+                    metric_type: metric_type.to_string(),
+                    unit: unit.to_string(),
+                    value,
+                    labels,
+                    // Transport observations have no health thresholds.
+                    context: None,
+                })),
             );
         }
 
@@ -401,7 +392,7 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [CollectorEvent::Metric(state), CollectorEvent::Metric(duration)]
             if state.metric_type == "reachable" && state.value == 1.0
-                && duration.metric_type == "connect_duration")
+                && duration.metric_type == "probe_duration")
         );
     }
 
@@ -448,41 +439,30 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
 
-            assert_eq!(
-                events
-                    .iter()
-                    .filter(|event| matches!(event, CollectorEvent::Metric(metric) if metric.context.is_none()))
-                    .count(),
-                1 + usize::from(reachable),
-                "{name}",
+            let [
+                CollectorEvent::Metric(state),
+                CollectorEvent::Metric(duration),
+                ..,
+            ] = events.as_slice()
+            else {
+                panic!("{name}: expected reachability and duration");
+            };
+            assert_eq!(events.len(), 2 + expected_logs, "{name}");
+            assert_eq!(state.metric_type, "reachable", "{name}");
+            assert_eq!(state.value, f64::from(reachable), "{name}");
+            assert_eq!(duration.metric_type, "probe_duration", "{name}");
+            assert_eq!(duration.value, 0.00025, "{name}");
+            assert_eq!(duration.unit, "seconds", "{name}");
+            assert!(matches!(
+                duration.semantics,
+                crate::sink::MetricSemantics::Gauge
+            ));
+            assert!(
+                state.context.is_none() && duration.context.is_none(),
+                "{name}"
             );
-
-            let duration = events.iter().find_map(|event| match event {
-                CollectorEvent::Metric(metric) if metric.metric_type == "connect_duration" => {
-                    Some(metric)
-                }
-                _ => None,
-            });
-
-            if reachable {
-                let duration = duration.expect("successful probe should emit connect duration");
-                assert_eq!(duration.value, 0.00025, "{name}");
-                assert_eq!(duration.unit, "seconds", "{name}");
-                assert!(matches!(
-                    duration.semantics,
-                    crate::sink::MetricSemantics::Gauge
-                ));
-                let CollectorEvent::Metric(state) = &events[0] else {
-                    panic!("first event should be the reachability metric");
-                };
-                assert_eq!(duration.key, state.key, "{name}");
-                assert_eq!(duration.labels, state.labels, "{name}");
-            } else {
-                assert!(
-                    duration.is_none(),
-                    "{name}: failed probe must not emit latency"
-                );
-            }
+            assert_eq!(duration.key, state.key, "{name}");
+            assert_eq!(duration.labels, state.labels, "{name}");
 
             assert_eq!(logs.len(), expected_logs, "{name}");
 
@@ -510,57 +490,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_probe_retires_duration_before_reporting_unreachable() {
-        #[derive(Default)]
-        struct OrderSink(Mutex<Vec<String>>);
-
-        impl DataSink for OrderSink {
-            fn sink_type(&self) -> &'static str {
-                "order"
-            }
-
-            fn retire_metric(&self, _context: &EventContext, sample: &MetricSample) {
-                self.0
-                    .lock()
-                    .expect("order sink mutex")
-                    .push(format!("retire {} {}", sample.metric_type, sample.unit));
-            }
-
-            fn try_handle_event(
-                &self,
-                _context: &EventContext,
-                event: &CollectorEvent,
-            ) -> Result<(), HealthError> {
-                if let CollectorEvent::Metric(sample) = event {
-                    self.0
-                        .lock()
-                        .expect("order sink mutex")
-                        .push(format!("{} {}", sample.metric_type, sample.value));
-                }
-
-                Ok(())
-            }
-        }
-
-        let sink = Arc::new(OrderSink::default());
-        let collector = collector(sink.clone(), None);
-
-        collector.emit_result(
-            &target(),
-            &ProbeOutcome {
-                reachable: false,
-                duration: Duration::from_secs(3),
-                error: Some("timed out".to_string()),
-            },
-        );
-
-        assert_eq!(
-            *sink.0.lock().expect("order sink mutex"),
-            ["retire connect_duration seconds", "reachable 0"],
-        );
-    }
-
-    #[test]
     fn metrics_are_created_on_observation_and_removed_when_collector_stops() {
         let manager = Arc::new(MetricsManager::new("reachability_test").expect("metrics manager"));
 
@@ -582,7 +511,7 @@ mod tests {
         let exposition = manager.export_telemetry().expect("telemetry exposition");
         for expected in [
             "test_tcp_port_reachable_state".to_string(),
-            "test_tcp_port_connect_duration_seconds".to_string(),
+            "test_tcp_port_probe_duration_seconds".to_string(),
             "collector_type=\"reachability\"".to_string(),
             "endpoint_key=\"00:11:22:33:44:55\"".to_string(),
             "endpoint_ip=\"10.0.0.1\"".to_string(),
@@ -604,7 +533,9 @@ mod tests {
         );
 
         let exposition = manager.export_telemetry().expect("telemetry after failure");
-        assert!(!exposition.contains("test_tcp_port_connect_duration_seconds"));
+        assert!(exposition.lines().any(|line| {
+            line.starts_with("test_tcp_port_probe_duration_seconds{") && line.ends_with(" 3")
+        }));
         assert!(exposition.lines().any(|line| {
             line.starts_with("test_tcp_port_reachable_state{") && line.ends_with(" 0")
         }));
@@ -622,7 +553,7 @@ mod tests {
             .export_telemetry()
             .expect("telemetry after recovery");
         assert!(exposition.lines().any(|line| {
-            line.starts_with("test_tcp_port_connect_duration_seconds{") && line.ends_with(" 0.004")
+            line.starts_with("test_tcp_port_probe_duration_seconds{") && line.ends_with(" 0.004")
         }));
 
         sink.handle_event(&collector.event_context, &CollectorEvent::CollectorRemoved);
@@ -631,7 +562,53 @@ mod tests {
             .export_telemetry()
             .expect("telemetry exposition after collector removal");
         assert!(!exposition.contains("test_tcp_port_reachable_state"));
-        assert!(!exposition.contains("test_tcp_port_connect_duration_seconds"));
+        assert!(!exposition.contains("test_tcp_port_probe_duration_seconds"));
+    }
+
+    #[test]
+    fn otlp_keeps_both_latest_gauges_when_a_probe_fails() {
+        use crate::otlp::metrics::{metric, number_data_point};
+        use crate::sink::OtlpSink;
+
+        let request = OtlpSink::capture_metrics(|sink| {
+            let collector = collector(sink, None);
+            for outcome in [
+                ProbeOutcome {
+                    reachable: true,
+                    duration: Duration::from_millis(2),
+                    error: None,
+                },
+                ProbeOutcome {
+                    reachable: false,
+                    duration: Duration::from_micros(250),
+                    error: Some("connection refused".to_string()),
+                },
+            ] {
+                collector.emit_result(&target(), &outcome);
+            }
+        });
+        let metrics = &request.resource_metrics[0].scope_metrics[0].metrics;
+        let point = |name: &str| {
+            let metric = metrics
+                .iter()
+                .find(|m| m.name == name)
+                .expect("missing probe metric");
+            let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+                panic!("expected gauge for {name}");
+            };
+            let [point] = gauge.data_points.as_slice() else {
+                panic!("expected one point for {name}");
+            };
+            point
+        };
+        let state = point("test_tcp_port_reachable_state");
+        let duration = point("test_tcp_port_probe_duration_seconds");
+        assert_eq!(state.value, Some(number_data_point::Value::AsDouble(0.0)));
+        assert_eq!(
+            duration.value,
+            Some(number_data_point::Value::AsDouble(0.00025))
+        );
+        assert_eq!(state.attributes, duration.attributes);
     }
 
     #[test]

@@ -99,14 +99,6 @@ pub trait DataSink: Send + Sync {
     ) {
     }
 
-    /// Withdraws the series `sample` identifies, so no sink keeps presenting
-    /// its last value as current. Only the sample's identity is used: its name,
-    /// key, type, unit, labels, and semantics. Retaining sinks drop the reading;
-    /// push sinks may send an explicit staleness marker instead.
-    fn retire_metric(&self, context: &EventContext, sample: &MetricSample) {
-        self.prune_metric_key(context, &sample.key, &sample.metric_type, &sample.unit);
-    }
-
     /// Handles one event, surfacing failure to the caller.
     ///
     /// Implementations log their own failure detail at the failure site; the
