@@ -309,6 +309,7 @@ impl From<ManagedHostConfig> for EndpointExplorationReport {
                 }],
                 firmware_version: None,
                 model: None,
+                clock_skew_seconds: None,
             }],
             systems: vec![ComputerSystem {
                 id: "System.Embedded.1".to_string(),

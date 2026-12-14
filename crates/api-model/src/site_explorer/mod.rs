@@ -21,6 +21,7 @@ use std::fmt::Display;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use carbide_hw_identification::bluefield_bmc::{self, is_dpu_product_chassis_id};
 use carbide_hw_identification::host_serial::is_compute_tray_assembly;
@@ -305,6 +306,27 @@ impl EndpointExplorationReport {
             ),
             tenant_message: None,
             classifications: vec![health_report::HealthAlertClassification::prevent_allocations()],
+        })
+    }
+
+    pub fn bmc_clock_out_of_sync(&self) -> Option<i64> {
+        self.managers
+            .iter()
+            .find_map(|manager| manager.clock_skew_seconds)
+            .filter(|skew| skew.abs() > BMC_CLOCK_SKEW_LIMIT_SECONDS)
+    }
+
+    pub fn bmc_clock_alert(&self, address: IpAddr) -> Option<health_report::HealthProbeAlert> {
+        self.bmc_clock_out_of_sync()?;
+        Some(health_report::HealthProbeAlert {
+            id: "BmcClockOutOfSync".parse().unwrap(),
+            target: Some(address.to_string()),
+            in_alert_since: None,
+            message: format!(
+                "BMC clock is more than {BMC_CLOCK_SKEW_LIMIT_SECONDS}s off NICo's clock"
+            ),
+            tenant_message: None,
+            classifications: vec![],
         })
     }
 
@@ -2023,6 +2045,24 @@ pub struct Manager {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_skew_seconds: Option<i64>,
+}
+
+const BMC_CLOCK_SKEW_LIMIT_SECONDS: i64 = 60;
+
+pub fn clock_skew_seconds(
+    bmc_time: SystemTime,
+    requested_at: SystemTime,
+    received_at: SystemTime,
+) -> i64 {
+    if let Ok(ahead) = bmc_time.duration_since(received_at) {
+        ahead.as_secs() as i64
+    } else if let Ok(behind) = requested_at.duration_since(bmc_time) {
+        -(behind.as_secs() as i64)
+    } else {
+        0
+    }
 }
 
 /// `EthernetInterface` definition. Matches redfish definition
@@ -3359,6 +3399,60 @@ mod tests {
         assert_eq!(encoded["Processors"], serde_json::json!([]));
         let restored: ComputerSystem = serde_json::from_value(encoded).unwrap();
         assert_eq!(restored.processors, Some(vec![]));
+    }
+
+    #[test]
+    fn clock_skew_ignores_the_time_the_read_took() {
+        use std::time::Duration;
+
+        let requested_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let received_at = requested_at + Duration::from_secs(90);
+        value_scenarios!(
+            run = |bmc_time: u64| clock_skew_seconds(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(bmc_time),
+                requested_at,
+                received_at,
+            );
+            "inside the read" {
+                1_000 => 0,
+                1_045 => 0,
+                1_090 => 0,
+            }
+            "outside the read" {
+                1_151 => 61,
+                939 => -61,
+            }
+        );
+    }
+
+    #[test]
+    fn bmc_clock_alert_fires_past_the_skew_limit() {
+        let alert = |clock_skew_seconds| {
+            EndpointExplorationReport {
+                managers: vec![Manager {
+                    clock_skew_seconds,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .bmc_clock_alert("192.0.2.1".parse().unwrap())
+        };
+        value_scenarios!(
+            run = |skew: Option<i64>| alert(skew).is_some();
+            "in sync or not reported" {
+                None => false,
+                Some(60) => false,
+                Some(-60) => false,
+            }
+            "out of sync" {
+                Some(61) => true,
+                Some(-61) => true,
+            }
+        );
+        let alert = alert(Some(61)).unwrap();
+        assert_eq!(alert.id.as_str(), "BmcClockOutOfSync");
+        assert_eq!(alert.target.as_deref(), Some("192.0.2.1"));
+        assert_eq!(alert.classifications, vec![]);
     }
 
     #[test]
@@ -4967,6 +5061,7 @@ mod tests {
                 ipmi_port: None,
                 firmware_version: None,
                 model: None,
+                clock_skew_seconds: None,
             }],
             systems: vec![ComputerSystem {
                 ethernet_interfaces: vec![],
@@ -5200,6 +5295,7 @@ mod tests {
                 ipmi_port: None,
                 firmware_version: None,
                 model: None,
+                clock_skew_seconds: None,
             }],
             systems: vec![ComputerSystem {
                 ethernet_interfaces: vec![],

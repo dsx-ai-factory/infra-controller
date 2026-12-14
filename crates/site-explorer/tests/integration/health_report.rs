@@ -473,6 +473,68 @@ async fn test_site_explorer_timeouts_prevent_allocations_after_threshold(
 }
 
 #[sqlx_test]
+async fn test_site_explorer_bmc_clock_out_of_sync(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_resource_pools(ResourcePoolBuilder::default().build())
+        .build()
+        .await;
+    let domain = test_harness.test_domain().await;
+    let network_controller = test_harness.network_controller();
+    let underlay_segment = network_controller.create_underlay_segment(&domain).await;
+    network_controller.create_admin_segment(&domain).await;
+    let explorer = test_site_explorer(
+        &test_harness,
+        SiteExplorerConfig {
+            ntp_servers: vec!["192.0.2.123".parse()?],
+            ..health_site_explorer_config()
+        },
+    );
+    let (created_host, build_data) = test_harness
+        .managed_host_builder(&explorer, underlay_segment)
+        .with_dpu_network_status_reported()
+        .build()
+        .await;
+    let machine_id = created_host.host.id.into();
+    let host_bmc_ip = build_data.host_bmc_ip();
+    let in_sync = db::explored_endpoints::find_report_by_ip(&pool, host_bmc_ip)
+        .await?
+        .expect("the ingested host has a BMC report");
+    let mut out_of_sync = in_sync.clone();
+    out_of_sync.managers[0].clock_skew_seconds = Some(-3_600);
+
+    explorer.insert_endpoint_result(host_bmc_ip, Ok(out_of_sync));
+    for _ in 0..2 {
+        explorer.run_single_iteration().await?;
+        let report = stored_explorer_report(&pool, machine_id)
+            .await?
+            .expect("expected a site explorer health report");
+        let [alert] = report.alerts.as_slice() else {
+            panic!("expected only the clock alert, got {report:?}");
+        };
+        assert_eq!(alert.id.as_str(), "BmcClockOutOfSync");
+        assert_eq!(alert.target, Some(host_bmc_ip.to_string()));
+        assert_eq!(alert.classifications, vec![]);
+    }
+    let sent: Vec<_> = explorer
+        .endpoint_explorer()
+        .sent_ntp_servers
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(address, server)| (address.ip(), server.clone()))
+        .collect();
+    assert_eq!(sent, [(host_bmc_ip, "192.0.2.123".to_string())]);
+
+    explorer.insert_endpoint_result(host_bmc_ip, Ok(in_sync));
+    explorer.run_single_iteration().await?;
+    assert_eq!(stored_explorer_report(&pool, machine_id).await?, None);
+
+    Ok(())
+}
+
+#[sqlx_test]
 async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_path(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {

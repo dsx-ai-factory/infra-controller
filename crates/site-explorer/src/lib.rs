@@ -23,7 +23,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bmc_explorer::model_power_state;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
@@ -408,6 +408,27 @@ impl RecentBmcResets {
     }
 }
 
+const BMC_NTP_RETRY_INTERVAL: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct BmcNtpAttempts(Mutex<HashMap<IpAddr, Instant>>);
+
+impl BmcNtpAttempts {
+    fn try_start(&self, address: IpAddr, now: Instant) -> bool {
+        let mut attempts = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let waiting = attempts
+            .get(&address)
+            .is_some_and(|last| now.duration_since(*last) < BMC_NTP_RETRY_INTERVAL);
+        if !waiting {
+            attempts.insert(address, now);
+        }
+        !waiting
+    }
+}
+
 /// The SiteExplorer periodically runs [modules](machine_update_module::MachineUpdateModule) to initiate upgrades of machine components.
 /// On each iteration the SiteExplorer will:
 /// 1. collect the number of outstanding updates from all modules.
@@ -436,6 +457,7 @@ pub struct SiteExplorer {
     /// Backstops the persisted BMC-reset timestamps for the reset rate limit,
     /// so a reset whose timestamp write failed still throttles the next reset.
     recent_bmc_resets: RecentBmcResets,
+    bmc_ntp_attempts: BmcNtpAttempts,
 }
 
 impl db::TransactionVending for SiteExplorer {
@@ -522,6 +544,7 @@ impl SiteExplorer {
             work_lock_manager_handle,
             boot_order_tracker: BootOrderTracker::default(),
             recent_bmc_resets: RecentBmcResets::default(),
+            bmc_ntp_attempts: BmcNtpAttempts::default(),
         }
     }
 
@@ -906,6 +929,9 @@ impl SiteExplorer {
             new_health_report
                 .alerts
                 .extend(ep.report.power_state_alert(ep.address));
+            new_health_report
+                .alerts
+                .extend(ep.report.bmc_clock_alert(ep.address));
 
             let expected_machine = expected_endpoint_index.matched_expected_machine(&ep.address);
 
@@ -1917,6 +1943,7 @@ impl SiteExplorer {
         let mut txn = self.txn_begin().await?;
 
         let mut redfish_errors = Vec::new();
+        let mut out_of_sync_bmc_clocks = Vec::new();
         let mut insert_endpoint_attempts = 0;
         let mut endpoint_report_update_attempts = 0;
         let mut endpoint_error_update_attempts = 0;
@@ -1929,9 +1956,11 @@ impl SiteExplorer {
             let address = endpoint.target.ip();
             metrics.endpoint_explorations += 1;
             let mut redfish_error = None;
+            let mut clock_skew = None;
             match &result {
                 Ok(report) => {
                     metrics.endpoint_explorations_success += 1;
+                    clock_skew = report.bmc_clock_out_of_sync();
                     metrics
                         .endpoint_exploration_duration
                         .extend(report.last_exploration_latency);
@@ -2086,6 +2115,8 @@ impl SiteExplorer {
             // We wait until the end to add it to redfish_errors so we can move endpoint safely
             if let Some(e) = redfish_error {
                 redfish_errors.push((e, endpoint));
+            } else if let Some(skew) = clock_skew {
+                out_of_sync_bmc_clocks.push((skew, endpoint));
             }
         }
 
@@ -2121,6 +2152,9 @@ impl SiteExplorer {
         let remediate_start = Instant::now();
         for (e, endpoint) in redfish_errors {
             self.handle_redfish_error(&endpoint, metrics, &e).await;
+        }
+        for (skew, endpoint) in out_of_sync_bmc_clocks {
+            self.ensure_bmc_ntp(&endpoint, skew).await;
         }
         metrics.record_phase_latency(
             "update_explored_endpoints_remediate",
@@ -2162,6 +2196,50 @@ impl SiteExplorer {
             },
         });
         succeeded
+    }
+
+    async fn ensure_bmc_ntp(&self, endpoint: &Endpoint<'_>, clock_skew_seconds: i64) {
+        let Some(explored) = endpoint.last_explored else {
+            return;
+        };
+        if self.config.ntp_servers.is_empty()
+            || explored.preingestion_state != PreingestionState::Complete
+            || explored.pause_remediation
+            || !self
+                .bmc_ntp_attempts
+                .try_start(endpoint.target.ip(), Instant::now())
+        {
+            return;
+        }
+
+        let servers = self
+            .config
+            .ntp_servers
+            .iter()
+            .map(ToString::to_string)
+            .collect_vec();
+        let result = self
+            .bmc_client
+            .set_ntp_servers(
+                endpoint.target,
+                endpoint.iface,
+                Some(&explored.report),
+                &servers,
+            )
+            .await;
+        match result {
+            Ok(()) => tracing::info!(
+                %endpoint,
+                clock_skew_seconds,
+                "BMC clock is out of sync; sent it the site's NTP servers",
+            ),
+            Err(error) => tracing::warn!(
+                %endpoint,
+                clock_skew_seconds,
+                %error,
+                "BMC clock is out of sync and the site's NTP servers could not be set",
+            ),
+        }
     }
 
     pub async fn handle_redfish_error(
@@ -3516,6 +3594,20 @@ mod tests {
         let resets = RecentBmcResets::default();
         resets.record_ipmitool(addr, two_hours_ago);
         assert_eq!(Some(recent).max(resets.get(addr).ipmitool), Some(recent));
+    }
+
+    #[test]
+    fn bmc_ntp_attempts_wait_for_the_retry_interval_per_bmc() {
+        let attempts = BmcNtpAttempts::default();
+        let bmc: IpAddr = "192.0.2.1".parse().unwrap();
+        let other: IpAddr = "192.0.2.2".parse().unwrap();
+        let start = Instant::now();
+        let retry = start + BMC_NTP_RETRY_INTERVAL;
+
+        assert!(attempts.try_start(bmc, start));
+        assert!(!attempts.try_start(bmc, retry - Duration::from_secs(1)));
+        assert!(attempts.try_start(other, start));
+        assert!(attempts.try_start(bmc, retry));
     }
 
     /// Each BMC reset result updates the cumulative Event counter and writes a

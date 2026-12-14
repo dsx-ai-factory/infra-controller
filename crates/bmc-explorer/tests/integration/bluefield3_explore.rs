@@ -32,6 +32,12 @@ async fn explore_bluefield3_baseline() {
     assert_eq!(report.vendor, Some(bmc_vendor::BMCVendor::Nvidia));
     assert!(!report.systems.is_empty(), "systems must be present");
     assert_eq!(report.systems[0].serial_console_ssh_port, Some(2200));
+    assert!(
+        report.managers[0]
+            .clock_skew_seconds
+            .is_some_and(|skew| skew.abs() <= 5),
+        "manager clock skew must be read from DateTime"
+    );
     assert!(!report.chassis.is_empty(), "chassis must be present");
     assert!(
         report

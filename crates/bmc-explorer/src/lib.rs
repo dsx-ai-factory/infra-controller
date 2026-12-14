@@ -56,7 +56,7 @@ pub mod test_support;
 use std::collections::HashMap;
 use std::convert::identity;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use bmc_platform::ServiceRootIdentity;
 use carbide_network::BaseMac;
@@ -329,6 +329,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
     }
     let explored_system = &explored_systems[0];
 
+    let managers_requested_at = SystemTime::now();
     let mut managers = root
         .managers()
         .await
@@ -337,6 +338,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         .members()
         .await
         .map_err(Error::nv_redfish("managers members"))?;
+    let managers_read = managers_requested_at..SystemTime::now();
 
     let manager_index = primary_manager_index(&managers, Some(&explored_system.system))
         .ok_or_else(Error::bmc_not_provided("at least one manager"))?;
@@ -421,7 +423,8 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         })
         .unwrap_or_default();
 
-    let explored_manager = ExploredManager::explore(manager, &manager_explore_config).await?;
+    let explored_manager =
+        ExploredManager::explore(manager, managers_read, &manager_explore_config).await?;
 
     let pcie_devices = explored_chassis
         .pcie_devices(|chassis| match hw_type {
@@ -582,6 +585,7 @@ async fn build_powershelf_report<B: Bmc>(
     explored_inventories: ExploredInventories<B>,
     explored_component_integrities: ExploredComponentIntegrity<B>,
 ) -> Result<EndpointExplorationReport, Error<B>> {
+    let managers_requested_at = SystemTime::now();
     let manager = root
         .managers()
         .await
@@ -593,7 +597,9 @@ async fn build_powershelf_report<B: Bmc>(
         .into_iter()
         .next()
         .ok_or_else(Error::bmc_not_provided("at least one manager"))?;
-    let explored_manager = ExploredManager::explore(manager, &manager::Config::default()).await?;
+    let managers_read = managers_requested_at..SystemTime::now();
+    let explored_manager =
+        ExploredManager::explore(manager, managers_read, &manager::Config::default()).await?;
 
     let system = explored_chassis.synthesized_powershelf_system();
     let hardware_class = hardware_class(root, &system);

@@ -87,6 +87,7 @@ impl From<DpuConfig> for EndpointExplorationReport {
                 }],
                 firmware_version: None,
                 model: None,
+                clock_skew_seconds: None,
             }],
             systems: vec![ComputerSystem {
                 id: "Bluefield".to_string(),

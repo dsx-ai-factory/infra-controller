@@ -632,6 +632,26 @@ impl RedfishClient {
             })
     }
 
+    pub(super) async fn set_ntp_servers(
+        &self,
+        bmc_ip_address: SocketAddr,
+        bmc: EstablishedBmc,
+        report: Option<&EndpointExplorationReport>,
+        servers: &[String],
+    ) -> Result<(), EndpointExplorationError> {
+        let bmc = self
+            .connect_established(bmc_ip_address, bmc, identifying(report))
+            .await?;
+        let bmc_control = bmc
+            .bmc_control()
+            .map_err(|error| map_platform_error(error.into()))?;
+        bmc_control
+            .set_ntp_servers(servers)
+            .await
+            .map_err(map_platform_error)?;
+        Ok(())
+    }
+
     /// Turns secure boot off for the next boot. A platform without secure boot
     /// is an error, as the operator asked for it.
     pub(super) async fn disable_secure_boot(

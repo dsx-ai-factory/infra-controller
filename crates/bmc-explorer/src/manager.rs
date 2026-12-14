@@ -16,11 +16,14 @@
  */
 
 use std::num::TryFromIntError;
+use std::ops::Range;
 use std::str::FromStr;
+use std::time::SystemTime;
 
 use carbide_network::{deserialize_input_mac_to_address, is_locally_administered_mac};
 use model::site_explorer::{
     EthernetInterface as ModelEthernetInterface, Manager as ModelManager, UefiDevicePath,
+    clock_skew_seconds,
 };
 use nv_redfish::Bmc;
 use nv_redfish::ethernet_interface::EthernetInterface;
@@ -58,6 +61,7 @@ pub(crate) struct ExploredManager<B: Bmc> {
     pub(crate) manager: Manager<B>,
     pub(crate) eth_interfaces: Vec<EthernetInterface<B>>,
     ipmi_port: Option<u16>,
+    clock_skew_seconds: Option<i64>,
     pub(crate) host_interfaces: Option<Vec<HostInterface<B>>>,
     pub(crate) oem_dell_attributes: Option<DellAttributes<B>>,
     pub(crate) oem_lenovo_security_service: Option<LenovoSecurityService<B>>,
@@ -67,7 +71,11 @@ pub(crate) struct ExploredManager<B: Bmc> {
 }
 
 impl<B: Bmc> ExploredManager<B> {
-    pub(crate) async fn explore(manager: Manager<B>, config: &Config) -> Result<Self, Error<B>> {
+    pub(crate) async fn explore(
+        manager: Manager<B>,
+        manager_read: Range<SystemTime>,
+        config: &Config,
+    ) -> Result<Self, Error<B>> {
         let eth_interfaces = manager
             .ethernet_interfaces()
             .await
@@ -172,10 +180,18 @@ impl<B: Bmc> ExploredManager<B> {
                 })
             });
 
+        let clock_skew_seconds = manager
+            .raw()
+            .date_time
+            .flatten()
+            .and_then(|bmc_time| SystemTime::try_from(bmc_time).ok())
+            .map(|bmc_time| clock_skew_seconds(bmc_time, manager_read.start, manager_read.end));
+
         Ok(Self {
             manager,
             eth_interfaces,
             ipmi_port,
+            clock_skew_seconds,
             host_interfaces,
             oem_dell_attributes,
             oem_lenovo_security_service,
@@ -258,6 +274,7 @@ impl<B: Bmc> ExploredManager<B> {
             ipmi_port: self.ipmi_port,
             model: raw.model.clone().flatten(),
             firmware_version: raw.firmware_version.clone().flatten(),
+            clock_skew_seconds: self.clock_skew_seconds,
         })
     }
 }

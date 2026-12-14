@@ -354,6 +354,7 @@ mod tests {
                 }],
                 firmware_version: None,
                 model: None,
+                clock_skew_seconds: None,
             }],
             ..Default::default()
         }

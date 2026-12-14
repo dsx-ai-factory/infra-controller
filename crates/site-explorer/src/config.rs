@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::net::IpAddr;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -53,6 +54,8 @@ pub struct SiteExplorerConfig {
     /// `[fnn.admin_vpc].enabled`; this is not an independent `[site_explorer]` setting.
     #[serde(skip)]
     pub admin_fnn_enabled: bool,
+    #[serde(skip)]
+    pub ntp_servers: Vec<IpAddr>,
     /// The interval at which site explorer runs.
     #[serde(
         default = "SiteExplorerConfig::default_run_interval",
@@ -311,6 +314,7 @@ impl Default for SiteExplorerConfig {
             enabled: Self::default_enabled(),
             retained_boot_interface_window: None,
             admin_fnn_enabled: false,
+            ntp_servers: vec![],
             run_interval: Self::default_run_interval(),
             concurrent_explorations: Self::default_concurrent_explorations(),
             explorations_per_run: Self::default_explorations_per_run(),
@@ -351,6 +355,7 @@ impl PartialEq for SiteExplorerConfig {
             enabled,
             retained_boot_interface_window,
             admin_fnn_enabled,
+            ntp_servers,
             run_interval,
             concurrent_explorations,
             explorations_per_run,
@@ -382,6 +387,7 @@ impl PartialEq for SiteExplorerConfig {
         enabled.load(AtomicOrdering::Relaxed) == other.enabled.load(AtomicOrdering::Relaxed)
             && *retained_boot_interface_window == other.retained_boot_interface_window
             && *admin_fnn_enabled == other.admin_fnn_enabled
+            && *ntp_servers == other.ntp_servers
             && *run_interval == other.run_interval
             && *concurrent_explorations == other.concurrent_explorations
             && *explorations_per_run == other.explorations_per_run
