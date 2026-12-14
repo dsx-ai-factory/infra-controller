@@ -293,23 +293,6 @@ impl OtlpSink {
     }
 }
 
-#[cfg(test)]
-impl OtlpSink {
-    pub(crate) fn capture_metrics(
-        emit: impl FnOnce(Arc<Self>),
-    ) -> crate::otlp::collector_metrics::ExportMetricsServiceRequest {
-        let sink = Arc::new(Self::new_for_bench_with_diagnostics(
-            Arc::new(super::event_mapper::OpenBmcEventMapper),
-            false,
-        ));
-        emit(sink.clone());
-        let batch: Vec<_> = std::iter::from_fn(|| sink.metrics_queue.pop())
-            .map(|(_, metric)| metric)
-            .collect();
-        crate::otlp::convert::build_queued_metrics_export_request(&batch, 123, "test")
-    }
-}
-
 #[cfg(feature = "bench-hooks")]
 impl OtlpSink {
     pub fn new_for_bench(mapper: Arc<dyn RedfishEventMapper>) -> Self {
