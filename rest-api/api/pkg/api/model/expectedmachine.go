@@ -137,7 +137,8 @@ func (i APIExpectedMachineInterface) Validate() error {
 			cdbm.ExpectedInterfaceRoleDpuBmc, cdbm.ExpectedInterfaceRoleHostBmc, cdbm.ExpectedInterfaceRoleDpuLoopback)),
 		validation.Field(&i.IPAllocation, validation.NilOrNotEmpty, validation.In(
 			cdbm.ExpectedInterfaceIPAllocationUnspecified, cdbm.ExpectedInterfaceIPAllocationDynamic,
-			cdbm.ExpectedInterfaceIPAllocationFixed, cdbm.ExpectedInterfaceIPAllocationRetained)),
+			cdbm.ExpectedInterfaceIPAllocationFixed, cdbm.ExpectedInterfaceIPAllocationRetained,
+			cdbm.ExpectedInterfaceIPAllocationPreserved)),
 	)
 	if err != nil {
 		return err
@@ -148,9 +149,9 @@ func (i APIExpectedMachineInterface) Validate() error {
 			if i.FixedIP == nil {
 				return validation.Errors{"fixedIp": errors.New("is required for Fixed allocation")}
 			}
-		case cdbm.ExpectedInterfaceIPAllocationDynamic, cdbm.ExpectedInterfaceIPAllocationRetained:
+		case cdbm.ExpectedInterfaceIPAllocationDynamic, cdbm.ExpectedInterfaceIPAllocationRetained, cdbm.ExpectedInterfaceIPAllocationPreserved:
 			if i.FixedIP != nil {
-				return validation.Errors{"fixedIp": errors.New("cannot be combined with Dynamic or Retained allocation")}
+				return validation.Errors{"fixedIp": errors.New("cannot be combined with Dynamic, Retained, or Preserved allocation")}
 			}
 		}
 	}
@@ -341,11 +342,13 @@ type APIHostLifecycleProfile struct {
 	// DisableLockdown, when true, skips locking down the server during host
 	// lifecycle management. When omitted, the existing value is preserved.
 	DisableLockdown *bool `json:"disableLockdown"`
-	// RetainHBNConfigOnBoot, when true, designates the machine to retain HBN
-	// config on boot even if NICo is unavailable. The
-	// machine must declare a DPU BMC and a DPU OS interface, and the host BMC
-	// and both DPU interfaces must then use a fixed or retained IP allocation. When
-	// omitted, the existing value is preserved.
+	// RetainHBNConfigOnBoot records the offline-boot designation and validates
+	// management addresses; HBN persistence is configured separately. The host
+	// BMC and any DPU BMC/OS declarations need Fixed, Retained, or Preserved.
+	// Only an explicit Ignore DPU policy waives the DPU declarations. Preserved
+	// DPU management declarations require a MAC, and DHCP-based addresses must
+	// be learned before offline boot. Omission preserves the designation on
+	// PATCH; create and full replacement default to no designation.
 	RetainHBNConfigOnBoot *bool `json:"retainHbnConfigOnBoot"`
 }
 

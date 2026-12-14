@@ -36961,7 +36961,7 @@ components:
           type:
             - boolean
             - 'null'
-          description: When true, the machine is designated to retain HBN configuration on boot. This allows the machine to boot while NICO's DHCP and gRPC services are unavailable. A designated machine must declare a dpu_bmc and a dpu_os interface, and requires a fixed or retained IP allocation on the host BMC and on both DPU interfaces. A machine whose dpuPolicy attaches no DPU declares neither. When omitted, the existing value is preserved.
+          description: When true, records the offline-boot designation and validates management address declarations; configure HBN persistence separately. The host BMC and any declared `DpuBmc` or `DpuOs` must use `Fixed`, `Retained`, or `Preserved` allocation. Both DPU declarations are required unless this machine explicitly sets `dpuPolicy` to `Ignore`; inheriting a Site-level `Ignore` does not waive them. A `Preserved` DPU management declaration must include a MAC address. DHCP-based addresses must be learned before an offline boot; selecting the policy does not convert an active `Dynamic` lease. False removes the designation. Omission or null preserves it on PATCH; create and full replacement default to no designation.
     ExpectedMachineInterface:
       title: ExpectedMachineInterface
       type: object
@@ -37023,8 +37023,19 @@ components:
           description: Interface owner. On create, omission, null, or Unspecified means Host. On update, omission or null preserves a matching stored role; preserving DpuLoopback requires an unchanged MAC and fixedIp, so changing its address requires explicit DpuLoopback. Unspecified resets the role to Host. At most one HostBmc is allowed, with the same MAC as bmcMacAddress.
         ipAllocation:
           type: [string, 'null']
-          enum: [Unspecified, Dynamic, Fixed, Retained, null]
-          description: On create, omission, null, or Unspecified infers Fixed from fixedIp, otherwise Retained for HostBmc and Dynamic for other roles. On update, omission or null preserves a matching stored policy while fixedIp presence is unchanged; Unspecified resets inference. Fixed requires fixedIp; Dynamic and Retained forbid it. DpuLoopback supports only Fixed and requires an address in the non-auto-assign partition of the Site's lo-ip or lo-ip-v6 pool. Other explicit Fixed, inferred DPU Fixed, and inferred HostBmc Fixed with a segment constraint require a containing managed prefix; legacy Host or inferred HostBmc Fixed without a constraint may use static assignments. Retained keeps a DHCP-allocated address for the interface row lifetime.
+          enum: [Unspecified, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            On create, omission, null, or `Unspecified` infers `Fixed` from `fixedIp`, otherwise `Retained` for `HostBmc` and `Dynamic` for other roles. On update, Core preserves a matching stored policy when `ipAllocation` is omitted or null and `fixedIp` presence is unchanged; `Unspecified` resets inference. REST stores submitted declarations and later synchronizes the declarations Core reports. An inferred policy can still read back as null.
+
+            `Fixed` requires `fixedIp`; `Dynamic`, `Retained`, and `Preserved` forbid it. `DpuLoopback` supports only `Fixed` and requires an address in the non-auto-assign partition of the Site's `lo-ip` or `lo-ip-v6` pool. Other explicit `Fixed`, inferred DPU `Fixed`, and inferred `HostBmc` `Fixed` with a segment constraint require a containing managed prefix. Legacy `Host` or inferred `HostBmc` `Fixed` without a constraint can use static assignments.
+
+            `Retained` keeps a DHCP address for the lifetime of Core's machine-interface record. `Preserved` reserves each family's first stateful DHCP address for the MAC, even after that record is deleted. If the declaration still selects `Preserved`, a new lifetime restores the address on its first stateful request when the address fits the selected segment and `networkSegmentType`. An incompatible selection fails without releasing the reservation. A segment configured for reserved addresses only can restore an existing reservation but cannot supply a fresh address. Existing stateful allocations stay unchanged; SLAAC and DHCPv6 INFORMATION-REQUEST do not initialize the policy.
+
+            An explicit `Fixed`, `Retained`, or `Dynamic` policy releases a family's reservation only with a successful new infrastructure allocation for that family. Omitting the policy, sending `Unspecified`, or allocating in a Tenant segment leaves the infrastructure reservation in place.
+
+            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A MAC is needed to apply the policy; a declaration identified only by Astra names remains inventory until a MAC is supplied, except for the stricter `retainHbnConfigOnBoot` requirements. `HostBmc` uses `bmcMacAddress`.
+
+            For `HostBmc`, a nonempty top-level `bmcIpAddress` selects automatic inference and overrides the nested policy. On full replacement, Core can ignore an unchanged scalar copied from its previous record. To select `Preserved`, omit `bmcIpAddress` on create or replacement; when changing an addressed BMC by PATCH, send `bmcIpAddress: ""` together with the nested policy so REST also clears its stored address.
     ExpectedMachineInterfaceIdentifier:
       title: ExpectedMachineInterfaceIdentifier
       type: object
