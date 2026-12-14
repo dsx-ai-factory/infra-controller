@@ -204,6 +204,12 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
 
 All fields are documented with inline comments in the file.
 
+The example uses legacy pool declarations in site TOML, which remain accepted
+with deprecation warnings. Prefer putting `[pools.<name>]` tables in the file
+selected by `initial_objects_file` for new deployments. Keep the required pool
+inventory in either case. See [Resource Pool Backends](../configuration/resource-pool-backends.md)
+for the file layout and Helm mounts.
+
 Define the site networks to create at startup using the
 [Initial Network Configuration](../provisioning/ip-and-network-configuration.md#initial-network-configuration)
 requirements. An IPv4 prefix requires a gateway; an IPv6-only definition can
