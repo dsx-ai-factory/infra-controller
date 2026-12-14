@@ -966,6 +966,9 @@ mod tests {
     use bmc_mock::mac_address_pool::{Config, MacAddressPool, PoolConfig};
     use bmc_mock::{DpuMachineInfo, DpuSettings, RackInfo, RackType};
     use carbide_test_support::{Check, check_values};
+    use carbide_uuid::machine::{DpuMachineId, MachineId, MachineIdSource, MachineType};
+    use model::hardware_info::HardwareInfo;
+    use model::machine::capabilities::MachineCapabilitiesSet;
 
     use super::*;
 
@@ -1239,6 +1242,40 @@ mod tests {
                 ),
             ],
             "Wiwynn DPUs must report their distinct expected PCI locations",
+        );
+    }
+
+    #[test]
+    fn wiwynn_gb200_capabilities_match_the_rack_fixture() {
+        let host = host_for_platform(HardwareType::WiwynnGB200Nvl);
+        let MachineInfo::Host(host_info) = &host else {
+            panic!("expected a host");
+        };
+        let dpus = (1..=host_info.dpus.len())
+            .map(|hash| MachineId::new(MachineIdSource::Tpm, [hash as u8; 32], MachineType::Dpu))
+            .map(|id| DpuMachineId::try_from(id).expect("DPU machine ID"))
+            .collect();
+        let hardware_info = HardwareInfo::try_from(for_machine(&host)).expect("valid discovery");
+        let caps = MachineCapabilitiesSet::from_hardware_info(&hardware_info, None, dpus, &[]);
+
+        let mut summary = Vec::new();
+        summary.extend(caps.cpu.iter().map(|c| ("CPU", c.name.as_str(), c.count)));
+        summary.extend(caps.gpu.iter().map(|c| ("GPU", c.name.as_str(), c.count)));
+        summary.extend(
+            caps.memory
+                .iter()
+                .map(|c| ("Memory", c.name.as_str(), c.count)),
+        );
+        summary.extend(caps.dpu.iter().map(|c| ("DPU", c.name.as_str(), c.count)));
+        summary.sort();
+        assert_eq!(
+            summary,
+            [
+                ("CPU", "Neoverse-V2", 2),
+                ("DPU", "DPU", 2),
+                ("GPU", "NVIDIA GB200", 4),
+                ("Memory", "LPDDR5", 1),
+            ],
         );
     }
 
