@@ -81,6 +81,8 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+use serde_json::{Value, json};
+
 use crate::error::DpfError;
 use crate::types::{
     DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME, DOCA_HBN_SERVICE_NETWORK,
@@ -143,13 +145,22 @@ impl ServiceVpcSlots {
         (index < self.count).then(|| ServiceVpcSlot(index).bridge_name())
     }
 
-    /// Appends one IPAM-disabled SF listener and its bridge-specific NAD per slot.
+    /// Appends one IPAM-disabled SF listener and its bridge-specific NAD per slot, supplying
+    /// the MTU through Multus so DPF can configure listeners without a ServiceChain.
     /// These server interfaces receive exact reservations from NICo rather than requesting CNI leases.
+    ///
+    /// # Arguments
+    /// * `self` - Fixed slots to provision. Zero slots leave the service unchanged.
+    /// * `service` - DHCP service whose Multus networks annotation is set to the slot listeners.
     pub fn append_dhcp_interfaces(self, service: &mut ServiceDefinition) {
+        let mut networks = Vec::with_capacity(self.count as usize);
         // Keep the netdev and NAD identities together so attachment references cannot drift.
         for slot in self.slots() {
+            let name = slot.dhcp_interface_name();
+            // DPF merges by interface name and supplies the deployment-specific NAD reference.
+            networks.push(json!({"interface": name, "cni-args": {"mtu": SERVICE_VPC_MTU}}));
             service.interfaces.push(ServiceInterface {
-                name: slot.dhcp_interface_name(),
+                name,
                 network: slot.dhcp_nad_name(),
             });
             service.service_nads.push(ServiceNAD {
@@ -159,6 +170,17 @@ impl ServiceVpcSlots {
                 ipam: Some(false),
                 mtu: Some(SERVICE_VPC_MTU),
             });
+        }
+
+        // Without CNI arguments for each unchained listener, DPF leaves invalid-network on the Pod.
+        if !networks.is_empty() {
+            let annotations = service
+                .service_daemon_set_annotations
+                .get_or_insert_default();
+            annotations.insert(
+                "k8s.v1.cni.cncf.io/networks".to_owned(),
+                Value::Array(networks).to_string(),
+            );
         }
     }
 
@@ -411,6 +433,40 @@ mod tests {
         let mut service = ServiceDefinition::new(DHCP_SERVER_SERVICE_NAME, "repo", "chart", "1");
         slots.append_dhcp_interfaces(&mut service);
         service
+    }
+
+    /// Verifies that only fixed DHCP listeners get explicit MTUs so DPF can configure them
+    /// without overriding the chained interface or the deployment-specific NAD names.
+    #[test]
+    fn dhcp_multus_settings_cover_only_slot_listeners() {
+        carbide_test_support::value_scenarios!(
+            run = |count| {
+                // Start with the ordinary PF listener whose ServiceChain supplies its MTU.
+                let mut dhcp = ServiceDefinition::new(DHCP_SERVER_SERVICE_NAME, "repo", "chart", "1");
+                dhcp.interfaces.push(ServiceInterface {
+                    name: "d_pf0hpf_if".into(),
+                    network: "mybrsfc-dhcp".into(),
+                });
+
+                // Render the typed DPUServiceConfiguration consumed by DPF.
+                let slots = ServiceVpcSlots::new(count).expect("valid slot count");
+                slots.append_dhcp_interfaces(&mut dhcp);
+                let config = crate::build_service_configuration(&dhcp, "ns", "", &Default::default());
+                let daemon_set = config.spec.service_configuration?.service_daemon_set?;
+                let annotations = daemon_set.annotations?;
+                let networks = annotations.get("k8s.v1.cni.cncf.io/networks")?;
+                Some(serde_json::from_str::<Value>(networks).expect("valid Multus networks"))
+            };
+            "DHCP network selections" {
+                // Disabled slots must leave DPF in charge of the ordinary listener.
+                0 => None,
+                // Every direct listener needs its own settings for DPF to remove invalid-network.
+                2 => Some(json!([
+                    {"interface": "d_iface_svc_0", "cni-args": {"mtu": 9000}},
+                    {"interface": "d_iface_svc_1", "cni-args": {"mtu": 9000}},
+                ])),
+            }
+        );
     }
 
     /// Verifies slot names, bridges and both service attachments agree so empty slots are usable.
