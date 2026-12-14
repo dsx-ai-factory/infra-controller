@@ -263,7 +263,7 @@ This is the recommended workflow for changing a Tenant's routing profile using t
 
    By default this request will return only 20 results at a time. Users can append the query parameters `pageSize=<value>` and `pageNumber=<value>` to the URL to control how many results are returned and which page of results they see. Ex: `GET /v2/org/example-provider/nico/site/routing-profile?siteId=497f6eca-6276-4993-bfeb-53cbbbba6f08&pageSize=50&pageNumber=2`.
 
-   Users may add the optional `internal` and `minimumAccessTier` query parameters to filter the list. Providers can also access a single routing profile definition at `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. Retrieving one by name, or setting `minimumAccessTier` below the default's tier, fails with HTTP 403 for Tenant users.
+   Users may add the optional `internal` and `minimumAccessTier` query parameters to filter the list. Both Providers and privileged `TENANT_ADMIN` users can retrieve a single routing profile definition by name by making a call to `GET /v2/org/{org}/nico/site/routing-profile/{profileName}?siteId=<site-id>`. For Tenant users, retrieving a profile whose access tier is below the Tenant's default (treating a profile with an unset tier as zero) or setting `minimumAccessTier` below that default fails with HTTP 403.
 
 3. Confirm that the Tenant has no active FNN VPCs.
 
