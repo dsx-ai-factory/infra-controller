@@ -741,3 +741,21 @@ func TestAPIInterfaceCreateOrUpdateRequest_VpcIPFamilyMode(t *testing.T) {
 		})
 	}
 }
+
+// TestNewAPIInterfaceDpuMachineID verifies the resolved DPU is reported and stays null until known.
+func TestNewAPIInterfaceDpuMachineID(t *testing.T) {
+	dpuMachineID := "fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg"
+
+	resolved := NewAPIInterface(&cdbm.Interface{
+		ID:           uuid.New(),
+		InstanceID:   uuid.New(),
+		DpuMachineID: &dpuMachineID,
+	})
+	require.NotNil(t, resolved.DpuMachineID)
+	assert.Equal(t, dpuMachineID, *resolved.DpuMachineID)
+
+	unresolved := NewAPIInterface(&cdbm.Interface{ID: uuid.New(), InstanceID: uuid.New()})
+	data, err := json.Marshal(unresolved)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"dpuMachineId":null`)
+}

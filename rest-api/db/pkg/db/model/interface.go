@@ -129,6 +129,7 @@ type Interface struct {
 	VirtualFunctionID    *int                           `bun:"virtual_function_id"`
 	RequestedIpAddress   *string                        `bun:"requested_ip_address"`
 	MacAddress           *string                        `bun:"mac_address"`
+	DpuMachineID         *string                        `bun:"dpu_machine_id"`
 	IPAddresses          []string                       `bun:"ip_addresses,type:text[]"`
 	IPPrefixes           []string                       `bun:"ip_prefixes,type:text[]"`
 	InlineRoutingProfile *InterfaceInlineRoutingProfile `bun:"inline_routing_profile,type:jsonb"`
@@ -224,6 +225,7 @@ type InterfaceUpdateInput struct {
 	RequestedIpAddress   *string
 	InlineRoutingProfile *InterfaceInlineRoutingProfile
 	MacAddress           *string
+	DpuMachineID         *string
 	IpAddresses          []string
 	IPPrefixes           []string // Nil preserves stored prefixes; an empty slice clears them.
 	Status               *string
@@ -256,6 +258,7 @@ type InterfaceClearInput struct {
 	RequestedIpAddress   bool
 	InlineRoutingProfile bool
 	MacAddress           bool
+	DpuMachineID         bool
 	Device               bool
 	DeviceInstance       bool
 	VirtualFunctionID    bool
@@ -572,6 +575,11 @@ func (ifcd InterfaceSQLDAO) Update(ctx context.Context, tx *db.Tx, input Interfa
 		updatedFields = append(updatedFields, "mac_address")
 		cotel.SetAttribute(interfaceDAOSpan, attribute.String("mac_address", *input.MacAddress))
 	}
+	if input.DpuMachineID != nil {
+		is.DpuMachineID = input.DpuMachineID
+		updatedFields = append(updatedFields, "dpu_machine_id")
+		cotel.SetAttribute(interfaceDAOSpan, attribute.String("dpu_machine_id", *input.DpuMachineID))
+	}
 	if input.IpAddresses != nil {
 		for _, ipAddress := range input.IpAddresses {
 			_, parseErr := netip.ParseAddr(ipAddress)
@@ -776,6 +784,10 @@ func (ifcd InterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input Interfac
 	if input.MacAddress {
 		i.MacAddress = nil
 		updatedFields = append(updatedFields, "mac_address")
+	}
+	if input.DpuMachineID {
+		i.DpuMachineID = nil
+		updatedFields = append(updatedFields, "dpu_machine_id")
 	}
 	if input.Device {
 		i.Device = nil

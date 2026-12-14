@@ -29881,6 +29881,13 @@ components:
             - string
             - 'null'
           description: 'MAC address of the Interface'
+        dpuMachineId:
+          type:
+            - string
+            - 'null'
+          readOnly: true
+          description: ID of the DPU that serves the Interface, as resolved by the Site Controller. Null until resolved, for host in-band Interfaces, and when the configured device does not resolve to a DPU. While an Interface update is pending, the last resolved value is kept.
+          example: fm100dsvstfujf6mis0gpsoi81tadmllicv7rqo4s7gc16gi0t2478672vg
         ipAddresses:
           type:
             - array
