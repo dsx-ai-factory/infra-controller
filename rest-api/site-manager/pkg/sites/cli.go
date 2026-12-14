@@ -9,6 +9,8 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	cli "github.com/urfave/cli/v2"
+
+	"github.com/NVIDIA/infra-controller/rest-api/site-manager/internal/authz"
 )
 
 const (
@@ -23,6 +25,23 @@ func NewCommand() *cli.Command {
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "creds-manager-client-cert-path", EnvVars: []string{"CREDS_MANAGER_CLIENT_CERT_PATH"}, Usage: "Client certificate for Certificate Manager; optional, requires matching key path"},
 			&cli.StringFlag{Name: "creds-manager-client-key-path", EnvVars: []string{"CREDS_MANAGER_CLIENT_KEY_PATH"}, Usage: "Client private key for Certificate Manager; optional, requires matching certificate path"},
+			&cli.StringFlag{
+				Name:    "authorization-mode",
+				Value:   string(authz.ModeDisabled),
+				EnvVars: []string{"SITE_AUTH_MODE"},
+				Usage: "DISABLED serves the Site routes to anyone, the default; AUDIT logs rejected " +
+					"callers and serves them anyway; ENFORCE rejects them. AUDIT and ENFORCE require --client-ca-file",
+			},
+			&cli.StringSliceFlag{
+				Name:    "allowed-identities",
+				EnvVars: []string{"SITE_AUTH_ALLOWED_IDENTITIES"},
+				Usage:   "Exact SPIFFE workload URIs allowed to call the Site routes; repeat or comma-separate; required in ENFORCE",
+			},
+			&cli.StringFlag{
+				Name:    "client-ca-file",
+				EnvVars: []string{"SITE_AUTH_CLIENT_CA_FILE"},
+				Usage:   "CA bundle that signs caller certificates; required unless --authorization-mode is DISABLED",
+			},
 			&cli.BoolFlag{
 				Name:  "debug",
 				Usage: "Log debug message to stderr",
@@ -113,6 +132,11 @@ func NewCommand() *cli.Command {
 				tlsCertPath:            c.String("tls-cert-path"),
 				namespace:              c.String("namespace"),
 				otpDuration:            time.Duration(otpHrs) * time.Hour,
+				authorization: authz.Config{
+					Mode:              authz.Mode(c.String("authorization-mode")),
+					AllowedIdentities: c.StringSlice("allowed-identities"),
+					ClientCAFile:      c.String("client-ca-file"),
+				},
 			}
 			log.Info().Msg("configuring Site Manager server")
 			crdClient, err := newCRDClient()

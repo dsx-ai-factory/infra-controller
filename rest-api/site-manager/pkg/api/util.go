@@ -21,4 +21,8 @@ type Route struct {
 	Path    string
 	Method  string
 	Handler RequestHandler
+
+	// RequireIdentity gates the route on the caller's authenticated SPIFFE
+	// identity.
+	RequireIdentity bool
 }
