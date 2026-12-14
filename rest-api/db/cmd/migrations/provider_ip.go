@@ -44,7 +44,7 @@ func providerIPExportCommand(session *db.Session) *cli.Command {
 	return &cli.Command{
 		Name:        "export-provider-ip-allocations",
 		Usage:       "print ordered Core source registration and grant import requests for one Site",
-		Description: "Exports live provider IP Blocks and their live child bindings from one REST database snapshot. Each calls[].request is protobuf JSON for its method. An empty Site returns an empty calls list. Quiesce allocation and child changes before taking the snapshot used for cutover.",
+		Description: "Exports live provider IP Blocks and their live child bindings from one REST database snapshot. Each calls[].request is protobuf JSON for its method. An empty Site returns an empty calls list. Quiesce allocation and child changes before taking the cutover snapshot. Resolve any child marked missing on its Site before exporting.",
 		Flags:       []cli.Flag{&cli.StringFlag{Name: "site", Usage: "REST Site UUID", Required: true}},
 		Action: func(c *cli.Context) error {
 			siteID, err := uuid.Parse(c.String("site"))
@@ -180,7 +180,7 @@ func readProviderIPGrants(ctx context.Context, tx *bun.Tx, site *model.Site, byI
 
 func readProviderIPChildren(ctx context.Context, tx *bun.Tx, siteID uuid.UUID, grantIDs []uuid.UUID, byID map[uuid.UUID]*model.IPBlock, grants map[uuid.UUID]*corev1.ProviderIpGrantRequest) error {
 	var subnets []model.Subnet
-	err := tx.NewSelect().Model(&subnets).Column("id", "controller_network_segment_id", "site_id", "tenant_id", "ipv4_block_id").
+	err := tx.NewSelect().Model(&subnets).Column("id", "controller_network_segment_id", "site_id", "tenant_id", "ipv4_block_id", "is_missing_on_site").
 		Where("su.ipv4_block_id IN (?)", bun.In(grantIDs)).Order("su.id").Scan(ctx)
 	if err != nil {
 		return err
@@ -190,10 +190,13 @@ func readProviderIPChildren(ctx context.Context, tx *bun.Tx, siteID uuid.UUID, g
 		if subnet.SiteID != siteID || subnet.TenantID != *byID[id].TenantID {
 			return fmt.Errorf("site or tenant mismatch between Subnet %s and grant %s", subnet.ID, id)
 		}
+		if subnet.IsMissingOnSite {
+			return fmt.Errorf("cannot bind Subnet %s to grant %s: inventory reports it missing on Site %s", subnet.ID, id, siteID)
+		}
 		grants[id].ExistingSubnetIds = append(grants[id].ExistingSubnetIds, &corev1.NetworkSegmentId{Value: subnet.GetSiteID().String()})
 	}
 	var children []model.VpcPrefix
-	err = tx.NewSelect().Model(&children).Column("id", "site_id", "tenant_id", "ip_block_id").
+	err = tx.NewSelect().Model(&children).Column("id", "site_id", "tenant_id", "ip_block_id", "is_missing_on_site").
 		Where("vp.ip_block_id IN (?)", bun.In(grantIDs)).Order("vp.id").Scan(ctx)
 	if err != nil {
 		return err
@@ -202,6 +205,9 @@ func readProviderIPChildren(ctx context.Context, tx *bun.Tx, siteID uuid.UUID, g
 		id := *child.IPBlockID
 		if child.SiteID != siteID || child.TenantID != *byID[id].TenantID {
 			return fmt.Errorf("site or tenant mismatch between VPC Prefix %s and grant %s", child.ID, id)
+		}
+		if child.IsMissingOnSite {
+			return fmt.Errorf("cannot bind VPC Prefix %s to grant %s: inventory reports it missing on Site %s", child.ID, id, siteID)
 		}
 		grants[id].ExistingVpcPrefixIds = append(grants[id].ExistingVpcPrefixIds, &corev1.VpcPrefixId{Value: child.ID.String()})
 	}

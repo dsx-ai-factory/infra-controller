@@ -68,7 +68,7 @@ func TestProviderIPExportCommand(t *testing.T) {
 	require.NoError(t, err)
 	vpc := model.TestBuildVPC(t, session, "vpc", provider, childTenant, site, nil, nil, nil, model.VpcStatusReady, user, nil)
 	segmentID := uuid.New()
-	_, err = model.NewSubnetDAO(session).Create(ctx, nil, model.SubnetCreateInput{
+	subnet, err := model.NewSubnetDAO(session).Create(ctx, nil, model.SubnetCreateInput{
 		Name: "subnet", SiteID: site.ID, TenantID: childTenant.ID, Org: childTenant.Org, VpcID: vpc.ID,
 		IPv4BlockID: &child.ID, IPv4Prefix: new("10.2.0.0"), PrefixLength: 28, ControllerNetworkSegmentID: &segmentID,
 		Status: model.SubnetStatusReady, CreatedBy: user.ID,
@@ -84,6 +84,20 @@ func TestProviderIPExportCommand(t *testing.T) {
 		app := &cli.App{Writer: &out, Commands: []*cli.Command{newDBCommand(nil, session)}}
 		err := app.RunContext(ctx, []string{"nico", "db", "export-provider-ip-allocations", "--site", id.String()})
 		return out.Bytes(), err
+	}
+	checkMissingChild := func(row any, id uuid.UUID) func(*testing.T) {
+		return func(t *testing.T) {
+			_, err := session.DB.NewUpdate().Model(row).Set("is_missing_on_site = TRUE").WherePK().Exec(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := session.DB.NewUpdate().Model(row).Set("is_missing_on_site = FALSE").WherePK().Exec(ctx)
+				require.NoError(t, err)
+			})
+			data, err := run(site.ID)
+			require.ErrorContains(t, err, id.String())
+			require.ErrorContains(t, err, "missing on Site")
+			require.Empty(t, data)
+		}
 	}
 	cases := []struct {
 		name  string
@@ -124,6 +138,8 @@ func TestProviderIPExportCommand(t *testing.T) {
 			require.Len(t, g.ExistingVpcPrefixIds, 1)
 			require.Equal(t, prefix.ID.String(), g.ExistingVpcPrefixIds[0].Value)
 		}},
+		{"Subnet missing on Site reports its REST ID", checkMissingChild(subnet, subnet.ID)},
+		{"VPC Prefix missing on Site reports its REST ID", checkMissingChild(prefix, prefix.ID)},
 		{"source-only Site omits empty import", func(t *testing.T) {
 			data, err := run(otherSite.ID)
 			require.NoError(t, err)
@@ -141,6 +157,18 @@ func TestProviderIPExportCommand(t *testing.T) {
 			})
 			data, err := run(otherSite.ID)
 			require.ErrorContains(t, err, otherRoot.ID.String())
+			require.Empty(t, data)
+		}},
+		{"grant and Allocation disagree on the recipient tenant", func(t *testing.T) {
+			_, err := session.DB.NewUpdate().Model(child).Set("tenant_id = ?", parentTenant.ID).WherePK().Exec(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := session.DB.NewUpdate().Model(child).Set("tenant_id = ?", childTenant.ID).WherePK().Exec(ctx)
+				require.NoError(t, err)
+			})
+			data, err := run(site.ID)
+			require.ErrorContains(t, err, childConstraint.ID.String())
+			require.ErrorContains(t, err, child.ID.String())
 			require.Empty(t, data)
 		}},
 		{"incomplete Allocation fails without printing partial registration calls", func(t *testing.T) {
