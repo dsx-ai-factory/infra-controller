@@ -47,7 +47,7 @@ fn for_dpu(dpu: &DpuMachineInfo) -> DiscoveryInfo {
         | HardwareType::GenericAmi
         | HardwareType::HpeProliantDl380aGen11
         | HardwareType::GenericSupermicro
-        | HardwareType::SupermicroServer => bluefield3(dpu),
+        | HardwareType::SupermicroSys221hTnr => bluefield3(dpu),
         HardwareType::LiteOnPowerShelf
         | HardwareType::DeltaPowerShelf
         | HardwareType::NvidiaSwitchNd5200Ld
@@ -97,7 +97,7 @@ fn for_host(host: &HostMachineInfo) -> DiscoveryInfo {
         HardwareType::HpeProliantDl380aGen11 => hpe_proliant(host),
         HardwareType::GenericAmi
         | HardwareType::GenericSupermicro
-        | HardwareType::SupermicroServer
+        | HardwareType::SupermicroSys221hTnr
         | HardwareType::NvidiaDgxVr => DiscoveryInfo::default(),
         HardwareType::LiteOnPowerShelf
         | HardwareType::DeltaPowerShelf
@@ -1207,7 +1207,7 @@ mod tests {
             HardwareType::GenericAmi,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::GenericSupermicro,
-            HardwareType::SupermicroServer,
+            HardwareType::SupermicroSys221hTnr,
         ];
 
         for platform in platforms {

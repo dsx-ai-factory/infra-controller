@@ -24,25 +24,29 @@ use serde_json::json;
 use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
-/// A Supermicro rack server as its BMC presents it: the system, manager and
-/// chassis are all "1", the manager carries the Supermicro OEM block, and the
-/// rack-mount chassis reports the same serial as the system.
-pub(crate) struct SupermicroServer<'a> {
+/// A Supermicro SYS-221H-TNR rack server (X13DEM board) as its BMC presents
+/// it: the system, manager and chassis are all "1", the manager carries the
+/// Supermicro OEM block, and the rack-mount chassis reports the same serial as
+/// the system.
+pub(crate) struct SupermicroSys221hTnr<'a> {
     pub(crate) bmc_mac_address: MacAddress,
     pub(crate) product_serial_number: Cow<'a, str>,
     pub(crate) nics: Vec<(hw::nic::SlotNumber, hw::nic::Nic<'a>)>,
 }
 
 const MANUFACTURER: &str = "Supermicro";
-const MODEL: &str = "Super Server";
+/// The BMC's ServiceRoot names the product line, not the model.
+const PRODUCT: &str = "Super Server";
+const SYSTEM_MODEL: &str = "SYS-221H-TNR";
+const CHASSIS_MODEL: &str = "X13DEM";
 const BMC_FIRMWARE_VERSION: &str = "01.03.15";
 const BIOS_VERSION: &str = "2.1";
 
-impl SupermicroServer<'_> {
+impl SupermicroSys221hTnr<'_> {
     pub(crate) fn service_root_config(&self) -> redfish::service_root::Config {
         redfish::service_root::Config {
             vendor: redfish::oem::BmcVendor::Supermicro,
-            product: Some(MODEL),
+            product: Some(PRODUCT),
             redfish_version: "1.17.0",
             advertises_computer_systems: true,
         }
@@ -124,7 +128,7 @@ impl SupermicroServer<'_> {
             systems: Some(vec![redfish::computer_system::SingleSystemConfig {
                 id: Cow::Borrowed(system_id),
                 manufacturer: Some(MANUFACTURER.into()),
-                model: Some(MODEL.into()),
+                model: Some(SYSTEM_MODEL.into()),
                 bios_version: Some(BIOS_VERSION.into()),
                 eth_interfaces: Some(eth_interfaces),
                 serial_number: Some(self.product_serial_number.to_string().into()),
@@ -175,7 +179,7 @@ impl SupermicroServer<'_> {
                 id: Cow::Borrowed(chassis_id),
                 chassis_type: redfish::schema::chassis::ChassisType::RackMount,
                 manufacturer: Some(MANUFACTURER.into()),
-                model: Some(MODEL.into()),
+                model: Some(CHASSIS_MODEL.into()),
                 serial_number: Some(self.product_serial_number.to_string().into()),
                 pcie_devices: Some(pcie_devices),
                 ..redfish::chassis::SingleChassisConfig::defaults()
@@ -239,8 +243,8 @@ mod tests {
         send(router, Method::GET, path, None).await
     }
 
-    fn supermicro_server() -> (Router, MachineInfo) {
-        let info = host_info(HardwareType::SupermicroServer);
+    fn supermicro_sys_221h_tnr() -> (Router, MachineInfo) {
+        let info = host_info(HardwareType::SupermicroSys221hTnr);
         let (router, _) = create_test_bmc(
             &info,
             TestBmcConfig::default(),
@@ -255,14 +259,15 @@ mod tests {
     /// Supermicro BMC; the chassis the system links to reports the system's serial,
     /// and the manager names its vendor in its OEM block and reports the BMC's MAC.
     #[tokio::test]
-    async fn a_supermicro_server_reports_its_identity_like_a_supermicro_bmc() {
-        let (router, info) = supermicro_server();
+    async fn a_supermicro_sys_221h_tnr_reports_its_identity_like_a_supermicro_bmc() {
+        let (router, info) = supermicro_sys_221h_tnr();
         let MachineInfo::Host(host) = info else {
             panic!("expected a host");
         };
 
         let system = get(&router, "/redfish/v1/Systems/1").await;
         assert_eq!(system["Manufacturer"], "Supermicro");
+        assert_eq!(system["Model"], "SYS-221H-TNR");
         assert_eq!(system["SerialNumber"], json!(host.serial));
         assert_eq!(system["Boot"]["BootSourceOverrideEnabled"], "Disabled");
 
@@ -273,6 +278,7 @@ mod tests {
         assert_eq!(chassis_uri, "/redfish/v1/Chassis/1");
         let chassis = get(&router, &chassis_uri).await;
         assert_eq!(chassis["ChassisType"], "RackMount");
+        assert_eq!(chassis["Model"], "X13DEM");
         assert_eq!(chassis["SerialNumber"], system["SerialNumber"]);
 
         let manager = get(&router, "/redfish/v1/Managers/1").await;
@@ -293,8 +299,8 @@ mod tests {
     /// Supermicro BMCs attach the virtual CD over USB, so an installer boots it
     /// through a one-time `UsbCd` override.
     #[tokio::test]
-    async fn a_supermicro_server_accepts_a_one_time_usb_cd_override() {
-        let (router, _) = supermicro_server();
+    async fn a_supermicro_sys_221h_tnr_accepts_a_one_time_usb_cd_override() {
+        let (router, _) = supermicro_sys_221h_tnr();
         send(
             &router,
             Method::PATCH,

@@ -204,8 +204,8 @@ pub enum HardwareType {
     /// A Supermicro rack server whose system, manager and chassis are all "1", like a
     /// real Supermicro BMC's: its manager carries the Supermicro OEM block and its
     /// rack-mount chassis reports the system's serial.
-    #[serde(rename = "supermicro_server")]
-    SupermicroServer,
+    #[serde(rename = "supermicro_sys_221h_tnr")]
+    SupermicroSys221hTnr,
 }
 
 impl fmt::Display for HardwareType {
@@ -226,7 +226,7 @@ impl fmt::Display for HardwareType {
             Self::GenericAmi => "Generic AMI Server".fmt(f),
             Self::HpeProliantDl380aGen11 => "HPE ProLiant DL380a Gen11".fmt(f),
             Self::GenericSupermicro => "Generic Supermicro Server".fmt(f),
-            Self::SupermicroServer => "Supermicro Server".fmt(f),
+            Self::SupermicroSys221hTnr => "Supermicro SYS-221H-TNR".fmt(f),
         }
     }
 }
@@ -262,7 +262,7 @@ impl HardwareType {
             Self::GenericAmi => None,
             Self::HpeProliantDl380aGen11 => None,
             Self::GenericSupermicro => None,
-            Self::SupermicroServer => None,
+            Self::SupermicroSys221hTnr => None,
         }
     }
 
@@ -286,7 +286,7 @@ impl HardwareType {
             | Self::NvidiaDgxH100
             | Self::GenericAmi
             | Self::GenericSupermicro
-            | Self::SupermicroServer => true,
+            | Self::SupermicroSys221hTnr => true,
         }
     }
 }

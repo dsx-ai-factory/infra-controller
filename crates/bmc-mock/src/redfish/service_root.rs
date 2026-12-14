@@ -257,7 +257,7 @@ mod tests {
                 true,
             ),
             (
-                HardwareType::SupermicroServer,
+                HardwareType::SupermicroSys221hTnr,
                 Some("Supermicro"),
                 Some("Super Server"),
                 "1.17.0",
