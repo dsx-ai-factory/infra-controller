@@ -192,7 +192,7 @@ Open `helm-prereqs/values/nico-core.yaml` and update the following values:
   | `sitename` | Short identifier matching `siteName` in `values.yaml` |
   | `initial_domain_name` | Base DNS domain for the site (e.g. `mysite.example.com`) |
   | `dhcp_servers` | List of DHCP server IPs reachable from bare-metal hosts, or `[]` |
-  | `ntp_servers` | IPv4 NTP addresses for BMC time setup and DHCP option 42. If this list is empty, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
+  | `ntp_servers` | IPv4 or IPv6 NTP addresses for BMC time setup, DHCP option 42 (IPv4 entries), and DPU-local DHCPv6 option 56 (IPv6 entries). If this list has no IPv4 address, Kea DHCPv4 needs at least one reachable IPv4 NTP address in `nico-dhcp.config.kea.hookParameters.ntpServer`. |
   | `site_fabric_prefixes` | CIDRs that are part of the site fabric. Under mutual isolation, ETV uses these CIDRs for its isolation ACL and omitted `site_fabric_null_routes` inherits them for FNN blackholes |
   | `site_fabric_null_routes` | Optional FNN isolation CIDRs. Omit to inherit `site_fabric_prefixes`. Set `[]` to install no null routes |
   | `deny_prefixes` | CIDRs instances must not reach (OOB, control plane, management) |
@@ -369,14 +369,14 @@ MetalLB provides LoadBalancer IPs for NICo Core services (nico-api, DHCP, DNS, P
 <Note>
 The bundled `nico-ntp` service runs three chrony replicas by default. To expose them, set `nico-ntp.externalService.enabled: true` and assign one VIP per replica from your internal pool using `nico-ntp.externalService.perPodAnnotations`.
 
-Kea DHCPv4 and DPU-local DHCPv4 both advertise the IPv4 addresses in `siteConfig.ntp_servers` through option 42 when that list is populated. If the site list is empty, configure the bundled IPv4 VIPs for each server that should advertise them:
+Kea DHCPv4 and DPU-local DHCPv4 both advertise the IPv4 addresses in `siteConfig.ntp_servers` through option 42 when that list contains IPv4 addresses. If the site list has no IPv4 address, configure the bundled IPv4 VIPs for each server that should advertise them:
 
 - **Kea DHCPv4:** Set `nico-dhcp.config.kea.hookParameters.ntpServer` to a comma-separated list of the VIPs.
 - **DPU-local DHCPv4:** Point the DNS A records for `carbide-ntp.forge` at those VIPs.
 
 Enterprise NTP server IPs in `siteConfig.ntp_servers` continue to be used for BMC pre-ingestion time sync independently of `nico-ntp`.
 
-For the DPU-local server to advertise NTP through DHCPv6 option 56, provide reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, the IPv4 NTP path remains available but there is no service-discovered IPv6 NTP fallback.
+The DPU-local server prefers valid IPv6 entries in `siteConfig.ntp_servers` for DHCPv6 option 56. When none are configured, provide the service-discovered fallback through reachable IPv6 NTP addresses under `unbound.localData` for the NTP hostname baked into the agent (`carbide-ntp.forge` by default). The Unbound chart emits IPv6 entries as AAAA records. Without an AAAA record, there is no service-discovered IPv6 NTP fallback; configured IPv6 entries and the independent IPv4 NTP path remain available.
 </Note>
 
 Edit `helm-prereqs/values/metallb-config.yaml`--this file ships pre-populated with example values. Replace all values labeled `# EXAMPLE` with your site-specific configuration before running `setup.sh`.

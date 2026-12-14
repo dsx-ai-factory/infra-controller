@@ -106,7 +106,7 @@ config it edits.
    VIP; it serves authoritative zones only. For the Kea DHCPv4 NTP fallback,
    set `ntpServer` to comma-separated reachable IPv4 site NTP addresses or
    the bundled NTP Service's IPv4 VIPs from step 4. Kea uses this list for
-   option 42 when `siteConfig.ntp_servers` is empty. If you use only site NTP
+   option 42 when `siteConfig.ntp_servers` has no IPv4 address. If you use only site NTP
    servers, set `nico-ntp.externalService.enabled: false` to skip the bundled
    LoadBalancer Services, or set `nico-ntp.enabled: false` to skip the chart.
    Reserve and assign NTP VIPs only when using the bundled external Services.
@@ -365,7 +365,7 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 | `nico-dns.externalService.perPodAnnotations` | 2-element example list | **Yes** | Each list entry supplies annotations for one replica's UDP and TCP Services. Use VIPs from matching MetalLB pools. Refer to [`nico-dns` External Services](../docs/configuration/dns.md#nico-dns-external-services) for IPv6-only and dual-stack values, defaults, and primary-family restrictions. |
 | `nico-ntp.externalService.perPodAnnotations` | 3-element example list | When using bundled external NTP Services | Assign MetalLB VIPs to each configured replica (three by default). List entry `[0]` applies to the LoadBalancer Service for pod `nico-ntp-0`. For IPv6-only or dual-stack Services, refer to `ipFamilyPolicy` and `ipFamilies` in the [NTP chart values](../helm/charts/nico-ntp/values.yaml). On an IPv4-default cluster, the default Service has an IPv4 VIP; dual-stack Services can have one VIP in each family. |
 | `nico-dhcp.config.kea.hookParameters.nameservers` | `"REPLACE_WITH_NICO_DNS_VIP"` (chart default) | **Yes** | Comma-separated IPv4 addresses advertised to DHCP clients as DNS resolvers in option 6. The placeholder name and chart comment refer to `nico-dns`, but this setting requires a recursive resolver. Set it to the VIP of Unbound or another recursive resolver that can resolve site, infrastructure, and external names. Do not use a `nico-dns` VIP, which serves authoritative zones only. |
-| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | When Kea serves DHCPv4 and `siteConfig.ntp_servers` is empty | Comma-separated reachable IPv4 NTP addresses for option 42. Use site NTP servers or one assigned IPv4 VIP per bundled external replica. Clients must be able to reach the addresses on UDP port 123. When `siteConfig.ntp_servers` supplies IPv4 NTP addresses, you can set `ntpServer: ""`. |
+| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | When Kea serves DHCPv4 and `siteConfig.ntp_servers` has no IPv4 address | Comma-separated reachable IPv4 NTP addresses for option 42. Use site NTP servers or one assigned IPv4 VIP per bundled external replica. Clients must be able to reach the addresses on UDP port 123. When `siteConfig.ntp_servers` supplies IPv4 NTP addresses, you can set `ntpServer: ""`. |
 | `nico-dhcp.config.kea.hookParameters.provisioningServer` | `"REPLACE_WITH_NICO_PXE_VIP"` (chart default) | **Yes** | IP advertised as the PXE / provisioning server. Must be the `nico-pxe` VIP. |
 | `nico-api.extraVolumes` / `nico-api.extraVolumeMounts` | omitted | No | Extra Pod volumes and `nico-api` container mounts, such as the Secret holding the KMIP client TLS material. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 
@@ -1922,7 +1922,7 @@ records; only that the DPUs can resolve them.
 The stock DPU agent resolves `carbide-pxe.forge` at startup. Its default API
 hostname is `carbide-api.forge`. If the `carbide-ntp.forge` lookup fails,
 the agent logs the error and continues startup. Its local DHCP server then has no NTP
-addresses from DNS. It can still advertise IPv4 addresses from `siteConfig.ntp_servers`.
+addresses from DNS. It can still advertise addresses from `siteConfig.ntp_servers`.
 
 ### TLS cert SAN coverage (paired with the DNS records above)
 
