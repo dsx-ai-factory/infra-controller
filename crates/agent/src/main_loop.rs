@@ -1704,7 +1704,7 @@ impl AgentPlatform for LinuxAgentPlatform<'_> {
     async fn apply_astra_attachments(
         &mut self,
         config: &rpc::AstraConfig,
-    ) -> Option<eyre::Result<rpc::AstraConfigStatus>> {
+    ) -> Option<Result<rpc::AstraConfigStatus, astra_weave::AstraReconcileError>> {
         Some(astra_weave::build_notify_weave_ew_vpc_astra_config(Some(config)).await)
     }
 
@@ -1794,11 +1794,15 @@ pub(super) fn effective_virtualization_type(
 }
 
 /// `set_astra_config_status` reports attempted Astra reconciliation independently
-/// of HBN/DHCP acknowledgements. Absent configuration leaves the report unchanged.
-/// Failure records an error unless the caller has already recorded one.
+/// of HBN/DHCP acknowledgements. If there is no Astra config, then the
+/// report is unchanged. For ok case, attachment status is filled in.
+/// If an error is encountered, there are two cases cases, one where the
+/// failure includes attachment status (error is set to NotConverged) and
+/// the other where errpr is encountered but no status could be filled in
+/// due to the nature of the error (for example when deleting a stale vni).
 pub(super) fn set_astra_config_status(
     config: Option<&rpc::AstraConfig>,
-    result: eyre::Result<rpc::AstraConfigStatus>,
+    result: Result<rpc::AstraConfigStatus, astra_weave::AstraReconcileError>,
     status_out: &mut rpc::DpuNetworkStatus,
 ) {
     if config.is_none() {
@@ -1806,8 +1810,8 @@ pub(super) fn set_astra_config_status(
     }
 
     status_out.astra_config_status = Some(match result {
-        Ok(status) => status,
-        Err(err) => {
+        Ok(status) | Err(astra_weave::AstraReconcileError::NotConverged { status, .. }) => status,
+        Err(astra_weave::AstraReconcileError::Failed(err)) => {
             tracing::error!(
                 error = format!("{err:#}"),
                 "Notifying Weave EW VPC Astra config"

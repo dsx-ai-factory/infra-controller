@@ -16,6 +16,7 @@
  */
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 
 use ::rpc::forge::{
     AstraAttachmentStatus, AstraConfig, AstraConfigStatus, AstraPhase, AstraStatus,
@@ -46,6 +47,45 @@ fn astra_weave_ew_vpc_virtual_network_id(vni: i32) -> String {
 }
 
 const WEAVE_EW_VPC_REVISION_USER_DATA_KEY: &str = "revision";
+
+/// Distinguishes observed non-convergence from a failure without usable attachment status.
+#[derive(Debug)]
+pub enum AstraReconcileError {
+    /// Weave reconcilation failed, but attachment observations are present.
+    NotConverged {
+        /// Attachment observations to report to Core.
+        status: AstraConfigStatus,
+        /// The failure that prevented verified convergence.
+        cause: eyre::Report,
+    },
+    /// Reconciliation failed without usable attachment observations.
+    Failed(eyre::Report),
+}
+
+impl fmt::Display for AstraReconcileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotConverged { cause, .. } => {
+                write!(f, "DOCA Weave state has not converged: {cause}")
+            }
+            Self::Failed(cause) => fmt::Display::fmt(cause, f),
+        }
+    }
+}
+
+impl std::error::Error for AstraReconcileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::NotConverged { cause, .. } | Self::Failed(cause) => Some(cause.as_ref()),
+        }
+    }
+}
+
+impl From<eyre::Report> for AstraReconcileError {
+    fn from(cause: eyre::Report) -> Self {
+        Self::Failed(cause)
+    }
+}
 
 fn weave_ew_vpc_object_metadata(id: Option<String>, revision: &str) -> ObjectMetadata {
     ObjectMetadata {
@@ -979,14 +1019,13 @@ tokio::task_local! {
 
 /// Reconciles Astra configuration during an agent main-loop iteration.
 /// `None` returns an empty status without contacting Weave. `Ok` contains Ready
-/// only when the complete service state matches; otherwise entries carry
-/// Pending, Error, or another non-ready service phase. An invalid desired VNI or
-/// revision returns `Err`, as do observation failures and stale cleanup failures.
-/// Incomplete cleanup with an empty desired configuration also returns `Err`,
-/// because no attachment can hold its diagnostic.
+/// only when the complete service state matches. `NotConverged` is returned
+/// if the response the attachment statuses. Invalid configuration, observation
+/// failures, incomplete cleanup and stale cleanup failures return `Failed`
+/// because no attachment can hold the diagnostic.
 pub(super) async fn build_notify_weave_ew_vpc_astra_config(
     astra_config: Option<&AstraConfig>,
-) -> eyre::Result<AstraConfigStatus> {
+) -> Result<AstraConfigStatus, AstraReconcileError> {
     #[cfg(test)]
     if let Ok(socket_path) = TEST_WEAVE_EW_VPC_SOCKET_PATH.try_with(Clone::clone) {
         return build_notify_weave_ew_vpc_astra_config_uds(&socket_path, astra_config).await;
@@ -1001,7 +1040,7 @@ pub(super) async fn build_notify_weave_ew_vpc_astra_config(
 async fn build_notify_weave_ew_vpc_astra_config_uds(
     socket_path: &str,
     astra_config: Option<&AstraConfig>,
-) -> eyre::Result<AstraConfigStatus> {
+) -> Result<AstraConfigStatus, AstraReconcileError> {
     let Some(astra_config) = astra_config else {
         return Ok(AstraConfigStatus {
             astra_attachments_status: Vec::new(),
@@ -1052,8 +1091,11 @@ async fn build_notify_weave_ew_vpc_astra_config_uds(
             if astra_config_status.astra_attachments_status.is_empty() {
                 // No attachment can carry the Pending reason. Return it as an
                 // error so the main loop can report why cleanup is incomplete.
-                return Err(err);
+                return Err(err.into());
             }
+
+            // Return NotConverged since error is encountered but attachment information
+            // is also returned.
             for attachment in &mut astra_config_status.astra_attachments_status {
                 if attachment
                     .status
@@ -1068,7 +1110,10 @@ async fn build_notify_weave_ew_vpc_astra_config_uds(
                 }
             }
             apply_weave_ew_vpc_host_addresses(&mut astra_config_status, &attachments);
-            Ok(astra_config_status)
+            Err(AstraReconcileError::NotConverged {
+                status: astra_config_status,
+                cause: err,
+            })
         }
     }
 }
@@ -1996,13 +2041,20 @@ pub(crate) mod tests {
         (socket, state, server)
     }
 
+    fn not_converged_status(error: AstraReconcileError) -> AstraConfigStatus {
+        match error {
+            AstraReconcileError::NotConverged { status, .. } => status,
+            other => panic!("expected attachment statuses for non-convergence, got {other:?}"),
+        }
+    }
+
     /// Runs reconciliation through real socket I/O. Only a request that has
     /// reached the injected stall uses the paused clock; later Lists run normally.
     async fn reconcile_with_injected_rpc_failure(
         socket: &Path,
         config: &rpc::AstraConfig,
         failure: &MockRpcFailure,
-    ) -> eyre::Result<rpc::AstraConfigStatus> {
+    ) -> Result<rpc::AstraConfigStatus, AstraReconcileError> {
         // Keep the future here so a test timeout drops it instead of detaching
         // a task that could continue mutating the fixture after the test fails.
         let reconcile =
@@ -2017,12 +2069,15 @@ pub(crate) mod tests {
                     )),
                 }
             })
-            .await??;
+            .await
+            .map_err(eyre::Report::from)??;
             tokio::time::pause();
             tokio::time::advance(std::time::Duration::from_secs(10)).await;
             tokio::time::resume();
         }
-        tokio::time::timeout(std::time::Duration::from_secs(5), reconcile).await?
+        tokio::time::timeout(std::time::Duration::from_secs(5), reconcile)
+            .await
+            .map_err(eyre::Report::from)?
     }
 
     fn astra_attachment(mac_address: &str, vni: u32) -> rpc::AstraAttachment {
@@ -2637,8 +2692,11 @@ pub(crate) mod tests {
             ],
         };
 
-        let status =
-            build_notify_weave_ew_vpc_astra_config_uds(socket_path, Some(&astra_config)).await?;
+        let status = not_converged_status(
+            build_notify_weave_ew_vpc_astra_config_uds(socket_path, Some(&astra_config))
+                .await
+                .expect_err("incomplete convergence must return an error"),
+        );
         let calls = calls.lock().await;
 
         assert_eq!(status.astra_attachments_status.len(), 2);
@@ -2683,8 +2741,11 @@ pub(crate) mod tests {
             ],
         };
 
-        let status =
-            build_notify_weave_ew_vpc_astra_config_uds(socket_path, Some(&astra_config)).await?;
+        let status = not_converged_status(
+            build_notify_weave_ew_vpc_astra_config_uds(socket_path, Some(&astra_config))
+                .await
+                .expect_err("incomplete convergence must return an error"),
+        );
         let calls = calls.lock().await;
 
         assert_eq!(status.astra_attachments_status.len(), 2);
@@ -2970,8 +3031,11 @@ pub(crate) mod tests {
             astra_attachments: vec![astra_attachment("02:aa:bb:cc:dd:ee", 100)],
         };
 
-        let status =
-            build_notify_weave_ew_vpc_astra_config_uds(socket_path, Some(&astra_config)).await?;
+        let status = not_converged_status(
+            build_notify_weave_ew_vpc_astra_config_uds(socket_path, Some(&astra_config))
+                .await
+                .expect_err("incomplete convergence must return an error"),
+        );
         let calls = calls.lock().await;
 
         assert_eq!(status.astra_attachments_status.len(), 1);
@@ -3354,9 +3418,11 @@ pub(crate) mod tests {
             };
 
             // Delete succeeds before either kind of resource disappears.
-            let status =
+            let status = not_converged_status(
                 build_notify_weave_ew_vpc_astra_config_uds(socket.to_str().unwrap(), Some(&config))
-                    .await?;
+                    .await
+                    .expect_err("incomplete convergence must return an error"),
+            );
             assert_eq!(status.astra_attachments_status.len(), 2, "{order:?}");
             for attachment in &status.astra_attachments_status {
                 let status = attachment.status.as_ref().unwrap();
@@ -3408,9 +3474,11 @@ pub(crate) mod tests {
                     }
                 }
             };
-            let status =
+            let status = not_converged_status(
                 build_notify_weave_ew_vpc_astra_config_uds(socket.to_str().unwrap(), Some(&config))
-                    .await?;
+                    .await
+                    .expect_err("incomplete convergence must return an error"),
+            );
             assert_eq!(status.astra_attachments_status.len(), 2, "{order:?}");
             for attachment in &status.astra_attachments_status {
                 let status = attachment.status.as_ref().unwrap();
@@ -3920,9 +3988,11 @@ pub(crate) mod tests {
 
         // A malformed ID cannot be deleted, but it must not stop cleanup of
         // valid resources listed after it. The final observation stays Pending.
-        let status =
+        let status = not_converged_status(
             build_notify_weave_ew_vpc_astra_config_uds(socket.to_str().unwrap(), Some(&config))
-                .await?;
+                .await
+                .expect_err("incomplete convergence must return an error"),
+        );
         assert_eq!(status.astra_attachments_status.len(), 1);
         let status = status.astra_attachments_status[0].status.as_ref().unwrap();
         assert_eq!(status.phase, AstraPhase::PhasePending as i32);
@@ -4131,7 +4201,7 @@ pub(crate) mod tests {
                 .unwrap();
             let diagnostic = match stalled_request {
                 StalledRequest::CreateNetwork => {
-                    let status = result.unwrap();
+                    let status = not_converged_status(result.unwrap_err());
                     assert_eq!(status.astra_attachments_status.len(), 1);
                     let status = status.astra_attachments_status[0].status.as_ref().unwrap();
                     assert_eq!(status.phase, AstraPhase::PhaseError as i32);
@@ -4207,7 +4277,7 @@ pub(crate) mod tests {
             let result = reconcile_with_injected_rpc_failure(&socket, &config, &failure).await;
             let expected_delete_attempts = match mismatch {
                 Mismatch::Bridge => {
-                    let status = result?;
+                    let status = not_converged_status(result.unwrap_err());
                     assert_eq!(status.astra_attachments_status.len(), 1);
                     let status = status.astra_attachments_status[0].status.as_ref().unwrap();
                     assert_eq!(status.phase, AstraPhase::PhaseError as i32);
@@ -4430,9 +4500,11 @@ pub(crate) mod tests {
             astra_attachments: vec![desired],
             ..Default::default()
         };
-        let status =
+        let status = not_converged_status(
             build_notify_weave_ew_vpc_astra_config_uds(socket.to_str().unwrap(), Some(&config))
-                .await?;
+                .await
+                .expect_err("incomplete convergence must return an error"),
+        );
         assert_eq!(status.astra_attachments_status.len(), 1);
         let status = status.astra_attachments_status[0].status.as_ref().unwrap();
         assert_eq!(status.phase, AstraPhase::PhaseError as i32);
@@ -4512,9 +4584,11 @@ pub(crate) mod tests {
             ..Default::default()
         };
         for iteration in 0..2 {
-            let status =
+            let status = not_converged_status(
                 build_notify_weave_ew_vpc_astra_config_uds(socket.to_str().unwrap(), Some(&config))
-                    .await?;
+                    .await
+                    .expect_err("incomplete convergence must return an error"),
+            );
             assert_eq!(status.astra_attachments_status.len(), 1);
             let status = status.astra_attachments_status[0].status.as_ref().unwrap();
             assert_eq!(

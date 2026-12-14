@@ -79,7 +79,7 @@ pub trait AgentPlatform: Send {
     async fn apply_astra_attachments(
         &mut self,
         _config: &forge::AstraConfig,
-    ) -> Option<eyre::Result<forge::AstraConfigStatus>> {
+    ) -> Option<Result<forge::AstraConfigStatus, crate::AstraReconcileError>> {
         None
     }
 
