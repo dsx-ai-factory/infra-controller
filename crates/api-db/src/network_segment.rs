@@ -934,7 +934,7 @@ pub async fn find_ids_by_machine_id(
 }
 
 /// Batch find network segments attached to multiple machines through machine_interfaces.
-/// Returns a HashMap mapping each machine ID to its list of segment IDs.
+/// Returns a HashMap mapping each machine ID to its distinct segment IDs.
 pub async fn batch_find_ids_by_machine_ids(
     conn: impl DbReader<'_>,
     machine_ids: &[HostMachineId],
@@ -945,7 +945,7 @@ pub async fn batch_find_ids_by_machine_ids(
     }
 
     let mut query = sqlx::QueryBuilder::new(
-        r#"SELECT mi.machine_id, ns.id FROM machines m
+        r#"SELECT DISTINCT mi.machine_id, ns.id FROM machines m
                 LEFT JOIN machine_interfaces mi ON (mi.machine_id = m.id)
                 INNER JOIN network_segments ns ON (ns.id = mi.segment_id)
                 WHERE mi.machine_id = ANY("#,
