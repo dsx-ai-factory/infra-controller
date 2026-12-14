@@ -17,7 +17,7 @@
 #
 set -u
 
-# The Ubuntu imager tests also use util-linux findmnt and dpkg-realpath.
+# The Ubuntu imager tests also use jq, util-linux findmnt and dpkg-realpath.
 # Requires GNU bash 4.3 or newer: the script under test uses `local -n`
 # namerefs, which Apple's default /bin/bash 3.2 does not support.
 
@@ -703,8 +703,22 @@ stub_main_host_operations() {
 	}
 	get_serial_port() { :; }
 	readlink() { printf '%s\n' /dev/test; }
-	lsblk() { printf '%s\n' disk; }
+	lsblk() {
+		case "$2" in
+			TYPE) echo disk ;;
+			MAJ:MIN,TYPE,FSTYPE) echo '{"blockdevices":[{"maj:min":"8:0","type":"disk","fstype":null}]}' ;;
+			TYPE,MOUNTPOINTS) echo '{"blockdevices":[{"type":"disk","mountpoints":[]}]}' ;;
+			*) return 1 ;;
+		esac
+	}
 	precheck_image_identifiers() { :; }
+	blockdev() { echo 4096; }
+	qemu-img() {
+		if [[ $1 == info ]]; then echo '{"format":"qcow2","virtual-size":4096}'; fi
+	}
+	pvs() { echo '{"report":[{"pv":[]}]}'; }
+	vgchange() { return 1; }
+	wipefs() { :; }
 	write_image_to_disk() { :; }
 	curl_url() { :; }
 	sgdisk() { :; }
@@ -718,6 +732,138 @@ stub_main_host_operations() {
 	umount() { printf '%s\n' "$*" >>"$temp_dir/unmounts"; }
 	add_testing_user() { touch "$temp_dir/provisioning-continued"; }
 }
+
+echo "disk cleanup only releases complete target volume groups before writing"
+run_disk_cleanup_tests() (
+	local row scenario status expected result calls="$temp_dir/cleanup-calls"
+	local deactivate='vgchange -an --select vg_uuid=local'
+	local wipe='wipefs --all /dev/test'
+	local probe='partprobe /dev/test'
+	local success="settle,$wipe,$probe,settle,write"
+	stub_main_host_operations
+	# Preserve the full serial stream when the destination is a regular file.
+	tee() { command tee -a "$@"; }
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
+			update_grub_template=no update_grub_cfg=no)
+	}
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	file=sha256:abc
+	qemu-img() {
+		case "$*" in
+			'info --output=json ./sha256:abc')
+				case "$scenario" in
+					oversized) echo '{"format":"qcow2","virtual-size":8192}' ;;
+					raw|invalid-raw) echo '{"format":"raw","virtual-size":4096}' ;;
+					*) echo '{"format":"qcow2","virtual-size":4096}' ;;
+				esac
+				[[ $scenario != info ]] ;;
+			'check -q -f qcow2 ./sha256:abc')
+				case "$scenario" in
+					corrupt)
+						printf 'ERROR cluster %s\n' {1..12} >&2
+						return 2 ;;
+					leaked) return 3 ;;
+				esac ;;
+			*) return 1 ;;
+		esac
+	}
+	blkid() { [[ $* == '-p ./sha256:abc' && $scenario == raw ]]; }
+	lsblk() {
+		case "$*" in
+			'-dnro TYPE /dev/test') echo disk ;;
+			'-Jlo MAJ:MIN,TYPE,FSTYPE /dev/test')
+				echo '{"blockdevices":[{"maj:min":"8:0","type":"disk","fstype":null}'
+				if [[ $scenario != blank ]]; then
+					echo ',{"maj:min":"8:1","type":"part","fstype":"LVM2_member"},
+						{"maj:min":"8:2","type":"part","fstype":"LVM2_member"},
+						{"maj:min":"253:0","type":"lvm","fstype":"ext4"}'
+				fi
+				echo ']}' ;;
+			'-Jlo TYPE,MOUNTPOINTS /dev/test')
+				echo '{"blockdevices":[{"type":"disk","mountpoints":[]}'
+				case "$scenario" in
+					mounted) echo ',{"type":"part","mountpoints":["/mnt/data disk"]}' ;;
+					held) echo ',{"type":"lvm","mountpoints":[]}' ;;
+				esac
+				echo ']}' ;;
+			*) return 1 ;;
+		esac
+	}
+	pvs() {
+		[[ $* == *'--reportformat json_std'* && $* == *vg_name* ]] || return 1
+		jq -n --arg scenario "$scenario" '
+			def pv($minor; $vg; $count):
+				{pv_major:8, pv_minor:$minor, vg_name:("vg-" + $vg), vg_uuid:$vg,
+				 pv_count:$count, vg_missing_pv_count:0, pv_in_use:1};
+			{report:[{pv:[
+				pv(17; "other"; 1),
+				if $scenario == "blank" then empty
+				elif $scenario == "spanning" then pv(1; "local"; 1), pv(2; "shared"; 2), pv(18; "shared"; 2)
+				elif $scenario == "missing" then (pv(1; "local"; 3), pv(2; "local"; 3)) | .vg_missing_pv_count = 1
+				elif $scenario == "unresolved" then pv(1; "local"; 1), pv(2; ""; 0)
+				elif $scenario == "unreported" then pv(1; "local"; 1)
+				else pv(1; "local"; 2), pv(2; "local"; 2) end
+			]}]}
+		' || return 1
+		[[ $scenario != inventory ]]
+	}
+	vgchange() { echo "vgchange $*" >>"$calls"; [[ $scenario != deactivate ]]; }
+	wipefs() { echo "wipefs $*" >>"$calls"; [[ $scenario != wipe ]]; }
+	partprobe() { echo "partprobe $*" >>"$calls"; [[ $scenario != probe ]]; }
+	udevadm() {
+		echo "$*" >>"$calls"
+		if grep -q '^wipefs ' "$calls"; then
+			[[ $scenario != final-settle ]]
+		else
+			[[ $scenario != first-settle ]]
+		fi
+	}
+	write_image_to_disk() {
+		echo write >>"$calls"
+		# The post-write refresh and discovery have their own tests.
+		partprobe() { :; }
+		udevadm() { :; }
+	}
+	expand_root_fs() { :; }
+	for row in \
+		'info|1|' 'corrupt|1|' 'oversized|1|' 'invalid-raw|1|' \
+		'inventory|1|' 'spanning|1|' 'missing|1|' 'unreported|1|' 'unresolved|1|' \
+		"deactivate|1|$deactivate" \
+		"first-settle|1|$deactivate,settle" \
+		"mounted|1|$deactivate,settle" \
+		"held|1|$deactivate,settle" \
+		"wipe|1|$deactivate,settle,$wipe" \
+		"final-settle|1|$deactivate,${success%,write}" \
+		"blank|0|$success" \
+		"probe|0|$deactivate,$success" \
+		"leaked|0|$deactivate,$success" \
+		"raw|0|$deactivate,$success" \
+		"success|0|$deactivate,$success"; do
+		IFS='|' builtin read -r scenario status expected <<<"$row"
+		: >"$calls"
+		: >"$log_output"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario cleanup steps" "$expected" "$(paste -sd, "$calls")"
+		assert_eq "$scenario main status" "$status" "$result"
+		case "$scenario" in
+			corrupt)
+				assert_eq "limited cluster errors" 3 "$(grep -c '^ERROR cluster' "$log_output")"
+				assert_log_contains "9 more diagnostics suppressed"
+				assert_log_contains "qemu-img exited 2" ;;
+			leaked) assert_log_contains "leaked clusters only, continuing" ;;
+			oversized) assert_log_contains "Invalid image size 8192 for disk capacity 4096 bytes" ;;
+			spanning) assert_log_contains "Volume group vg-shared (UUID shared) is not entirely on /dev/test" ;;
+			unreported) assert_log_contains "Missing LVM inventory for 8:2" ;;
+			mounted|held) assert_log_contains "Cannot confirm that /dev/test is free of mounts and holders" ;;
+		esac
+	done
+)
+run_disk_cleanup_tests || exit $?
 
 # Exercise main's cloud-init failure branch with all disk operations replaced.
 # Keep the real cloud-init downloader and its curl/tee status handling.
@@ -828,6 +974,7 @@ run_partition_table_tests() (
 	local gpt_error="Failed to update GPT on /dev/test"
 	local refresh_error="Failed to refresh partition table on /dev/test"
 	stub_main_host_operations
+	release_existing_disk_state() { :; }
 	read() {
 		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
 			update_grub_template=no update_grub_cfg=no)

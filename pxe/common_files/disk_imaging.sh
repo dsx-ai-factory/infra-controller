@@ -1542,17 +1542,120 @@ function parse_kernel_cmdline_argument() {
 	return 0
 }
 
-# Writes the downloaded image to image_disk and returns qemu-img's status, not tee's.
-function write_image_to_disk() {
+function local_image_path() {
 	# OCI registries serve blobs at .../blobs/sha256:<hash>, so the downloaded
 	# image can be named sha256:<hash>. qemu-img parses the text before a colon
 	# as a protocol and fails with "Unknown protocol 'sha256'", so anchor a
 	# bare filename to the working directory.
-	local image_path=$file
-	case "$image_path" in
-		/* | ./*) ;;
-		*) image_path="./$image_path" ;;
+	case "$file" in
+		/* | ./*) printf '%s\n' "$file" ;;
+		*) printf './%s\n' "$file" ;;
 	esac
+}
+
+# Check disk capacity, QCOW2 consistency and raw image signatures before cleanup.
+function validate_image() {
+	local image_path info format size capacity status
+	image_path=$(local_image_path)
+	capacity=$(blockdev --getsize64 "$image_disk") || return 1
+	info=$(qemu-img info --output=json "$image_path") || return 1
+	format=$(jq -er '.format | strings | select(length > 0)' <<< "$info") || return 1
+	size=$(jq -er '.["virtual-size"] | numbers' <<< "$info") || return 1
+	if [[ ! $size =~ ^[1-9][0-9]*$ || ! $capacity =~ ^[1-9][0-9]*$ || $size -gt $capacity ]]; then
+		echo "Invalid image size $size for disk capacity $capacity bytes" | tee "$log_output" >&2
+		return 1
+	fi
+	case "$format" in
+		qcow2)
+			# Even with -q, QEMU can report every bad cluster. Drain the entire
+			# stream so limiting serial output cannot interrupt the check.
+			qemu-img check -q -f qcow2 "$image_path" 2>&1 |
+				awk 'NR <= 3 { print } END { if (NR > 3) print NR - 3 " more diagnostics suppressed" }' |
+				tee "$log_output" >&2
+			status=${PIPESTATUS[0]}
+			case "$status" in
+				0) return 0 ;;
+				3)
+					echo "WARNING: QCOW2 image has leaked clusters only, continuing" | tee "$log_output" >&2
+					return 0
+					;;
+				*)
+					echo "QCOW2 consistency check failed (qemu-img exited $status)" | tee "$log_output" >&2
+					return "$status"
+					;;
+			esac
+			;;
+		# QEMU also identifies arbitrary downloads as raw.
+		raw) blkid -p "$image_path" >/dev/null ;;
+	esac
+}
+
+# Compare every target PV with the complete VG before deactivating anything.
+# A PV with no local metadata can look unassigned if we scan only this disk.
+function deactivate_target_volume_groups() {
+	local layout inventory uuids uuid
+	local -a target_groups=()
+
+	layout=$(lsblk -Jlo MAJ:MIN,TYPE,FSTYPE "$image_disk") || return 1
+	inventory=$(pvs --allpvs --foreign --shared --reportformat json_std \
+		-o pv_major,pv_minor,vg_name,vg_uuid,pv_count,vg_missing_pv_count,pv_in_use) || return 1
+
+	# Match by device number so different aliases for a PV cannot change ownership.
+	uuids=$(jq -er --argjson layout "$layout" --arg disk "$image_disk" '
+		INDEX(.report[0].pv[]; "\(.pv_major):\(.pv_minor)") as $pvs
+		| $layout.blockdevices
+		| select(any(.type == "disk"))
+		| map(
+			.["maj:min"] as $dev
+			| if .type == "lvm" then empty
+			  elif .type != "disk" and .type != "part" then error("Unsupported device \($dev) (\(.type))")
+			  elif .fstype == "LVM2_member" and $pvs[$dev] == null then error("Missing LVM inventory for \($dev)")
+			  else $pvs[$dev] // empty end
+			| if .vg_missing_pv_count != 0 or
+			     (.vg_uuid | type) != "string" or (.vg_uuid == "" and .pv_in_use != 0)
+			  then error("Incomplete or ambiguous LVM membership on \($dev)")
+			  else select(.vg_uuid != "") end
+		)
+		| group_by(.vg_uuid)
+		| map(
+			if length == .[0].pv_count then .[0].vg_uuid
+			else error("Volume group \(.[0].vg_name) (UUID \(.[0].vg_uuid)) is not entirely on \($disk)") end
+		)
+		| join("\n")
+	' <<< "$inventory") || return 1
+	if [[ -n $uuids ]]; then
+		mapfile -t target_groups <<< "$uuids" || return 1
+	fi
+	for uuid in "${target_groups[@]}"; do
+		vgchange -an --select "vg_uuid=$uuid" || return 1
+	done
+}
+
+function release_existing_disk_state() (
+	set -o pipefail
+	local layout
+	deactivate_target_volume_groups 2>&1 | tee "$log_output" >&2 || return 1
+	udevadm settle 2>&1 | tee "$log_output" || return 1
+
+	# Refuse mounts, swap and any remaining holders, including reactivated LVs.
+	layout=$(lsblk -Jlo TYPE,MOUNTPOINTS "$image_disk") || return 1
+	if ! jq -e '
+		.blockdevices
+		| any(.type == "disk") and
+		  all((.type == "disk" or .type == "part") and all(.mountpoints[]; . == null))
+	' <<< "$layout" >/dev/null; then
+		echo "Cannot confirm that $image_disk is free of mounts and holders" | tee "$log_output" >&2
+		return 1
+	fi
+	wipefs --all "$image_disk" 2>&1 | tee "$log_output" || return 1
+	partprobe "$image_disk" 2>&1 | tee "$log_output" || true
+	udevadm settle 2>&1 | tee "$log_output" || return 1
+)
+
+# Writes the downloaded image to image_disk and returns qemu-img's status, not tee's.
+function write_image_to_disk() {
+	local image_path
+	image_path=$(local_image_path)
 	echo "Imaging $file to $image_disk" | tee $log_output
 	qemu-img convert -p -O raw -S 0 "$image_path" "$image_disk" 2>&1 | tee $log_output
 	local ret=${PIPESTATUS[0]}
@@ -1636,6 +1739,14 @@ function main() {
 	fi
 	image_disk=$resolved_image_disk
 	precheck_image_identifiers || return 1
+	if ! validate_image; then
+		echo "Image validation failed for $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
+	if ! release_existing_disk_state; then
+		echo "Failed to release existing storage on $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
 
 	write_image_to_disk || return $?
 
