@@ -179,6 +179,7 @@ var commandPathAliases = map[string][]string{
 	"create-or-update-tray-health-report":               {"tray", "health-report", "update"},
 	"create-or-update-tenant-identity-config":           {"tenant-identity", "update"},
 	"create-or-update-tenant-identity-token-delegation": {"tenant-identity", "token-delegation", "update"},
+	"create-or-update-vpc-network-segment":              {"network-segment", "bind"},
 	"create-site-explorer-endpoint-action":              {"site-explorer", "create"},
 	"delete-all-expected-rack":                          {"expected-rack", "delete-all"},
 	"delete-tenant-identity-token-delegation":           {"tenant-identity", "token-delegation", "delete"},
