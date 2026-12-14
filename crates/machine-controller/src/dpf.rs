@@ -275,23 +275,26 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         service: &DetachedDpuServiceDefinition,
     ) -> Result<DpuServiceObservation, DpfError>;
 
-    /// Get any observed DPUService by name for ownership and convergence checks.
+    /// Get a DPUService by name and namespace for ownership and convergence checks.
     async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError>;
 
-    /// Apply an RFC 6902 JSON Patch to a detached DPUService.
+    /// Apply an RFC 6902 JSON Patch to a detached DPUService in the supplied namespace.
     async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError>;
 
-    /// Delete the exact detached DPUService identified by Kubernetes preconditions.
+    /// Delete the detached DPUService in the supplied namespace using Kubernetes preconditions.
     async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError>;
 
@@ -1525,25 +1528,30 @@ impl DpfOperations for DpfSdkOps {
     async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError> {
-        self.sdk.get_dpu_service(service_name).await
+        self.sdk.get_dpu_service(service_name, namespace).await
     }
 
     async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError> {
-        self.sdk.patch_dpu_service(service_name, patch).await
+        self.sdk
+            .patch_dpu_service(service_name, namespace, patch)
+            .await
     }
 
     async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError> {
         self.sdk
-            .delete_dpu_service(service_name, preconditions)
+            .delete_dpu_service(service_name, namespace, preconditions)
             .await
     }
 

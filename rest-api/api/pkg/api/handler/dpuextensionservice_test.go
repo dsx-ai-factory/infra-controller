@@ -42,7 +42,7 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-const validDpfHelmChartData = `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","deployInCluster":false,"security":{"privileged":false,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"firewall"},"annotations":{"example.com/owner":"tenant"},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}`
+const validDpfHelmChartData = `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","namespace":"test-extension-services","deployInCluster":false,"security":{"privileged":false,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"firewall"},"annotations":{"example.com/owner":"tenant"},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}`
 
 // TestCreateDpuExtensionServiceHandler_Handle proves validated registrations persist requested interfaces only after Site success while version-write failures remain recoverable through inventory.
 // Core replies also refresh committed interface requirements through the best-effort update.
@@ -1120,6 +1120,12 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	missingDpfServiceIDBody.Data = &missingDpfServiceIDData
 	missingDpfServiceIDBodyBytes, _ := json.Marshal(missingDpfServiceIDBody)
 
+	// Change only the namespace to exercise Helm validation against the stored service type.
+	invalidDpfNamespaceBody := dpfBody
+	invalidDpfNamespaceBody.Data = cutil.GetPtr(strings.Replace(validDpfHelmChartData, `"namespace":"test-extension-services"`, `"namespace":"tenant.workloads"`, 1))
+	invalidDpfNamespaceBodyBytes, err := json.Marshal(invalidDpfNamespaceBody)
+	require.NoError(t, err)
+
 	tests := []struct {
 		name                  string
 		reqOrgName            string
@@ -1195,6 +1201,16 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
 			reqBody:               missingDpfServiceIDBodyBytes,
+			user:                  tnu1,
+			expectedErr:           true,
+			expectedStatus:        http.StatusBadRequest,
+		},
+		// An invalid namespace on a Helm service must be rejected before dispatch.
+		{
+			name:                  "error when DPF Helm chart update has an invalid namespace",
+			reqOrgName:            tnOrg,
+			dpuExtensionServiceID: desDpf.ID.String(),
+			reqBody:               invalidDpfNamespaceBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
