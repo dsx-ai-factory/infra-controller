@@ -633,7 +633,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					if key == "" || siteInterfaceKeyCounts[key] > 1 {
 						continue
 					}
-					recovered, rerr := mi.createOrUpdateInterfaceFromSite(ctx, site, instance, interfaceConfig)
+					recovered, rerr := mi.createOrUpdateInterfaceFromSite(ctx, nil, site, instance, interfaceConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("Interface Index", idx).Msg("failed to recover Interface from Site inventory")
 						continue
@@ -836,7 +836,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 					interfaceConfig.GetFunctionType() == corev1.InterfaceFunctionType_PHYSICAL_FUNCTION)
 				ibifc, ok := infiniBandInterfaceMap[ibifcKey]
 				if !ok {
-					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, site, instance, interfaceConfig)
+					recovered, rerr := mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, nil, site, instance, interfaceConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("InfiniBand Interface Index", idx).Msg("failed to recover InfiniBand Interface from Site inventory")
 					}
@@ -967,7 +967,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 
 				sxa, ok := spectrumXAttachmentMap[sxaKey]
 				if !ok {
-					recovered, rerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, site, instance, attachmentConfig)
+					recovered, rerr := mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, nil, site, instance, attachmentConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("SpectrumX Attachment Index", idx).Msg("failed to recover SpectrumX Attachment from Site inventory")
 					}
@@ -1182,7 +1182,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 						continue
 					}
 
-					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
+					desd, serr = mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, nil, site, instance, desdStatus, reportedStatus, serviceVpcIDs)
 					if serr != nil {
 						slogger.Error().Err(serr).Str("DPU Extension Service Deployment ID", desvID).
 							Msg("failed to recover DPU Extension Service Deployment from Site inventory")
@@ -1278,7 +1278,7 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 				nvlifcKey := nvLinkBinding{nvLinkGpuConfig.LogicalPartitionId.GetValue(), int(nvLinkGpuConfig.DeviceInstance)}
 				nvlifc, ok := nvLinkInterfaceMap[nvlifcKey]
 				if !ok {
-					recovered, rerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, site, instance, nvLinkGpuConfig)
+					recovered, rerr := mi.createOrUpdateNVLinkInterfaceFromSite(ctx, nil, site, instance, nvLinkGpuConfig)
 					if rerr != nil {
 						slogger.Error().Err(rerr).Int("Index", idx).Msg("failed to recover NVLink Interface from Site inventory")
 					}
@@ -1569,11 +1569,37 @@ func (mi ManageInstance) UpdateInstancesInDB(ctx context.Context, siteID uuid.UU
 	return instanceLifecycleEvents, nil
 }
 
+// inTx runs fn in tx when the caller holds one, otherwise in a transaction of its own.
+func inTx[T any](ctx context.Context, dbSession *cdb.Session, tx *cdb.Tx, fn func(*cdb.Tx) (T, error)) (T, error) {
+	if tx != nil {
+		return fn(tx)
+	}
+	return cdb.WithTxResult(ctx, dbSession, fn)
+}
+
+// errInstanceChildNotRecovered rolls back an Instance recovery when one of the children the
+// Site reports cannot be recovered with it.
+var errInstanceChildNotRecovered = errors.New("a child the Site reports for the Instance was not recovered")
+
+// childRecovered returns the error that rolls back an Instance recovery for a child recovery
+// that failed or was skipped.
+func childRecovered[T any](child *T, err error) error {
+	if err != nil {
+		return err
+	}
+	if child == nil {
+		return errInstanceChildNotRecovered
+	}
+	return nil
+}
+
 // createOrUpdateDpuExtensionServiceDeploymentFromSite recovers a deployment reported
 // for an existing Instance. Site inventory owns deployment status, but the referenced
-// service, version, Site, and Tenant must already agree with REST state.
+// service, version, Site, and Tenant must already agree with REST state. A non-nil tx
+// runs the recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	reported *corev1.InstanceDpuExtensionServiceStatus,
@@ -1603,7 +1629,7 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 		Str("Version", version).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.DpuExtensionServiceDeployment, error) {
+	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.DpuExtensionServiceDeployment, error) {
 		// Instance updates write the Instance before reconciling deployments. Taking
 		// the same row lock prevents inventory recovery from racing an API update,
 		// and serializes recoveries for this Instance.
@@ -1717,9 +1743,11 @@ func (mi ManageInstance) createOrUpdateDpuExtensionServiceDeploymentFromSite(
 // createOrUpdateInfiniBandInterfaceFromSite recovers an InfiniBand Interface the Site reports
 // for an existing Instance. Its InfiniBand Partition must exist on the Instance's Site and belong
 // to its Tenant, in any status, since the Site can report an Interface before Partition inventory
-// promotes a Pending Partition. Returns nil when skipped.
+// promotes a Pending Partition. Returns nil when skipped. A non-nil tx runs the
+// recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	interfaceConfig *corev1.InstanceIBInterfaceConfig,
@@ -1756,7 +1784,7 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 		Int("Device Instance", input.DeviceInstance).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
+	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.InfiniBandInterface, error) {
 		// Instance updates write the Instance before changing its InfiniBand Interfaces. Taking
 		// the same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -1880,8 +1908,10 @@ func (mi ManageInstance) createOrUpdateInfiniBandInterfaceFromSite(
 // Instance. The Interface's Subnet, VPC Prefix, or VPC must belong to the Instance's Site.
 // A Subnet must also belong to the Instance's Tenant and VPC, while a VPC Prefix or VPC may
 // belong to another Tenant, as REST allows for cross-Tenant Interfaces. Returns nil when skipped.
+// A non-nil tx runs the recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	interfaceConfig *corev1.InstanceInterfaceConfig,
@@ -1900,7 +1930,7 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 	input := &ifc.input
 	input.InstanceID = instance.ID
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Interface, error) {
+	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.Interface, error) {
 		// Instance updates write the Instance before changing its Interfaces. Taking the same
 		// row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2074,9 +2104,11 @@ func (mi ManageInstance) createOrUpdateInterfaceFromSite(
 // createOrUpdateSpectrumXAttachmentFromSite recovers a SpectrumX Attachment the Site reports
 // for an existing Instance. Its SpectrumX Partition must exist on the Instance's Site and belong
 // to its Tenant, in any status, since the Site can report an attachment before Partition
-// inventory promotes a Pending Partition. Returns nil when skipped.
+// inventory promotes a Pending Partition. Returns nil when skipped. A non-nil tx runs the
+// recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	attachmentConfig *corev1.InstanceSpxAttachment,
@@ -2107,7 +2139,7 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 		Str("Attachment Type", string(reported.AttachmentType)).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
+	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.SpectrumXAttachment, error) {
 		// Instance updates write the Instance before changing its SpectrumX Attachments. Taking
 		// the same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2235,9 +2267,11 @@ func (mi ManageInstance) createOrUpdateSpectrumXAttachmentFromSite(
 // createOrUpdateNVLinkInterfaceFromSite recovers an NVLink Interface the Site reports for an
 // existing Instance. Its NVLink Logical Partition must exist on the Instance's Site and belong
 // to its Tenant, in any status, since the Site can report a GPU before Partition inventory
-// promotes a Pending Partition. Returns nil when skipped.
+// promotes a Pending Partition. Returns nil when skipped. A non-nil tx runs the
+// recovery in the caller's transaction.
 func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 	ctx context.Context,
+	tx *cdb.Tx,
 	site *cdbm.Site,
 	instance *cdbm.Instance,
 	gpuConfig *corev1.InstanceNVLinkGpuConfig,
@@ -2261,7 +2295,7 @@ func (mi ManageInstance) createOrUpdateNVLinkInterfaceFromSite(
 		Int("Device Instance", deviceInstance).
 		Logger()
 
-	return cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
+	return inTx(ctx, mi.dbSession, tx, func(tx *cdb.Tx) (*cdbm.NVLinkInterface, error) {
 		// Instance updates write the Instance before changing its NVLink Interfaces. Taking the
 		// same row lock keeps recovery from racing an update and serializes recoveries.
 		lockedInstance, lockErr := cdbm.NewInstanceDAO(mi.dbSession).GetByID(ctx, tx, instance.ID, nil, true)
@@ -2579,9 +2613,10 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 
 // createOrUpdateInstanceFromSite creates a REST Instance from Site inventory, or undeletes
 // a matching soft-deleted row, and assigns its Machine. SSH Key Group associations are
-// recreated from the Site config. After commit, UpdateInstancesInDB recovers the Ethernet,
-// InfiniBand, NVLink, and SpectrumX children, and retries each one independently when its
-// dependencies arrive in REST. Returns nil when skipped or on failure.
+// recreated from the Site config. The Ethernet, InfiniBand, SpectrumX, NVLink, and DPU
+// Extension Service children the Site reports are recovered in the same transaction, so
+// the Instance is skipped until REST has every child's dependencies. Returns nil when
+// skipped or on failure.
 func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -2922,10 +2957,10 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 		}
 
-		// An undelete keeps the stored boot source. A new row references the DHCP Option Set,
-		// so it must already be in REST for this Tenant and Site. The DHCP Option Set inventory
-		// creates a missing set, so a later inventory retries.
-		if existingInstance == nil && dhcpOptionSetID != nil {
+		// The recovered row references the DHCP Option Set, so it must already be in REST for this
+		// Tenant and Site. The DHCP Option Set inventory creates a missing set, so a later
+		// inventory retries.
+		if dhcpOptionSetID != nil {
 			dhcpOptionSet, derr := cdbm.NewDhcpOptionSetDAO(mi.dbSession).GetByID(ctx, tx, *dhcpOptionSetID, nil)
 			if derr != nil {
 				if errors.Is(derr, cdb.ErrDoesNotExist) {
@@ -2957,11 +2992,33 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 
 		var instance *cdbm.Instance
 		if existingInstance != nil {
-			_, serr = instanceDAO.Clear(ctx, tx, cdbm.InstanceClearInput{InstanceID: existingInstance.ID, Deleted: true})
+			// An Instance PATCH sends the stored boot source, Network Security Group, and power
+			// profile back to the Site. So the undelete takes them from the Site config, and clears
+			// the ones the Site no longer reports.
+			_, serr = instanceDAO.Clear(ctx, tx, cdbm.InstanceClearInput{
+				InstanceID:             existingInstance.ID,
+				NetworkSecurityGroupID: nsgID == nil,
+				OperatingSystemID:      osID == nil,
+				IpxeScript:             ipxeScript == nil,
+				DhcpOptionSetID:        dhcpOptionSetID == nil,
+				UserData:               userData == nil,
+				PowerProfile:           config.PowerProfile == nil,
+				Deleted:                true,
+			})
 			if serr != nil {
 				return nil, fmt.Errorf("unable to create Instance found on Site: failed to clear soft-delete timestamp for Instance, DB error: %w", serr)
 			}
-			updateInput := cdbm.InstanceUpdateCommonInput{Status: &status}
+			updateInput := cdbm.InstanceUpdateCommonInput{
+				NetworkSecurityGroupID:   nsgID,
+				OperatingSystemID:        osID,
+				IpxeScript:               ipxeScript,
+				DhcpOptionSetID:          dhcpOptionSetID,
+				AlwaysBootWithCustomIpxe: cwutil.GetPtr(osConfig.GetRunProvisioningInstructionsOnEveryBoot()),
+				PhoneHomeEnabled:         cwutil.GetPtr(osConfig.GetPhoneHomeEnabled()),
+				UserData:                 userData,
+				PowerProfile:             config.PowerProfile,
+				Status:                   &status,
+			}
 			if name != existingInstance.Name {
 				updateInput.Name = &name
 			}
@@ -3046,8 +3103,64 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			}
 		}
 
+		// An Instance PATCH sends the children REST stores as the full config, so it would remove
+		// from the Site any child REST does not have yet. Each child is recovered with the
+		// Instance, or the Instance is not recovered.
+		if !network.autoNetwork {
+			for _, interfaceConfig := range config.GetNetwork().GetInterfaces() {
+				if cerr := childRecovered(mi.createOrUpdateInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)); cerr != nil {
+					return nil, cerr
+				}
+			}
+		}
+		for _, interfaceConfig := range config.GetInfiniband().GetIbInterfaces() {
+			if interfaceConfig == nil {
+				continue
+			}
+			if cerr := childRecovered(mi.createOrUpdateInfiniBandInterfaceFromSite(ctx, tx, site, instance, interfaceConfig)); cerr != nil {
+				return nil, cerr
+			}
+		}
+		for _, attachmentConfig := range config.GetSpxconfig().GetSpxAttachments() {
+			if attachmentConfig == nil {
+				continue
+			}
+			if cerr := childRecovered(mi.createOrUpdateSpectrumXAttachmentFromSite(ctx, tx, site, instance, attachmentConfig)); cerr != nil {
+				return nil, cerr
+			}
+		}
+		for _, gpuConfig := range config.GetNvlink().GetGpuConfigs() {
+			if gpuConfig == nil {
+				continue
+			}
+			if cerr := childRecovered(mi.createOrUpdateNVLinkInterfaceFromSite(ctx, tx, site, instance, gpuConfig)); cerr != nil {
+				return nil, cerr
+			}
+		}
+		configuredDeployments := map[string]*corev1.InstanceDpuExtensionServiceConfig{}
+		for _, serviceConfig := range config.GetDpuExtensionServices().GetServiceConfigs() {
+			configuredDeployments[fmt.Sprintf("%s-%s", serviceConfig.GetServiceId(), serviceConfig.GetVersion())] = serviceConfig
+		}
+		for _, desdStatus := range controllerInstance.GetStatus().GetDpuExtensionServices().GetDpuExtensionServices() {
+			// Like inventory, recover only configured deployments that are not terminal.
+			serviceConfig := configuredDeployments[fmt.Sprintf("%s-%s", desdStatus.GetServiceId(), desdStatus.GetVersion())]
+			reportedStatus, recoverable := dpuExtensionServiceDeploymentStatusFromSite(desdStatus.GetDeploymentStatus())
+			if desdStatus == nil || serviceConfig == nil || !recoverable || desdStatus.GetRemoved() != "" {
+				continue
+			}
+			var serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
+			serviceVpcIDs.FromProto(serviceConfig.ServiceVpcIds)
+			if cerr := childRecovered(mi.createOrUpdateDpuExtensionServiceDeploymentFromSite(ctx, tx, site, instance, desdStatus, reportedStatus, serviceVpcIDs)); cerr != nil {
+				return nil, cerr
+			}
+		}
+
 		return instance, nil
 	})
+	if errors.Is(err, errInstanceChildNotRecovered) {
+		logger.Info().Msg("not recovering Instance yet because a child the Site reports could not be recovered with it")
+		return nil
+	}
 	if err != nil {
 		logger.Error().Err(err).Msg("failed to recover Instance from Site inventory")
 		return nil

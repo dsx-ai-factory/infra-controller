@@ -3680,6 +3680,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 			}
 			deployment, err := activity.createOrUpdateDpuExtensionServiceDeploymentFromSite(
 				ctx,
+				nil,
 				site,
 				instance,
 				reported,
@@ -3698,6 +3699,7 @@ func TestManageInstance_createOrUpdateDpuExtensionServiceDeploymentFromSite(t *t
 				if tc.wantIdempotent {
 					repeated, repeatErr := activity.createOrUpdateDpuExtensionServiceDeploymentFromSite(
 						ctx,
+						nil,
 						site,
 						instance,
 						reported,
@@ -4048,7 +4050,7 @@ func TestManageInstance_createOrUpdateInfiniBandInterfaceFromSite(t *testing.T) 
 
 			activity := ManageInstance{dbSession: dbSession}
 			config := tc.config(f)
-			ibifc, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, f.site, f.instance, config)
+			ibifc, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := ibifcDAO.GetAll(ctx, nil, cdbm.InfiniBandInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -4072,7 +4074,7 @@ func TestManageInstance_createOrUpdateInfiniBandInterfaceFromSite(t *testing.T) 
 			tc.want(t, f, ibifc)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateInfiniBandInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, ibifc.ID, repeated.ID)
@@ -4599,7 +4601,7 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 
 			activity := ManageInstance{dbSession: dbSession}
 			config := tc.config(f)
-			ifc, err := activity.createOrUpdateInterfaceFromSite(ctx, f.site, f.instance, config)
+			ifc, err := activity.createOrUpdateInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := interfaceDAO.GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -4623,7 +4625,7 @@ func TestManageInstance_createOrUpdateInterfaceFromSite(t *testing.T) {
 			tc.want(t, f, ifc)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateInterfaceFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, ifc.ID, repeated.ID)
@@ -4899,7 +4901,7 @@ func TestManageInstance_createOrUpdateSpectrumXAttachmentFromSite(t *testing.T) 
 
 			activity := ManageInstance{dbSession: f.dbSession}
 			config := tc.config(f)
-			sxa, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, f.site, f.instance, config)
+			sxa, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := sxaDAO.GetAll(ctx, nil, cdbm.SpectrumXAttachmentFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -4923,7 +4925,7 @@ func TestManageInstance_createOrUpdateSpectrumXAttachmentFromSite(t *testing.T) 
 			tc.want(t, f, sxa)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateSpectrumXAttachmentFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, sxa.ID, repeated.ID)
@@ -5141,7 +5143,7 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 
 			activity := ManageInstance{dbSession: dbSession}
 			config := tc.config(f)
-			nvlifc, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, f.site, f.instance, config)
+			nvlifc, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 
 			after, _, err := nvlifcDAO.GetAll(ctx, nil, cdbm.NVLinkInterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instance.ID}}, cdbp.PageInput{}, nil)
@@ -5165,7 +5167,7 @@ func TestManageInstance_createOrUpdateNVLinkInterfaceFromSite(t *testing.T) {
 			tc.want(t, f, nvlifc)
 			require.Len(t, after, wantLen)
 
-			repeated, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, f.site, f.instance, config)
+			repeated, err := activity.createOrUpdateNVLinkInterfaceFromSite(ctx, nil, f.site, f.instance, config)
 			require.NoError(t, err)
 			require.NotNil(t, repeated)
 			assert.Equal(t, nvlifc.ID, repeated.ID)
@@ -5419,7 +5421,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			wantRecovered: true,
 		},
 		{
-			name: "inventory recovers attachments for a missing Instance and retries a missing partition",
+			name: "inventory defers a missing Instance until it can recover every reported child with it",
 			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
 				ibID := uuid.New()
 				ibGUID := cutil.GetPtr("1070fd0300bd43ad")
@@ -5470,26 +5472,30 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 					return [2]uuid.UUID{nvRows[0].ID, spxRows[0].ID}
 				}
 
+				// An Instance PATCH would remove from the Site the InfiniBand Interface REST cannot
+				// recover yet, so no part of the Instance is recovered.
 				report()
+				instances, _, err := cdbm.NewInstanceDAO(dbSession).GetAll(ctx, nil, cdbm.InstanceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Empty(t, instances, "the missing InfiniBand Partition must defer Instance recovery")
 				machine, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, nil, f.machine.ID, nil, false)
 				require.NoError(t, err)
-				require.True(t, machine.IsAssigned, "the missing partition must not delay Instance recovery")
+				require.False(t, machine.IsAssigned)
 				interfaces, _, err := cdbm.NewInterfaceDAO(dbSession).GetAll(ctx, nil, cdbm.InterfaceFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
 				require.NoError(t, err)
-				require.Len(t, interfaces, 1)
-				assert.Equal(t, cdbm.InterfaceStatusReady, interfaces[0].Status)
-				assert.Equal(t, &reportedMac, interfaces[0].MacAddress)
-				require.Empty(t, getIB(), "the InfiniBand Partition is not in REST yet")
-				childIDs := getNVAndSpectrumXIDs()
+				require.Empty(t, interfaces)
 
 				partition := util.TestBuildInfiniBandPartition(t, dbSession, "test-ib", f.site, f.tenant, &ibID, cdbm.InfiniBandPartitionStatusReady, false)
-				util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
 				report()
 				rows := getIB()
 				require.Len(t, rows, 1)
 				assert.Equal(t, partition.ID, rows[0].InfiniBandPartitionID)
 				assert.Equal(t, ibGUID, rows[0].GUID)
 				assert.Equal(t, cdbm.InfiniBandInterfaceStatusReady, rows[0].Status)
+				childIDs := getNVAndSpectrumXIDs()
+
+				util.TestInventoryAgeUpdatedTimestamp(ctx, t, dbSession, (*cdbm.Instance)(nil))
+				report()
 				assert.Equal(t, childIDs, getNVAndSpectrumXIDs())
 			},
 			wantRecovered: true,
@@ -5497,6 +5503,39 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 		{
 			name:          "undeletes stale soft-deleted Instance and its Interface",
 			setup:         softDeleteStaleInstance,
+			wantRecovered: true,
+		},
+		{
+			// An Instance PATCH sends these stored fields back to the Site.
+			name: "undeleted Instance takes its boot source and Network Security Group from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				storedNsg := util.TestBuildNetworkSecurityGroup(t, dbSession, "stored-nsg", f.site, f.tenant, cdbm.NetworkSecurityGroupStatusReady, f.user)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("network_security_group_id = ?", storedNsg.ID).
+					Set("ipxe_script = ?", "#!ipxe\nexit").
+					Set("user_data = ?", "#cloud-config").
+					Exec(ctx)
+				require.NoError(t, err)
+
+				reportedNsg := util.TestBuildNetworkSecurityGroup(t, dbSession, "reported-nsg", f.site, f.tenant, cdbm.NetworkSecurityGroupStatusReady, f.user)
+				f.reported.Config.NetworkSecurityGroupId = &reportedNsg.ID
+				dos, err := cdbm.NewDhcpOptionSetDAO(dbSession).Create(ctx, nil, cdbm.DhcpOptionSetCreateInput{
+					Name: "boot-options", TenantOrg: f.tenant.Org, SiteID: f.site.ID, TenantID: f.tenant.ID,
+					Status: cdbm.DhcpOptionSetStatusReady, CreatedBy: f.user.ID,
+				})
+				require.NoError(t, err)
+				bootFromDhcpOptionSet(f, dos.ID)
+				f.wantDhcpOptionSetID = &dos.ID
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				assert.Equal(t, f.reported.Config.NetworkSecurityGroupId, recovered.NetworkSecurityGroupID)
+				assert.Nil(t, recovered.IpxeScript)
+				assert.Nil(t, recovered.UserData)
+			},
 			wantRecovered: true,
 		},
 		{
@@ -5713,8 +5752,8 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			// Recovery leaves Interfaces to inventory reconciliation, so recovered cases run a
-			// full inventory pass.
+			// Inventory reconciles the status of the children recovered with the Instance, so
+			// recovered cases run a full inventory pass.
 			var got *cdbm.Instance
 			switch {
 			case tc.inventory != nil:
