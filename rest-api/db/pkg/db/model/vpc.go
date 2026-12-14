@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	// VpcStatusPending retains a saved creation whose original result is unresolved.
+	// VpcStatusPending indicates that the VPC request was received but not yet processed
 	VpcStatusPending = "Pending"
 	// VpcStatusProvisioning indicates that the VPC is being provisioned
 	VpcStatusProvisioning = "Provisioning"
@@ -343,14 +343,6 @@ type Vpc struct {
 	Deleted                                *time.Time                              `bun:"deleted,soft_delete"`
 	CreatedBy                              uuid.UUID                               `bun:"type:uuid,notnull"`
 	Vni                                    *int                                    `bun:"vni,type:integer"`
-	// Internal proof of confirmed cancellation or non-dispatch. Keep it out of
-	// REST responses: callers see Error, not a separate cancellation timestamp.
-	CreationRejectedAt *time.Time `bun:"creation_rejected_at" json:"-"`
-}
-
-// IsCreationPendingOrRejected reports whether this row cannot establish ownership of Site resources.
-func (vpc *Vpc) IsCreationPendingOrRejected() bool {
-	return vpc.Status == VpcStatusPending || vpc.CreationRejectedAt != nil
 }
 
 // GetSiteID returns the VPC ID to use when communicating with the Site:
@@ -569,10 +561,8 @@ type VpcUpdateInput struct {
 	NetworkSecurityGroupPropagationDetails *NetworkSecurityGroupPropagationDetails
 	Labels                                 map[string]string
 	Status                                 *string
-	// Only RejectCreation records this proof; ordinary callers cannot set it.
-	creationRejectedAt *time.Time
-	IsMissingOnSite    *bool
-	Vni                *int
+	IsMissingOnSite                        *bool
+	Vni                                    *int
 }
 
 // VpcClearInput input parameters for Clear method
@@ -604,8 +594,11 @@ type VpcFilterInput struct {
 	NetworkSecurityGroupIDs   []string
 	Org                       *string
 	NetworkVirtualizationType *string
-	Statuses                  []string
-	SearchQuery               *string
+	// PowerResourceGroup matches the DPS resource group name after trimming
+	// surrounding whitespace, as the DPS client trims names before use.
+	PowerResourceGroup *string
+	Statuses           []string
+	SearchQuery        *string
 	// IncludeDeleted returns soft-deleted rows in addition to active ones.
 	IncludeDeleted bool
 }
@@ -647,12 +640,6 @@ type VpcDAO interface {
 	GetCountByStatus(ctx context.Context, tx *db.Tx, infrastructureProviderID *uuid.UUID, tenantID *uuid.UUID, siteID *uuid.UUID) (map[string]int, error)
 	//
 	Create(ctx context.Context, tx *db.Tx, input VpcCreateInput) (*Vpc, error)
-	// CompleteCreation attaches a matching Core result to the original Pending row.
-	CompleteCreation(ctx context.Context, id uuid.UUID, controllerVpc *corev1.Vpc) (*Vpc, error)
-	// RejectCreation saves confirmed cancellation or a local decision not to dispatch.
-	RejectCreation(ctx context.Context, id uuid.UUID) (*Vpc, error)
-	// DeleteRejectedCreation soft-deletes a positively rejected request and reports whether this call deleted it.
-	DeleteRejectedCreation(ctx context.Context, id uuid.UUID) (bool, error)
 	//
 	Update(ctx context.Context, tx *db.Tx, input VpcUpdateInput) (*Vpc, error)
 	//
@@ -780,6 +767,11 @@ func (vsd VpcSQLDAO) setQueryWithFilter(filter VpcFilterInput, query *bun.Select
 	if filter.NetworkVirtualizationType != nil {
 		query = query.Where("v.network_virtualization_type = ?", filter.NetworkVirtualizationType)
 		cotel.SetAttribute(vpcDAOSpan, attribute.String("network_virtualization_type", *filter.NetworkVirtualizationType))
+	}
+
+	if filter.PowerResourceGroup != nil {
+		query = query.Where("btrim(v.power_resource_group) = btrim(?)", *filter.PowerResourceGroup)
+		cotel.SetAttribute(vpcDAOSpan, attribute.String("power_resource_group", *filter.PowerResourceGroup))
 	}
 
 	if filter.Statuses != nil {
@@ -959,10 +951,6 @@ func (vsd VpcSQLDAO) Update(ctx context.Context, tx *db.Tx, input VpcUpdateInput
 		v.ControllerVpcID = input.ControllerVpcID
 		updatedFields = append(updatedFields, "controller_vpc_id")
 		cotel.SetAttribute(vpcDAOSpan, attribute.String("controller_vpc_id", input.ControllerVpcID.String()))
-	}
-	if input.creationRejectedAt != nil {
-		v.CreationRejectedAt = input.creationRejectedAt
-		updatedFields = append(updatedFields, "creation_rejected_at")
 	}
 
 	if input.RoutingProfile != nil {

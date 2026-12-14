@@ -429,7 +429,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			// Fail the selected write without cancelling the request context used for rollback and independent reads.
 			injectedWriteFailed := false
 			if tt.failVersionWrite {
-				dbSession.DB.AddQueryHook(&vpcCreationQueryHook{contextForQuery: func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
 					if !injectedWriteFailed && event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) &&
 						capturedCreateRequest != nil && strings.Contains(event.Query, *capturedCreateRequest.ServiceId) {
 						injectedWriteFailed = true
@@ -438,7 +438,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 						return failedContext
 					}
 					return ctx
-				}})
+				}))
 			}
 			cdesh := CreateDpuExtensionServiceHandler{
 				dbSession: dbSession,
@@ -1456,7 +1456,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			// Fail the selected write without cancelling rollback or the independent persistence read.
 			injectedWriteFailed := false
 			if tt.failVersionWrite {
-				dbSession.DB.AddQueryHook(&vpcCreationQueryHook{contextForQuery: func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
 					if !injectedWriteFailed && event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) && strings.Contains(event.Query, dpuExtensionServiceID) {
 						injectedWriteFailed = true
 						failedContext, cancel := context.WithCancel(ctx)
@@ -1464,7 +1464,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 						return failedContext
 					}
 					return ctx
-				}})
+				}))
 			}
 
 			udesh := UpdateDpuExtensionServiceHandler{
@@ -1726,12 +1726,13 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			pool := &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): client}}
 			handler := UpdateDpuExtensionServiceHandler{dbSession: dbSession, tc: client, scp: pool, cfg: cfg}
 			if tc.pauseAfterCommit {
-				dbSession.DB.AddQueryHook(&vpcCreationQueryHook{before: func(_ context.Context, event *bun.QueryEvent) {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
 					// Only pause the first Core reply so the competing request can finish while its refresh waits.
 					if event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) && strings.Contains(event.Query, service.ID.String()) && strings.Contains(event.Query, firstChartVersion) {
 						pauseOnce.Do(func() { close(paused); <-resume })
 					}
-				}})
+					return ctx
+				}))
 			}
 
 			// Run the first update until its selected pause, keeping HTTP response objects private to that request.
