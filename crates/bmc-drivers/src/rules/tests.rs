@@ -264,7 +264,7 @@ fn narrower_identity_outranks_broader_rules() {
             scenario: "Supermicro GB NVL tray takes the OpenBMC drivers",
             identity: identity("Supermicro", Some("GB NVL")),
             expect: vec![
-                (Power, driver(NvidiaOpenBmcPower)),
+                (Power, driver(NvidiaGbx00Power)),
                 (Lockdown, Unsupported),
                 (BmcControl, Standard),
                 (Console, driver(NvidiaOpenBmcConsole)),

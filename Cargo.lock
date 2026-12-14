@@ -808,6 +808,7 @@ dependencies = [
  "mac_address",
  "nv-redfish 0.23.1",
  "serde_json",
+ "time",
  "tokio",
  "tracing",
 ]
@@ -860,6 +861,7 @@ dependencies = [
  "serde_json",
  "strum",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
@@ -2898,7 +2900,6 @@ dependencies = [
  "futures-util",
  "hex",
  "itertools 0.14.0",
- "lazy_static",
  "libredfish",
  "mac_address",
  "mockall",
