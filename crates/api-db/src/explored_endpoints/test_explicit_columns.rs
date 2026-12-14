@@ -133,6 +133,7 @@ async fn exercise_endpoint_queries(
     failed_report.last_exploration_error = Some(EndpointExplorationError::ConnectionTimeout {
         details: "projection timeout".to_string(),
         consecutive_count: 1,
+        firmware_inventory_only: false,
     });
     assert_eq!(
         try_update(

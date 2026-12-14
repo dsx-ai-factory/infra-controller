@@ -20,6 +20,8 @@ use std::fmt;
 
 use nv_redfish::{Bmc, Error as NvRedfishError};
 
+pub(crate) const FIRMWARE_INVENTORIES: &str = "firmware inventories";
+
 pub enum Error<B: Bmc> {
     NvRedfish {
         context: &'static str,
@@ -69,6 +71,16 @@ where
 }
 
 impl<B: Bmc> Error<B> {
+    pub fn is_firmware_inventory(&self) -> bool {
+        matches!(
+            self,
+            Self::NvRedfish {
+                context: FIRMWARE_INVENTORIES,
+                ..
+            }
+        )
+    }
+
     pub(crate) fn nv_redfish(context: &'static str) -> impl Fn(NvRedfishError<B>) -> Self {
         move |err| Self::NvRedfish {
             context,

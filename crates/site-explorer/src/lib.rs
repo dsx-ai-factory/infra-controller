@@ -876,7 +876,8 @@ impl SiteExplorer {
                 // endpoint information available. There might even be an ingested
                 // Machine that corresponds to that endpoint.
 
-                let transient_timeout = match e {
+                let allocatable = match e {
+                    _ if e.is_firmware_inventory_only() => true,
                     EndpointExplorationError::ConnectionTimeout {
                         consecutive_count, ..
                     } => {
@@ -895,7 +896,7 @@ impl SiteExplorer {
                         in_alert_since: None,
                         message: format!("Endpoint exploration failed: {e}"),
                         tenant_message: None,
-                        classifications: if transient_timeout {
+                        classifications: if allocatable {
                             vec![]
                         } else {
                             vec![health_report::HealthAlertClassification::prevent_allocations()]

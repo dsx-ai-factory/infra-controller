@@ -1635,6 +1635,8 @@ pub enum EndpointExplorationError {
         /// Explorations in a row that timed out, including this one.
         #[serde(default)]
         consecutive_count: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        firmware_inventory_only: bool,
     },
     /// The connection to the configured endpoint was refused. This indicates
     /// that site-explorer probably has connectivity to the target IP (unless
@@ -1670,6 +1672,8 @@ pub enum EndpointExplorationError {
         details: String,
         response_body: Option<String>,
         response_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        firmware_inventory_only: bool,
     },
     /// The endpoint returned a 401 Unauthorized or 403 Forbidden Status
     #[error("unauthorized: {details}")]
@@ -1781,6 +1785,19 @@ impl EndpointExplorationError {
                 self,
                 EndpointExplorationError::InvalidDpuRedfishBiosResponse { .. }
             )
+    }
+
+    pub fn is_firmware_inventory_only(&self) -> bool {
+        matches!(
+            self,
+            EndpointExplorationError::ConnectionTimeout {
+                firmware_inventory_only: true,
+                ..
+            } | EndpointExplorationError::RedfishError {
+                firmware_inventory_only: true,
+                ..
+            }
+        )
     }
 
     /// Returns the consecutive count if this is an IntermittentUnauthorized error.
@@ -3994,6 +4011,7 @@ mod tests {
                     Some(EndpointExplorationError::ConnectionTimeout {
                         details: "timeout".to_string(),
                         consecutive_count,
+                        firmware_inventory_only: false,
                     });
                 endpoint.exploration_tier(false, threshold)
             },
@@ -4330,6 +4348,7 @@ mod tests {
                     input: EndpointExplorationError::ConnectionTimeout {
                         details: "timeout".to_string(),
                         consecutive_count: 1,
+                        firmware_inventory_only: false,
                     },
                     expect: expected_error_behavior(
                         ErrorCode::nico(SiteExplorer, 100),
@@ -4409,6 +4428,7 @@ mod tests {
                         details: "request failed".to_string(),
                         response_body: None,
                         response_code: Some(500),
+                        firmware_inventory_only: false,
                     },
                     expect: expected_error_behavior(
                         ErrorCode::nico(SiteExplorer, 130),
@@ -4865,6 +4885,7 @@ mod tests {
                 details: "test".to_string(),
                 response_body: None,
                 response_code: None,
+                firmware_inventory_only: false,
             });
 
         let serialized = serde_json::to_string(&report).unwrap();
@@ -4893,6 +4914,32 @@ mod tests {
             serde_json::from_str::<EndpointExplorationReport>(&serialized).unwrap(),
             report
         );
+    }
+
+    #[test]
+    fn firmware_inventory_only_is_stored_only_when_set() {
+        for (firmware_inventory_only, stored) in [
+            (
+                false,
+                r#"{"Type":"RedfishError","Details":"test","ResponseBody":null,"ResponseCode":null}"#,
+            ),
+            (
+                true,
+                r#"{"Type":"RedfishError","Details":"test","ResponseBody":null,"ResponseCode":null,"FirmwareInventoryOnly":true}"#,
+            ),
+        ] {
+            let error = EndpointExplorationError::RedfishError {
+                details: "test".to_string(),
+                response_body: None,
+                response_code: None,
+                firmware_inventory_only,
+            };
+            assert_eq!(serde_json::to_string(&error).unwrap(), stored);
+            assert_eq!(
+                serde_json::from_str::<EndpointExplorationError>(stored).unwrap(),
+                error
+            );
+        }
     }
 
     #[test]

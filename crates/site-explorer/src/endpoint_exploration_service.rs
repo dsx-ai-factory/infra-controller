@@ -262,14 +262,19 @@ impl EndpointExplorationService {
             .await;
         let redfish_explore_duration = redfish_explore_started_at.elapsed();
         if let Err(EndpointExplorationError::ConnectionTimeout {
-            consecutive_count, ..
+            consecutive_count,
+            firmware_inventory_only,
+            ..
         }) = &mut result
         {
             *consecutive_count = match last_exploration_error {
                 Some(EndpointExplorationError::ConnectionTimeout {
                     consecutive_count: previous,
+                    firmware_inventory_only: previous_firmware_inventory_only,
                     ..
-                }) => previous.saturating_add(1),
+                }) if previous_firmware_inventory_only == firmware_inventory_only => {
+                    previous.saturating_add(1)
+                }
                 _ => 1,
             };
         }

@@ -259,7 +259,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
     let mut explored_chassis =
         ExploredChassisCollection::explore(&root, &chassis_explore_config, config.error_classifier)
             .await?;
-    let explored_inventories = ExploredInventories::explore(&root).await?;
+    let explored_inventories = ExploredInventories::explore(&root).await;
     let explored_component_integrities = ExploredComponentIntegrity::explore(&root).await;
 
     // Keep the temporary ComputerSystem compatibility for power shelves.
@@ -519,7 +519,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let manager = explored_manager.to_model()?;
-    let service = explored_inventories.to_model(hw_type, explored_drives.as_ref());
+    let service = explored_inventories?.to_model(hw_type, explored_drives.as_ref());
     let hardware_class = hardware_class(&root, &systems[0]);
     let chassis = explored_chassis.to_model();
     let component_integrities = explored_component_integrities.to_model();
@@ -579,7 +579,7 @@ async fn build_powershelf_report<B: Bmc>(
     root: &ServiceRoot<B>,
     hw_type: hw::HwType,
     explored_chassis: ExploredChassisCollection<B>,
-    explored_inventories: ExploredInventories<B>,
+    explored_inventories: Result<ExploredInventories<B>, Error<B>>,
     explored_component_integrities: ExploredComponentIntegrity<B>,
 ) -> Result<EndpointExplorationReport, Error<B>> {
     let manager = root
@@ -607,7 +607,7 @@ async fn build_powershelf_report<B: Bmc>(
         managers: vec![explored_manager.to_model()?],
         systems: vec![system],
         chassis: explored_chassis.to_model(),
-        service: explored_inventories.to_model(Some(hw_type), None),
+        service: explored_inventories?.to_model(Some(hw_type), None),
         component_integrities: component_integrities.entries,
         component_integrity_unavailable: component_integrities.unavailable,
         vendor: hw_type.bmc_vendor(),

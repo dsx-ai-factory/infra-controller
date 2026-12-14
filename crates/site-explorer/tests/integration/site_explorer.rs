@@ -1634,6 +1634,7 @@ async fn test_handle_redfish_error_powers_on_machine(
             details: "transient redfish failure".to_string(),
             response_body: None,
             response_code: Some(500),
+            firmware_inventory_only: false,
         }),
     );
     explorer
@@ -1733,6 +1734,7 @@ async fn test_rejected_exploration_error_skips_only_its_remediation(
         details: "transient redfish failure".to_string(),
         response_body: None,
         response_code: Some(500),
+        firmware_inventory_only: false,
     };
     for endpoint in &endpoints {
         explorer.insert_endpoint_result(endpoint.address, Err(error.clone()));
@@ -4720,6 +4722,7 @@ async fn test_site_explorer_retries_matched_dpu_mode_on_next_iteration(
         EndpointExplorationError::ConnectionTimeout {
             details: "injected transient mode-setting failure".to_string(),
             consecutive_count: 1,
+            firmware_inventory_only: false,
         },
     );
     // The expected-serial fallback must not retry the failed PCIe match.
@@ -5190,6 +5193,7 @@ async fn test_site_explorer_waits_for_all_fallback_dpus(
     endpoint_explorer.fail_next_set_nic_mode(EndpointExplorationError::ConnectionTimeout {
         details: "injected transient fallback mode-setting failure".to_string(),
         consecutive_count: 1,
+        firmware_inventory_only: false,
     });
 
     let mut reset_at = None;
