@@ -115,6 +115,7 @@ pub mod tenant_identity_config;
 pub mod tenant_keyset;
 pub mod tenant_prefix_overlap;
 pub mod trim_table;
+pub mod uefi_settings_baseline;
 pub mod vpc;
 pub mod vpc_dpu_loopback;
 pub mod vpc_peering;

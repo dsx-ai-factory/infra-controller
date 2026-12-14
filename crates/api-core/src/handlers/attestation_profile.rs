@@ -17,7 +17,6 @@
 use std::collections::HashMap;
 
 use ::rpc::forge as rpc;
-use carbide_authn::middleware::Principal;
 use carbide_instrument::{Event, Instrumentation, LabelValue};
 use config_version::ConfigVersion;
 use model::attestation::profile::{
@@ -29,6 +28,7 @@ use tonic::{Request, Response, Status};
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
 use crate::auth::AuthContext;
+use crate::handlers::utils::updated_by;
 
 const KIND: &str = "attestation profile";
 
@@ -67,25 +67,6 @@ struct AttestationProfileChanged {
     /// The newly stored document; absent on delete.
     #[context]
     policy_document: Option<String>,
-}
-
-/// The identity recorded against a profile edit.
-///
-/// Authentication appends `TrustedCertificate` alongside whichever principal
-/// the credential minted, so the first principal that is not that marker is the
-/// caller. A chain that minted nothing but was itself trusted leaves the marker
-/// as the only honest answer.
-fn updated_by(auth_context: Option<&AuthContext>) -> String {
-    auth_context
-        .and_then(|context| {
-            context
-                .principals
-                .iter()
-                .find(|principal| !matches!(principal, Principal::TrustedCertificate))
-                .or_else(|| context.principals.first())
-        })
-        .unwrap_or(&Principal::Anonymous)
-        .audit_identity()
 }
 
 fn emit_change(

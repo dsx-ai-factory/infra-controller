@@ -19,6 +19,7 @@ use std::borrow::Cow;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use carbide_authn::middleware::Principal;
 use carbide_utils::HostPortPair;
 use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSubtypeTrait};
 use tokio::net::lookup_host;
@@ -27,8 +28,28 @@ use tonic::Request;
 
 use crate::CarbideError;
 use crate::api::{Api, RequestReceivedAt, log_machine_id};
+use crate::auth::AuthContext;
 
 const DEFAULT_BMC_HTTPS_PORT: u16 = 443;
+
+/// The identity recorded against a profile edit.
+///
+/// Authentication appends `TrustedCertificate` alongside whichever principal
+/// the credential minted, so the first principal that is not that marker is the
+/// caller. A chain that minted nothing but was itself trusted leaves the marker
+/// as the only honest answer.
+pub(crate) fn updated_by(auth_context: Option<&AuthContext>) -> String {
+    auth_context
+        .and_then(|context| {
+            context
+                .principals
+                .iter()
+                .find(|principal| !matches!(principal, Principal::TrustedCertificate))
+                .or_else(|| context.principals.first())
+        })
+        .unwrap_or(&Principal::Anonymous)
+        .audit_identity()
+}
 
 /// Converts the standard grpc-timeout using the original ingress clock. Direct
 /// handler callers without listener middleware start at handler receipt instead.

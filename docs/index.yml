@@ -650,6 +650,12 @@ navigation:
                   path: automation/ansible/modules/tray_task_info.md
                 - page: tray_validation
                   path: automation/ansible/modules/tray_validation.md
+                - page: uefi_settings_baseline
+                  path: automation/ansible/modules/uefi_settings_baseline.md
+                - page: uefi_settings_baseline_fixed_info
+                  path: automation/ansible/modules/uefi_settings_baseline_fixed_info.md
+                - page: uefi_settings_baseline_info
+                  path: automation/ansible/modules/uefi_settings_baseline_info.md
                 - page: user_info
                   path: automation/ansible/modules/user_info.md
                 - page: vpc

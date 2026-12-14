@@ -38,3 +38,4 @@ For build and connection setup, refer to the [NICo Admin CLI guide](../nico-admi
 | [`switch`](./commands/switch/switch.md) | Switch management. |
 | [`tpm-ca`](./commands/tpm-ca/tpm-ca.md) | Manage TPM CA certificates. |
 | [`trim-table`](./commands/trim-table/trim-table.md) | Trim DB tables. |
+| [`uefi-settings`](./commands/uefi-settings/uefi-settings.md) | UEFI settings management. |

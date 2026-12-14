@@ -73,6 +73,7 @@ pub mod storage;
 pub mod switch;
 pub mod tenant;
 pub mod trim_table;
+pub mod uefi_settings;
 pub mod vpc;
 pub mod vpc_prefix;
 

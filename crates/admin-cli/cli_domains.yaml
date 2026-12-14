@@ -29,6 +29,7 @@ hardware:
   - managed-switch
   - rack
   - firmware
+  - uefi-settings
   - component-manager
   - attestation
   - redfish
