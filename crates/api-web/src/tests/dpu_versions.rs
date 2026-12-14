@@ -82,6 +82,13 @@ async fn dpu_versions_pagination_visits_every_dpu_once_in_stable_order(pool: sql
     let json_ids: Vec<String> = json_rows
         .iter()
         .map(|row| {
+            assert!(
+                !row["host_machine_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .is_empty(),
+                "associated host ID should still be populated when fetching DPUs only"
+            );
             row["dpu_machine_id"]
                 .as_str()
                 .expect("dpu_machine_id string")
@@ -100,6 +107,9 @@ async fn dpu_versions_pagination_visits_every_dpu_once_in_stable_order(pool: sql
                 &format!("/admin/dpu/versions?limit=1&current_page={page}"),
             )
             .await;
+            if page == 0 {
+                assert!(html.contains("DPU Versions (4)"));
+            }
             let page_ids = dpu_ids_from_html(&html);
             assert_eq!(
                 page_ids.len(),

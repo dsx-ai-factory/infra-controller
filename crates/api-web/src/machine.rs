@@ -194,7 +194,16 @@ pub(super) async fn show_hosts_html() -> Redirect {
 }
 
 pub(super) async fn show_hosts_json(AxumState(state): AxumState<Arc<Api>>) -> Response {
-    let machines = match fetch_machines(state, false, true).await {
+    let machines = match fetch_machines(
+        state,
+        forgerpc::MachineSearchConfig {
+            include_history: true,
+            include_predicted_host: true,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(r) => r,
         Err(err) => {
             tracing::error!(error = %err, "fetch_machines");
@@ -213,7 +222,17 @@ pub(super) async fn show_dpus_html(
 }
 
 pub(super) async fn show_dpus_json(AxumState(state): AxumState<Arc<Api>>) -> Response {
-    let mut machines = match fetch_machines(state, true, true).await {
+    let mut machines = match fetch_machines(
+        state,
+        forgerpc::MachineSearchConfig {
+            include_dpus: true,
+            include_history: true,
+            include_predicted_host: true,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(r) => r,
         Err(err) => {
             tracing::error!(error = %err, "fetch_machines");
@@ -236,7 +255,17 @@ pub(super) async fn show_all_html(
 }
 
 pub(super) async fn show_all_json(AxumState(state): AxumState<Arc<Api>>) -> Response {
-    let machines = match fetch_machines(state, true, true).await {
+    let machines = match fetch_machines(
+        state,
+        forgerpc::MachineSearchConfig {
+            include_dpus: true,
+            include_history: true,
+            include_predicted_host: true,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(r) => r,
         Err(err) => {
             tracing::error!(error = %err, "fetch_machines");
@@ -253,7 +282,16 @@ async fn show(
     Query(params): Query<PaginationParams>,
     uri: OriginalUri,
 ) -> Response {
-    let all_machines = match fetch_machines(state.clone(), include_dpus, false).await {
+    let all_machines = match fetch_machines(
+        state.clone(),
+        forgerpc::MachineSearchConfig {
+            include_dpus,
+            include_predicted_host: true,
+            ..Default::default()
+        },
+    )
+    .await
+    {
         Ok(m) => m,
         Err(err) => {
             tracing::error!(error = %err, "find_machines");
@@ -408,17 +446,11 @@ async fn fetch_instance_type_names(
 
 pub(super) async fn fetch_machines(
     api: Arc<Api>,
-    include_dpus: bool,
-    include_history: bool,
+    search_config: forgerpc::MachineSearchConfig,
 ) -> Result<forgerpc::MachineList, tonic::Status> {
-    let request = tonic::Request::new(forgerpc::MachineSearchConfig {
-        include_dpus,
-        include_predicted_host: true,
-        ..Default::default()
-    });
-
+    let include_history = search_config.include_history;
     let machine_ids = api
-        .find_machine_ids(request)
+        .find_machine_ids(tonic::Request::new(search_config))
         .await?
         .into_inner()
         .machine_ids;

@@ -113,10 +113,15 @@ impl From<forgerpc::Machine> for Row {
 }
 
 async fn fetch_dpus(api: &Arc<Api>) -> Result<Vec<Row>, tonic::Status> {
-    let mut machines = machine::fetch_machines(api.clone(), true, false).await?;
-    machines
-        .machines
-        .retain(|m| m.machine_type == forgerpc::MachineType::Dpu as i32);
+    let machines = machine::fetch_machines(
+        api.clone(),
+        forgerpc::MachineSearchConfig {
+            include_dpus: true,
+            exclude_hosts: true,
+            ..Default::default()
+        },
+    )
+    .await?;
 
     let mut rows: Vec<Row> = machines.machines.into_iter().map(Row::from).collect();
     rows.sort_unstable();
