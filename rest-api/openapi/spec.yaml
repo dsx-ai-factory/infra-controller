@@ -13979,6 +13979,13 @@ paths:
       summary: Retrieve Machine validation results
       tags:
         - Machine
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          in: query
+          name: validationId
+          description: ID of one validation run to retrieve results for. Without it, the results of every run are returned.
       responses:
         '200':
           description: Machine validation results

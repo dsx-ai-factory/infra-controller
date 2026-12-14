@@ -1945,10 +1945,17 @@ func (a *MachineAPIService) GetAllMachineLabelValuesExecute(r ApiGetAllMachineLa
 }
 
 type ApiGetAllMachineValidationResultsRequest struct {
-	ctx        context.Context
-	ApiService *MachineAPIService
-	org        string
-	machineId  string
+	ctx          context.Context
+	ApiService   *MachineAPIService
+	org          string
+	machineId    string
+	validationId *string
+}
+
+// ID of one validation run to retrieve results for. Without it, the results of every run are returned.
+func (r ApiGetAllMachineValidationResultsRequest) ValidationId(validationId string) ApiGetAllMachineValidationResultsRequest {
+	r.validationId = &validationId
+	return r
 }
 
 func (r ApiGetAllMachineValidationResultsRequest) Execute() ([]MachineValidationResult, *http.Response, error) {
@@ -2000,6 +2007,9 @@ func (a *MachineAPIService) GetAllMachineValidationResultsExecute(r ApiGetAllMac
 	localVarQueryParams := url.Values{}
 	localVarFormParams := url.Values{}
 
+	if r.validationId != nil {
+		parameterAddToHeaderOrQuery(localVarQueryParams, "validationId", r.validationId, "form", "")
+	}
 	// to determine the Content-Type header
 	localVarHTTPContentTypes := []string{}
 

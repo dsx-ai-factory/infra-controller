@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
 	"go.opentelemetry.io/otel/attribute"
@@ -834,6 +835,7 @@ func NewGetMachineValidationResultsHandler(dbSession *cdb.Session, tc tclient.Cl
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param machineId path string true "ID of Machine"
+// @Param validationId query string false "ID of one validation run"
 // @Success 200 {object} []model.APIMachineValidationResult
 // @Router /v2/org/{org}/nico/machine/{machineId}/validation/result [get]
 func (handler GetMachineValidationResultsHandler) Handle(c echo.Context) error {
@@ -875,6 +877,15 @@ func (handler GetMachineValidationResultsHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, apiError.Code, apiError.Message, apiError.Data)
 	}
 
+	validationID := c.QueryParam("validationId")
+	if validationID != "" {
+		_, err = uuid.Parse(validationID)
+		if err != nil {
+			logger.Warn().Err(err).Msg("error parsing validationId in query into uuid")
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid validationId in query parameter", nil)
+		}
+	}
+
 	// Get the temporal client for the site we are working with
 	temporalClient, err := handler.scp.GetClientByID(site.ID)
 	if err != nil {
@@ -892,6 +903,10 @@ func (handler GetMachineValidationResultsHandler) Handle(c echo.Context) error {
 	getProtoRequest := &corev1.MachineValidationGetRequest{
 		MachineId:      &corev1.MachineId{Id: machineID},
 		IncludeHistory: true,
+	}
+	if validationID != "" {
+		getProtoRequest.ValidationId = &corev1.MachineValidationId{Value: validationID}
+		getWorkflowOptions.ID += "-" + validationID
 	}
 
 	logger.Info().Msg("triggering MachineValidationResult get workflow")
