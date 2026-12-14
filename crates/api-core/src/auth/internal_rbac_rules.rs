@@ -126,7 +126,10 @@ impl InternalRBACRules {
             "CreateNetworkSegment",
             vec![ForgeAdminCLI, Machineatron, SiteAgent],
         );
-        x.perm("AttachNetworkSegmentToVpc", vec![ForgeAdminCLI]);
+        x.perm(
+            "AttachNetworkSegmentToVpc",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
         x.perm("AddNetworkSegmentPrefix", vec![ForgeAdminCLI]);
         x.perm(
             "DeleteNetworkSegment",
@@ -1817,6 +1820,29 @@ mod rbac_rule_tests {
                 None,
             ))],
         ));
+    }
+
+    #[test]
+    fn attach_network_segment_to_vpc_allows_admin_cli_and_site_agent() {
+        use carbide_test_support::{Check, check_values};
+
+        let principals = [
+            Principal::ExternalUser(ExternalUserInfo::new(None, "nico-admin-cli".into(), None)),
+            Principal::SpiffeServiceIdentifier("elektra-site-agent".into()),
+            Principal::SpiffeServiceIdentifier("unlisted".into()),
+        ];
+        check_values(
+            [Check {
+                scenario: "admin cli and site agent allowed, unlisted service rejected",
+                input: "AttachNetworkSegmentToVpc",
+                expect: [true, true, false],
+            }],
+            |method| {
+                principals.each_ref().map(|principal| {
+                    InternalRBACRules::allowed_from_static(method, std::slice::from_ref(principal))
+                })
+            },
+        );
     }
 
     #[test]

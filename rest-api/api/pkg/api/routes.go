@@ -45,6 +45,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllExploredEndpointHandler(dbSession, scp, cfg),
 		},
+		// Lists a Site's network segments (Provider Admin).
+		{
+			Path:    apiPathPrefix + "/network-segment",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllNetworkSegmentHandler(dbSession, scp, cfg),
+		},
 		// Site Explorer endpoint actions (Provider Admin). Composes existing
 		// single-endpoint Core methods through the generic gRPC proxy.
 		{
@@ -281,6 +287,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/vpc/:id/virtualization",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateVPCVirtualizationHandler(dbSession, tc, scp, cfg),
+		},
+		// Binds a HostInband network segment to a FLAT VPC (Provider Admin).
+		{
+			Path:    apiPathPrefix + "/vpc/:id/network-segment/:networkSegmentId",
+			Method:  http.MethodPut,
+			Handler: apiHandler.NewCreateOrUpdateVPCNetworkSegmentHandler(dbSession, scp, cfg),
 		},
 		{
 			Path:    apiPathPrefix + "/vpc/:id/routing-profile",
