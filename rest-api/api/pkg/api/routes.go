@@ -881,6 +881,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		},
 		{
 			Path:    apiPathPrefix + "/machine/:id/power",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetMachinePowerStateHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/machine/:id/power",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewMachinePowerControlHandler(dbSession, scp, cfg),
 		},

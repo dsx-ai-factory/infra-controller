@@ -1137,7 +1137,8 @@ impl InternalRBACRules {
         x.perm("UpdateComputeAllocation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeleteComputeAllocation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ComponentPowerControl", vec![ForgeAdminCLI, Flow]);
-        x.perm("GetComponentPowerDetails", vec![ForgeAdminCLI, Flow]);
+        // SiteAgent proxies the REST Machine power read.
+        x.perm("GetComponentPowerDetails", vec![ForgeAdminCLI, Flow, SiteAgent]);
         x.perm("GetComponentFirmwareDetails", vec![ForgeAdminCLI, Flow]);
         x.perm("ComponentReset", vec![ForgeAdminCLI, Flow]);
         x.perm("GetComponentResetStatus", vec![ForgeAdminCLI, Flow]);
@@ -1482,7 +1483,8 @@ mod rbac_rule_tests {
     }
 
     /// Component power/firmware details and reset operations belong to operator and
-    /// Flow callers; unrelated device and site services must remain denied.
+    /// Flow callers. The site agent may only read power details, for the REST
+    /// Machine power read; unrelated device and site services remain denied.
     #[test]
     fn component_operator_permissions() {
         use carbide_test_support::{Check, check_values};
@@ -1504,9 +1506,9 @@ mod rbac_rule_tests {
                     expect: [true, true, true, true, false],
                 },
                 Check {
-                    scenario: "site agent has no operator access",
+                    scenario: "site agent may only read component power",
                     input: Principal::SpiffeServiceIdentifier("elektra-site-agent".into()),
-                    expect: [false; 5],
+                    expect: [true, false, false, false, false],
                 },
                 Check {
                     scenario: "machine identity has no operator access",
