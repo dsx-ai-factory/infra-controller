@@ -172,14 +172,26 @@ func TestProviderIPExportCommand(t *testing.T) {
 			require.Len(t, export.Calls, 1)
 			require.Equal(t, corev1.Forge_RegisterProviderIpSource_FullMethodName, export.Calls[0].Method)
 		}},
-		{"deleting source without a SitePrefix cannot become a manual Core source", func(t *testing.T) {
-			_, err := session.DB.NewUpdate().Model(root).Set("status = ?", model.IPBlockStatusDeleting).Set("site_prefix_id = NULL").WherePK().Exec(ctx)
+		{"deleting source requires its SitePrefix to preserve retirement", func(t *testing.T) {
+			_, err := session.DB.NewUpdate().Model(root).Set("status = ?", model.IPBlockStatusDeleting).WherePK().Exec(ctx)
 			require.NoError(t, err)
 			t.Cleanup(func() {
 				_, err := session.DB.NewUpdate().Model(root).Set("status = ?", root.Status).Set("site_prefix_id = ?", sitePrefix).WherePK().Exec(ctx)
 				require.NoError(t, err)
 			})
 			data, err := run(site.ID)
+			require.NoError(t, err)
+			var export providerIPExport
+			require.NoError(t, json.Unmarshal(data, &export))
+			require.Len(t, export.Calls, 2)
+			var source corev1.RegisterProviderIpSourceRequest
+			require.NoError(t, protojson.Unmarshal(export.Calls[0].Request, &source))
+			require.Equal(t, root.ID.String(), source.GetId().GetValue())
+			require.Equal(t, sitePrefix.String(), source.GetSitePrefixId().GetValue())
+
+			_, err = session.DB.NewUpdate().Model(root).Set("site_prefix_id = NULL").WherePK().Exec(ctx)
+			require.NoError(t, err)
+			data, err = run(site.ID)
 			require.ErrorContains(t, err, root.ID.String())
 			require.ErrorContains(t, err, "Deleting")
 			require.ErrorContains(t, err, "SitePrefix")
