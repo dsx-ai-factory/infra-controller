@@ -1044,9 +1044,12 @@ has simulated switches or power shelves, use their
 [force-delete commands](../decommissioning/index.md#force-delete-after-decommissioning)
 before you remove any remaining explored endpoints. `site-explorer delete`
 requires that no ingested machine, switch, or power shelf owns the endpoint.
-Run guarded erase after those steps. If it reports blocking BMC MACs, check
-which machines or endpoints remain before retrying. Use a
-[Core build with the removal guard](../provisioning/expected-inventory.md#removing-expected-machines).
+After those steps, run `expected-machine erase --confirm` only on a
+simulation-only site. A successful erase removes every Expected Machine
+record at the site, including declarations for hosts awaiting discovery.
+If erase reports blocking BMC MACs, check which machines or endpoints remain
+before retrying. Use a
+[Core build with the removal guard](../provisioning/expected-inventory.md#version-compatibility).
 Deleting interfaces records an invalidation
 that makes the `nico-dhcp` Kea pod restart on its next discovery, so the freed
 leases are served again without a manual restart:

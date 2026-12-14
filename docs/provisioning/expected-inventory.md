@@ -232,9 +232,9 @@ than assuming an old record UUID can be reused.
 
 ### Removing expected machines
 
-NICo refuses to remove an Expected Machine if a machine owns an interface with
-its BMC MAC, or if an explored endpoint exists at an address assigned to an
-interface with that MAC. An explored endpoint at that address blocks removal
+By default, Core refuses to remove an Expected Machine if a machine owns an
+interface with its BMC MAC, or if an explored endpoint exists at an address
+assigned to an interface with that MAC. An explored endpoint at that address blocks removal
 even if Site Explorer recorded it after a failed exploration attempt. This
 applies to single deletion, site-wide deletion, and replacement that omits the
 MAC. A replacement can retain the same BMC MAC under a different Expected
@@ -243,30 +243,44 @@ Site Explorer can finish work that was already in progress.
 
 When this guard refuses a REST request, REST returns `412 Precondition Failed`
 and leaves the expected inventory unchanged. The response lists up to 10
-blocking BMC MACs and gives the total count if there are more. A replacement or
-site-wide deletion is rejected as a whole. To clear the removal precondition,
-check each blocking MAC, complete the applicable
-[machine decommissioning or removal](../decommissioning/index.md), and have a
-site administrator remove any remaining unowned explored endpoint before
-retrying.
+blocking BMC MACs and gives the total count if there are more. If the list
+is truncated, retry after addressing the listed MACs to check for remaining
+blockers. A replacement or
+site-wide deletion is rejected as a whole.
 
-These `nico-admin-cli` steps require Core admin CLI access, which a REST caller
-may not have; refer to [Connecting to nico-api](../manuals/nico-admin-cli.md#connecting-to-nico-api).
+If a replacement omitted a machine you intend to keep, add its complete
+declaration, including its BMC MAC, to the replacement set and retry.
 
-For each blocking BMC MAC, match `MAC Address` in the interface list. Use
-each matching interface's `Id` to list its addresses. Run the delete command
-for each listed `Address` to remove any explored endpoint there.
+For each machine you intend to remove, complete the applicable
+[machine decommissioning or removal](../decommissioning/index.md). Have a site
+administrator remove any remaining unowned explored endpoint before retrying.
 
-Before deleting an explored endpoint for a BMC that is not ingested, confirm
-that no pre-ingestion firmware update or script is still running. Deleting the
-endpoint discards its pre-ingestion state; refer to
-[Failures and retries](../operations/firmware-updates/pre-ingestion.md#failures-and-retries).
+Use Core admin CLI credentials for these steps. If you only have REST access,
+ask a site administrator to run them. Refer to
+[Connecting to nico-api](../manuals/nico-admin-cli.md#connecting-to-nico-api).
 
-```bash
-nico-admin-cli -a <api-url> machine-interfaces show
-nico-admin-cli -a <api-url> machine-interfaces show-addresses <interface-id>
-nico-admin-cli -a <api-url> site-explorer delete --address <bmc-ip>
-```
+1. Find each blocking BMC MAC in the `MAC Address` column. Note the `Id` of
+   each matching interface.
+
+   ```bash
+   nico-admin-cli -a <api-url> machine-interfaces show
+   ```
+
+1. List the addresses for each matching interface.
+
+   ```bash
+   nico-admin-cli -a <api-url> machine-interfaces show-addresses <interface-id>
+   ```
+
+1. Before deleting an explored endpoint for a BMC that is not ingested,
+   confirm that no pre-ingestion firmware update or script is still running.
+   Deleting the endpoint discards its pre-ingestion state. Refer to
+   [Failures and retries](../operations/firmware-updates/pre-ingestion.md#failures-and-retries).
+   Run the following command for each value in the `Address` column.
+
+   ```bash
+   nico-admin-cli -a <api-url> site-explorer delete --address <bmc-ip>
+   ```
 
 If no explored endpoint exists at an address, the command prints
 `No explored endpoint found with IP <bmc-ip>` to stderr, exits successfully,
@@ -278,12 +292,18 @@ interface owned by an ingested machine, switch, or power shelf.
 If Site Explorer still explores that BMC and records the endpoint
 at the assigned address before the retry, Core refuses removal again.
 
+#### Override the removal guard
+
 To skip the removal guard in REST, set the `allowDeleteWithActualInventory`
 query parameter to `true` on `DELETE /expected-machine/{expectedMachineId}`,
 `PUT /expected-machine/all`, or `DELETE /expected-machine/all`. The parameter
-defaults to `false`. Only a Provider Admin for the Site may set it to `true`.
-For otherwise valid requests that set it to `true`, other callers receive
-`403 Forbidden`, and REST does not start a workflow.
+defaults to `false`.
+
+To set it to `true`, you need the Provider Admin role in the organization
+named by `{org}`. That organization's Infrastructure Provider must own the
+Site. REST returns `403 Forbidden` for otherwise valid requests from callers
+that fail either check. REST returns `400 Bad Request` for an invalid boolean.
+Neither error starts a workflow.
 
 To intentionally skip the removal guard, pass `--allow-delete-with-actual-inventory`
 to `nico-admin-cli expected-machine delete`, `replace-all`, or `erase`.
@@ -297,16 +317,25 @@ for how internal RBAC, Casbin, and `bypass_rbac` determine access. The `erase`
 command still requires `--confirm`. The override does not delete a machine
 or explored endpoint.
 
+#### Version compatibility
+
 The removal check and the override require a Core build that contains
 [PR #10185](https://github.com/dsx-ai-factory/infra-controller/pull/10185).
 Check each Core server directly with `nico-admin-cli --api-url <core-server-url> version`.
 Confirm that the `git_sha` in the `carbide-api` result includes this change.
 Use a CLI build that includes `--allow-delete-with-actual-inventory` to request
-the override. An Agent whose schema predates the flag discards it on
-`DELETE /expected-machine/{expectedMachineId}` if its Temporal converter
-accepts unknown fields. On `PUT /expected-machine/all` and
+the override from the CLI.
+
+The REST override requires REST API, Site Agent, and Core builds that support
+it. An older REST API ignores `allowDeleteWithActualInventory` and sends the
+request without the override.
+
+If the Site Agent's schema predates the flag, its Temporal converter drops
+the field on `DELETE /expected-machine/{expectedMachineId}` when the
+converter accepts unknown fields. For `PUT /expected-machine/all` and
 `DELETE /expected-machine/all`, the Agent's Core proxy discards the unknown
-flag. In each case, Core receives the request without the override. If Core
-has the guard and finds a blocker, REST returns `412 Precondition Failed`.
+field. When Core receives a request without the override and the guard
+finds a blocker, REST returns `412 Precondition Failed`.
+
 Core builds that predate the guard remove expected entries without that check,
 whether or not the caller requests the override.

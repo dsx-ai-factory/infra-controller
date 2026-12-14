@@ -528,8 +528,8 @@ nicocli expected-machine update \
 nicocli expected-machine delete "$EXPECTED_MACHINE_ID"
 ```
 
-Deletion returns HTTP `412` if the BMC MAC still belongs to a machine or is
-linked to an explored endpoint. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines).
+If the removal guard blocks deletion, REST returns `412 Precondition Failed`.
+Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines).
 
 To create another entry, use the password-safe stdin workflow in
 [Add Expected Machines Table](#add-expected-machines-table).

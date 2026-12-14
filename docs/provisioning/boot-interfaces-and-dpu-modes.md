@@ -338,14 +338,14 @@ The `nico-admin-cli` commands are thin wrappers over the listed Forge RPCs.
 | `em show [<mac>]` or `em show --id <uuid>` | `GetAllExpectedMachines` / `GetExpectedMachine` | Use one selector to show one entry, or omit both to list all. Put `-f json` before `em` for JSON output. |
 | `em update --filename <json>` | `PatchExpectedMachine` | Update one entry from JSON, including all metadata fields. |
 | `em patch --bmc-mac-address <mac> …` | `PatchExpectedMachine` | Update selected fields, such as `--dpu-policy`, preserving omitted fields. |
-| `em delete <mac>` or `em delete --id <uuid>` | `DeleteExpectedMachine` | Remove one entry. Provide exactly one selector. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines) for what blocks deletion, cleanup, and override requirements. |
-| `em replace-all --filename <json>` | `ReplaceAllExpectedMachines` | Replace the entire table from a file. The removal guard applies to omitted BMC MACs. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines) for cleanup and override requirements. |
-| `em erase --confirm` | `DeleteAllExpectedMachines` by default; `ReplaceAllExpectedMachines` with an empty list when `--allow-delete-with-actual-inventory` is set | Erase the entire table. If the removal guard finds a blocker, NICo rejects the whole erase. Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines) for cleanup and override requirements. |
+| `em delete <mac>` or `em delete --id <uuid>` | `DeleteExpectedMachine` | Remove one entry. Provide exactly one selector. |
+| `em replace-all --filename <json>` | `ReplaceAllExpectedMachines` | Replace the entire table from a file. The removal guard applies to omitted BMC MACs. |
+| `em erase --confirm` | `DeleteAllExpectedMachines` by default. With `--allow-delete-with-actual-inventory`, `ReplaceAllExpectedMachines` with an empty list. | Erase the entire table. If the removal guard finds a blocker, NICo rejects the whole erase. |
 
 These examples use Core credentials for `nico-admin-cli`. Direct Forge RPC
 authorization depends on the RPC and the site's authorization policy. Refer to
 [Removing expected machines](expected-inventory.md#removing-expected-machines)
-for the internal RBAC permissions of the admin CLI and Site Agent roles.
+for the guard, cleanup, overrides, and internal RBAC permissions.
 
 Use `em patch` to correct only a BMC username or password. Supply `--bmc-username`,
 `--bmc-password`, or both; each omitted credential field keeps its stored value.

@@ -1673,7 +1673,7 @@ to a machine or is linked to an explored endpoint, NICo rejects the entire
 replacement unless you pass `--allow-delete-with-actual-inventory`.
 An entry that omits `dpf_enabled` defaults to `true`. To keep a host on iPXE,
 set `dpf_enabled` to `false` explicitly.
-Refer to the [Core build requirement](../provisioning/expected-inventory.md#removing-expected-machines).
+Refer to the [Core build requirement](../provisioning/expected-inventory.md#version-compatibility).
 </Warning>
 
 #### 3.7.e. Quick reference
