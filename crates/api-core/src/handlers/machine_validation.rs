@@ -482,13 +482,14 @@ pub(crate) async fn add_update_machine_validation_external_config(
 
     let req: rpc::AddUpdateMachineValidationExternalConfigRequest = request.into_inner();
 
-    let _ = db::machine_validation_config::create_or_update(
+    db::machine_validation_config::create_or_update(
         &mut txn,
         &req.name,
         &req.description.unwrap_or_default(),
         &req.config,
     )
-    .await;
+    .await
+    .ok();
 
     txn.commit().await?;
     Ok(tonic::Response::new(()))

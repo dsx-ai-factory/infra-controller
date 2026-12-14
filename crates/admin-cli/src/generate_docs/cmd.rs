@@ -65,7 +65,7 @@ pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
     // names each file by the full command path joined with '-' (e.g.
     // `nico-admin-cli-vpc-show.1`), which we reconstruct per node below.
     let man_dir = std::env::temp_dir().join("nico-admin-cli-cli-docs-man");
-    let _ = std::fs::remove_dir_all(&man_dir);
+    std::fs::remove_dir_all(&man_dir).ok();
     std::fs::create_dir_all(&man_dir)?;
     clap_mangen::generate_to(root.clone(), &man_dir)?;
 
@@ -73,7 +73,7 @@ pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
     // page for each (flattened) descendant. Rebuilt from scratch so a renamed or
     // removed command can't leave a stale page behind.
     let commands_dir = out_dir.join("commands");
-    let _ = std::fs::remove_dir_all(&commands_dir);
+    std::fs::remove_dir_all(&commands_dir).ok();
     std::fs::create_dir_all(&commands_dir)?;
 
     // (name, one-line description, domain) for every visible top-level command,
@@ -117,7 +117,7 @@ pub(super) fn generate(out_dir: &Path) -> CarbideCliResult<()> {
         )?;
     }
 
-    let _ = std::fs::remove_dir_all(&man_dir);
+    std::fs::remove_dir_all(&man_dir).ok();
     Ok(())
 }
 
@@ -172,54 +172,52 @@ fn render_command_page(
     children: &[&Command],
 ) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "# `{}`\n", path.join(" "));
-    let _ = writeln!(s, "{}\n", breadcrumb(path, domain));
+    writeln!(s, "# `{}`\n", path.join(" ")).ok();
+    writeln!(s, "{}\n", breadcrumb(path, domain)).ok();
 
     // SYNOPSIS / DESCRIPTION / OPTIONS lifted from the man page.
-    let _ = writeln!(s, "{}\n", body.trim_end());
+    writeln!(s, "{}\n", body.trim_end()).ok();
 
     if let Some(examples) = render_examples(cmd, path) {
-        let _ = writeln!(s, "## Examples\n\n{examples}\n");
+        writeln!(s, "## Examples\n\n{examples}\n").ok();
     }
 
     if !children.is_empty() {
-        let _ = writeln!(s, "## Subcommands\n");
-        let _ = writeln!(s, "| Subcommand | Description |");
-        let _ = writeln!(s, "|---|---|");
+        s.push_str("## Subcommands\n\n| Subcommand | Description |\n|---|---|\n");
         // Children live beside this page; their stem extends this command's.
         let prefix = stem(path);
         for child in children {
             let child_name = child.get_name();
-            let _ = writeln!(
+            writeln!(
                 s,
                 "| [`{child_name}`](./{prefix}-{child_name}.md) | {} |",
                 first_line(&styled(child.get_about()))
-            );
+            )
+            .ok();
         }
-        let _ = writeln!(s);
+        s.push('\n');
     }
 
-    let _ = writeln!(s, "---\n");
-    let _ = writeln!(
+    s.push_str("---\n\n");
+    writeln!(
         s,
         "**Related:** [{} commands](../../{}.md) · [CLI reference index](../../README.md)",
         domain.title(),
         slug(domain),
-    );
+    )
+    .ok();
     s
 }
 
 fn render_domain_index(domain: CliDomain, rows: &[&(String, String, CliDomain)]) -> String {
     let mut s = String::new();
-    let _ = writeln!(s, "# CLI reference — {}\n", domain.title());
-    let _ = writeln!(s, "{}\n", intro(domain));
-    let _ = writeln!(
-        s,
+    writeln!(s, "# CLI reference — {}\n", domain.title()).ok();
+    writeln!(s, "{}\n", intro(domain)).ok();
+    s.push_str(
         "For build and connection setup, refer to the [NICo Admin CLI guide](../nico-admin-cli.md). \
-         Browse all command groups in the [CLI reference index](./README.md).\n"
+         Browse all command groups in the [CLI reference index](./README.md).\n\n\
+         | Command | Description |\n|---|---|\n",
     );
-    let _ = writeln!(s, "| Command | Description |");
-    let _ = writeln!(s, "|---|---|");
     for (name, about, _) in rows {
         let about = if about.is_empty() {
             String::new()
@@ -228,7 +226,7 @@ fn render_domain_index(domain: CliDomain, rows: &[&(String, String, CliDomain)])
         } else {
             format!("{about}.")
         };
-        let _ = writeln!(s, "| [`{name}`](./commands/{name}/{name}.md) | {about} |");
+        writeln!(s, "| [`{name}`](./commands/{name}/{name}.md) | {about} |").ok();
     }
     s
 }
@@ -374,7 +372,7 @@ fn clean_pandoc_markdown(md: &str) -> String {
         if section.eq_ignore_ascii_case("OPTIONS") && line.starts_with("**") && line.ends_with("  ")
         {
             let signature = plain_cli_syntax(line.trim_end());
-            let _ = writeln!(out, "`{signature}`\n");
+            writeln!(out, "`{signature}`\n").ok();
             continue;
         }
 
@@ -483,9 +481,9 @@ fn clean_pandoc_prose(line: &str, in_inline_code: &mut bool) -> String {
             if let Some(end) = after.find("\\>") {
                 let value = after[..end].trim_matches('*').replace("\\|", "|");
                 if *in_inline_code {
-                    let _ = write!(out, "<{value}>");
+                    write!(out, "<{value}>").ok();
                 } else {
-                    let _ = write!(out, "`<{value}>`");
+                    write!(out, "`<{value}>`").ok();
                 }
                 rest = &after[end + 2..];
             } else if *in_inline_code {

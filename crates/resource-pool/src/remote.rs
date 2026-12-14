@@ -839,7 +839,9 @@ impl RemoteResourcePool {
         let mut txn = self.transaction(work_lock).await?;
         // Read the row after checking its deadline so callers see any
         // cancellation recorded here, or the unchanged state if it did not expire.
-        let _ = storage::request_cancel_if_expired(&mut txn, request_id).await?;
+        match storage::request_cancel_if_expired(&mut txn, request_id).await? {
+            db::ConditionalWrite::Applied(()) | db::ConditionalWrite::NotApplied(_) => {}
+        }
         let record = storage::load(&mut txn, request_id).await?;
         txn.commit().await?;
         record.ok_or(RemoteResourcePoolError::NotCurrent)

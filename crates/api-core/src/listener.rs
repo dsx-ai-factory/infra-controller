@@ -1172,7 +1172,7 @@ mod tests {
                 },
             ],
             |admin_ca| {
-                let _ = std::fs::remove_file(&config.admin_root_cafile_path);
+                std::fs::remove_file(&config.admin_root_cafile_path).ok();
                 let contents = match admin_ca {
                     AdminCa::Valid => Some(ca_pem()),
                     AdminCa::Missing => None,
