@@ -42,7 +42,6 @@ state-controller = { path = "../state-controller" }
 async-trait = { workspace = true }
 chrono = { workspace = true }
 eyre = { workspace = true }
-libredfish = { workspace = true }
 mac_address = { workspace = true }
 opentelemetry = { workspace = true }
 sqlx = { workspace = true }

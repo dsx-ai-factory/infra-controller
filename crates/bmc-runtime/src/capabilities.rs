@@ -193,6 +193,7 @@ capability_operations!(bios: Bios {
     fn clear_uefi_password(&self, current_password: &str) -> DriverOutcome => [current_password];
     fn clear_tpm(&self) -> DriverOutcome;
     fn infinite_boot_enabled(&self) -> Option<bool>;
+    fn enable_infinite_boot(&self) -> DriverOutcome;
 });
 
 capability_operations!(bmc_control: BmcControl {
