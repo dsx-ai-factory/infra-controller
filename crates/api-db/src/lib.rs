@@ -132,7 +132,10 @@ pub use db_session::DbSessionGuard;
 pub use writable_pool::writable_pool_options;
 
 #[cfg(any(test, feature = "test-support"))]
-#[allow(txn_held_across_await)]
+#[allow(
+    txn_held_across_await,
+    reason = "test-support fixtures may hold transactions across awaits"
+)]
 pub mod test_support;
 
 use std::backtrace::{Backtrace, BacktraceStatus};
