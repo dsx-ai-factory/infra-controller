@@ -752,6 +752,96 @@ async fn test_external_validation_complete(_: PgPoolOptions, options: PgConnectO
     }
 }
 
+/// Completion must not hold the Machine while waiting for an Instance-first writer.
+#[crate::sqlx_test]
+async fn test_external_validation_complete_instance_lock_order(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let env = create_test_env(PgPoolOptions::new().connect_with(options).await.unwrap()).await;
+    let host = create_managed_host(&env).await;
+    let hold = seed_hold(&env, host.id, &tenant()).await;
+    let attempt = env
+        .api
+        .start_external_validation(authenticated(start_request(host.id, Uuid::new_v4())))
+        .await
+        .unwrap()
+        .into_inner()
+        .attempt
+        .unwrap();
+    let segment = env.create_vpc_and_tenant_segment().await;
+    let instance = host
+        .instance_builer(&env)
+        .single_interface_network_config(segment)
+        .build()
+        .await;
+    sqlx::query("UPDATE external_validation_attempts SET allocation_state = 'created', validation_instance_id = $2 WHERE request_id = $1")
+        .bind(attempt.request_id.unwrap()).bind(instance.id).execute(&env.pool).await.unwrap();
+
+    // Model the existing Instance -> Machine protocol used by power and IB writers.
+    let mut writer = env.pool.begin().await.unwrap();
+    db::instance::find_by_id_for_update(&mut writer, instance.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let writer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    let completion = env.api.complete_external_validation(authenticated(
+        rpc::CompleteExternalValidationRequest {
+            request_id: attempt.request_id,
+            tenant_org_id: tenant(),
+            validation_instance_id: Some(instance.id),
+            outcome: rpc::ExternalValidationOutcome::Passed.into(),
+            details: None,
+            machine_id: Some(host.id),
+        },
+    ));
+    let finish_writer = async {
+        // Observe the actual database wait rather than guessing when Complete reaches it.
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_stat_activity AS activity
+                    WHERE activity.datname = current_database()
+                      AND activity.wait_event_type = 'Lock'
+                      AND $1 = ANY(pg_blocking_pids(activity.pid))
+                      AND activity.query LIKE '%FROM instances i%'
+                )",
+            )
+            .bind(writer_pid)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        sqlx::query("SELECT id FROM machines WHERE id = $1 FOR UPDATE NOWAIT")
+            .bind(host.id)
+            .fetch_one(&mut *writer)
+            .await
+            .expect("Complete must not hold Machine while waiting for Instance");
+        writer.commit().await.unwrap();
+    };
+    // Bound both concurrent branches; dropping the joined future also drops its transactions.
+    let (completed, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(completion, finish_writer)
+    })
+    .await
+    .expect("Instance-first writer and Complete must both finish within 30 seconds");
+    assert_eq!(
+        completed.unwrap().into_inner().state,
+        i32::from(rpc::ExternalValidationAttemptState::Passed)
+    );
+    assert_eq!(
+        read_hold(&env, hold.hold_id).await.state,
+        i32::from(rpc::ExternalValidationHoldState::AwaitingCleanup)
+    );
+}
+
 /// Unauthenticated or ungranted callers fail before any DB lookup, even when middleware is bypassed.
 #[crate::sqlx_test]
 async fn test_external_validation_authorization(_: PgPoolOptions, options: PgConnectOptions) {

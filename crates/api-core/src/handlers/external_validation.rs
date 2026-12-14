@@ -259,7 +259,7 @@ pub(crate) async fn cancel(
     current_attempt(&hold, &attempt)?;
     if attempt.allocation_state != AllocationState::NotStarted {
         return Err(CarbideError::FailedPrecondition(
-            "allocation must be NotStarted before cancellation".to_string(),
+            "allocation must be not started before cancellation".to_string(),
         )
         .into());
     }
@@ -310,13 +310,23 @@ pub(crate) async fn complete(
         Ok(rpc::ExternalValidationOutcome::Cancelled) => AttemptState::Cancelled,
         _ => {
             return Err(CarbideError::InvalidArgument(
-                "outcome must be Passed, Failed, or Cancelled".to_string(),
+                "outcome must be passed, failed, or cancelled".to_string(),
             )
             .into());
         }
     };
     let mut txn = api.txn_begin().await?;
     let original = lookup_request(&mut txn, id, &req.tenant_org_id, req.machine_id).await?;
+    // Power and IB configuration writers lock Instance before Machine. Use the saved
+    // binding for that lock; a missing instance must still allow terminal replay.
+    let bound_instance = match original
+        .attempt
+        .as_ref()
+        .and_then(|attempt| attempt.validation_instance_id)
+    {
+        Some(bound_id) => db::instance::find_by_id_for_update(&mut txn, bound_id).await?,
+        None => None,
+    };
     db::machine::lock_by_id_for_update(&mut txn, &MachineId::from(original.hold.machine_id))
         .await?;
     let hold = db::external_validation::lock_hold(&mut txn, original.hold.hold_id).await?;
@@ -340,11 +350,9 @@ pub(crate) async fn complete(
     if attempt.validation_instance_id != Some(instance_id) {
         return Err(conflict(id).into());
     }
-    let instance = db::instance::find_by_id_for_update(&mut txn, instance_id)
-        .await?
-        .ok_or_else(|| {
-            CarbideError::FailedPrecondition("bound validation instance is missing".to_string())
-        })?;
+    let instance = bound_instance.ok_or_else(|| {
+        CarbideError::FailedPrecondition("bound validation instance is missing".to_string())
+    })?;
     if MachineId::from(instance.machine_id) != MachineId::from(hold.machine_id)
         || instance.tenant_organization_id.as_str() != hold.tenant_org_id
         || instance.deleted.is_some()

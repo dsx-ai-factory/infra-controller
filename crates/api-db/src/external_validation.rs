@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Persistence for external-validation gates, immutable replay identities, and mutation audits.
-//! Writers lock machine, hold, then attempt, and commit state and audit together.
+//! Writers lock machine, hold, then attempt; a bound Instance lock precedes these.
+//! State changes and audit records commit together.
 
 use carbide_uuid::external_validation::{
     ExternalValidationCycleId, ExternalValidationHoldId, ExternalValidationRequestId,
