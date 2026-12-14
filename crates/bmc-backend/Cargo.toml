@@ -43,6 +43,7 @@ nv-redfish = { features = [
     "update-service",
 ], workspace = true }
 serde_json = { workspace = true }
+time = { workspace = true }
 tokio = { features = ["fs"], workspace = true }
 tracing = { workspace = true }
 

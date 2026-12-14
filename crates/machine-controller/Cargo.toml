@@ -65,7 +65,6 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
 itertools = { workspace = true }
-lazy_static = { workspace = true }
 libredfish = { workspace = true }
 mac_address = { workspace = true }
 mockall = { workspace = true, optional = true }
@@ -103,7 +102,6 @@ carbide-utils = { path = "../utils", default-features = false, features = [
 ] }
 
 figment = { workspace = true, features = ["env", "test", "toml"] }
-lazy_static = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
