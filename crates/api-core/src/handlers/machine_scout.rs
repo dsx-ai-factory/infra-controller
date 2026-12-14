@@ -828,15 +828,22 @@ async fn disable_host_nic_option_rom(
         .await?
         .into_iter()
         .next();
-    // Every exempt rule matches on the service-root vendor, so a report
-    // without one cannot rule out an exempt tray.
-    let Some(endpoint) = endpoint.filter(|endpoint| {
-        endpoint
-            .report
-            .service_root
-            .as_ref()
-            .is_some_and(|root| root.vendor.is_some())
-    }) else {
+    // The exempt rules match the service-root vendor, system manufacturer and
+    // chassis model. A report missing any of them cannot rule out an exempt tray.
+    let identity = endpoint
+        .map(|endpoint| bmc_runtime::platform_identity(&endpoint.report))
+        .filter(|identity| {
+            identity.service_root.vendor.is_some()
+                && identity
+                    .system
+                    .as_ref()
+                    .is_some_and(|system| system.manufacturer.is_some())
+                && identity
+                    .chassis
+                    .iter()
+                    .any(|chassis| chassis.model.is_some())
+        });
+    let Some(identity) = identity else {
         tracing::warn!(
             machine_id = %host.id,
             %bmc_ip,
@@ -844,7 +851,6 @@ async fn disable_host_nic_option_rom(
         );
         return Ok(false);
     };
-    let identity = bmc_runtime::platform_identity(&endpoint.report);
     // Only boot time depends on the ROM, so invalid rules must not block discovery.
     let rules = match api.runtime_config.driver_rules() {
         Ok(rules) => rules,

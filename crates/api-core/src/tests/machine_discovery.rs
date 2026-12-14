@@ -4894,6 +4894,22 @@ async fn test_scout_actions_carry_host_nic_option_rom_choice(
             disable: false,
         },
         Case {
+            scenario: "Supermicro report without a chassis model",
+            report: EndpointExplorationReport {
+                chassis: Vec::new(),
+                ..platform("Supermicro", "Supermicro", "GB300 NVL")
+            },
+            disable: false,
+        },
+        Case {
+            scenario: "AMI report without a system manufacturer",
+            report: EndpointExplorationReport {
+                systems: Vec::new(),
+                ..platform("AMI", "Lenovo", "GB300 NVL")
+            },
+            disable: false,
+        },
+        Case {
             scenario: "Supermicro GB300 tray",
             report: platform("Supermicro", "Supermicro", "GB300 NVL"),
             disable: false,
