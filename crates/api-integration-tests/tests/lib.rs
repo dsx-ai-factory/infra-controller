@@ -288,22 +288,29 @@ async fn run_integration() -> eyre::Result<()> {
         "the second server must reuse the first server's pool bindings"
     );
 
-    // Startup rejects remote bindings, so add this fixture after both servers
-    // start. Its missing accepted definition makes the direct poll below emit
-    // the unavailable counter for the catalogue.
+    // Insert unregistered bindings after startup. Their missing definitions emit
+    // each provider's unavailable counter without contacting an external service.
     let mut txn = test_env.db_pool.txn_begin().await?;
-    db::resource_pool::binding::bind_or_verify(
-        &mut txn,
-        &model::resource_pool::ResourcePoolSelection {
-            pool_name: "metrics-unregistered-pool".into(),
-            value_domain: ResourcePoolValueDomain::Integer,
-            backend_name: Some("metrics-provider".into()),
-            backend_kind: ResourcePoolBackendKind::Grpc,
-            authority_id: "metrics-provider".into(),
-            remote_pool: "metrics-pool".into(),
-        },
-    )
-    .await?;
+    for (name, backend_kind) in [
+        ("metrics-unregistered-grpc", ResourcePoolBackendKind::Grpc),
+        (
+            "metrics-unregistered-postgres",
+            ResourcePoolBackendKind::Postgres,
+        ),
+    ] {
+        db::resource_pool::binding::bind_or_verify(
+            &mut txn,
+            &model::resource_pool::ResourcePoolSelection {
+                pool_name: name.into(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: Some(name.into()),
+                backend_kind,
+                authority_id: name.into(),
+                remote_pool: "metrics-pool".into(),
+            },
+        )
+        .await?;
+    }
     txn.commit().await?;
 
     // Observable MQTT instruments export their initial zeros without a broker
@@ -578,6 +585,7 @@ async fn run_integration() -> eyre::Result<()> {
         r#"carbide_resourcepool_stats_fresh{pool="vpc-vni"} 1"#,
         r#"carbide_resourcepool_stats_last_success_timestamp_seconds{pool="vpc-vni"}"#,
         r#"carbide_resourcepool_stats_poll_failures_total{backend="grpc",failure="unavailable"}"#,
+        r#"carbide_resourcepool_stats_poll_failures_total{backend="postgres",failure="unavailable"}"#,
     ] {
         metrics::wait_for_metric_line(&test_env.carbide_metrics_addrs, line).await?;
     }

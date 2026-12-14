@@ -508,13 +508,18 @@ service Forge {
   rpc DecommissionManagedHost(DecommissionManagedHostRequest) returns (DecommissionManagedHostResponse);
 
   // Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
-  // Any saved gRPC binding makes the whole call fail with FailedPrecondition;
+  // Any saved provider binding makes the whole call fail with FailedPrecondition;
   // use AdminInspectResourcePools to inspect every backend.
   rpc AdminListResourcePools(ListResourcePoolsRequest) returns (ResourcePools);
   // Inspects local and remote pools without treating unknown capacity as zero.
   rpc AdminInspectResourcePools(InspectResourcePoolsRequest) returns (InspectResourcePoolsResponse);
 
-  // Add capacity to a resource pool.
+  // Integrated growth adds inventory. Provider growth extends eligibility without
+  // adding provider inventory; only eligible values present there can be allocated.
+  // PostgreSQL provider inventory is immutable after installation, so provision
+  // the full intended inventory up front. A request containing any provider pool
+  // must contain exactly one pool; otherwise it returns FailedPrecondition.
+  //
   // Adding IPv6 loopback capacity commits the pool before DPU backfill.
   // Backfill makes up to three fresh attempts per DPU. If the reported failure
   // is lock contention, the call returns Unavailable. Exhausted capacity returns
@@ -14194,6 +14199,8 @@ enum ResourcePoolBackendKind {
   RESOURCE_POOL_BACKEND_KIND_INTEGRATED = 1;
   // Allocation uses a remote gRPC resource pool service.
   RESOURCE_POOL_BACKEND_KIND_GRPC = 2;
+  // Allocation uses an independent PostgreSQL provider database.
+  RESOURCE_POOL_BACKEND_KIND_POSTGRES = 3;
 }
 
 // `ResourcePoolStatsStatus` distinguishes unavailable information from zero capacity.
@@ -14202,8 +14209,9 @@ enum ResourcePoolStatsStatus {
   RESOURCE_POOL_STATS_STATUS_UNSPECIFIED = 0;
   // All six counts and their total fit in uint64; stats and observed_at are present.
   RESOURCE_POOL_STATS_STATUS_KNOWN = 1;
-  // The Stats RPC returned Unimplemented; stats and observed_at are absent.
-  // This can also indicate that the endpoint does not serve the expected RPC.
+  // Statistics are unsupported by the backend (including PostgreSQL), or the
+  // Stats RPC returned Unimplemented. stats and observed_at are absent.
+  // Unimplemented can also mean the endpoint does not serve the expected RPC.
   RESOURCE_POOL_STATS_STATUS_UNKNOWN = 2;
   // Reading or validating counts failed, including a missing accepted registration
   // or numeric overflow; stats and observed_at are absent.

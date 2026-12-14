@@ -35,7 +35,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
-use crate::resource_pool::{ResourcePoolMonitor, configured_providers};
+use crate::resource_pool::ResourcePoolMonitor;
 use crate::test_support::builder::TestApiBuilder;
 use crate::tests::common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_test_env_with_overrides,
@@ -533,16 +533,38 @@ impl RemotePoolFixture {
         source: PoolDefinitionSource,
         initial_definitions: &HashMap<String, ResourcePoolDef>,
     ) -> eyre::Result<Vec<CapturedLog>> {
-        let monitor = ResourcePoolMonitor::new(
-            self.env.pool.clone(),
-            configured_providers(&self.env.config.resource_pool_backends)?,
-        );
+        let monitor = self
+            .cancel
+            .run_until_cancelled(async {
+                let bindings = db::resource_pool::binding::all(&self.env.pool).await?;
+                let monitor = ResourcePoolMonitor::prepare(
+                    self.env.pool.clone(),
+                    &self.env.config.resource_pool_backends,
+                    &self.selections,
+                    source,
+                    &bindings,
+                )
+                .await?;
+                if matches!(source, PoolDefinitionSource::SeedConfiguration) {
+                    monitor
+                        .preflight_new(
+                            &self.selections,
+                            &self.definitions,
+                            initial_definitions,
+                            &bindings,
+                        )
+                        .await?;
+                }
+                Ok::<_, eyre::Report>(monitor)
+            })
+            .await
+            .ok_or_else(|| eyre::eyre!("resource pool preparation cancelled"))??;
         self.initialize_with_monitor(monitor, source, initial_definitions)
             .await
     }
 
-    /// `initialize_with_monitor` uses the same startup sequence for supplied
-    /// providers and configured gRPC clients.
+    /// `initialize_with_monitor` resolves bindings and registers pools using
+    /// supplied provider connections, without preparing configuration again.
     pub(in crate::tests) async fn initialize_with_monitor(
         &mut self,
         mut monitor: ResourcePoolMonitor,

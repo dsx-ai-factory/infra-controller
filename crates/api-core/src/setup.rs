@@ -455,31 +455,50 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
         true => carbide_config.ib_fabrics.keys().cloned().collect(),
     };
 
-    // Record which backend allocates each pool's values, or check its saved binding,
-    // before adding any pool values. This also checks pools already in the
-    // database that are no longer in the config. Listen-only replicas check
-    // these bindings and record any missing ones for existing pools, but do
-    // not create pools or add values from the config.
-    let mut txn = db_pool.txn_begin().await?;
     let pool_definition_source = if carbide_config.listen_only {
         PoolDefinitionSource::ListenOnly
     } else {
         PoolDefinitionSource::SeedConfiguration
     };
-    // Production selection remains Integrated-only, including bindings left
-    // behind after their pool disappears from configuration. The lower
-    // registry initialization is also exercised with remote providers in tests.
-    for binding in db::resource_pool::binding::all(txn.as_pgconn()).await? {
-        eyre::ensure!(
-            binding.backend_kind == ResourcePoolBackendKind::Integrated,
-            "resource pool `{}` has a saved gRPC binding; v2.4 requires integrated allocation",
-            binding.pool_name,
-        );
-    }
-    let mut resource_pool_monitor = crate::resource_pool::ResourcePoolMonitor::new(
-        db_pool.clone(),
-        crate::resource_pool::configured_providers(&carbide_config.resource_pool_backends)?,
-    );
+    let fabric_definitions = if ib_config.enabled {
+        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
+    } else {
+        HashMap::new()
+    };
+    // Resolve provider connections before opening the Core binding transaction.
+    let mut resource_pool_monitor = cancel_token
+        .run_until_cancelled(async {
+            let bindings = db::resource_pool::binding::all(&db_pool).await?;
+            for binding in &bindings {
+                eyre::ensure!(
+                    binding.backend_kind != ResourcePoolBackendKind::Grpc,
+                    "resource pool `{}` has a saved gRPC binding; gRPC allocation requires deployment qualification",
+                    binding.pool_name
+                );
+            }
+            let monitor = crate::resource_pool::ResourcePoolMonitor::prepare(
+                db_pool.clone(),
+                &carbide_config.resource_pool_backends,
+                &pool_config.selections,
+                pool_definition_source,
+                &bindings,
+            )
+            .await?;
+            if let Some(seed_data) = seed_data.as_ref() {
+                monitor
+                    .preflight_new(
+                        &pool_config.selections,
+                        &seed_data.initial_pools,
+                        &fabric_definitions,
+                        &bindings,
+                    )
+                    .await?;
+            }
+            Ok::<_, eyre::Report>(monitor)
+        })
+        .await
+        .ok_or_else(|| eyre::eyre!("resource pool preparation cancelled"))??;
+    let mut txn = db_pool.txn_begin().await?;
     let registry = resource_pool_monitor
         .resolve_registry(
             pool_definition_source,
@@ -562,11 +581,6 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     txn.commit().await?;
 
-    let fabric_definitions = if ib_config.enabled {
-        crate::resource_pool::ib_fabric_pool_definitions(&carbide_config.ib_fabrics)
-    } else {
-        HashMap::new()
-    };
     resource_pool_monitor
         .register_pools(
             &registry,
@@ -1576,17 +1590,38 @@ fn resolve_resource_pool_config(
     let initial_pools = initial_objects.and_then(|objects| objects.pools.as_ref());
     let legacy_pools = carbide_config.pools.as_ref();
 
-    // Check both sources before merging. A duplicate in the other file must not
-    // hide an invalid backend reference or a remote selection.
+    // Aliases for a provider must agree on connection settings as well as identity.
+    let same_backend = |left: &ResourcePoolSelection, right: &ResourcePoolSelection| {
+        let settings = |selection: &ResourcePoolSelection| {
+            selection
+                .backend_name
+                .as_ref()
+                .and_then(|name| carbide_config.resource_pool_backends.get(name))
+        };
+        left.backend_kind == right.backend_kind
+            && left.authority_id == right.authority_id
+            && left.remote_pool == right.remote_pool
+            && (!left.backend_kind.uses_provider() || settings(left) == settings(right))
+    };
+
+    // Check both sources before merging. Duplicate definitions may use different
+    // aliases, but must still identify the same allocator and provider pool.
+    let mut selected_backends: HashMap<&str, ResourcePoolSelection> = HashMap::new();
     for source in [initial_pools, legacy_pools].into_iter().flatten() {
         for (name, pool) in source {
-            resolve_pool_selection(
+            let selection = resolve_pool_selection(
                 carbide_config,
                 name,
                 pool.definition.pool_type.into(),
                 pool.backend.as_deref(),
                 pool.remote_pool.as_deref(),
             )?;
+            if let Some(previous) = selected_backends.insert(name, selection.clone()) {
+                eyre::ensure!(
+                    same_backend(&previous, &selection),
+                    "resource pool {name:?} has conflicting backend selections in its configuration sources"
+                );
+            }
         }
     }
     let pools = SeedData::merge_objects(
@@ -1625,7 +1660,9 @@ fn resolve_resource_pool_config(
         }
         if let Some(ordinary) = selections.get(&name) {
             eyre::ensure!(
-                ordinary.value_domain == selection.value_domain,
+                ordinary.value_domain == selection.value_domain
+                    && (fabric.backend.is_none() && fabric.remote_pool.is_none()
+                        || same_backend(ordinary, &selection)),
                 "resource pool `{name}` conflicts with the PKey pool for IB fabric `{fabric_id}`",
             );
         } else {
@@ -1649,29 +1686,48 @@ fn resolve_pool_selection(
         !name.trim().is_empty(),
         "resource pool name must not be empty"
     );
-    if let Some(backend_name) = backend_name {
+    let (backend_kind, authority_id) = if let Some(backend_name) = backend_name {
         let backend = carbide_config
             .resource_pool_backends
             .get(backend_name)
             .ok_or_else(|| {
                 eyre::eyre!("resource pool `{name}` references unknown backend `{backend_name}`")
             })?;
-        eyre::ensure!(
-            matches!(backend, ResourcePoolBackendConfig::Integrated),
-            "resource pool `{name}` selects gRPC backend `{backend_name}`; v2.4 requires integrated allocation",
-        );
-    }
-    let remote_pool = remote_pool.unwrap_or(name);
+        match backend {
+            ResourcePoolBackendConfig::Integrated => {
+                (ResourcePoolBackendKind::Integrated, INTEGRATED_AUTHORITY_ID)
+            }
+            ResourcePoolBackendConfig::Grpc { .. } => {
+                eyre::bail!(
+                    "resource pool `{name}` selects gRPC backend `{backend_name}`; gRPC allocation requires deployment qualification",
+                );
+            }
+            ResourcePoolBackendConfig::Postgres { authority_id, .. } => {
+                (ResourcePoolBackendKind::Postgres, authority_id.as_str())
+            }
+        }
+    } else {
+        (ResourcePoolBackendKind::Integrated, INTEGRATED_AUTHORITY_ID)
+    };
     eyre::ensure!(
-        remote_pool == name,
-        "integrated resource pool `{name}` requires remote_pool to equal its logical name",
+        backend_kind == ResourcePoolBackendKind::Integrated || name != "pkey",
+        "pkey pool is deprecated; use ib_fabrics.default.pkeys as replacement"
     );
+    let remote_pool = remote_pool.unwrap_or(name);
+    if backend_kind == ResourcePoolBackendKind::Integrated {
+        eyre::ensure!(
+            remote_pool == name,
+            "integrated resource pool `{name}` requires remote_pool to equal its logical name",
+        );
+    } else {
+        carbide_resource_pool_api::validate_identifier(remote_pool, "remote_pool")?;
+    }
     Ok(ResourcePoolSelection {
         pool_name: name.to_owned(),
         value_domain: value_type.into(),
         backend_name: backend_name.map(str::to_owned),
-        backend_kind: ResourcePoolBackendKind::Integrated,
-        authority_id: INTEGRATED_AUTHORITY_ID.to_owned(),
+        backend_kind,
+        authority_id: authority_id.to_owned(),
         remote_pool: remote_pool.to_owned(),
     })
 }
@@ -1724,8 +1780,8 @@ impl SeedKind for VpcDefinition {
 impl SeedKind for ResourcePoolConfig {
     fn equivalent(&self, other: &Self) -> bool {
         // `resolve_resource_pool_config` checks both sources before this merge.
-        // They select the same Integrated allocator and pool name, so different
-        // backend configuration names do not change the pool.
+        // Their allocator and provider pool match, so different backend
+        // configuration names do not change the pool.
         self.definition == other.definition
     }
 
@@ -4436,6 +4492,105 @@ mod tests {
     }
 
     #[test]
+    fn pool_sources_compare_postgres_identity() {
+        // Identical ranges must not conceal a different allocator or provider pool.
+        // Two configuration names for the same provider remain equivalent.
+        for (authority, remote_pool, path, expected) in [
+            ("site-pools", "provider-pool", "/unread/primary-url", true),
+            (
+                "other-provider",
+                "provider-pool",
+                "/unread/primary-url",
+                false,
+            ),
+            ("site-pools", "different-pool", "/unread/primary-url", false),
+            ("site-pools", "provider-pool", "/unread/other-url", false),
+        ] {
+            let mut config = minimal_carbide_config();
+            config.resource_pool_backends = HashMap::from([
+                (
+                    "primary".to_owned(),
+                    ResourcePoolBackendConfig::Postgres {
+                        authority_id: "site-pools".to_owned(),
+                        database_url_file: "/unread/primary-url".into(),
+                    },
+                ),
+                (
+                    "alias".to_owned(),
+                    ResourcePoolBackendConfig::Postgres {
+                        authority_id: authority.to_owned(),
+                        database_url_file: path.into(),
+                    },
+                ),
+            ]);
+            let pool = ResourcePoolConfig {
+                definition: ipv4_pool("192.0.2.0/24"),
+                backend: Some("primary".to_owned()),
+                remote_pool: Some("provider-pool".to_owned()),
+            };
+            let initial_objects = InitialObjectsConfig {
+                pools: Some(HashMap::from([("test-pool".to_owned(), pool.clone())])),
+                networks: None,
+                vpcs: None,
+            };
+            config.pools = Some(HashMap::from([(
+                "test-pool".to_owned(),
+                ResourcePoolConfig {
+                    backend: Some("alias".to_owned()),
+                    remote_pool: Some(remote_pool.to_owned()),
+                    ..pool
+                },
+            )]));
+
+            let result = resolve_resource_pool_config(&config, Some(&initial_objects));
+            if expected {
+                let resolved = result.expect("aliases select the same PostgreSQL provider");
+                assert_eq!(
+                    resolved.selections["test-pool"].backend_kind,
+                    ResourcePoolBackendKind::Postgres
+                );
+                assert_eq!(resolved.selections["test-pool"].authority_id, "site-pools");
+                assert_eq!(
+                    resolved.selections["test-pool"].backend_name.as_deref(),
+                    Some("primary")
+                );
+            } else {
+                let error = result
+                    .expect_err("conflicting provider selection")
+                    .to_string();
+                assert!(error.contains("conflicting backend selections"), "{error}");
+            }
+        }
+    }
+
+    /// Provider seeding preserves the obsolete name rejection from native seeding.
+    #[test]
+    fn pool_preflight_rejects_obsolete_provider_pkey_name() {
+        let mut config = minimal_carbide_config();
+        config.resource_pool_backends.insert(
+            "provider".into(),
+            ResourcePoolBackendConfig::Postgres {
+                authority_id: "fabric".into(),
+                database_url_file: "/unread/provider-url".into(),
+            },
+        );
+        config.pools = Some(HashMap::from([(
+            "pkey".into(),
+            ResourcePoolConfig {
+                definition: ipv4_pool("192.0.2.0/24"),
+                backend: Some("provider".into()),
+                remote_pool: None,
+            },
+        )]));
+        let error =
+            resolve_resource_pool_config(&config, None).expect_err("obsolete provider pkey name");
+        assert!(
+            error.to_string().contains("pkey pool is deprecated"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
     fn listen_only_accepts_no_configured_pools() {
         let mut config = minimal_carbide_config();
         config.listen_only = true;
@@ -4564,6 +4719,59 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
         assert_eq!(resolved.definitions.get(&pool), Some(&seed));
         assert_eq!(resolved.selections[&pool].backend_name, None);
 
+        // An omitted fabric selector keeps the ordinary override. An explicit
+        // selector must identify that same backend authority and provider pool.
+        let mut providers = ordinary.clone();
+        for (alias, authority) in [
+            ("ordinary-provider", "fabric"),
+            ("same-provider", "fabric"),
+            ("other-provider", "other"),
+        ] {
+            providers.resource_pool_backends.insert(
+                alias.into(),
+                ResourcePoolBackendConfig::Postgres {
+                    authority_id: authority.into(),
+                    database_url_file: "/unread/provider-url".into(),
+                },
+            );
+        }
+        providers.pools = Some(HashMap::from([(
+            pool.clone(),
+            ResourcePoolConfig {
+                definition: seed,
+                backend: Some("ordinary-provider".into()),
+                remote_pool: Some("fabric-values".into()),
+            },
+        )]));
+        for (backend, remote_pool, accepted) in [
+            (None, None, true),
+            (Some("same-provider"), Some("fabric-values"), true),
+            (Some("other-provider"), Some("fabric-values"), false),
+            (Some("same-provider"), Some("other-values"), false),
+            (Some("fabric-local"), None, false),
+        ] {
+            let fabric = providers
+                .ib_fabrics
+                .get_mut(DEFAULT_IB_FABRIC_NAME)
+                .unwrap();
+            fabric.backend = backend.map(str::to_owned);
+            fabric.remote_pool = remote_pool.map(str::to_owned);
+            let result = resolve_resource_pool_config(&providers, None);
+            if accepted {
+                let selected = result.expect("compatible fabric selection");
+                assert_eq!(
+                    selected.selections[&pool].backend_name.as_deref(),
+                    Some("ordinary-provider")
+                );
+            } else {
+                let error = result.expect_err("explicit fabric identity conflicts");
+                assert!(
+                    error.to_string().contains("conflicts with the PKey pool"),
+                    "{error:#}"
+                );
+            }
+        }
+
         ordinary.pools = Some(HashMap::from([(pool, ipv4_pool("192.0.2.0/30").into())]));
         let error = resolve_resource_pool_config(&ordinary, None)
             .expect_err("a configured address pool cannot supply fabric PKeys")
@@ -4623,7 +4831,7 @@ ranges = [{ start = "1000", end = "1002", auto_assign = false }]"#,
             };
             "every explicit backend must name a supported definition" {
                 (Some("missing"), None, "unknown backend") => (),
-                (Some("remote"), None, "v2.4 requires integrated") => (),
+                (Some("remote"), None, "gRPC allocation requires deployment qualification") => (),
             }
             "Integrated SQL inventory requires the logical pool name" {
                 (Some("local"), Some("different"), "logical name") => (),

@@ -16,7 +16,7 @@
  */
 
 //! Record which backend each resource pool uses, e.g. `vpc-vni` being backed
-//! by an Integrated or gRPC resource pool backend.
+//! by an Integrated, gRPC, or PostgreSQL resource pool backend.
 
 use std::fmt;
 
@@ -38,6 +38,8 @@ pub enum ResourcePoolBackendKind {
     Integrated,
     /// Use the gRPC provider binding and its independently committed allocations.
     Grpc,
+    /// Allocate through the in-process PostgreSQL provider.
+    Postgres,
 }
 
 impl ResourcePoolBackendKind {
@@ -45,7 +47,7 @@ impl ResourcePoolBackendKind {
     pub fn uses_provider(self) -> bool {
         match self {
             Self::Integrated => false,
-            Self::Grpc => true,
+            Self::Grpc | Self::Postgres => true,
         }
     }
 }

@@ -1186,7 +1186,7 @@ pub async fn pool_has_rows(conn: impl DbReader<'_>, name: &str) -> Result<bool, 
 
 /// Reconcile declared pool definitions against what was previously seeded.
 /// Each declared pool is classified by its saved snapshot and whether it has
-/// inventory rows or a remote gRPC binding. Either makes the pool present below.
+/// inventory rows or a provider binding. Either makes the pool present below.
 ///
 ///   1. **New** (no snapshot, pool absent): seed and snapshot.
 ///   2. **Backfill** (no snapshot, pool present): record the snapshot only.
@@ -3446,6 +3446,57 @@ mod tests {
                 .fetch_one(&pool)
                 .await?;
         assert_eq!(remote_rows, 0);
+
+        // PostgreSQL bindings use the same persisted acceptance gate. Reuse the
+        // provider lifecycle proof above and check only the new backend kind here.
+        let mut txn = pool.txn_begin().await?;
+        let postgres = binding::bind_or_verify(
+            &mut txn,
+            &ResourcePoolSelection {
+                pool_name: VPC_VNI.to_owned(),
+                value_domain: ResourcePoolValueDomain::Integer,
+                backend_name: Some("postgres".to_owned()),
+                backend_kind: ResourcePoolBackendKind::Postgres,
+                authority_id: "postgres-authority".to_owned(),
+                remote_pool: "tenant-vpc-vnis".to_owned(),
+            },
+        )
+        .await?;
+        txn.commit().await?;
+        assert_eq!(stats(&pool, VPC_VNI).await?.free, 1);
+        let with_local_vpc_vni = resource_pool_inventory(&pool).await?;
+        let Err(error) =
+            create_common_pools(&mut PgPoolReader::from(pool.clone()), HashSet::new()).await
+        else {
+            panic!("a PostgreSQL mandatory pool needs an accepted definition");
+        };
+        assert_eq!(
+            error.to_string(),
+            "remote resource pool 'vpc-vni' has no accepted definition"
+        );
+        assert_eq!(resource_pool_inventory(&pool).await?, with_local_vpc_vni);
+
+        let mut txn = pool.txn_begin().await?;
+        registration::lock_binding(&mut txn, postgres.binding_id).await?;
+        registration::insert(
+            &mut txn,
+            &ResourcePoolRegistration {
+                binding_id: postgres.binding_id,
+                revision: 1,
+                request: vec![1, 2, 3],
+                accepted: false,
+            },
+        )
+        .await?;
+        registration::acknowledge(&mut txn, postgres.binding_id, 1).await?;
+        sqlx::query("DELETE FROM resource_pool WHERE name = $1")
+            .bind(VPC_VNI)
+            .execute(txn.as_mut())
+            .await?;
+        txn.commit().await?;
+        let without_local_vpc_vni = resource_pool_inventory(&pool).await?;
+        create_common_pools(&mut PgPoolReader::from(pool.clone()), HashSet::new()).await?;
+        assert_eq!(resource_pool_inventory(&pool).await?, without_local_vpc_vni);
 
         // Acceptance does not bypass the retained Integrated capacity check.
         let mut txn = pool.txn_begin().await?;

@@ -18,6 +18,7 @@
 //! Resource pool startup and observations using shared provider connections.
 
 pub(crate) mod metrics;
+mod preparation;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
@@ -107,13 +108,17 @@ pub(crate) fn configured_providers(
 }
 
 impl ResourcePoolMonitor {
-    /// `new` shares prepared clients by their configured backend alias.
-    /// Integrated observations use the database directly.
-    pub(crate) fn new(database: PgPool, clients: HashMap<String, ResourcePoolProvider>) -> Self {
+    /// `new` shares provider connections by configured alias for inspection and
+    /// by resolved authority for registry initialization.
+    pub(crate) fn new(
+        database: PgPool,
+        clients: HashMap<String, ResourcePoolProvider>,
+        authority_clients: HashMap<String, ResourcePoolProvider>,
+    ) -> Self {
         Self {
             database,
             clients,
-            authority_clients: HashMap::new(),
+            authority_clients,
         }
     }
 
@@ -128,53 +133,22 @@ impl ResourcePoolMonitor {
         work_locks: &WorkLockManagerHandle,
         instrumentation: &carbide_instrument::Instrumentation,
     ) -> eyre::Result<ResourcePoolRegistry> {
-        let mut remotes = HashMap::new();
-        let bindings = db::resource_pool::binding::all(&mut *txn).await?;
-        // Prefer the current alias for an authority. The saved binding keeps
-        // its original alias even when configuration renames that connection.
-        // Logical pool order makes the choice stable when aliases share an authority.
-        let configured_pools: BTreeMap<_, _> = configured.iter().collect();
-        let providers = configured_pools
-            .values()
-            .map(|pool| {
+        let remotes = self
+            .authority_clients
+            .iter()
+            .map(|(authority_id, client)| {
                 (
-                    &pool.pool_name,
-                    pool.backend_kind,
-                    &pool.authority_id,
-                    pool.backend_name.as_ref(),
+                    authority_id.clone(),
+                    RemoteResourcePool::new(
+                        self.database.clone(),
+                        instrumentation.clone(),
+                        work_locks.clone(),
+                        authority_id.clone(),
+                        client.clone(),
+                    ),
                 )
             })
-            .chain(bindings.iter().map(|pool| {
-                (
-                    &pool.pool_name,
-                    pool.backend_kind,
-                    &pool.authority_id,
-                    pool.backend_name.as_ref(),
-                )
-            }));
-        for (pool_name, kind, authority_id, backend_name) in providers {
-            if !kind.uses_provider() || remotes.contains_key(authority_id) {
-                continue;
-            }
-            let client = backend_name
-                .and_then(|name| self.clients.get(name))
-                .filter(|client| client.kind() == kind)
-                .ok_or_else(|| {
-                    eyre::eyre!(
-                        "resource pool `{pool_name}` has no configured gRPC backend matching alias {backend_name:?} for authority `{authority_id}`"
-                    )
-                })?;
-            remotes.insert(
-                authority_id.clone(),
-                RemoteResourcePool::new(
-                    self.database.clone(),
-                    instrumentation.clone(),
-                    work_locks.clone(),
-                    authority_id.clone(),
-                    client.clone(),
-                ),
-            );
-        }
+            .collect();
         let registry =
             ResourcePoolRegistry::resolve_with_remotes(source, txn, configured, &remotes).await?;
         self.use_registry_clients(&registry);
@@ -402,6 +376,7 @@ impl ResourcePoolMonitor {
             backend_kind: match binding.backend_kind {
                 ResourcePoolBackendKind::Integrated => rpc::ResourcePoolBackendKind::Integrated,
                 ResourcePoolBackendKind::Grpc => rpc::ResourcePoolBackendKind::Grpc,
+                ResourcePoolBackendKind::Postgres => rpc::ResourcePoolBackendKind::Postgres,
             } as i32,
             backend_name: binding.backend_name.clone(),
             binding_id: Some(binding.binding_id.to_string()),
@@ -449,9 +424,14 @@ impl ResourcePoolMonitor {
                     .filter(|client| client.kind() == binding.backend_kind)
             })
         else {
-            pool.stats_message = Some("saved gRPC backend is not configured".to_owned());
+            pool.stats_message = Some("saved provider backend is not configured".to_owned());
             return pool;
         };
+        if binding.backend_kind == ResourcePoolBackendKind::Postgres {
+            pool.stats_status = rpc::ResourcePoolStatsStatus::Unknown as i32;
+            pool.stats_message = Some("provider does not support statistics".to_owned());
+            return pool;
+        }
         let stats = backend
             .stats(v1::StatsRequest {
                 pool: definition.pool,

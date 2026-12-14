@@ -4039,8 +4039,8 @@ impl CarbideConfig {
         Ok(())
     }
 
-    /// `validate_resource_pool_backends` checks backend names, endpoints, and
-    /// TLS options without connecting to providers or reading certificate files.
+    /// `validate_resource_pool_backends` checks backend names, identities, and
+    /// connection settings without contacting providers or reading credentials.
     /// Pool selection is checked separately; definitions need not be selected.
     pub(crate) fn validate_resource_pool_backends(&self) -> eyre::Result<()> {
         for (name, backend) in &self.resource_pool_backends {
