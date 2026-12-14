@@ -365,6 +365,7 @@ impl<ID: MachineIdSubtypeTrait> From<model::machine::Machine<ID>> for rpc::forge
                 .into_iter()
                 .map(Into::into)
                 .collect(),
+            attestation_standing_waiver: machine.config.attestation_standing_waiver.map(Into::into),
         };
 
         let bmc = rpc::forge::BmcEndpoint::from(&machine.status.bmc_info);

@@ -127,6 +127,9 @@ use crate::logging::service_health_metrics::{
 };
 use crate::machine_update_manager::MachineUpdateManager;
 use crate::measured_boot::metrics_collector::MeasuredBootMetricsCollector;
+use crate::mqtt_state_change_hook::attestation::{
+    AttestationPublisher, AttestationPublisherParams, MAX_PACKET_SIZE,
+};
 use crate::mqtt_state_change_hook::hook::MqttStateChangeHook;
 use crate::mqtt_state_change_hook::republisher::{
     ManagedHostStateRepublisher, ManagedHostStateRepublisherParams,
@@ -1940,6 +1943,31 @@ async fn initialize_and_start_controllers<'a>(
         txn.commit().await?;
     }
 
+    // A replica that writes attestation results, or a force-delete, can
+    // deadlock with this check. Postgres rolls it back, so it is retried with
+    // a 50, 100, 200, then 400 ms backoff.
+    const MAX_SPDM_STARTUP_ATTEMPTS: u32 = 5;
+    for attempt in 0..MAX_SPDM_STARTUP_ATTEMPTS {
+        match spdm_startup_check(db_pool, carbide_config.spdm.enabled).await {
+            Ok(()) => break,
+            Err(error)
+                if error.is_retryable_transaction_error()
+                    && attempt + 1 < MAX_SPDM_STARTUP_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(50u64 << attempt);
+                tracing::warn!(
+                    attempt_number = attempt + 1,
+                    retry_delay_milliseconds = delay.as_millis(),
+                    pg_sqlstate = error.pg_sqlstate().as_deref().unwrap_or("unknown"),
+                    error = %error,
+                    "SPDM startup check transaction conflict; retrying",
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     if let Some(domain_name) = &carbide_config.initial_domain_name
         && db_init::create_initial_domain(db_pool.clone(), domain_name).await?
     {
@@ -2094,8 +2122,9 @@ async fn initialize_and_start_controllers<'a>(
             && config.enabled
         {
             let options = {
-                let defaults =
-                    mqttea::client::ClientOptions::default().with_qos(mqttea::QoS::AtMostOnce);
+                let defaults = mqttea::client::ClientOptions::default()
+                    .with_qos(mqttea::QoS::AtMostOnce)
+                    .with_max_packet_size(MAX_PACKET_SIZE);
 
                 if let Some(provider) = crate::auth::mqtt_auth::build_credentials_provider(
                     &config.auth,
@@ -2168,6 +2197,19 @@ async fn initialize_and_start_controllers<'a>(
                     publish_timeout: config.publish_timeout,
                     config: config.periodic_state_republish.clone(),
                     host_health_config: carbide_config.host_health,
+                },
+            )
+            .start(join_set, cancel_token.clone())?;
+
+            AttestationPublisher::new(
+                client.clone(),
+                AttestationPublisherParams {
+                    instrumentation: api_service.instrumentation.clone(),
+                    db_pool: db_pool.clone(),
+                    work_lock_manager_handle: work_lock_manager_handle.clone(),
+                    topic_prefix: config.topic_prefix.clone(),
+                    publish_timeout: config.publish_timeout,
+                    republish: config.periodic_state_republish.clone(),
                 },
             )
             .start(join_set, cancel_token.clone())?;
@@ -2918,6 +2960,35 @@ async fn initialize_and_start_controllers<'a>(
 
     tracing::info!("initialize_and_start_controllers: all controllers initialized and started");
 
+    Ok(())
+}
+
+/// With SPDM off, clears the site's attestation state; with SPDM on, records
+/// `SpdmEnabled` for machines whose last message is `SpdmDisabled`.
+async fn spdm_startup_check(
+    db_pool: &sqlx::PgPool,
+    spdm_enabled: bool,
+) -> Result<(), CarbideError> {
+    let mut txn = db_pool.txn_begin().await?;
+    if !spdm_enabled {
+        let machine_ids = db::attestation::health::clear_when_spdm_disabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
+            );
+        }
+    } else {
+        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Recorded attestation messages because SPDM is enabled again",
+            );
+        }
+    }
     Ok(())
 }
 

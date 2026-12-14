@@ -41,6 +41,9 @@ pub struct Config {
     /// Check JWT expiry when true; [`Config::default`] enables this check.
     /// Required when deserialising configuration. Signature and not-before checks always apply.
     pub validate_jwt_expiry: bool,
+    /// Issuer the JWT must name. When unset, the issuer is not checked.
+    #[serde(default)]
+    pub nras_issuer: Option<String>,
 }
 
 impl Default for Config {
@@ -49,6 +52,7 @@ impl Default for Config {
             nras_url: Default::default(),
             nras_jwks_url: Default::default(),
             validate_jwt_expiry: true,
+            nras_issuer: None,
         }
     }
 }
@@ -60,14 +64,57 @@ pub enum NrasError {
     Communication(String),
     #[error("error serialising/deserialising: {0}")]
     Serde(String),
-    #[error("error parsing JWT token: {0}")]
-    Jwt(String),
-    #[error("error looking up a decoding key: {0}")]
-    DecodingKeyNotFound(String),
+    #[error("invalid NRAS result ({kind:?}): {detail}")]
+    InvalidResult {
+        kind: InvalidResultKind,
+        detail: String,
+    },
     #[error("error forming JWK decoding key: {0}")]
     Jwk(String),
     #[error("error with BMC data: {0}")]
     Bmc(String),
+}
+
+/// Why a returned result cannot be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvalidResultKind {
+    /// The signature, signing key, or algorithm check failed.
+    SignatureInvalid,
+    /// The JWT has expired or is not valid yet.
+    Expired,
+    /// The JWT names a different issuer from [`Config::nras_issuer`].
+    IssuerMismatch,
+    /// The response or its claims cannot be read, including a JWT without an expiry.
+    Malformed,
+}
+
+impl NrasError {
+    fn invalid_result(kind: InvalidResultKind, detail: impl Into<String>) -> Self {
+        Self::InvalidResult {
+            kind,
+            detail: detail.into(),
+        }
+    }
+}
+
+impl From<jst::errors::Error> for NrasError {
+    fn from(error: jst::errors::Error) -> Self {
+        use jst::errors::ErrorKind;
+        let kind = match error.kind() {
+            ErrorKind::ExpiredSignature | ErrorKind::ImmatureSignature => {
+                InvalidResultKind::Expired
+            }
+            ErrorKind::InvalidIssuer => InvalidResultKind::IssuerMismatch,
+            ErrorKind::InvalidToken
+            | ErrorKind::MissingRequiredClaim(_)
+            | ErrorKind::InvalidClaimFormat(_)
+            | ErrorKind::Base64(_)
+            | ErrorKind::Json(_)
+            | ErrorKind::Utf8(_) => InvalidResultKind::Malformed,
+            _ => InvalidResultKind::SignatureInvalid,
+        };
+        Self::invalid_result(kind, format!("Error decoding JWT token: {error}"))
+    }
 }
 
 impl From<reqwest::Error> for NrasError {
@@ -121,25 +168,37 @@ impl AsRef<str> for VerifierResponseJwt {
 }
 
 impl VerifierResponseJwt {
-    /// Validates the ES384 signature, key identifier and not-before time, then parses the EAR.
-    /// Expiry validation is optional; time checks allow the JWT library's 60-second clock skew.
+    /// Validates the ES384 signature, key identifier, not-before time and, when given, the
+    /// issuer, then parses the EAR. Expiry validation is optional; time checks allow the JWT
+    /// library's 60-second clock skew. Each validation failure is [`NrasError::InvalidResult`].
     /// A validated token can still carry a negative or unrecognised appraisal in
     /// [`EarClaims::ear_status`]; callers must check the overall and device verdicts.
     pub fn validate_and_parse(
         &self,
         keystore: &dyn KeyStore,
         validate_jwt_expiry: bool,
+        issuer: Option<&str>,
     ) -> Result<EarClaims, NrasError> {
         // decode header and obtain validation algorithm
-        let jwt_header = jst::decode_header(&self.0)
-            .map_err(|e| NrasError::Jwt(format!("Error decoding header: {}", e)))?;
+        let jwt_header = jst::decode_header(&self.0).map_err(|e| {
+            NrasError::invalid_result(
+                InvalidResultKind::Malformed,
+                format!("Error decoding header: {e}"),
+            )
+        })?;
 
-        let kid = jwt_header
-            .kid
-            .ok_or_else(|| NrasError::Jwt("No kid found in JWT header".to_string()))?;
+        let kid = jwt_header.kid.ok_or_else(|| {
+            NrasError::invalid_result(
+                InvalidResultKind::SignatureInvalid,
+                "No kid found in JWT header",
+            )
+        })?;
 
         let decoding_key = keystore.find_key(&kid).ok_or_else(|| {
-            NrasError::DecodingKeyNotFound(format!("DecodingKey not found for kid - {}", kid))
+            NrasError::invalid_result(
+                InvalidResultKind::SignatureInvalid,
+                format!("DecodingKey not found for kid - {kid}"),
+            )
         })?;
 
         // The service profile permits ES384; do not expand the accepted algorithms
@@ -147,11 +206,13 @@ impl VerifierResponseJwt {
         let mut validation = jst::Validation::new(jst::Algorithm::ES384);
         validation.validate_exp = validate_jwt_expiry;
         validation.validate_nbf = true;
+        if let Some(issuer) = issuer {
+            validation.set_issuer(&[issuer]);
+        }
 
         // now decode the payload and perform the validation using the jwt_pub_key
         let jwt_token_data: jst::TokenData<EarClaims> =
-            jst::decode::<EarClaims>(&self.0, &decoding_key, &validation)
-                .map_err(|e| NrasError::Jwt(format!("Error decoding JWT token: {}", e)))?;
+            jst::decode::<EarClaims>(&self.0, &decoding_key, &validation)?;
 
         Ok(jwt_token_data.claims)
     }
