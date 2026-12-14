@@ -110,7 +110,7 @@ func main() {
 		Name: "nico",
 
 		Commands: []*cli.Command{
-			newDBCommand(migrator),
+			newDBCommand(migrator, dbSession),
 		},
 	}
 	if err := app.Run(os.Args); err != nil {
@@ -118,11 +118,12 @@ func main() {
 	}
 }
 
-func newDBCommand(migrator *migrate.Migrator) *cli.Command {
+func newDBCommand(migrator *migrate.Migrator, session *db.Session) *cli.Command {
 	return &cli.Command{
 		Name:  "db",
 		Usage: "database migrations",
 		Subcommands: []*cli.Command{
+			providerIPExportCommand(session),
 			{
 				Name:  "init",
 				Usage: "create migration tables",
