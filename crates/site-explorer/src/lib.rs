@@ -1863,22 +1863,13 @@ impl SiteExplorer {
             self.config.concurrent_explorations,
         ));
 
-        let fw_config_snapshot = self
-            .endpoint_exploration_service
-            .firmware_config_snapshot()
-            .await?;
         let probe_start = Instant::now();
         // Drain all probes before persisting the batch.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
             .map(|endpoint| {
                 self.endpoint_exploration_service
-                    .probe_endpoint(
-                        endpoint,
-                        &concurrency_limiter,
-                        &fw_config_snapshot,
-                        sitewide_bmc_password,
-                    )
+                    .probe_endpoint(endpoint, &concurrency_limiter, sitewide_bmc_password)
                     .in_current_span()
             })
             .collect::<FuturesUnordered<_>>()
@@ -1901,6 +1892,19 @@ impl SiteExplorer {
                 .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
             if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
+            }
+        }
+
+        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+            let firmware = self
+                .endpoint_exploration_service
+                .firmware_config_snapshot()
+                .await?;
+            for report in exploration_results
+                .iter_mut()
+                .filter_map(|probe| probe.result.as_mut().ok())
+            {
+                enrich_endpoint_exploration_report(report, &firmware);
             }
         }
 
