@@ -324,7 +324,7 @@ Sensor measurements are exported as Prometheus metrics on `/telemetry` on port 9
 
 ## Redfish Libraries
 
-NICo uses the [BMC Driver Platform](redfish/bmc_driver_platform.md#capabilities) for all new hardware support. Its drivers use [nv-redfish](https://github.com/dsx-ai-factory/nv-redfish) for Redfish access. Site Explorer and hardware health collectors also use `nv-redfish` for inventory.
+NICo uses the [BMC Driver Platform](redfish/bmc_driver_platform.md) for all new hardware support. Its drivers use [nv-redfish](https://github.com/dsx-ai-factory/nv-redfish) for Redfish access. Site Explorer and hardware health collectors also use `nv-redfish` for inventory.
 
 The deprecated [libredfish](https://github.com/dsx-ai-factory/libredfish) backend remains the supported default for backward compatibility during migration. Some calls still use `libredfish` even when `bmc_backend = "drivers"`. For rollout instructions, refer to [BMC Drivers Configuration](../configuration/bmc-drivers.md).
 

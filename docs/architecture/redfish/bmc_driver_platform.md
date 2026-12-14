@@ -113,7 +113,7 @@ Unlike capability drivers (where one winning rule decides each slot), `Quirk` fl
 
 `crates/bmc-backend/` exposes `BmcConnector` and `BackendBmc` to NICo services—including Site Explorer, the machine, switch, power-shelf, and SPDM controllers, pre-ingestion, credential rotation, and component manager.
 
-The `bmc-backend` crate and the `bmc_backend` configuration key are temporary migration tools. They let sites keep using the deprecated `libredfish` backend while they validate `bmc_backend = "drivers"`. Once migration to the BMC Driver Platform is complete, NICo will remove `libredfish`, the `bmc-backend` routing layer, and the `bmc_backend` key.
+The `bmc-backend` crate and the `bmc_backend` configuration key exist only for the migration off `libredfish`. They let sites keep using the deprecated `libredfish` backend while they validate `bmc_backend = "drivers"`. Once migration to the BMC Driver Platform is complete, NICo will remove `libredfish`, the `bmc-backend` routing layer, and the `bmc_backend` key.
 
 The switch applies only to migrated operations. Site Explorer, for example, uses `nv-redfish` directly for inventory collection under either setting. For connection requirements and exceptions, refer to [Prerequisites and Behavioral Differences](../../configuration/bmc-drivers.md#prerequisites-and-behavioral-differences).
 

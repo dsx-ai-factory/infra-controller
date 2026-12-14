@@ -13,7 +13,7 @@ Field importance levels:
 
 <Note>
 
-References to `libredfish` describe NICo's deprecated compatibility backend. For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For backend selection, refer to [Redfish Libraries](../redfish_workflow.md#redfish-libraries).
+References to `libredfish` describe NICo's deprecated compatibility backend. For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For backend configuration, refer to [BMC Drivers Configuration](../../configuration/bmc-drivers.md).
 
 </Note>
 

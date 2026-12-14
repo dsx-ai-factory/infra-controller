@@ -4,7 +4,7 @@ Preview the drivers NICo selects for each explored BMC, apply site-local overrid
 
 <Warning title="Deprecation of libredfish and removal of bmc_backend">
 
-`libredfish` is deprecated. NICo still supports it as the default for backward compatibility during migration. **`bmc_backend` is a temporary migration switch.** When migration to the BMC Driver Platform is complete, NICo will remove both `libredfish` and the `bmc_backend` configuration key.
+`libredfish` is deprecated. NICo still supports it as the default for backward compatibility during migration. **`bmc_backend` exists only for the migration off `libredfish`.** When migration to the BMC Driver Platform is complete, NICo will remove both `libredfish` and the `bmc_backend` configuration key.
 
 Plan your move to `bmc_backend = "drivers"`. Preview driver selection and verify connectivity in a test deployment before rollout. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
 
