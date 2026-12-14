@@ -23,8 +23,6 @@ use std::time::Duration;
 
 use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use libredfish::RoleId;
-use libredfish::model::service_root::RedfishVendor;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
@@ -433,7 +431,7 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         _report: Option<&EndpointExplorationReport>,
         _username: &str,
         _password: &str,
-        _role_id: RoleId,
+        _role_id: &str,
     ) -> Result<(), EndpointExplorationError> {
         Ok(())
     }
@@ -462,14 +460,15 @@ impl AuthenticatedBmc for MockEndpointExplorer {
         &self,
         _address: SocketAddr,
         _interface: &MachineInterfaceSnapshot,
-    ) -> Result<RedfishVendor, EndpointExplorationError> {
-        Ok(RedfishVendor::Unknown)
+    ) -> Result<String, EndpointExplorationError> {
+        Ok("Unknown".to_string())
     }
 
     async fn enable_infinite_boot(
         &self,
         _address: SocketAddr,
         _interface: &MachineInterfaceSnapshot,
+        _report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError> {
         Ok(())
     }

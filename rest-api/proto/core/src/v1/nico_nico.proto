@@ -10304,7 +10304,8 @@ message ProbeBmcVendorRequest {
 }
 
 message ProbeBmcVendorResponse {
-  // Resolved Redfish vendor, in the RedfishVendor `Display` form (e.g. "Dell").
+  // The vendor the BMC names in its Redfish service root, or else the
+  // manufacturer of its first chassis that reports one (e.g. "Dell", "Lite-On").
   string vendor = 1;
 }
 

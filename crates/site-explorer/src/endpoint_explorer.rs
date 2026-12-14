@@ -19,8 +19,6 @@ use std::net::SocketAddr;
 
 use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
-use libredfish::RoleId;
-use libredfish::model::service_root::RedfishVendor;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
@@ -181,10 +179,13 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         report: Option<&EndpointExplorationReport>,
     ) -> Result<LockdownStatus, EndpointExplorationError>;
 
+    /// Stages infinite boot for the next reset. `report` selects the drivers;
+    /// without one that identifies the BMC the drivers backend fails.
     async fn enable_infinite_boot(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError>;
 
     /// Whether the BIOS retries booting indefinitely, `None` on a platform
@@ -237,6 +238,8 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError>;
 
+    /// Creates a BMC account with the Redfish `role_id`, such as
+    /// `Administrator`.
     async fn create_bmc_user(
         &self,
         address: SocketAddr,
@@ -244,7 +247,7 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         report: Option<&EndpointExplorationReport>,
         username: &str,
         password: &str,
-        role_id: RoleId,
+        role_id: &str,
     ) -> Result<(), EndpointExplorationError>;
 
     async fn delete_bmc_user(
@@ -268,11 +271,12 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
         new_password: &str,
     ) -> Result<(), EndpointExplorationError>;
 
-    // probe_bmc_vendor resolves the endpoint's Redfish vendor using its stored
-    // BMC root credentials.
+    /// The vendor the BMC names in its service root, or else the manufacturer
+    /// of its first chassis that reports one, read with its stored BMC root
+    /// credentials.
     async fn probe_bmc_vendor(
         &self,
         address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
-    ) -> Result<RedfishVendor, EndpointExplorationError>;
+    ) -> Result<String, EndpointExplorationError>;
 }

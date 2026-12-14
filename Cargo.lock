@@ -4055,7 +4055,6 @@ dependencies = [
  "component-manager",
  "config-version",
  "eyre",
- "libredfish",
  "librms",
  "mac_address",
  "opentelemetry",
