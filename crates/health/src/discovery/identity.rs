@@ -16,14 +16,21 @@
  */
 
 use nv_redfish::ServiceRoot;
+use nv_redfish::core::EdmGuid;
 
 use crate::HealthError;
 use crate::endpoint::{BmcEndpoint, EndpointMetadata};
 
 struct SystemIdentity {
     id: String,
-    uuid: Option<uuid::Uuid>,
+    uuid: Option<EdmGuid>,
     bios_version: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("primary ComputerSystem {system_id} reported a malformed UUID")]
+struct MalformedPrimarySystemUuid {
+    system_id: String,
 }
 
 fn select_primary_system(systems: &[SystemIdentity]) -> Option<&SystemIdentity> {
@@ -42,7 +49,8 @@ fn select_primary_system(systems: &[SystemIdentity]) -> Option<&SystemIdentity> 
 ///
 /// A system with a non-empty BIOS version is preferred because BMCs may expose
 /// auxiliary systems alongside the host. When no system has BIOS metadata, the
-/// first collection member is used.
+/// first collection member is used. A malformed UUID leaves the cache
+/// unresolved so discovery can retry the lookup.
 pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result<(), HealthError> {
     let Some(EndpointMetadata::Machine(machine)) = endpoint.metadata.as_ref() else {
         return Ok(());
@@ -60,18 +68,21 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 );
                 return Ok(None);
             };
+
             let systems = systems.members().await?;
-            let identities: Vec<SystemIdentity> = systems
+
+            let identities: Vec<_> = systems
                 .iter()
                 .map(|system| {
                     let raw = system.raw();
                     SystemIdentity {
                         id: raw.id.clone(),
-                        uuid: raw.uuid.flatten(),
+                        uuid: raw.uuid.clone().flatten(),
                         bios_version: raw.bios_version.clone().flatten(),
                     }
                 })
                 .collect();
+
             let Some(primary) = select_primary_system(&identities) else {
                 tracing::warn!(
                     bmc_address = ?endpoint.addr,
@@ -80,15 +91,23 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 );
                 return Ok(None);
             };
-            if primary.uuid.is_none() {
+
+            let Some(guid) = &primary.uuid else {
                 tracing::warn!(
                     bmc_address = ?endpoint.addr,
                     system_id = %primary.id,
                     rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
                     "Primary ComputerSystem does not expose a UUID"
                 );
-            }
-            Ok::<Option<uuid::Uuid>, HealthError>(primary.uuid)
+
+                return Ok(None);
+            };
+
+            guid.as_uuid().copied().map(Some).ok_or_else(|| {
+                HealthError::BmcError(Box::new(MalformedPrimarySystemUuid {
+                    system_id: primary.id.clone(),
+                }))
+            })
         })
         .await?;
 
@@ -97,7 +116,14 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
 
 #[cfg(test)]
 mod tests {
+    use bmc_mock::injection::{Action, Rule, Selector};
+    use bmc_mock::test_support::{host_router_with_auth, serve_https};
+    use bmc_mock::{DUMMY_FACTORY_USERNAME, HardwareType};
+    use serde_json::json;
+
     use super::*;
+    use crate::endpoint::test_support::endpoint_with_creds;
+    use crate::endpoint::{BmcAddr, BmcCredentials, MachineData, SharedSystemUuid};
 
     const FIRST_UUID: uuid::Uuid = uuid::uuid!("11111111-1111-1111-1111-111111111111");
     const BIOS_UUID: uuid::Uuid = uuid::uuid!("22222222-2222-2222-2222-222222222222");
@@ -107,12 +133,12 @@ mod tests {
         let systems = [
             SystemIdentity {
                 id: "auxiliary".to_string(),
-                uuid: Some(FIRST_UUID),
+                uuid: Some(EdmGuid::from(FIRST_UUID)),
                 bios_version: None,
             },
             SystemIdentity {
                 id: "host".to_string(),
-                uuid: Some(BIOS_UUID),
+                uuid: Some(EdmGuid::from(BIOS_UUID)),
                 bios_version: Some("1.2.3".to_string()),
             },
         ];
@@ -120,7 +146,7 @@ mod tests {
         let primary = select_primary_system(&systems).expect("primary system");
 
         assert_eq!(primary.id, "host");
-        assert_eq!(primary.uuid, Some(BIOS_UUID));
+        assert_eq!(primary.uuid, Some(EdmGuid::from(BIOS_UUID)));
     }
 
     #[test]
@@ -128,12 +154,12 @@ mod tests {
         let systems = [
             SystemIdentity {
                 id: "first".to_string(),
-                uuid: Some(FIRST_UUID),
+                uuid: Some(EdmGuid::from(FIRST_UUID)),
                 bios_version: None,
             },
             SystemIdentity {
                 id: "second".to_string(),
-                uuid: Some(BIOS_UUID),
+                uuid: Some(EdmGuid::from(BIOS_UUID)),
                 bios_version: Some("  ".to_string()),
             },
         ];
@@ -141,7 +167,7 @@ mod tests {
         let primary = select_primary_system(&systems).expect("primary system");
 
         assert_eq!(primary.id, "first");
-        assert_eq!(primary.uuid, Some(FIRST_UUID));
+        assert_eq!(primary.uuid, Some(EdmGuid::from(FIRST_UUID)));
     }
 
     #[test]
@@ -149,7 +175,7 @@ mod tests {
         let systems = [
             SystemIdentity {
                 id: "HGX_Baseboard".to_string(),
-                uuid: Some(FIRST_UUID),
+                uuid: Some(EdmGuid::from(FIRST_UUID)),
                 bios_version: None,
             },
             SystemIdentity {
@@ -163,6 +189,62 @@ mod tests {
 
         assert_eq!(primary.id, "host");
         assert_eq!(primary.uuid, None);
+    }
+
+    #[tokio::test]
+    async fn primary_system_uuid_retries_after_malformed_response() {
+        let (router, bmc) = host_router_with_auth(HardwareType::NvidiaDgxVr);
+        let password = "rotated-test-password";
+        bmc.account_service_state
+            .change_factory_default_password(password);
+
+        let (_server, url) = serve_https("health-primary-system-uuid", router);
+        let shared_uuid = SharedSystemUuid::default();
+
+        let endpoint = endpoint_with_creds(
+            BmcAddr {
+                ip: "127.0.0.1".parse().unwrap(),
+                port: url.port(),
+                mac: None,
+            },
+            BmcCredentials::UsernamePassword {
+                username: DUMMY_FACTORY_USERNAME.into(),
+                password: Some(password.into()),
+            },
+            Some(EndpointMetadata::Machine(MachineData {
+                machine_id: None,
+                machine_serial: None,
+                system_uuid: shared_uuid.clone(),
+                slot_number: None,
+                tray_index: None,
+                nvlink_domain_uuid: None,
+                driver_version: None,
+            })),
+            None,
+        );
+
+        let respond_with_uuid = |uuid: &str| {
+            bmc.injection.upsert(Rule {
+                id: "primary-system-uuid".into(),
+                selector: Selector::OdataId("/redfish/v1/Systems/System_0".into()),
+                action: Action::JsonMerge(json!({
+                    "BiosVersion": "1.2.3",
+                    "UUID": uuid,
+                })),
+                remaining: None,
+            });
+        };
+
+        respond_with_uuid("not-a-uuid");
+        let first_lookup = ensure_primary_system_uuid(&endpoint).await;
+
+        assert_eq!(shared_uuid.get(), None);
+
+        respond_with_uuid(&BIOS_UUID.to_string());
+        ensure_primary_system_uuid(&endpoint).await.unwrap();
+
+        assert_eq!(shared_uuid.get(), Some(BIOS_UUID));
+        assert!(first_lookup.is_err());
     }
 
     #[test]
