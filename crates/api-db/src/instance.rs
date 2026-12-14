@@ -3233,6 +3233,7 @@ mod tests {
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::nil(),
                     vpc_id: None,
                 },
@@ -3250,6 +3251,7 @@ mod tests {
                     network_segment_gateways: HashMap::default(),
                     host_inband_mac_address: None,
                     device_locator: None,
+                    dpu_machine_id: None,
                     internal_uuid: uuid::Uuid::new_v4(),
                     vpc_id: None,
                 },
@@ -4908,6 +4910,7 @@ mod tests {
             network_segment_gateways: HashMap::default(),
             host_inband_mac_address: None,
             device_locator: None,
+            dpu_machine_id: None,
             internal_uuid: uuid::Uuid::new_v4(),
             vpc_id: Some(vpc_id), // Drives the VPC reference count.
         });

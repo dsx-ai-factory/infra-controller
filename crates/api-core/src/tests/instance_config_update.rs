@@ -5766,3 +5766,158 @@ async fn test_update_instance_config_vpc_prefix_network_update_different_prefix_
         expected_ip2.to_string()
     );
 }
+
+/// Interfaces that select their DPU by machine ID are placed on that DPU, on a
+/// host with two DPUs, without any device locator.
+#[crate::sqlx_test]
+async fn test_update_instance_config_select_dpu_by_machine_id_multidpu(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
+    let env = create_test_env(pool).await;
+    let _segment_id = env.create_vpc_and_tenant_segment().await;
+    let mh = create_managed_host_multi_dpu(&env, 2).await;
+    let dpu0 = mh.dpus[0].id;
+    let dpu1 = mh.dpus[1].id;
+
+    let vpc_id = get_vpc_fixture_id(&env).await;
+    let prefix = env
+        .api
+        .create_vpc_prefix(Request::new(rpc::forge::VpcPrefixCreationRequest {
+            id: None,
+            prefix: String::new(),
+            vpc_id: Some(vpc_id),
+            site_prefix_id: None,
+            config: Some(rpc::forge::VpcPrefixConfig {
+                prefix: "192.1.6.0/25".into(),
+            }),
+            metadata: Some(rpc::forge::Metadata {
+                name: "DPU selector prefix".into(),
+                description: String::new(),
+                labels: vec![],
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let physical_on = |dpu| rpc::InstanceInterfaceConfig {
+        function_type: rpc::InterfaceFunctionType::Physical as i32,
+        network_details: prefix.id.map(NetworkDetails::VpcPrefixId),
+        dpu_machine_id: Some(dpu),
+        ..Default::default()
+    };
+    let network_on = |interfaces| rpc::InstanceNetworkConfig {
+        interfaces,
+        #[allow(deprecated)]
+        auto: false,
+        auto_config: None,
+    };
+
+    let initial_config = rpc::InstanceConfig {
+        tenant: Some(fixture_tenant_config()),
+        os: Some(rpc::forge::InstanceOperatingSystemConfig {
+            phone_home_enabled: false,
+            run_provisioning_instructions_on_every_boot: false,
+            user_data: None,
+            variant: Some(rpc::forge::instance_operating_system_config::Variant::Ipxe(
+                rpc::forge::InlineIpxe {
+                    ipxe_script: "SomeRandomiPxe1".to_string(),
+                },
+            )),
+        }),
+        network: Some(network_on(vec![physical_on(dpu0)])),
+        ..Default::default()
+    };
+    let tinstance = mh
+        .instance_builer(&env)
+        .config(initial_config.clone())
+        .build()
+        .await;
+    let instance = tinstance.rpc_instance().await;
+    assert_eq!(
+        instance
+            .config()
+            .inner()
+            .network
+            .as_ref()
+            .unwrap()
+            .interfaces[0]
+            .dpu_machine_id,
+        Some(dpu0),
+        "the stored config keeps the selected DPU"
+    );
+
+    // Add a PF on the second DPU, selected by its machine ID.
+    let mut two_dpus = initial_config.clone();
+    two_dpus.network = Some(network_on(vec![physical_on(dpu0), physical_on(dpu1)]));
+    let updated = env
+        .api
+        .update_instance_config(tonic::Request::new(
+            rpc::forge::InstanceConfigUpdateRequest {
+                instance_id: Some(tinstance.id),
+                if_version_match: None,
+                config: Some(two_dpus),
+                metadata: None,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let selected: Vec<_> = updated
+        .config
+        .as_ref()
+        .unwrap()
+        .network
+        .as_ref()
+        .unwrap()
+        .interfaces
+        .iter()
+        .map(|iface| iface.dpu_machine_id)
+        .collect();
+    assert_eq!(selected, vec![Some(dpu0), Some(dpu1)]);
+    assert_eq!(
+        updated.status.as_ref().unwrap().configs_synced(),
+        rpc::forge::SyncState::Pending
+    );
+
+    // A DPU machine ID cannot be combined with a device locator.
+    let mut mixed = initial_config.clone();
+    let mut with_device = physical_on(dpu1);
+    with_device.device = Some("DPU1".to_string());
+    with_device.device_instance = 1;
+    mixed.network = Some(network_on(vec![physical_on(dpu0), with_device]));
+    let error = env
+        .api
+        .update_instance_config(tonic::Request::new(
+            rpc::forge::InstanceConfigUpdateRequest {
+                instance_id: Some(tinstance.id),
+                if_version_match: None,
+                config: Some(mixed),
+                metadata: None,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+
+    // A DPU of another host is rejected.
+    let other = create_managed_host_multi_dpu(&env, 1).await;
+    let mut foreign = initial_config.clone();
+    foreign.network = Some(network_on(vec![physical_on(other.dpus[0].id)]));
+    let error = env
+        .api
+        .update_instance_config(tonic::Request::new(
+            rpc::forge::InstanceConfigUpdateRequest {
+                instance_id: Some(tinstance.id),
+                if_version_match: None,
+                config: Some(foreign),
+                metadata: None,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("not attached to host"), "{error}");
+}
