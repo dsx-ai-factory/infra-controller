@@ -4931,5 +4931,17 @@ async fn test_scout_actions_carry_host_nic_option_rom_choice(
             disable_host_nic_option_rom: true,
         }))
     );
+
+    // Release's BOM inventory is ordinary discovery, which resets the cards.
+    set_state(ManagedHostState::BomValidating {
+        bom_validating_state: model::machine::BomValidating::UpdatingInventory(
+            model::machine::BomValidatingContext {
+                machine_validation_context: Some(model::machine::MachineValidationContext::Cleanup),
+                ..Default::default()
+            },
+        ),
+    })
+    .await;
+    assert_eq!(poll(env.api.as_ref()).await, discovery(true));
     Ok(())
 }

@@ -785,24 +785,24 @@ async fn host_discovery_action(
     // Release saves NIC obligations before cleanup. Its BOM inventory still
     // uses ordinary discovery; no firmware update has run in this lifecycle.
     // Post-flash discovery uses the Discovery validation context instead.
-    if matches!(
+    let release_inventory = matches!(
         host.current_state(),
         ManagedHostState::BomValidating {
             bom_validating_state: BomValidating::UpdatingInventory(context),
         } if context.machine_validation_context == Some(MachineValidationContext::Cleanup)
-    ) {
-        return Ok(fac::Action::discovery());
+    );
+    if !release_inventory
+        && matches!(
+            super::nic_firmware_operation::initial::enrolled_stage(txn, host.id).await?,
+            Some(InitialNicFirmwareStage::Requalifying { .. })
+        )
+    {
+        return Ok(fac::Action::Rediscovery(fac::Discovery::default()));
     }
-    let stage = super::nic_firmware_operation::initial::enrolled_stage(txn, host.id).await?;
-    Ok(
-        if matches!(stage, Some(InitialNicFirmwareStage::Requalifying { .. })) {
-            fac::Action::Rediscovery(fac::Discovery::default())
-        } else {
-            fac::Action::Discovery(fac::Discovery {
-                disable_host_nic_option_rom: disable_host_nic_option_rom(api, txn, host).await?,
-            })
-        },
-    )
+    // Ordinary discovery resets the IB cards, which re-enables their ROM.
+    Ok(fac::Action::Discovery(fac::Discovery {
+        disable_host_nic_option_rom: disable_host_nic_option_rom(api, txn, host).await?,
+    }))
 }
 
 /// BMC driver rules for GB300 trays whose host NICs keep their expansion ROM.
