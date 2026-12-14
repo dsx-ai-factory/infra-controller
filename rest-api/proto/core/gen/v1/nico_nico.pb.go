@@ -59929,7 +59929,8 @@ func (x *ProbeBmcVendorRequest) GetMachineId() string {
 
 type ProbeBmcVendorResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Resolved Redfish vendor, in the RedfishVendor `Display` form (e.g. "Dell").
+	// The vendor the BMC names in its Redfish service root, or else the
+	// manufacturer of its first chassis that reports one (e.g. "Dell", "Lite-On").
 	Vendor        string `protobuf:"bytes,1,opt,name=vendor,proto3" json:"vendor,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
