@@ -909,7 +909,7 @@ expanding the rollout to the rest of the fleet:
       without managed DPUs.
 - [ ] `initial_domain_name` set in `siteConfig`.
 - [ ] `dhcp_servers` set in `siteConfig` (or left as `[]`).
-- [ ] Reachable IPv4 addresses set in `siteConfig.ntp_servers` if NICo should configure host BMC NTP during pre-ingestion.
+- [ ] Reachable IPv4 or IPv6 addresses set in `siteConfig.ntp_servers` if NICo should configure host BMC NTP during pre-ingestion.
 - [ ] For relay-facing Kea DHCPv4, reachable IPv4 NTP addresses set in `siteConfig.ntp_servers` or in the `nico-dhcp.config.kea.hookParameters.ntpServer` fallback. For DPU-local DHCPv4, use `siteConfig.ntp_servers` or A records for the hostname queried by the deployed agent.
 - [ ] For relay-facing Kea DHCPv6 that advertises NTP, reachable IPv6 addresses set in `nico-dhcp.dhcp.v6NtpServers`. For DPU-local DHCPv6 that advertises NTP, the hostname queried by the deployed agent has AAAA records for reachable IPv6 NTP addresses.
 - [ ] `expected_machines.json` uploaded for every host; a Fixed `host_bmc`
