@@ -172,6 +172,19 @@ func TestProviderIPExportCommand(t *testing.T) {
 			require.Len(t, export.Calls, 1)
 			require.Equal(t, corev1.Forge_RegisterProviderIpSource_FullMethodName, export.Calls[0].Method)
 		}},
+		{"deleting source without a SitePrefix cannot become a manual Core source", func(t *testing.T) {
+			_, err := session.DB.NewUpdate().Model(root).Set("status = ?", model.IPBlockStatusDeleting).Set("site_prefix_id = NULL").WherePK().Exec(ctx)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_, err := session.DB.NewUpdate().Model(root).Set("status = ?", root.Status).Set("site_prefix_id = ?", sitePrefix).WherePK().Exec(ctx)
+				require.NoError(t, err)
+			})
+			data, err := run(site.ID)
+			require.ErrorContains(t, err, root.ID.String())
+			require.ErrorContains(t, err, "Deleting")
+			require.ErrorContains(t, err, "SitePrefix")
+			require.Empty(t, data)
+		}},
 		{"invalid source CIDR cannot silently change the network on import", func(t *testing.T) {
 			_, err := session.DB.NewUpdate().Model(otherRoot).Set("prefix = ?", "10.2.0.1").WherePK().Exec(ctx)
 			require.NoError(t, err)

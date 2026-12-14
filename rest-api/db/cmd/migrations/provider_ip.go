@@ -92,6 +92,9 @@ func exportProviderIPAllocations(ctx context.Context, tx *bun.Tx, site *model.Si
 		if block.TenantID != nil {
 			continue
 		}
+		if block.SitePrefixID == nil && block.Status == model.IPBlockStatusDeleting {
+			return nil, fmt.Errorf("cannot export IP Block %s: status is %s and its SitePrefix is absent; registering a manual source would allow new allocations", block.ID, block.Status)
+		}
 		source := &corev1.RegisterProviderIpSourceRequest{Id: &corev1.UUID{Value: block.ID.String()}, Prefix: prefix.String()}
 		switch block.RoutingType {
 		case model.IPBlockRoutingTypePublic:
