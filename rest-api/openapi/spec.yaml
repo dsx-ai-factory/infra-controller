@@ -4322,7 +4322,7 @@ paths:
       - name: profileName
         in: path
         required: true
-        description: Lowercase REST name for a built-in profile or the exact configured name for a custom profile. URL-encode reserved characters.
+        description: Lowercase REST name for a built-in profile or the exact configured name for a custom profile.
         schema:
           type: string
           minLength: 1
@@ -4332,7 +4332,7 @@ paths:
       tags:
         - Site
       description: |-
-        Retrieve a full configured routing profile by name.
+        Retrieve a full configured routing profile by name. URL-encode reserved characters in `profileName` when building the request path.
 
         Org must have an Infrastructure Provider or Tenant entity. Providers require `PROVIDER_ADMIN` or `PROVIDER_VIEWER` authorization and must own the selected Site. Tenants must have effective TargetedInstanceCreation at that Site and a Tenant Account with the Infrastructure Provider
         owning the selected Site. Tenant users must have authorization role with `TENANT_ADMIN` suffix.

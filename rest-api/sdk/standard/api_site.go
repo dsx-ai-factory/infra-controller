@@ -1063,7 +1063,7 @@ func (r ApiGetSiteRoutingProfileDefinitionRequest) Execute() (*SiteRoutingProfil
 /*
 GetSiteRoutingProfileDefinition Retrieve a named VPC routing profile
 
-Retrieve a full configured routing profile by name.
+Retrieve a full configured routing profile by name. URL-encode reserved characters in `profileName` when building the request path.
 
 Org must have an Infrastructure Provider or Tenant entity. Providers require `PROVIDER_ADMIN` or `PROVIDER_VIEWER` authorization and must own the selected Site. Tenants must have effective TargetedInstanceCreation at that Site and a Tenant Account with the Infrastructure Provider
 owning the selected Site. Tenant users must have authorization role with `TENANT_ADMIN` suffix.
@@ -1072,7 +1072,7 @@ Tenant access is bounded by the access tier of the Tenant's default routing prof
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the caller organization
-	@param profileName Lowercase REST name for a built-in profile or the exact configured name for a custom profile. URL-encode reserved characters.
+	@param profileName Lowercase REST name for a built-in profile or the exact configured name for a custom profile.
 	@return ApiGetSiteRoutingProfileDefinitionRequest
 */
 func (a *SiteAPIService) GetSiteRoutingProfileDefinition(ctx context.Context, org string, profileName string) ApiGetSiteRoutingProfileDefinitionRequest {

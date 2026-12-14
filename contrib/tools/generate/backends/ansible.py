@@ -595,8 +595,9 @@ def generate_examples(module_name, tag, is_info=False, is_batch=False, has_creat
     create, no delete — action modules such as machine_power) so their example
     task exercises the update instead of being empty.  Pass
     ``list_example_name`` and ``get_example_name`` to title info tasks after a
-    nested resource's own operations, and ``id_placeholder`` when the item path
-    is keyed by something other than an ID (site_routing_profile by name).
+    nested resource's own operations, and ``id_placeholder`` when the lookup id
+    is not the resource's own ID (site_routing_profile by name,
+    tenant_routing_profile by Tenant ID).
     """
     lines = []
     full_name = 'nvidia.infra_controller.%s' % module_name
@@ -814,30 +815,45 @@ def _lifecycle_description(tag, resource_info, has_create):
     return '%s %s.' % (verb_phrase.capitalize(), subject)
 
 
-def _id_param_semantics(resource_info):
-    """Describe the lookup id when its item path placeholder is not ID-like.
+def _lookup_id_contract(resource_info, generic_description):
+    """Return the lookup id's ``(description, example placeholder)``.
 
-    The lookup id doubles as the item path's identifier placeholder. When
-    that placeholder is not an ID-like name (machine health-report keys its
-    item path by {source}, site routing-profile by {profileName}), return
-    ``(semantic, placeholder)``: what the value actually identifies and the
-    example placeholder to use for it.  Plain <resource>Id placeholders
-    return None and keep the generic wording.
+    The lookup id doubles as the item path's identifier placeholder.  When
+    the item path is the collection path with ``current`` replaced by that
+    placeholder (tenant routing-profile), the id selects the parent the
+    collection otherwise resolves to the caller, so the placeholder's own
+    description replaces the generic wording.  When the placeholder is not
+    an ID-like name (machine health-report keys its item path by {source},
+    site routing-profile by {profileName}), the description says what the
+    value actually identifies.  Plain <resource>Id placeholders keep
+    ``generic_description``.
     """
     id_param = resource_info.get('id_param')
-    id_param_snake = camel_to_snake(id_param) if id_param else 'id'
-    if not id_param or id_param_snake == 'id' or id_param_snake.endswith('_id'):
-        return None
+    if not id_param:
+        return generic_description, 'resource_id'
+    id_param_snake = camel_to_snake(id_param)
     id_param_desc = next(
         (p.get('description', '') for p in resource_info.get('path_parameters', [])
          if p.get('name') == id_param),
         '',
     ).strip().rstrip('.')
+    collection_path = resource_info.get('collection_path') or ''
+    item_path = resource_info.get('item_path') or ''
+    if collection_path and item_path.replace('{%s}' % id_param, 'current') == collection_path:
+        description = '%s.' % (id_param_desc or id_param_snake.replace('_', ' '))
+        parent = re.match(r'ID of (?:the )?(.+)$', id_param_desc)
+        if parent:
+            description += ' Omit it to query the current %s.' % parent.group(1)
+        return description, id_param_snake
+    if id_param_snake == 'id' or id_param_snake.endswith('_id'):
+        return generic_description, 'resource_id'
     if id_param_desc and not id_param_desc.upper().startswith(('ID ', 'ID', 'UUID')):
-        return id_param_desc[0].lower() + id_param_desc[1:], id_param_snake
-    if not id_param_desc:
-        return id_param_snake.replace('_', ' '), id_param_snake
-    return None
+        id_semantic = id_param_desc[0].lower() + id_param_desc[1:]
+    elif not id_param_desc:
+        id_semantic = id_param_snake.replace('_', ' ')
+    else:
+        return generic_description, 'resource_id'
+    return '%s For this resource the ID is the %s.' % (generic_description, id_semantic), id_param_snake
 
 
 def generate_crud_module(resource_info, spec, overrides, version_added=None):
@@ -850,12 +866,9 @@ def generate_crud_module(resource_info, spec, overrides, version_added=None):
     has_delete = resource_info.get('has_delete', False)
     state_choices = ['present', 'absent'] if has_delete else ['present']
 
-    id_description = 'ID of the resource. Used for lookup.'
-    id_placeholder = 'resource_id'
-    id_semantics = _id_param_semantics(resource_info)
-    if id_semantics:
-        id_semantic, id_placeholder = id_semantics
-        id_description += ' For this resource the ID is the %s.' % id_semantic
+    id_description, id_placeholder = _lookup_id_contract(
+        resource_info, 'ID of the resource. Used for lookup.',
+    )
     arg_spec['id'] = {'type': 'str', 'description': id_description}
     arg_spec['state'] = {
         'type': 'str',
@@ -1202,11 +1215,9 @@ def generate_info_module(resource_info, spec, overrides, version_added=None):
     has_get_by_id = bool(resource_info.get('has_get_by_id'))
     id_placeholder = 'resource_id'
     if has_get_by_id:
-        id_description = 'ID of the resource to retrieve.'
-        id_semantics = _id_param_semantics(resource_info)
-        if id_semantics:
-            id_semantic, id_placeholder = id_semantics
-            id_description += ' For this resource the ID is the %s.' % id_semantic
+        id_description, id_placeholder = _lookup_id_contract(
+            resource_info, 'ID of the resource to retrieve.',
+        )
         arg_spec['id'] = {'type': 'str', 'description': id_description}
 
     filter_fields = []
