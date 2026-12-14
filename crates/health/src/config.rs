@@ -1247,7 +1247,8 @@ pub enum ReachabilityLogMode {
 /// completed probe is sent to configured metric sinks; configured log sinks
 /// receive policy-selected records.
 /// Successful probes also emit TCP connect duration in seconds using the same
-/// connection attempt. Failed probes emit no duration sample.
+/// connection attempt. A failed probe withdraws the target's duration series:
+/// Prometheus drops it, and OTLP exports a no-recorded-value staleness marker.
 /// Results never create health reports. It is disabled by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

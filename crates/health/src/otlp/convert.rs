@@ -30,8 +30,8 @@ use super::collector_metrics::ExportMetricsServiceRequest;
 use super::common::{AnyValue as OtlpAnyValue, KeyValue as OtlpKeyValue, any_value};
 use super::logs::{LogRecord as OtlpLogRecord, ResourceLogs, ScopeLogs, SeverityNumber};
 use super::metrics::{
-    AggregationTemporality, Gauge as OtlpGauge, Metric as OtlpMetric, NumberDataPoint,
-    ResourceMetrics, ScopeMetrics, Sum as OtlpSum, metric, number_data_point,
+    AggregationTemporality, DataPointFlags, Gauge as OtlpGauge, Metric as OtlpMetric,
+    NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum as OtlpSum, metric, number_data_point,
 };
 use super::resource::Resource;
 use crate::endpoint::SwitchEndpointRole;
@@ -744,7 +744,9 @@ pub fn build_metrics_export_request(
     metric_name_prefix: &str,
 ) -> ExportMetricsServiceRequest {
     build_metrics_export_request_from_pairs(
-        batch.iter().map(|(context, sample)| (context, sample)),
+        batch
+            .iter()
+            .map(|(context, sample)| (context, sample, false)),
         observed_nanos,
         metric_name_prefix,
     )
@@ -757,7 +759,10 @@ pub(crate) fn build_queued_metrics_export_request(
     metric_name_prefix: &str,
 ) -> ExportMetricsServiceRequest {
     build_metrics_export_request_from_pairs(
-        batch.iter().map(crate::sink::otlp::QueuedMetric::pair),
+        batch.iter().map(|queued| {
+            let (context, sample) = queued.pair();
+            (context, sample, queued.is_retired())
+        }),
         observed_nanos,
         metric_name_prefix,
     )
@@ -785,8 +790,10 @@ enum MetricOutput {
     CumulativeCounter,
 }
 
+/// Each entry's flag marks a retired series, exported as a point with no
+/// recorded value: OTLP's equivalent of a Prometheus staleness marker.
 fn build_metrics_export_request_from_pairs<'a>(
-    batch: impl IntoIterator<Item = (&'a EventContext, &'a MetricSample)>,
+    batch: impl IntoIterator<Item = (&'a EventContext, &'a MetricSample, bool)>,
     observed_nanos: u64,
     metric_name_prefix: &str,
 ) -> ExportMetricsServiceRequest {
@@ -798,7 +805,7 @@ fn build_metrics_export_request_from_pairs<'a>(
 
     let mut by_endpoint: HashMap<(&str, &str), EndpointMetrics<'_>> = HashMap::new();
 
-    for (context, sample) in batch {
+    for (context, sample, retired) in batch {
         let (_, metrics, descriptor_indices) = by_endpoint
             .entry((&context.endpoint_key, context.collector_type))
             .or_insert_with(|| (resource_attributes(context), Vec::new(), HashMap::new()));
@@ -832,11 +839,21 @@ fn build_metrics_export_request_from_pairs<'a>(
             })
             .collect();
 
-        let data_point = NumberDataPoint {
-            attributes,
-            time_unix_nano: observed_nanos,
-            value: Some(number_data_point::Value::AsDouble(sample.value)),
-            ..Default::default()
+        let data_point = if retired {
+            NumberDataPoint {
+                attributes,
+                time_unix_nano: observed_nanos,
+                value: None,
+                flags: DataPointFlags::NoRecordedValueMask as u32,
+                ..Default::default()
+            }
+        } else {
+            NumberDataPoint {
+                attributes,
+                time_unix_nano: observed_nanos,
+                value: Some(number_data_point::Value::AsDouble(sample.value)),
+                ..Default::default()
+            }
         };
 
         let counter_point = match sample.semantics {

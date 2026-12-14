@@ -186,6 +186,23 @@ impl ReachabilityCollector {
             (Cow::Borrowed("port"), target.address.port().to_string()),
         ];
 
+        let duration = MetricSample {
+            semantics: crate::sink::MetricSemantics::Gauge,
+            key: target.identity(),
+            name: METRIC_NAME.to_string(),
+            metric_type: "connect_duration".to_string(),
+            unit: "seconds".to_string(),
+            value: outcome.duration.as_secs_f64(),
+            labels: labels.clone(),
+            context: None,
+        };
+
+        // Withdraw an earlier success before reporting the failure, so no sink
+        // shows an unreachable port with a current-looking latency.
+        if !outcome.reachable {
+            self.sink.retire_metric(&self.event_context, &duration);
+        }
+
         self.sink.handle_event(
             &self.event_context,
             &CollectorEvent::Metric(Box::new(MetricSample {
@@ -195,7 +212,7 @@ impl ReachabilityCollector {
                 metric_type: "reachable".to_string(),
                 unit: "state".to_string(),
                 value: f64::from(outcome.reachable),
-                labels: labels.clone(),
+                labels,
                 // This is a transport observation, not a health threshold.
                 context: None,
             })),
@@ -204,24 +221,7 @@ impl ReachabilityCollector {
         if outcome.reachable {
             self.sink.handle_event(
                 &self.event_context,
-                &CollectorEvent::Metric(Box::new(MetricSample {
-                    semantics: crate::sink::MetricSemantics::Gauge,
-                    key: target.identity(),
-                    name: METRIC_NAME.to_string(),
-                    metric_type: "connect_duration".to_string(),
-                    unit: "seconds".to_string(),
-                    value: outcome.duration.as_secs_f64(),
-                    labels,
-                    context: None,
-                })),
-            );
-        } else {
-            // Retained gauges must not present an earlier success as current latency.
-            self.sink.prune_metric_key(
-                &self.event_context,
-                &target.identity(),
-                "connect_duration",
-                "seconds",
+                &CollectorEvent::Metric(Box::new(duration)),
             );
         }
 
@@ -507,6 +507,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failed_probe_retires_duration_before_reporting_unreachable() {
+        #[derive(Default)]
+        struct OrderSink(Mutex<Vec<String>>);
+
+        impl DataSink for OrderSink {
+            fn sink_type(&self) -> &'static str {
+                "order"
+            }
+
+            fn retire_metric(&self, _context: &EventContext, sample: &MetricSample) {
+                self.0
+                    .lock()
+                    .expect("order sink mutex")
+                    .push(format!("retire {} {}", sample.metric_type, sample.unit));
+            }
+
+            fn try_handle_event(
+                &self,
+                _context: &EventContext,
+                event: &CollectorEvent,
+            ) -> Result<(), HealthError> {
+                if let CollectorEvent::Metric(sample) = event {
+                    self.0
+                        .lock()
+                        .expect("order sink mutex")
+                        .push(format!("{} {}", sample.metric_type, sample.value));
+                }
+
+                Ok(())
+            }
+        }
+
+        let sink = Arc::new(OrderSink::default());
+        let collector = collector(sink.clone(), None);
+
+        collector.emit_result(
+            &target(),
+            &ProbeOutcome {
+                reachable: false,
+                duration: Duration::from_secs(3),
+                error: Some("timed out".to_string()),
+            },
+        );
+
+        assert_eq!(
+            *sink.0.lock().expect("order sink mutex"),
+            ["retire connect_duration seconds", "reachable 0"],
+        );
     }
 
     #[test]

@@ -35,7 +35,7 @@ pub use resource_status::ResourceStatusProcessor;
 
 use crate::HealthError;
 use crate::metrics::{ComponentMetrics, MetricsManager};
-use crate::sink::{CollectorEvent, DataSink, EventContext};
+use crate::sink::{CollectorEvent, DataSink, EventContext, MetricSample};
 
 pub trait EventProcessor: Send + Sync {
     fn processor_type(&self) -> &'static str;
@@ -127,6 +127,10 @@ impl DataSink for EventProcessingPipeline {
 
     fn prune_metric_key(&self, context: &EventContext, key: &str, metric_type: &str, unit: &str) {
         self.sink.prune_metric_key(context, key, metric_type, unit);
+    }
+
+    fn retire_metric(&self, context: &EventContext, sample: &MetricSample) {
+        self.sink.retire_metric(context, sample);
     }
 
     fn try_handle_event(

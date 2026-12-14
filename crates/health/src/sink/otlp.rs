@@ -46,14 +46,21 @@ pub(crate) type OtlpMetricsQueue = DedupQueue<Arc<OtlpMetricQueueKey>, QueuedMet
 pub(crate) enum QueuedMetric {
     Owned(Box<(EventContext, MetricSample)>),
     Shared(Arc<(EventContext, MetricSample)>),
+    /// A withdrawn series, exported as a point with no recorded value.
+    Retired(Box<(EventContext, MetricSample)>),
 }
 
 impl QueuedMetric {
     pub(crate) fn pair(&self) -> (&EventContext, &MetricSample) {
         match self {
-            Self::Owned(pair) => (&pair.0, &pair.1),
+            Self::Owned(pair) | Self::Retired(pair) => (&pair.0, &pair.1),
             Self::Shared(shared) => (&shared.0, &shared.1),
         }
+    }
+
+    /// Returns whether this entry withdraws its series instead of reporting a value.
+    pub(crate) fn is_retired(&self) -> bool {
+        matches!(self, Self::Retired(_))
     }
 }
 
@@ -336,7 +343,7 @@ impl OtlpSink {
 
     pub fn pop_metric_for_bench(&self) -> Option<(EventContext, MetricSample)> {
         self.metrics_queue.pop().map(|(_key, value)| match value {
-            QueuedMetric::Owned(pair) => *pair,
+            QueuedMetric::Owned(pair) | QueuedMetric::Retired(pair) => *pair,
             QueuedMetric::Shared(shared) => Arc::unwrap_or_clone(shared),
         })
     }
@@ -349,6 +356,18 @@ impl DataSink for OtlpSink {
 
     fn accepts_shared_metric(&self) -> bool {
         true
+    }
+
+    /// Queues a staleness marker under the series' own key, replacing any
+    /// value still waiting to be exported. OTLP keeps no exported state, so
+    /// the marker is how a downstream store learns the series has ended.
+    fn retire_metric(&self, context: &EventContext, sample: &MetricSample) {
+        let outcome = self.metrics_queue.save_latest(
+            Arc::new(metric_queue_key(context, sample)),
+            QueuedMetric::Retired(Box::new((context.clone(), sample.clone()))),
+        );
+
+        self.record_save_outcome(outcome, OtlpSignal::Metrics);
     }
 
     fn try_handle_shared_metric(
@@ -713,6 +732,42 @@ mod tests {
                 description: "Number of correctable ECC errors over the memory lifetime",
                 start_time: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(2)),
             },
+        );
+    }
+
+    #[test]
+    fn retired_metric_replaces_a_pending_value_with_a_staleness_marker() {
+        use crate::otlp::metrics::{DataPointFlags, metric};
+
+        let sink = test_sink();
+        let ctx = test_context();
+        let CollectorEvent::Metric(sample) = metric_event() else {
+            panic!("fixture must contain a metric");
+        };
+        sink.handle_event(&ctx, &CollectorEvent::Metric(sample.clone()));
+        sink.retire_metric(&ctx, &sample);
+
+        let (_, retired) = sink.metrics_queue.pop().expect("retired series");
+        assert!(sink.metrics_queue.pop().is_none(), "one entry per key");
+        assert!(retired.is_retired());
+
+        let request = build_queued_metrics_export_request(&[retired], 123, "health");
+        let metric = &request.resource_metrics[0].scope_metrics[0].metrics[0];
+        assert_eq!(metric.name, "health_temp_gauge_celsius");
+        let Some(metric::Data::Gauge(gauge)) = &metric.data else {
+            panic!("retired gauge should export as a gauge");
+        };
+        let [point] = gauge.data_points.as_slice() else {
+            panic!("one staleness marker");
+        };
+        assert_eq!(point.flags, DataPointFlags::NoRecordedValueMask as u32);
+        assert_eq!(point.value, None);
+        assert!(
+            point
+                .attributes
+                .iter()
+                .any(|attribute| attribute.key == "sensor"),
+            "the marker carries the series labels",
         );
     }
 

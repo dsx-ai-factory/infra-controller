@@ -18,7 +18,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use super::{CollectorEvent, DataSink, EventContext, SharedMetric};
+use super::{CollectorEvent, DataSink, EventContext, MetricSample, SharedMetric};
 use crate::HealthError;
 use crate::metrics::{ComponentKind, ComponentMetrics, MetricsManager};
 
@@ -79,6 +79,12 @@ impl DataSink for CompositeDataSink {
     fn prune_metric_key(&self, context: &EventContext, key: &str, metric_type: &str, unit: &str) {
         for sink in &self.sinks {
             sink.prune_metric_key(context, key, metric_type, unit);
+        }
+    }
+
+    fn retire_metric(&self, context: &EventContext, sample: &MetricSample) {
+        for sink in &self.sinks {
+            sink.retire_metric(context, sample);
         }
     }
 
