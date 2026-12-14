@@ -24,11 +24,11 @@ use serde_json::json;
 use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
-/// A Supermicro SYS-221H-TNR rack server (X13DEM board) as its BMC presents
-/// it: the system, manager and chassis are all "1", the manager carries the
-/// Supermicro OEM block, and the rack-mount chassis reports the same serial as
-/// the system.
-pub(crate) struct SupermicroSys221hTnr<'a> {
+/// A Supermicro X13 rack server as its BMC presents it: the system, manager
+/// and chassis are all "1", the manager carries the Supermicro OEM block, and
+/// the rack-mount chassis reports the same serial as the system. It reports a
+/// SYS-221H-TNR system on an X13DEM board as its model.
+pub(crate) struct SupermicroX13<'a> {
     pub(crate) bmc_mac_address: MacAddress,
     pub(crate) product_serial_number: Cow<'a, str>,
     pub(crate) nics: Vec<(hw::nic::SlotNumber, hw::nic::Nic<'a>)>,
@@ -42,7 +42,7 @@ const CHASSIS_MODEL: &str = "X13DEM";
 const BMC_FIRMWARE_VERSION: &str = "01.03.15";
 const BIOS_VERSION: &str = "2.1";
 
-impl SupermicroSys221hTnr<'_> {
+impl SupermicroX13<'_> {
     pub(crate) fn service_root_config(&self) -> redfish::service_root::Config {
         redfish::service_root::Config {
             vendor: redfish::oem::BmcVendor::Supermicro,
@@ -243,8 +243,8 @@ mod tests {
         send(router, Method::GET, path, None).await
     }
 
-    fn supermicro_sys_221h_tnr() -> (Router, MachineInfo) {
-        let info = host_info(HardwareType::SupermicroSys221hTnr);
+    fn supermicro_x13() -> (Router, MachineInfo) {
+        let info = host_info(HardwareType::SupermicroX13);
         let (router, _) = create_test_bmc(
             &info,
             TestBmcConfig::default(),
@@ -259,8 +259,8 @@ mod tests {
     /// Supermicro BMC; the chassis the system links to reports the system's serial,
     /// and the manager names its vendor in its OEM block and reports the BMC's MAC.
     #[tokio::test]
-    async fn a_supermicro_sys_221h_tnr_reports_its_identity_like_a_supermicro_bmc() {
-        let (router, info) = supermicro_sys_221h_tnr();
+    async fn a_supermicro_x13_reports_its_identity_like_a_supermicro_bmc() {
+        let (router, info) = supermicro_x13();
         let MachineInfo::Host(host) = info else {
             panic!("expected a host");
         };
@@ -299,8 +299,8 @@ mod tests {
     /// Supermicro BMCs attach the virtual CD over USB, so an installer boots it
     /// through a one-time `UsbCd` override.
     #[tokio::test]
-    async fn a_supermicro_sys_221h_tnr_accepts_a_one_time_usb_cd_override() {
-        let (router, _) = supermicro_sys_221h_tnr();
+    async fn a_supermicro_x13_accepts_a_one_time_usb_cd_override() {
+        let (router, _) = supermicro_x13();
         send(
             &router,
             Method::PATCH,

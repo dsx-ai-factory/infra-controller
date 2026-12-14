@@ -325,7 +325,7 @@ impl PlatformTimingProfile {
             // Supermicro GB300 NVL and the other Supermicro servers.
             HardwareType::SupermicroGb300Nvl
             | HardwareType::GenericSupermicro
-            | HardwareType::SupermicroSys221hTnr => LifecycleTimings {
+            | HardwareType::SupermicroX13 => LifecycleTimings {
                 power_on_os_ready: Duration::ZERO,
                 power_off_graceful: Duration::ZERO,
                 power_off_force,
@@ -420,7 +420,7 @@ mod tests {
             HardwareType::SupermicroGb300Nvl,
             HardwareType::GenericAmi,
             HardwareType::GenericSupermicro,
-            HardwareType::SupermicroSys221hTnr,
+            HardwareType::SupermicroX13,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::LiteOnPowerShelf,
             HardwareType::DeltaPowerShelf,
@@ -490,7 +490,7 @@ mod tests {
             HardwareType::SupermicroGb300Nvl,
             HardwareType::GenericAmi,
             HardwareType::GenericSupermicro,
-            HardwareType::SupermicroSys221hTnr,
+            HardwareType::SupermicroX13,
             HardwareType::HpeProliantDl380aGen11,
             HardwareType::LiteOnPowerShelf,
             HardwareType::DeltaPowerShelf,
