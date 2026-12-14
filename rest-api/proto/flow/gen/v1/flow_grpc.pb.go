@@ -86,8 +86,11 @@ const (
 	Flow_DisableEventRule_FullMethodName         = "/v1.Flow/DisableEventRule"
 	Flow_DeleteEventRule_FullMethodName          = "/v1.Flow/DeleteEventRule"
 	Flow_CreateEventRuleBinding_FullMethodName   = "/v1.Flow/CreateEventRuleBinding"
+	Flow_ReplaceEventRuleBinding_FullMethodName  = "/v1.Flow/ReplaceEventRuleBinding"
 	Flow_GetEventRuleBinding_FullMethodName      = "/v1.Flow/GetEventRuleBinding"
 	Flow_DeleteEventRuleBinding_FullMethodName   = "/v1.Flow/DeleteEventRuleBinding"
+	Flow_ListEventRuleBindings_FullMethodName    = "/v1.Flow/ListEventRuleBindings"
+	Flow_ListEventHandlings_FullMethodName       = "/v1.Flow/ListEventHandlings"
 	Flow_AssociateRuleWithRack_FullMethodName    = "/v1.Flow/AssociateRuleWithRack"
 	Flow_DisassociateRuleFromRack_FullMethodName = "/v1.Flow/DisassociateRuleFromRack"
 	Flow_GetRackRuleAssociation_FullMethodName   = "/v1.Flow/GetRackRuleAssociation"
@@ -174,25 +177,70 @@ type FlowClient interface {
 	GetOperationRule(ctx context.Context, in *GetOperationRuleRequest, opts ...grpc.CallOption) (*OperationRule, error)
 	ListOperationRules(ctx context.Context, in *ListOperationRulesRequest, opts ...grpc.CallOption) (*ListOperationRulesResponse, error)
 	SetRuleAsDefault(ctx context.Context, in *SetRuleAsDefaultRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Creates a persisted event rule in the disabled state. The returned rule
-	// always has enabled set to false and does not participate in effective-rule
-	// selection. Callers may create its bindings while it is disabled, but must
-	// call EnableEventRule before it can override a site or built-in rule.
+	// Creates a policy atomically with its initial enabled state and complete action
+	// conditions. Omission of enabled defaults to disabled. After request and policy
+	// validation succeeds, an occupied name returns AlreadyExists without mutation,
+	// with google.rpc.ResourceInfo: resource_type="event_rule",
+	// resource_name=<existing policy UUID>.
+	// Deploy upgraded Flow on every serving instance before deploying callers that
+	// rely on initial-state or resource-kind support. Older servers implement this
+	// method but can silently ignore enabled and resource_kinds; method availability
+	// does not prove that these fields are enforced.
 	CreateEventRule(ctx context.Context, in *CreateEventRuleRequest, opts ...grpc.CallOption) (*EventRule, error)
 	GetEventRule(ctx context.Context, in *GetEventRuleRequest, opts ...grpc.CallOption) (*EventRule, error)
 	GetEffectiveEventRule(ctx context.Context, in *GetEffectiveEventRuleRequest, opts ...grpc.CallOption) (*EventRule, error)
-	// Returns matching persisted rules followed by built-in rules, with each
-	// group ordered by ascending rule ID. Filters are applied before pagination.
-	// When pagination is omitted, offset defaults to 0 and limit defaults to 100.
+	// Lists persisted and built-in policies. Optional event type, enabled state,
+	// exact name, and explicit binding presence filters combine with AND before
+	// pagination. Persisted matches precede built-ins; each group is ordered by
+	// ascending rule ID. Omitted pagination defaults to offset 0 and limit 100.
+	// Deploy upgraded Flow on every serving instance before callers rely on name
+	// or bound filters. Older servers implement this RPC but can silently ignore
+	// those fields and return a broader page and total.
 	ListEventRules(ctx context.Context, in *ListEventRulesRequest, opts ...grpc.CallOption) (*ListEventRulesResponse, error)
+	// Updates only a persisted rule's description, including for a bound rule.
+	// The name, event type, actions, UUID, enabled state, and bindings are preserved.
+	// Renames and action-list replacement return InvalidArgument. This intentionally
+	// narrows the earlier v1 update contract; create a replacement policy for action changes.
+	// Repeating the description preserves updated_at. Returns this update's snapshot.
 	UpdateEventRule(ctx context.Context, in *UpdateEventRuleRequest, opts ...grpc.CallOption) (*EventRule, error)
+	// Enables selection after validating the persisted rule's runtime compatibility.
+	// Repeating the enabled state preserves updated_at. Built-in rules are read-only.
 	EnableEventRule(ctx context.Context, in *EnableEventRuleRequest, opts ...grpc.CallOption) (*EventRule, error)
+	// Disables selection without changing bindings, captured history, or existing Tasks.
+	// Repeating the disabled state preserves updated_at. Built-in rules are read-only.
 	DisableEventRule(ctx context.Context, in *DisableEventRuleRequest, opts ...grpc.CallOption) (*EventRule, error)
+	// Deletes a persisted policy only when it has no bindings. A bound policy
+	// returns AlreadyExists without changing the policy or its bindings, including
+	// when disabled. The check and deletion are atomic with binding writes.
+	// This intentionally replaces the earlier v1 cascading-delete behavior.
+	// Deploy upgraded Flow on every serving instance before deploying callers
+	// that depend on this guarantee; older servers still cascade-delete bindings.
 	DeleteEventRule(ctx context.Context, in *DeleteEventRuleRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Event-rule bindings
+	// Creates an assignment only when the scope is empty. A rule may be shared
+	// across Site and Rack scopes; an occupied scope returns AlreadyExists,
+	// including when it already references the requested rule. A missing policy
+	// returns InvalidArgument. When event_type is provided, it must match the
+	// policy; omission preserves policy-derived event-type selection.
 	CreateEventRuleBinding(ctx context.Context, in *CreateEventRuleBindingRequest, opts ...grpc.CallOption) (*EventRuleBinding, error)
+	// Replaces an existing assignment only when expected_revision is positive
+	// and matches the observed binding. Missing or nonpositive revisions return
+	// InvalidArgument; changed or absent bindings return AlreadyExists after
+	// request, scope, and destination-policy validation. Assigning the same
+	// policy with the matching revision is a no-op that preserves the revision.
+	ReplaceEventRuleBinding(ctx context.Context, in *ReplaceEventRuleBindingRequest, opts ...grpc.CallOption) (*EventRuleBinding, error)
 	GetEventRuleBinding(ctx context.Context, in *GetEventRuleBindingRequest, opts ...grpc.CallOption) (*EventRuleBinding, error)
+	// Deletes only the binding revision read by the caller. expected_revision
+	// is required and positive; omission or a nonpositive value is InvalidArgument.
+	// A changed revision or optional expected_rule_id mismatch returns AlreadyExists;
+	// an absent binding returns NotFound after request and scope validation succeeds.
+	// This intentionally removes earlier v1 unconditional and policy-only deletion.
+	// Upgrade every serving Flow instance before callers rely on these preconditions;
+	// older servers implement the same RPC but can silently ignore them.
 	DeleteEventRuleBinding(ctx context.Context, in *DeleteEventRuleBindingRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	ListEventRuleBindings(ctx context.Context, in *ListEventRuleBindingsRequest, opts ...grpc.CallOption) (*ListEventRuleBindingsResponse, error)
+	// Operational reads over captured event context. Filters apply before pagination.
+	ListEventHandlings(ctx context.Context, in *ListEventHandlingsRequest, opts ...grpc.CallOption) (*ListEventHandlingsResponse, error)
 	// Rack-rule associations
 	AssociateRuleWithRack(ctx context.Context, in *AssociateRuleWithRackRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	DisassociateRuleFromRack(ctx context.Context, in *DisassociateRuleFromRackRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -862,6 +910,16 @@ func (c *flowClient) CreateEventRuleBinding(ctx context.Context, in *CreateEvent
 	return out, nil
 }
 
+func (c *flowClient) ReplaceEventRuleBinding(ctx context.Context, in *ReplaceEventRuleBindingRequest, opts ...grpc.CallOption) (*EventRuleBinding, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EventRuleBinding)
+	err := c.cc.Invoke(ctx, Flow_ReplaceEventRuleBinding_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *flowClient) GetEventRuleBinding(ctx context.Context, in *GetEventRuleBindingRequest, opts ...grpc.CallOption) (*EventRuleBinding, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EventRuleBinding)
@@ -876,6 +934,26 @@ func (c *flowClient) DeleteEventRuleBinding(ctx context.Context, in *DeleteEvent
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, Flow_DeleteEventRuleBinding_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) ListEventRuleBindings(ctx context.Context, in *ListEventRuleBindingsRequest, opts ...grpc.CallOption) (*ListEventRuleBindingsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListEventRuleBindingsResponse)
+	err := c.cc.Invoke(ctx, Flow_ListEventRuleBindings_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *flowClient) ListEventHandlings(ctx context.Context, in *ListEventHandlingsRequest, opts ...grpc.CallOption) (*ListEventHandlingsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListEventHandlingsResponse)
+	err := c.cc.Invoke(ctx, Flow_ListEventHandlings_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1110,25 +1188,70 @@ type FlowServer interface {
 	GetOperationRule(context.Context, *GetOperationRuleRequest) (*OperationRule, error)
 	ListOperationRules(context.Context, *ListOperationRulesRequest) (*ListOperationRulesResponse, error)
 	SetRuleAsDefault(context.Context, *SetRuleAsDefaultRequest) (*emptypb.Empty, error)
-	// Creates a persisted event rule in the disabled state. The returned rule
-	// always has enabled set to false and does not participate in effective-rule
-	// selection. Callers may create its bindings while it is disabled, but must
-	// call EnableEventRule before it can override a site or built-in rule.
+	// Creates a policy atomically with its initial enabled state and complete action
+	// conditions. Omission of enabled defaults to disabled. After request and policy
+	// validation succeeds, an occupied name returns AlreadyExists without mutation,
+	// with google.rpc.ResourceInfo: resource_type="event_rule",
+	// resource_name=<existing policy UUID>.
+	// Deploy upgraded Flow on every serving instance before deploying callers that
+	// rely on initial-state or resource-kind support. Older servers implement this
+	// method but can silently ignore enabled and resource_kinds; method availability
+	// does not prove that these fields are enforced.
 	CreateEventRule(context.Context, *CreateEventRuleRequest) (*EventRule, error)
 	GetEventRule(context.Context, *GetEventRuleRequest) (*EventRule, error)
 	GetEffectiveEventRule(context.Context, *GetEffectiveEventRuleRequest) (*EventRule, error)
-	// Returns matching persisted rules followed by built-in rules, with each
-	// group ordered by ascending rule ID. Filters are applied before pagination.
-	// When pagination is omitted, offset defaults to 0 and limit defaults to 100.
+	// Lists persisted and built-in policies. Optional event type, enabled state,
+	// exact name, and explicit binding presence filters combine with AND before
+	// pagination. Persisted matches precede built-ins; each group is ordered by
+	// ascending rule ID. Omitted pagination defaults to offset 0 and limit 100.
+	// Deploy upgraded Flow on every serving instance before callers rely on name
+	// or bound filters. Older servers implement this RPC but can silently ignore
+	// those fields and return a broader page and total.
 	ListEventRules(context.Context, *ListEventRulesRequest) (*ListEventRulesResponse, error)
+	// Updates only a persisted rule's description, including for a bound rule.
+	// The name, event type, actions, UUID, enabled state, and bindings are preserved.
+	// Renames and action-list replacement return InvalidArgument. This intentionally
+	// narrows the earlier v1 update contract; create a replacement policy for action changes.
+	// Repeating the description preserves updated_at. Returns this update's snapshot.
 	UpdateEventRule(context.Context, *UpdateEventRuleRequest) (*EventRule, error)
+	// Enables selection after validating the persisted rule's runtime compatibility.
+	// Repeating the enabled state preserves updated_at. Built-in rules are read-only.
 	EnableEventRule(context.Context, *EnableEventRuleRequest) (*EventRule, error)
+	// Disables selection without changing bindings, captured history, or existing Tasks.
+	// Repeating the disabled state preserves updated_at. Built-in rules are read-only.
 	DisableEventRule(context.Context, *DisableEventRuleRequest) (*EventRule, error)
+	// Deletes a persisted policy only when it has no bindings. A bound policy
+	// returns AlreadyExists without changing the policy or its bindings, including
+	// when disabled. The check and deletion are atomic with binding writes.
+	// This intentionally replaces the earlier v1 cascading-delete behavior.
+	// Deploy upgraded Flow on every serving instance before deploying callers
+	// that depend on this guarantee; older servers still cascade-delete bindings.
 	DeleteEventRule(context.Context, *DeleteEventRuleRequest) (*emptypb.Empty, error)
 	// Event-rule bindings
+	// Creates an assignment only when the scope is empty. A rule may be shared
+	// across Site and Rack scopes; an occupied scope returns AlreadyExists,
+	// including when it already references the requested rule. A missing policy
+	// returns InvalidArgument. When event_type is provided, it must match the
+	// policy; omission preserves policy-derived event-type selection.
 	CreateEventRuleBinding(context.Context, *CreateEventRuleBindingRequest) (*EventRuleBinding, error)
+	// Replaces an existing assignment only when expected_revision is positive
+	// and matches the observed binding. Missing or nonpositive revisions return
+	// InvalidArgument; changed or absent bindings return AlreadyExists after
+	// request, scope, and destination-policy validation. Assigning the same
+	// policy with the matching revision is a no-op that preserves the revision.
+	ReplaceEventRuleBinding(context.Context, *ReplaceEventRuleBindingRequest) (*EventRuleBinding, error)
 	GetEventRuleBinding(context.Context, *GetEventRuleBindingRequest) (*EventRuleBinding, error)
+	// Deletes only the binding revision read by the caller. expected_revision
+	// is required and positive; omission or a nonpositive value is InvalidArgument.
+	// A changed revision or optional expected_rule_id mismatch returns AlreadyExists;
+	// an absent binding returns NotFound after request and scope validation succeeds.
+	// This intentionally removes earlier v1 unconditional and policy-only deletion.
+	// Upgrade every serving Flow instance before callers rely on these preconditions;
+	// older servers implement the same RPC but can silently ignore them.
 	DeleteEventRuleBinding(context.Context, *DeleteEventRuleBindingRequest) (*emptypb.Empty, error)
+	ListEventRuleBindings(context.Context, *ListEventRuleBindingsRequest) (*ListEventRuleBindingsResponse, error)
+	// Operational reads over captured event context. Filters apply before pagination.
+	ListEventHandlings(context.Context, *ListEventHandlingsRequest) (*ListEventHandlingsResponse, error)
 	// Rack-rule associations
 	AssociateRuleWithRack(context.Context, *AssociateRuleWithRackRequest) (*emptypb.Empty, error)
 	DisassociateRuleFromRack(context.Context, *DisassociateRuleFromRackRequest) (*emptypb.Empty, error)
@@ -1356,11 +1479,20 @@ func (UnimplementedFlowServer) DeleteEventRule(context.Context, *DeleteEventRule
 func (UnimplementedFlowServer) CreateEventRuleBinding(context.Context, *CreateEventRuleBindingRequest) (*EventRuleBinding, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateEventRuleBinding not implemented")
 }
+func (UnimplementedFlowServer) ReplaceEventRuleBinding(context.Context, *ReplaceEventRuleBindingRequest) (*EventRuleBinding, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReplaceEventRuleBinding not implemented")
+}
 func (UnimplementedFlowServer) GetEventRuleBinding(context.Context, *GetEventRuleBindingRequest) (*EventRuleBinding, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetEventRuleBinding not implemented")
 }
 func (UnimplementedFlowServer) DeleteEventRuleBinding(context.Context, *DeleteEventRuleBindingRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteEventRuleBinding not implemented")
+}
+func (UnimplementedFlowServer) ListEventRuleBindings(context.Context, *ListEventRuleBindingsRequest) (*ListEventRuleBindingsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListEventRuleBindings not implemented")
+}
+func (UnimplementedFlowServer) ListEventHandlings(context.Context, *ListEventHandlingsRequest) (*ListEventHandlingsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListEventHandlings not implemented")
 }
 func (UnimplementedFlowServer) AssociateRuleWithRack(context.Context, *AssociateRuleWithRackRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method AssociateRuleWithRack not implemented")
@@ -2564,6 +2696,24 @@ func _Flow_CreateEventRuleBinding_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Flow_ReplaceEventRuleBinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplaceEventRuleBindingRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).ReplaceEventRuleBinding(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_ReplaceEventRuleBinding_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).ReplaceEventRuleBinding(ctx, req.(*ReplaceEventRuleBindingRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Flow_GetEventRuleBinding_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetEventRuleBindingRequest)
 	if err := dec(in); err != nil {
@@ -2596,6 +2746,42 @@ func _Flow_DeleteEventRuleBinding_Handler(srv interface{}, ctx context.Context, 
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(FlowServer).DeleteEventRuleBinding(ctx, req.(*DeleteEventRuleBindingRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_ListEventRuleBindings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListEventRuleBindingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).ListEventRuleBindings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_ListEventRuleBindings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).ListEventRuleBindings(ctx, req.(*ListEventRuleBindingsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Flow_ListEventHandlings_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListEventHandlingsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(FlowServer).ListEventHandlings(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Flow_ListEventHandlings_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(FlowServer).ListEventHandlings(ctx, req.(*ListEventHandlingsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3148,12 +3334,24 @@ var Flow_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Flow_CreateEventRuleBinding_Handler,
 		},
 		{
+			MethodName: "ReplaceEventRuleBinding",
+			Handler:    _Flow_ReplaceEventRuleBinding_Handler,
+		},
+		{
 			MethodName: "GetEventRuleBinding",
 			Handler:    _Flow_GetEventRuleBinding_Handler,
 		},
 		{
 			MethodName: "DeleteEventRuleBinding",
 			Handler:    _Flow_DeleteEventRuleBinding_Handler,
+		},
+		{
+			MethodName: "ListEventRuleBindings",
+			Handler:    _Flow_ListEventRuleBindings_Handler,
+		},
+		{
+			MethodName: "ListEventHandlings",
+			Handler:    _Flow_ListEventHandlings_Handler,
 		},
 		{
 			MethodName: "AssociateRuleWithRack",
