@@ -68,6 +68,7 @@ impl HealthReport {
     pub const SKU_VALIDATION_SOURCE: &str = "sku-validation";
     pub const QUARANTINE_SOURCE: &str = "quarantine";
     pub const ATTESTATION_SOURCE: &str = "attestation";
+    pub const UEFI_SETTINGS_SOURCE: &str = "uefi-settings";
 
     /// Returns a health report with no successes or errors reported
     pub fn empty(source: String) -> Self {
@@ -633,6 +634,18 @@ impl HealthProbeAlert {
         }
     }
 
+    /// An alert that `hardware_class`'s UEFI settings baseline is not in effect.
+    pub fn uefi_settings_not_applied(hardware_class: String, message: String) -> Self {
+        Self {
+            id: HealthProbeId::uefi_settings_not_applied(),
+            target: Some(hardware_class),
+            in_alert_since: Some(chrono::Utc::now()),
+            message,
+            tenant_message: None,
+            classifications: vec![],
+        }
+    }
+
     /// Merge a HealthProbeAlert with the report from another probe of the same type
     ///
     /// The function does not check whether the Probe ID and target are equivalent.
@@ -824,6 +837,11 @@ impl HealthProbeId {
     /// not offer.
     pub fn attestation_policy_unsatisfied() -> Self {
         HealthProbeId("AttestationPolicyUnsatisfied".to_string())
+    }
+
+    /// The probe that checks a host's UEFI settings baseline.
+    pub fn uefi_settings_not_applied() -> Self {
+        HealthProbeId("UefiSettingsNotApplied".to_string())
     }
 }
 

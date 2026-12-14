@@ -32,6 +32,7 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
+use super::uefi_settings::{self, BaselineDrift};
 use super::{
     ReachabilityParams, RebootStatus, handler_host_power_control, trigger_reboot_if_needed,
 };
@@ -65,10 +66,14 @@ pub(super) enum BiosConfigJobAdvanceOutcome {
 
 #[derive(Debug)]
 pub(super) enum PollingBiosSetupOutcome {
-    Verified,
+    Verified {
+        baseline_drift: Option<BaselineDrift>,
+    },
     Wait(String),
     EnterRecovery(BiosConfigInfo),
-    Failed { failure: String },
+    Failed {
+        failure: String,
+    },
 }
 
 /// Outcome of entering HandleBiosJobFailure recovery, or failing once the budget is exhausted.
@@ -107,11 +112,13 @@ pub(super) async fn configure_host_bios(
     boot_interface: Option<&BootInterfaceTarget>,
     retry_count: u32,
 ) -> Result<BiosConfigOutcome, StateHandlerError> {
+    let baseline = uefi_settings::load_baseline(ctx.services, bmc, mh_snapshot).await?;
     let applied = platform_config::apply(
         bmc,
         &ctx.services.site_config,
         boot_interface,
         mh_snapshot.host_snapshot.associated_dpu_machine_ids().len(),
+        baseline.as_ref().map(|baseline| &baseline.baseline),
     )
     .await;
     let outcome = match applied {
@@ -182,14 +189,45 @@ pub(super) async fn configure_host_bios(
     }))
 }
 
+#[derive(Debug)]
+pub(super) struct PlatformSettingsCheck {
+    pub(super) in_effect: bool,
+    pub(super) baseline_drift: Option<BaselineDrift>,
+}
+
+async fn check_platform_settings(
+    services: &MachineStateHandlerServices,
+    bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
+    boot_interface: Option<&BootInterfaceTarget>,
+) -> Result<Result<PlatformSettingsCheck, PlatformError>, StateHandlerError> {
+    let baseline = uefi_settings::load_baseline(services, bmc, mh_snapshot).await?;
+    Ok(platform_config::inspect(
+        bmc,
+        &services.site_config,
+        boot_interface,
+        baseline.as_ref().map(|baseline| &baseline.baseline),
+    )
+    .await
+    .map(|inspection| PlatformSettingsCheck {
+        in_effect: inspection.in_effect,
+        baseline_drift: uefi_settings::baseline_drift(
+            baseline.as_ref(),
+            &inspection.baseline_differences,
+            inspection.unresolved_drivers.as_deref(),
+        ),
+    }))
+}
+
 /// Whether the platform settings are in effect on `mh_snapshot`'s host.
 pub(super) async fn platform_settings_in_effect(
     services: &MachineStateHandlerServices,
     bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
     boot_interface: Option<&BootInterfaceTarget>,
-) -> Result<bool, StateHandlerError> {
-    platform_config::in_effect(bmc, &services.site_config, boot_interface)
-        .await
+) -> Result<PlatformSettingsCheck, StateHandlerError> {
+    check_platform_settings(services, bmc, mh_snapshot, boot_interface)
+        .await?
         .map_err(|e| platform_error("is_bios_setup", e))
 }
 
@@ -451,12 +489,17 @@ pub(super) async fn advance_polling_bios_setup(
     let machine_controller_config = &services.site_config.machine_state_controller;
     let stuck_for = mh_snapshot.host_snapshot.state.version.since_state_change();
 
-    match platform_config::in_effect(bmc, &services.site_config, boot_interface).await {
-        Ok(true) => {
+    match check_platform_settings(services, bmc, mh_snapshot, boot_interface).await? {
+        Ok(PlatformSettingsCheck {
+            in_effect: true,
+            baseline_drift,
+        }) => {
             tracing::info!("BIOS setup verified successfully");
-            Ok(PollingBiosSetupOutcome::Verified)
+            Ok(PollingBiosSetupOutcome::Verified { baseline_drift })
         }
-        Ok(false) => {
+        Ok(PlatformSettingsCheck {
+            in_effect: false, ..
+        }) => {
             if let Some(outcome) = escalate_stuck_polling_bios_setup(
                 machine_controller_config,
                 retry_count,
@@ -522,13 +565,16 @@ pub(super) async fn handle_bios_setup_failed_recovery(
         super::resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
     let boot_interface = boot_interface.into_target();
     let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-    match platform_config::in_effect(&bmc, &ctx.services.site_config, boot_interface.as_ref()).await
-    {
-        Ok(true) => {
+    match check_platform_settings(ctx.services, &bmc, mh_snapshot, boot_interface.as_ref()).await? {
+        Ok(PlatformSettingsCheck {
+            in_effect: true, ..
+        }) => {
             tracing::info!("BIOS setup verified after manual remediation; resuming state machine");
             Ok(StateHandlerOutcome::transition(recovered_state))
         }
-        Ok(false) => Ok(StateHandlerOutcome::do_nothing()),
+        Ok(PlatformSettingsCheck {
+            in_effect: false, ..
+        }) => Ok(StateHandlerOutcome::do_nothing()),
         Err(e) => {
             tracing::warn!(
                 error = %e,

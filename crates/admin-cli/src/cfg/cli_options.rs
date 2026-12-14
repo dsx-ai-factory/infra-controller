@@ -27,8 +27,8 @@ use crate::{
     network_segment, nvl_domain, nvl_logical_partition, nvl_partition, nvlink_nmxc_endpoints,
     operating_system, os_image, ping, power_shelf, rack, redfish, resource_pool, route_server,
     routing_profile, scout_stream, secrets, set, site_explorer, site_prefix, sku, spx_maintenance,
-    spx_partition, ssh, switch, tenant, tenant_keyset, tpm_ca, trim_table, version, vpc,
-    vpc_peering, vpc_prefix,
+    spx_partition, ssh, switch, tenant, tenant_keyset, tpm_ca, trim_table, uefi_settings, version,
+    vpc, vpc_peering, vpc_prefix,
 };
 
 const MAX_INTERNAL_PAGE_SIZE: usize = 100;
@@ -415,6 +415,16 @@ pub(crate) enum CliCommand {
     TpmCa(tpm_ca::Cmd),
     #[clap(about = "Trim DB tables", subcommand)]
     TrimTable(trim_table::Cmd),
+    #[clap(
+        about = "UEFI settings management",
+        subcommand,
+        defer = |command| {
+            command
+                .mut_arg("extended", |arg| arg.hide(true))
+                .mut_arg("sort_by", |arg| arg.hide(true))
+        }
+    )]
+    UefiSettings(uefi_settings::Cmd),
     #[clap(about = "Print API server version", visible_alias = "v")]
     Version(version::Opts),
     #[clap(about = "VPC related handling", subcommand)]

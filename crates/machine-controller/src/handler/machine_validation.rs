@@ -284,7 +284,7 @@ pub(crate) async fn handle_machine_validation_state(
                     {
                         Ok(inspection)
                             if matches!(
-                                decide_host_boot_config(inspection),
+                                decide_host_boot_config(inspection.clone()),
                                 HostBootConfigDecision::ConfigureBios
                                     | HostBootConfigDecision::SetBootOrder
                             ) =>

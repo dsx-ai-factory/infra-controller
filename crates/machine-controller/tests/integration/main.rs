@@ -36,3 +36,4 @@ mod rack_firmware_upgrade;
 mod reboot_verification;
 mod spdm;
 mod task_progress;
+mod uefi_settings_baseline;
