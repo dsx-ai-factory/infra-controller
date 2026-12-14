@@ -9,11 +9,11 @@ Field importance levels:
 - **Recommended** — Used when available, with graceful fallback if absent.
 - **Optional** — Informational or used only in specific configurations.
 
-> For the manually-maintained tracker with full vendor coverage and response payload examples, see the [DSX OEM Redfish APIs spreadsheet](https://docs.google.com/spreadsheets/d/1iUz1mDv3pcylVgiawx8VBx9G-9vVKAzkMyeQAeGbc0U/edit?gid=0#gid=0).
+> For vendor coverage and response payload examples, refer to the [DSX OEM Redfish APIs spreadsheet](https://docs.google.com/spreadsheets/d/1iUz1mDv3pcylVgiawx8VBx9G-9vVKAzkMyeQAeGbc0U/edit?gid=0#gid=0).
 
 <Note>
 
-Code references mentioning `libredfish` on this page describe the deprecated legacy client path. Stateful Redfish operations in NICo are moving to the `nv-redfish`-based capability drivers under `crates/bmc-drivers/`. Refer to [BMC Driver Platform](bmc_driver_platform.md) for the active architecture and [BMC Drivers Configuration](../../configuration/bmc-drivers.md) for enabling `bmc_backend = "drivers"`.
+References to `libredfish` describe NICo's deprecated compatibility backend. For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For backend selection, refer to [Redfish Libraries](../redfish_workflow.md#redfish-libraries).
 
 </Note>
 
@@ -21,7 +21,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 
 ## Service Root
 
-**Code**: `get_service_root()` in libredfish; `get_redfish_vendor()` in `site_explorer/redfish.rs`
+**Code**: `get_service_root()` in `libredfish`; `anonymous_service_root()` and `probe_bmc_vendor()` in `crates/site-explorer/src/redfish.rs`
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
@@ -54,7 +54,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `SerialNumber` | **Critical** | Machine ID generation via DMI hash. Pairing fails without it. |
+| `SerialNumber` | **Critical** | Machine ID generation using the DMI hash. Pairing fails without it. |
 | `Id` | Required | DPU detection (checks for "bluefield" substring) |
 | `PowerState` | Required | Health reporting, preingestion state validation. Values: On, Off, PoweringOn, PoweringOff, Paused, Reset |
 | `Boot.BootOrder` | Required | Boot order reporting and verification |
@@ -105,7 +105,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `MACAddress` (or `MacAddress`) | **Critical** | DPU-host pairing, interface identification. Accepts both field name variants. |
-| `UefiDevicePath` | Required | Primary interface detection via PCI path ordering (parsed to format "2.1.0.0.0") |
+| `UefiDevicePath` | Required | Primary interface detection by PCI path order (for example, `2.1.0.0.0`) |
 | `Id` | Required | Interface identification |
 | `InterfaceEnabled` | Optional | Error handling — disabled interfaces may have invalid MAC values |
 
@@ -128,7 +128,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 |-------|-----------|---------------|
 | `Id` | **Critical** | System classification: "Card1"=DPU, "powershelf"=power shelf, "mgx_nvswitch_0"=NVSwitch, "Chassis_0"=GB200 |
 | `SerialNumber` | **Critical** | Fallback for system serial (DPU uses Chassis/Card1 serial). Power shelf/switch IDs. Whitespace trimmed. |
-| `PartNumber` | Required | BlueField DPU identification via part number matching (900-9d3b6, SN37B36732, etc.) |
+| `PartNumber` | Required | BlueField DPU identification by part number (for example, `900-9d3b6` or `SN37B36732`) |
 | `NetworkAdapters` | Required | Link to network adapters collection for DPU identification |
 | `Model` | Recommended | Model identification. GB200: Assembly checked for "GB200 NVL" model. |
 | `Manufacturer` | Recommended | Power shelf vendor identification. Has fallback defaults. |
@@ -168,7 +168,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `SerialNumber` | **Critical** | DPU-host pairing fallback path. **Must be visible to Host BMC.** Whitespace trimmed. |
-| `PartNumber` | **Critical** | BlueField/SuperNIC identification via `is_bluefield_model()` |
+| `PartNumber` | **Critical** | BlueField and SuperNIC identification by part number |
 | `Id` | Required | Adapter tracking |
 
 **Sample response** (`GET /redfish/v1/Chassis/{id}/NetworkAdapters/{id}`):
@@ -204,7 +204,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `SerialNumber` | **Critical** | **Primary DPU-host pairing** — matched against DPU system serial numbers |
-| `PartNumber` | **Critical** | BlueField identification via `is_bluefield_model()` (BF2, BF3, BF3 SuperNIC) |
+| `PartNumber` | **Critical** | BlueField identification by part number (BF2, BF3, BF3 SuperNIC) |
 | `Id` | Required | Device tracking |
 
 **Vendor-specific note**: Supermicro uses `Chassis/{id}/PCIeDevices`; others embed PCIeDevices links in `Systems/{id}` response.
@@ -277,7 +277,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `DisplayName` | Required | OOB interface detection (checks for "OOB" string) |
-| `UefiDevicePath` | Required | MAC extraction via regex `MAC\((?<mac>[[:alnum:]]+)\,` — e.g. extracts `B83FD2909582` to `B8:3F:D2:90:95:82` |
+| `UefiDevicePath` | Required | Boot interface MAC extraction (for example, `B83FD2909582` becomes `B8:3F:D2:90:95:82`) |
 | `BootOptionEnabled` | Optional | Boot option state |
 | `BootOptionReference` | Required | Boot option ordering |
 
@@ -365,7 +365,7 @@ Code references mentioning `libredfish` on this page describe the deprecated leg
 
 ## Firmware Inventory
 
-**Code**: `get_software_inventories()`, `get_firmware()` in libredfish; `FirmwareCollector` in health crate via nv-redfish
+**Code**: `get_software_inventories()`, `get_firmware()` in `libredfish`; `FirmwareCollector` in `crates/health/src/collectors/firmware.rs` uses `nv-redfish`
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
