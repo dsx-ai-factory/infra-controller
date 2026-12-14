@@ -641,12 +641,13 @@ memory limit per pod, cover 355 BMCs per pod.
 The 3,550 BMCs fit the shipped `simulated-oob` prefix. The Core side needs
 `nico-api.rms.apiUrl` pointed at the gateway Service. Refer to
 [Machine-a-tron RMS Mock](machine-a-tron-rms-mock.md#pointing-nico-at-it).
-Check first that the render carries no machine group, so the count prints 0:
+Before you install, check that the file has only racks. The first two commands
+must print 0:
 
 ```bash
-helm template nico-machine-a-tron helm/charts/nico-machine-a-tron \
-  -f helm-prereqs/values/machine-a-tron-50racks.yaml \
-  | grep -c '^ *\[machines\.'
+render=$(helm template nico-machine-a-tron helm/charts/nico-machine-a-tron \
+  -f helm-prereqs/values/machine-a-tron-50racks.yaml)
+printf '%s\n' "$render" | grep -c '^ *\[machines\.' || true
 python3 helm-prereqs/check-mat-service-cidr.py helm-prereqs/values/machine-a-tron-50racks.yaml \
   --site-config helm-prereqs/values/nico-core-simulation.yaml &&
 helm upgrade --install nico-machine-a-tron helm/charts/nico-machine-a-tron \
