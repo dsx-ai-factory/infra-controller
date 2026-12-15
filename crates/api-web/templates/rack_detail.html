@@ -69,8 +69,12 @@
 			{% for machine in associated_machines %}
 				<tr>
 					<td>{{ machine.id|machine_id_link|safe }}</td>
-					<td>{% if let Some(slot) = machine.placement.slot_number %}{{ slot }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
-					<td>{% if let Some(tray) = machine.placement.tray_index %}{{ tray }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					{% if let Some(placement) = machine.placement %}
+					<td>{% if let Some(slot) = placement.slot_number %}{{ slot }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					<td>{% if let Some(tray) = placement.tray_index %}{{ tray }}{% else %}<span class="text-muted">—</span>{% endif %}</td>
+					{% else %}
+					<td colspan="2"><span class="text-muted">Placement unavailable</span></td>
+					{% endif %}
 				</tr>
 			{% endfor %}
 			</tbody>
