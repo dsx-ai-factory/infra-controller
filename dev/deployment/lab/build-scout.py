@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from boot_build import sha256, stage_base, stage_profile
+from boot_build import sha256, stage_base, stage_profile, vm_config
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -21,36 +21,13 @@ def profiles(architecture):
     return (f"scout-oss-{architecture}", f"scout-loader-{architecture}")
 
 
-def vm_config(config):
-    # Keep the existing userspace and boot format, but use Ubuntu's 4 KiB
-    # virtual kernel in both stages. vfkit does not expose 64 KiB page support.
-    lines = config.splitlines()
-    if config.count("Packages=") != 1 or not any(
-        line.strip().startswith("linux-image-") for line in lines
-    ):
-        raise ValueError("Scout profile no longer declares its kernel packages")
-    prefixes = (
-        "linux-image-",
-        "linux-headers-",
-        "linux-modules-",
-        "linux-firmware",
-    )
-    config = (
-        "\n".join(line for line in lines if not line.strip().startswith(prefixes))
-        + "\n"
-    )
-    return config.replace(
-        "Packages=", "Packages=\n     linux-image-virtual\n     lsb-release", 1
-    )
-
-
 def stage_profiles(repo, work, package, architecture, ipv6_boot=False):
     pxe = repo / "pxe"
     stage_base(repo, work)
     for profile in profiles(architecture):
         destination = stage_profile(repo, work, profile, ipv6_boot)
         config = destination / "mkosi.conf"
-        config.write_text(vm_config(config.read_text()))
+        config.write_text(vm_config(config.read_text(), ("lsb-release",)))
         extra = destination / "mkosi.extra"
         (extra / "opt/forge").mkdir(parents=True, exist_ok=True)
         shutil.copy2(pxe / "common_files/forge-scout-network.sh", extra / "opt/forge")

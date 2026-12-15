@@ -429,8 +429,8 @@ BMC mode flags. Use a new image tag after rebuilding any payload.
 `build-imager.py` requires `--output` with no default. It accepts a new or empty
 directory and requires root on native Linux ARM64 or AMD64. It copies the
 production `qcow-imager-aarch64` or `qcow-imager` profile and the real
-`disk_imaging.sh` without changing their source. Both profiles already use the
-virtual kernel. The default staged profile adds the same kind DNS routing as Scout.
+`disk_imaging.sh` without changing their source. On ARM64, the lab stages Ubuntu’s virtual kernel for the imager and extracts
+the kernel payload from a packaged EFI wrapper for both the imager and the Scout loader. The default staged profile adds the same kind DNS routing as Scout.
 With `--ipv6-boot` it instead relies on DHCP-provided DNS.
 No OS image, tenant credentials or cloud-init data is embedded in this artifact.
 

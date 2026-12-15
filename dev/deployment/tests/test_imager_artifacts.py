@@ -24,7 +24,14 @@ class ImagerArtifactsTest(unittest.TestCase):
                 original = (ROOT / 'pxe/mkosi.profiles' / profile / 'mkosi.conf').read_bytes()
                 self.assertEqual(IMAGER.stage_profile(ROOT, work, architecture), profile)
                 staged = work / 'mkosi.profiles' / profile
-                self.assertEqual((staged / 'mkosi.conf').read_bytes(), original)
+                config = (staged / 'mkosi.conf').read_text()
+                if architecture == 'aarch64':
+                    packages = [line.strip() for line in config.splitlines() if line.strip().startswith('linux-')]
+                    self.assertEqual(packages, ['linux-image-virtual'])
+                    self.assertTrue((staged / 'mkosi.postinst.d/unwrap-arm64-kernel').is_file())
+                else:
+                    self.assertEqual(config, original.decode())
+                    self.assertFalse((staged / 'mkosi.postinst.d/unwrap-arm64-kernel').exists())
                 self.assertEqual((ROOT / 'pxe/mkosi.profiles' / profile / 'mkosi.conf').read_bytes(), original)
                 self.assertEqual((staged / 'mkosi.extra/opt/forge/disk_imaging.sh').read_bytes(),
                                  (ROOT / 'pxe/common_files/disk_imaging.sh').read_bytes())

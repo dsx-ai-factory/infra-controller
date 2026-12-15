@@ -12,7 +12,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from boot_build import sha256, stage_base, stage_profile as stage_mkosi_profile
+from boot_build import sha256, stage_base, stage_profile as stage_mkosi_profile, vm_config
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -22,6 +22,9 @@ def stage_profile(repo, work, architecture, ipv6_boot=False):
     profile = 'qcow-imager-aarch64' if architecture == 'aarch64' else 'qcow-imager'
     stage_base(repo, work)
     destination = stage_mkosi_profile(repo, work, profile, ipv6_boot)
+    if architecture == 'aarch64':
+        config = destination / 'mkosi.conf'
+        config.write_text(vm_config(config.read_text()))
     extra = destination / 'mkosi.extra'
     (extra / 'opt/forge').mkdir(parents=True, exist_ok=True)
     shutil.copy2(pxe / 'common_files/disk_imaging.sh', extra / 'opt/forge')
