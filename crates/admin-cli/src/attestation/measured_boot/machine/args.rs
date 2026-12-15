@@ -43,9 +43,17 @@ use crate::errors::CarbideCliError;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum CmdMachine {
     #[clap(about = "Send measurements for a machine.", visible_alias = "a")]
+    #[command(
+        long_about = "Submit measurements for a machine. In JSON and YAML, --extended adds value_id, report_id, and the creation timestamp (ts) to each report value.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Attest(Attest),
 
     #[clap(about = "Get all info about a machine.", visible_alias = "s")]
+    #[command(
+        long_about = "Show one or all measured-boot machines. In JSON and YAML, --extended adds profile_id and bundle_id to the machine's journal entry when one exists.",
+        defer = crate::cfg::cli_options::show_extended
+    )]
     Show(Show),
 
     #[clap(about = "List all machines + their info.", visible_alias = "l")]
@@ -120,11 +128,9 @@ impl From<Attest> for AttestCandidateMachineRequest {
 impl TryFrom<Show> for ShowCandidateMachineRequest {
     type Error = CarbideCliError;
     fn try_from(show: Show) -> Result<Self, Self::Error> {
-        let machine_id = show
-            .machine_id
-            .ok_or(CarbideCliError::GenericError(String::from(
-                "machine_id must be set to get a machine",
-            )))?;
+        let machine_id = show.machine_id.ok_or_else(|| {
+            CarbideCliError::GenericError(String::from("machine_id must be set to get a machine"))
+        })?;
         Ok(Self {
             selector: Some(show_candidate_machine_request::Selector::MachineId(
                 machine_id.to_string(),

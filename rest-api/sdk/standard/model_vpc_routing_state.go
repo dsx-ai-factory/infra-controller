@@ -32,7 +32,7 @@ type VpcRoutingState struct {
 	RoutingProfile NullableString `json:"routingProfile"`
 	// Persisted active VNI verified against pool ownership. Inspection accepts nonnegative values, including zero and values outside the profile-change range; successful inspection does not imply a profile change is supported.
 	ActiveVni uint32 `json:"activeVni"`
-	// Allocation owned by this VPC in the other pool, or null when the valid active allocation is its only allocation. Inconsistent ownership is an error, not a null result.
+	// Original assignment in the other pool, including an assignment whose release awaits provider confirmation. The response does not distinguish pending release from an allocation whose release has not started. Null means no retained assignment remains. Routing mutations reject unfinished cleanup. Inconsistent ownership returns an error.
 	RetainedAllocation NullableVpcRetainedVniAllocation `json:"retainedAllocation"`
 }
 
@@ -203,36 +203,6 @@ func (o VpcRoutingState) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"vpcId",
-		"version",
-		"routingProfile",
-		"activeVni",
-		"retainedAllocation",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"routingProfile":     {},
-		"retainedAllocation": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varVpcRoutingState := _VpcRoutingState{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -245,6 +215,44 @@ func (o *VpcRoutingState) UnmarshalJSON(data []byte) (err error) {
 	*o = VpcRoutingState(varVpcRoutingState)
 
 	return err
+}
+
+func (o *VpcRoutingState) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"vpcId",
+		"version",
+		"activeVni",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcRoutingState")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["routingProfile"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "routingProfile")
+	}
+	if _, exists := allProperties["retainedAllocation"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "retainedAllocation")
+	}
+
+	varVpcRoutingState := _VpcRoutingState{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcRoutingState)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcRoutingState(varVpcRoutingState)
+	return nil
 }
 
 type NullableVpcRoutingState struct {

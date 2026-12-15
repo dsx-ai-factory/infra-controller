@@ -790,6 +790,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmc-backend"
+version = "0.1.0"
+dependencies = [
+ "bmc-drivers",
+ "bmc-platform",
+ "bmc-runtime",
+ "carbide-api-model",
+ "carbide-instrument",
+ "carbide-redfish",
+ "carbide-secrets",
+ "carbide-test-support",
+ "carbide-utils",
+ "hex",
+ "http",
+ "libredfish",
+ "mac_address",
+ "nv-redfish 0.24.0",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "bmc-driver-validator"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "async-trait",
+ "bmc-drivers",
+ "bmc-explorer",
+ "bmc-platform",
+ "bmc-runtime",
+ "carbide-hw-identification",
+ "carbide-instrument",
+ "carbide-ipmi",
+ "carbide-redfish",
+ "carbide-secrets",
+ "clap",
+ "colored",
+ "futures",
+ "libc",
+ "mac_address",
+ "nv-redfish 0.24.0",
+ "rand 0.10.1",
+ "serde",
+ "serde_json",
+ "strum",
+ "tokio",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "bmc-drivers"
 version = "0.1.0"
 dependencies = [
@@ -800,14 +853,18 @@ dependencies = [
  "bmc-platform",
  "carbide-test-support",
  "carbide-utils",
+ "futures",
  "hex",
- "nv-redfish",
+ "mac_address",
+ "nv-redfish 0.24.0",
  "serde",
  "serde_json",
  "strum",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
  "url",
 ]
 
@@ -818,15 +875,17 @@ dependencies = [
  "axum",
  "bmc-explorer",
  "bmc-mock",
+ "bmc-platform",
  "bmc-vendor",
  "carbide-api-model",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-network",
  "carbide-test-support",
  "itertools 0.14.0",
  "lazy_static",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "regex",
  "serde_json",
  "tokio",
@@ -838,6 +897,7 @@ name = "bmc-explorer-cli"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "carbide-instrument",
  "carbide-ipmi",
  "carbide-redfish",
  "carbide-secrets",
@@ -845,6 +905,7 @@ dependencies = [
  "clap",
  "libredfish",
  "mac_address",
+ "opentelemetry",
  "serde_json",
  "tokio",
  "tracing-subscriber",
@@ -874,9 +935,9 @@ dependencies = [
  "lazy_static",
  "mac_address",
  "nix 0.31.3",
- "nv-redfish",
- "nv-redfish-csdl-compiler",
- "nv-redfish-schema",
+ "nv-redfish 0.24.0",
+ "nv-redfish-csdl-compiler 0.24.0",
+ "nv-redfish-schema 0.24.0",
  "nv-redfish-server-core",
  "quick-xml 0.39.4",
  "rand 0.10.1",
@@ -908,13 +969,15 @@ dependencies = [
  "async-trait",
  "carbide-test-support",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "serde",
  "serde_json",
  "strum",
  "strum_macros",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "version-compare 0.2.1",
 ]
 
@@ -922,21 +985,22 @@ dependencies = [
 name = "bmc-runtime"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "axum",
  "bmc-drivers",
  "bmc-mock",
  "bmc-platform",
+ "carbide-api-model",
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-redfish",
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
- "carbide-uuid",
  "eyre",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1152,6 +1216,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -1224,11 +1289,16 @@ dependencies = [
  "async-trait",
  "axum",
  "base64",
+ "bmc-backend",
+ "bmc-drivers",
+ "bmc-explorer",
+ "bmc-mock",
+ "bmc-platform",
+ "bmc-runtime",
  "bmc-vendor",
  "byteorder",
  "carbide-api-db",
  "carbide-api-model",
- "carbide-api-test-helper",
  "carbide-authn",
  "carbide-credential-rotation",
  "carbide-dpa",
@@ -1249,12 +1319,14 @@ dependencies = [
  "carbide-libmlx",
  "carbide-libmlx-model",
  "carbide-machine-controller",
+ "carbide-machine-validation-adapters",
  "carbide-macros",
  "carbide-measured-boot",
  "carbide-metrics-utils",
  "carbide-mqtt-common",
  "carbide-network",
  "carbide-network-segment-controller",
+ "carbide-nvlink-domain-controller",
  "carbide-nvlink-manager",
  "carbide-power-shelf-controller",
  "carbide-preingestion-manager",
@@ -1263,6 +1335,7 @@ dependencies = [
  "carbide-redfish",
  "carbide-resource-pool",
  "carbide-resource-pool-api",
+ "carbide-rms-mock",
  "carbide-rpc",
  "carbide-rpc-utils",
  "carbide-secrets",
@@ -1308,7 +1381,7 @@ dependencies = [
  "mqttea",
  "nras",
  "num_cpus",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "nv-redfish-dispatcher",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1367,14 +1440,22 @@ dependencies = [
 name = "carbide-api-core-integration-tests"
 version = "0.0.0"
 dependencies = [
+ "async-trait",
+ "bmc-backend",
  "carbide-api-core",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-authn",
+ "carbide-credential-rotation",
+ "carbide-health-metrics",
  "carbide-health-report",
  "carbide-ib-fabric",
  "carbide-instrument",
+ "carbide-ipmi",
+ "carbide-machine-controller",
+ "carbide-nvlink-manager",
  "carbide-rack",
+ "carbide-redfish",
  "carbide-rpc",
  "carbide-secrets",
  "carbide-site-explorer",
@@ -1388,6 +1469,7 @@ dependencies = [
  "const_format",
  "data-encoding",
  "eyre",
+ "futures-util",
  "http",
  "ipnetwork",
  "itertools 0.14.0",
@@ -1395,6 +1477,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "sqlx",
+ "state-controller",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1446,11 +1529,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
  "tokio-util",
  "tonic",
+ "trace-propagation",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1471,12 +1556,15 @@ dependencies = [
  "carbide-api-test-helper",
  "carbide-dhcp",
  "carbide-health",
+ "carbide-health-report",
+ "carbide-instrument",
  "carbide-kms-provider",
  "carbide-machine-a-tron",
  "carbide-nvlink-manager",
  "carbide-resource-pool",
  "carbide-rpc",
  "carbide-secrets",
+ "carbide-site-explorer",
  "carbide-ssh-console",
  "carbide-tls",
  "carbide-utils",
@@ -1508,10 +1596,12 @@ dependencies = [
 name = "carbide-api-model"
 version = "0.0.0"
 dependencies = [
+ "arrayvec",
  "async-trait",
  "base64",
  "bmc-vendor",
  "carbide-health-report",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipxe-renderer",
  "carbide-libmlx-model",
@@ -1526,6 +1616,7 @@ dependencies = [
  "chrono",
  "config-version",
  "criterion",
+ "derive_more",
  "dns-record",
  "duration-str",
  "eyre",
@@ -1570,6 +1661,7 @@ dependencies = [
  "carbide-rms-mock",
  "carbide-rpc",
  "carbide-secrets",
+ "carbide-test-support",
  "carbide-tls",
  "carbide-utils",
  "carbide-uuid",
@@ -1583,6 +1675,7 @@ dependencies = [
  "lazy_static",
  "librms",
  "metrics-endpoint",
+ "opentelemetry",
  "rand 0.10.1",
  "serde",
  "serde_json",
@@ -1705,6 +1798,7 @@ dependencies = [
  "bytes",
  "carbide-authn",
  "carbide-instrument",
+ "carbide-metrics-utils",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
@@ -1792,18 +1886,26 @@ dependencies = [
 name = "carbide-credential-rotation"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
+ "axum",
+ "bmc-backend",
+ "bmc-drivers",
+ "bmc-mock",
+ "bmc-platform",
+ "bmc-runtime",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-instrument",
+ "carbide-ipmi",
  "carbide-macros",
  "carbide-redfish",
  "carbide-secrets",
  "carbide-sqlx-testing",
  "carbide-test-support",
+ "carbide-utils",
  "carbide-uuid",
  "chrono",
- "libredfish",
  "mac_address",
  "serde_json",
  "sqlx",
@@ -1846,6 +1948,7 @@ dependencies = [
  "prometheus",
  "prost",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -1872,6 +1975,7 @@ dependencies = [
  "carbide-rpc-utils",
  "carbide-test-support",
  "carbide-tls",
+ "carbide-utils",
  "carbide-uuid",
  "chrono",
  "clap",
@@ -1885,6 +1989,7 @@ dependencies = [
  "logfmt",
  "lru",
  "metrics-endpoint",
+ "opentelemetry",
  "prost",
  "serde",
  "serde_yaml",
@@ -2018,7 +2123,9 @@ dependencies = [
  "carbide-test-support",
  "carbide-utils",
  "carbide-uuid",
+ "chrono",
  "clap",
+ "config-version",
  "dashmap",
  "derive_builder",
  "eyre",
@@ -2045,9 +2152,11 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tower-test",
  "tracing",
  "tracing-subscriber",
+ "url",
  "uuid",
 ]
 
@@ -2071,6 +2180,7 @@ dependencies = [
  "carbide-test-support",
  "governor",
  "http-body-util",
+ "metrics-endpoint",
  "reqwest 0.13.4",
  "serde",
  "serde_json",
@@ -2086,6 +2196,7 @@ version = "0.0.1"
 dependencies = [
  "carbide-certs",
  "carbide-host-support",
+ "carbide-instrument",
  "carbide-rpc",
  "carbide-systemd",
  "carbide-tls",
@@ -2169,6 +2280,7 @@ dependencies = [
  "carbide-api-model",
  "carbide-dpf",
  "carbide-machine-controller",
+ "carbide-test-support",
  "carbide-uuid",
  "config-version",
  "futures",
@@ -2193,16 +2305,20 @@ dependencies = [
  "carbide-macros",
  "carbide-sqlx-testing",
  "carbide-test-support",
+ "carbide-utils",
  "eyre",
  "futures-util",
  "hex",
  "http",
  "mockito",
+ "opentelemetry",
  "regex",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sqlx",
  "temp-dir",
@@ -2282,10 +2398,13 @@ dependencies = [
  "carbide-uuid",
  "carbide-version",
  "chrono",
+ "chrono-tz",
  "criterion",
  "dashmap",
  "figment",
+ "flate2",
  "futures",
+ "glob",
  "http",
  "http-body-util",
  "humantime",
@@ -2296,7 +2415,9 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish",
+ "mimalloc",
+ "nv-redfish 0.24.0",
+ "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
  "prometheus",
@@ -2412,6 +2533,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-hw-identification"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "toml 1.1.2+spec-1.1.0",
+]
+
+[[package]]
 name = "carbide-ib-fabric"
 version = "0.0.1"
 dependencies = [
@@ -2464,6 +2593,7 @@ dependencies = [
  "carbide-api-model",
  "carbide-ib-fabric",
  "carbide-instrument",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-uuid",
  "config-version",
@@ -2481,7 +2611,6 @@ dependencies = [
  "carbide-instrument",
  "carbide-instrument-macros",
  "carbide-test-support",
- "ctor",
  "dashmap",
  "futures-util",
  "logfmt",
@@ -2517,11 +2646,12 @@ dependencies = [
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
- "carbide-uuid",
  "eyre",
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -2627,6 +2757,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tower",
@@ -2678,6 +2809,7 @@ dependencies = [
  "bmc-mock",
  "bytes",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-ipmi",
  "carbide-network",
  "carbide-nmxc-mock",
@@ -2703,7 +2835,7 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "prost",
  "rand 0.10.1",
  "reqwest 0.13.4",
@@ -2728,7 +2860,14 @@ dependencies = [
 name = "carbide-machine-controller"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
+ "axum",
+ "bmc-backend",
+ "bmc-drivers",
+ "bmc-mock",
+ "bmc-platform",
+ "bmc-runtime",
  "bmc-vendor",
  "carbide-api-db",
  "carbide-api-model",
@@ -2740,9 +2879,11 @@ dependencies = [
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-libmlx-model",
+ "carbide-machine-validation-adapters",
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
+ "carbide-resource-pool",
  "carbide-secrets",
  "carbide-state-controller-common",
  "carbide-test-harness",
@@ -2759,10 +2900,10 @@ dependencies = [
  "futures-util",
  "hex",
  "itertools 0.14.0",
- "lazy_static",
  "libredfish",
  "mac_address",
  "mockall",
+ "nv-redfish 0.24.0",
  "opentelemetry",
  "prometheus",
  "prost",
@@ -2779,6 +2920,7 @@ dependencies = [
  "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tonic-prost-build",
+ "trace-propagation",
  "tracing",
  "uuid",
  "version-compare 0.2.1",
@@ -2789,12 +2931,14 @@ name = "carbide-machine-validation"
 version = "0.0.0"
 dependencies = [
  "carbide-instrument",
+ "carbide-machine-validation-adapters",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
  "carbide-utils",
  "carbide-uuid",
  "chrono",
+ "config-version",
  "futures-util",
  "libc",
  "reqwest 0.13.4",
@@ -2808,6 +2952,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "carbide-machine-validation-adapters"
+version = "0.0.0"
+dependencies = [
+ "carbide-test-support",
+ "futures-util",
+ "libc",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "carbide-macros"
 version = "0.0.0"
 dependencies = [
@@ -2815,7 +2972,6 @@ dependencies = [
  "carbide-uuid",
  "proc-macro2",
  "quote",
- "sqlx-macros-core",
  "syn 2.0.117",
 ]
 
@@ -2885,11 +3041,11 @@ name = "carbide-mockdpa"
 version = "0.0.1"
 dependencies = [
  "carbide-dpa",
+ "carbide-instrument",
  "chrono",
  "clap",
  "mqttea",
  "prost",
- "prost-build",
  "rumqttc",
  "serde",
  "serde_json",
@@ -2906,6 +3062,7 @@ dependencies = [
  "async-trait",
  "carbide-instrument",
  "carbide-test-support",
+ "metrics-endpoint",
  "mqttea",
  "opentelemetry",
  "tokio",
@@ -2937,6 +3094,8 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
  "carbide-uuid",
@@ -2962,6 +3121,27 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tonic",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "carbide-nvlink-domain-controller"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "carbide-api-db",
+ "carbide-api-model",
+ "carbide-instrument",
+ "carbide-macros",
+ "carbide-sqlx-testing",
+ "carbide-uuid",
+ "chrono",
+ "config-version",
+ "sqlx",
+ "state-controller",
+ "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -3022,11 +3202,13 @@ name = "carbide-power-shelf-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bmc-backend",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-credential-rotation",
  "carbide-health-metrics",
  "carbide-health-report",
+ "carbide-instrument",
  "carbide-rack",
  "carbide-redfish",
  "carbide-secrets",
@@ -3055,6 +3237,9 @@ name = "carbide-preingestion-manager"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "bmc-backend",
+ "bmc-platform",
+ "bmc-runtime",
  "bmc-vendor",
  "carbide-api-db",
  "carbide-api-model",
@@ -3085,8 +3270,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
+ "tonic",
  "tracing",
- "version-compare 0.2.1",
 ]
 
 [[package]]
@@ -3133,6 +3319,7 @@ dependencies = [
  "carbide-version",
  "clap",
  "http-body",
+ "httpdate",
  "hyper",
  "hyper-util",
  "logfmt",
@@ -3182,6 +3369,7 @@ dependencies = [
  "eyre",
  "librms",
  "mac_address",
+ "metrics-endpoint",
  "mqttea",
  "opentelemetry",
  "serde",
@@ -3243,6 +3431,7 @@ dependencies = [
  "axum",
  "axum-server",
  "bmc-mock",
+ "bmc-platform",
  "bmc-vendor",
  "carbide-api-model",
  "carbide-instrument",
@@ -3250,10 +3439,11 @@ dependencies = [
  "carbide-test-support",
  "carbide-utils",
  "chrono",
+ "futures-util",
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "rcgen",
  "reqwest 0.13.4",
  "rustls",
@@ -3275,6 +3465,7 @@ dependencies = [
  "bytes",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-macros",
  "carbide-resource-pool-api",
  "carbide-sqlx-testing",
@@ -3330,6 +3521,7 @@ dependencies = [
 name = "carbide-rms-mock"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "carbide-test-support",
  "eyre",
@@ -3373,6 +3565,7 @@ dependencies = [
  "dns-record",
  "eyre",
  "hickory-resolver",
+ "http-body-util",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -3383,6 +3576,8 @@ dependencies = [
  "mac_address",
  "nonempty",
  "once_cell",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "p256 0.14.0",
  "prettytable-rs",
  "prost",
@@ -3395,6 +3590,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "serial_test",
  "sha2 0.11.0",
  "sqlx",
  "tempfile",
@@ -3406,8 +3602,10 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "tower-http 0.7.0",
  "trace-propagation",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "tryhard",
  "uuid",
@@ -3443,6 +3641,7 @@ name = "carbide-rvs"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "carbide-instrument",
  "carbide-rpc",
  "carbide-test-support",
  "carbide-tls",
@@ -3495,6 +3694,7 @@ dependencies = [
 name = "carbide-scout"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "carbide-host-support",
  "carbide-instrument",
@@ -3516,10 +3716,13 @@ dependencies = [
  "http",
  "lazy_static",
  "metrics-endpoint",
+ "nix 0.31.3",
  "once_cell",
+ "prost",
  "rcgen",
  "regex",
  "reqwest 0.13.4",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -3530,6 +3733,7 @@ dependencies = [
  "tokio-stream",
  "tokio-util",
  "tonic",
+ "tonic-prost",
  "tracing",
  "tryhard",
  "tss-esapi",
@@ -3548,6 +3752,7 @@ dependencies = [
  "bmc-vendor",
  "carbide-instrument",
  "carbide-test-support",
+ "carbide-utils",
  "carbide-uuid",
  "eyre",
  "figment",
@@ -3567,6 +3772,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "tracing",
  "vaultrs",
 ]
@@ -3578,13 +3784,19 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "axum",
+ "bmc-backend",
+ "bmc-drivers",
  "bmc-explorer",
  "bmc-mock",
+ "bmc-platform",
+ "bmc-runtime",
  "bmc-vendor",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-credential-rotation",
  "carbide-firmware",
  "carbide-health-report",
+ "carbide-hw-identification",
  "carbide-instrument",
  "carbide-ipmi",
  "carbide-metrics-utils",
@@ -3603,12 +3815,14 @@ dependencies = [
  "component-manager",
  "config-version",
  "duration-str",
+ "eyre",
+ "figment",
  "futures-util",
  "http",
  "itertools 0.14.0",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.24.0",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
@@ -3622,6 +3836,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic",
+ "trace-propagation",
  "tracing",
  "uuid",
  "version-compare 0.2.1",
@@ -3657,6 +3872,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "serde_yaml",
+ "sha2 0.11.0",
  "socket2",
  "tempfile",
  "tokio",
@@ -3684,20 +3900,31 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
+ "bmc-backend",
+ "bmc-platform",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-health-report",
  "carbide-instrument",
+ "carbide-macros",
  "carbide-redfish",
+ "carbide-sqlx-testing",
  "carbide-test-support",
  "carbide-utils",
+ "carbide-uuid",
+ "chrono",
  "config-version",
  "itertools 0.14.0",
  "libredfish",
  "nras",
+ "nv-redfish 0.24.0",
  "opentelemetry",
+ "serde_json",
  "sqlx",
  "state-controller",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -3827,6 +4054,8 @@ name = "carbide-switch-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bmc-backend",
+ "bmc-platform",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-credential-rotation",
@@ -3845,7 +4074,6 @@ dependencies = [
  "component-manager",
  "config-version",
  "eyre",
- "libredfish",
  "librms",
  "mac_address",
  "opentelemetry",
@@ -3875,6 +4103,7 @@ dependencies = [
  "carbide-api-core",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
  "carbide-macros",
  "carbide-network",
  "carbide-network-segment-controller",
@@ -3966,6 +4195,7 @@ dependencies = [
  "rcgen",
  "serde",
  "serde_json",
+ "serde_yaml",
  "sqlx",
  "tempfile",
  "thiserror 2.0.18",
@@ -4377,6 +4607,9 @@ name = "component-manager"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bmc-backend",
+ "bmc-platform",
+ "bmc-runtime",
  "bmc-vendor",
  "carbide-api-db",
  "carbide-api-model",
@@ -4388,6 +4621,7 @@ dependencies = [
  "carbide-secrets",
  "carbide-sqlx-testing",
  "carbide-test-support",
+ "carbide-utils",
  "carbide-uuid",
  "chrono",
  "futures-util",
@@ -4508,9 +4742,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
@@ -4788,9 +5022,9 @@ dependencies = [
 
 [[package]]
 name = "ctor"
-version = "1.0.6"
+version = "1.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d765eb1c0bda10d31e0ea185f5ee15da532d60b0912d2bd1441783439e749c5"
+checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
@@ -5064,6 +5298,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.117",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -5862,7 +6097,6 @@ version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dab9e9188e97a93276e1fe7b56401b851e2b45a46d045ca658100c1303ada649"
 dependencies = [
- "generic-array 0.14.7",
  "rustversion",
  "typenum",
 ]
@@ -7272,6 +7506,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libnmxc"
 version = "0.1.0"
 dependencies = [
@@ -7316,7 +7559,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.25#04e40498f99ce878d794961bf467eabd48f736dd"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.2#7369ae18c6756b8f822213233524a78a37e88932"
 dependencies = [
  "chrono",
  "clap",
@@ -7403,15 +7646,15 @@ dependencies = [
 
 [[package]]
 name = "link-section"
-version = "0.17.2"
+version = "0.19.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d1e908a416d6e9f725743b84a36feea40c4c131e805fbc26d61f9f451f36080"
+checksum = "4d9aae57673c1a235149777a74d152f3210ebd3e3b13346d2cdb6809e566bd3c"
 
 [[package]]
 name = "linktime-proc-macro"
-version = "0.1.0"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a44cd706ff0d503ee32b2071166510ca27e281228de10cd3aa8d35ff94560f81"
+checksum = "7e57c38c1e860fd37c604281cdfb1dd2216977fd76a50f85ba2f388ef3219616"
 
 [[package]]
 name = "linux-raw-sys"
@@ -7454,6 +7697,7 @@ dependencies = [
  "criterion",
  "opentelemetry",
  "opentelemetry_sdk",
+ "tokio",
  "trace-propagation",
  "tracing",
  "tracing-opentelemetry",
@@ -7648,6 +7892,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7833,6 +8086,7 @@ dependencies = [
 name = "mqttea-example"
 version = "0.1.0"
 dependencies = [
+ "carbide-instrument",
  "chrono",
  "clap",
  "mqttea",
@@ -7960,8 +8214,10 @@ dependencies = [
  "bmc-vendor",
  "carbide-api-model",
  "carbide-health-report",
+ "carbide-instrument",
  "carbide-libmlx",
  "carbide-libmlx-model",
+ "carbide-machine-validation-adapters",
  "carbide-macros",
  "carbide-measured-boot",
  "carbide-network",
@@ -7989,16 +8245,16 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "libredfish",
- "librms",
  "mac_address",
  "pandoc",
  "prettytable-rs",
  "prost",
+ "regex",
  "reqwest 0.13.4",
- "rms-observability",
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
@@ -8036,6 +8292,24 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "nico-pre"
+version = "0.0.1"
+dependencies = [
+ "chrono",
+ "clap",
+ "eyre",
+ "indexmap 2.14.0",
+ "ipnet",
+ "mac_address",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "toml 1.1.2+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]
@@ -8157,10 +8431,12 @@ dependencies = [
  "async-trait",
  "base64",
  "carbide-instrument",
+ "carbide-test-support",
  "clap",
  "fmt",
  "jsonwebtoken",
  "mockito",
+ "rcgen",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",
@@ -8294,17 +8570,33 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48030567dcea6676a4c09ae4590df9a7644ab65533a4b6768ea5ba7e97abec02"
+checksum = "d1e4a7bf9a7ea269a5d7a3bdf27b935638c77297c442e744d0d849449370186c"
 dependencies = [
  "futures-core",
  "futures-util",
+ "nv-redfish-core 0.22.2",
+ "nv-redfish-csdl-compiler 0.22.2",
+ "nv-redfish-quirks 0.22.2",
+ "nv-redfish-schema 0.22.2",
+ "serde",
+ "serde_json",
+ "tagged-types",
+]
+
+[[package]]
+name = "nv-redfish"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f015a0b517d754da9f8cb0bd1ce539d6faa92f9ad8e1a4fcb821eba614490025"
+dependencies = [
+ "futures-util",
  "nv-redfish-bmc-http",
- "nv-redfish-core",
- "nv-redfish-csdl-compiler",
- "nv-redfish-quirks",
- "nv-redfish-schema",
+ "nv-redfish-core 0.24.0",
+ "nv-redfish-csdl-compiler 0.24.0",
+ "nv-redfish-quirks 0.24.0",
+ "nv-redfish-schema 0.24.0",
  "serde",
  "serde_json",
  "tagged-types",
@@ -8312,32 +8604,47 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-bmc-http"
-version = "0.22.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b401beae283041fa586422c6b815daa3f60a73d74c40317acc23f5a662edfc85"
+checksum = "f6f142aa5f70cafdf5b0eb9261b2560d7db69b29545e570732fd9aa3cfba06a2"
 dependencies = [
  "bytes",
- "futures-core",
  "futures-util",
  "http",
- "nv-redfish-core",
- "reqwest 0.12.28",
+ "nv-redfish-core 0.24.0",
+ "percent-encoding",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sse-stream",
- "time",
  "tokio",
  "tokio-util",
  "url",
+ "webpki-root-certs",
+]
+
+[[package]]
+name = "nv-redfish-core"
+version = "0.22.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eccb48644cc42e3e5c6bb49e3e3892ebdf93887e7690283123c3b806069f1ca6"
+dependencies = [
+ "futures-core",
+ "futures-io",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "time",
  "uuid",
 ]
 
 [[package]]
 name = "nv-redfish-core"
-version = "0.22.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9870fb103f830a1bcfd751aca75ebbcf321b2644f32f955dcaa3446d6c66a9e"
+checksum = "d8b5254322693f63b3232f12fea5836c16268e711df5ea61bc98503ec9ce2c66"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -8351,9 +8658,9 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-csdl-compiler"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "350d328b929c48202a0f37464ea3418128e61660b0f5b45772f57ff0b652c252"
+checksum = "ad96edbb7b8bdf07309cab584008b6cd83c50f53fbc67323b3df95186533f9f3"
 dependencies = [
  "clap",
  "clap_derive",
@@ -8368,10 +8675,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "nv-redfish-dispatcher"
-version = "0.22.1"
+name = "nv-redfish-csdl-compiler"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae405af6cb426bcbaf6defac536697157834799d372f48b48708b13700db5293"
+checksum = "421e4010ae7585564f4e3fc0c82e6b8a2e516e64b76ada1a35e3a643822b5261"
+dependencies = [
+ "clap",
+ "prettyplease",
+ "proc-macro2",
+ "quick-xml 0.42.0",
+ "quote",
+ "serde",
+ "syn 2.0.117",
+ "tagged-types",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "nv-redfish-dispatcher"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b805eef3ed2c7b12c41eefcb72046c763dda78c27709f2a6dc7ac62332a0e9c0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -8379,12 +8703,25 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-quirks"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f2eaa1367b5dafc8c3107848b634773fe98b60dd8e3fa9c09c647a1654a7d32"
+checksum = "3013caab4f3aa20144e7d8e87eaa87eb7730da4aa904add6940da5f61b3cc3ac"
 dependencies = [
  "futures-util",
- "nv-redfish-core",
+ "nv-redfish-core 0.22.2",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
+name = "nv-redfish-quirks"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeea82e88e3a433f75400ffa51e0c68b1749fc20a89da60bf38dd657734fe2c0"
+dependencies = [
+ "futures-util",
+ "nv-redfish-core 0.24.0",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -8392,22 +8729,66 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-schema"
-version = "0.22.1"
+version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12b683cd72e1962b4ae64a03641ac846f981db4a97bb082fa9340b23a2b983b1"
+checksum = "dde0dc0195625ceca17c3d89d2fc72479d2137d030c97b897c09f5310b030f93"
+dependencies = [
+ "glob",
+]
+
+[[package]]
+name = "nv-redfish-schema"
+version = "0.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b06aa379b454cc94fcfcb33d6bc9f61e708babddd607b8bea21bf6f8ef562a1"
 dependencies = [
  "glob",
 ]
 
 [[package]]
 name = "nv-redfish-server-core"
-version = "0.22.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1bb05aaab0b070bc156b6c91c55fa897df704a89241bd478293eccdb6bb4c24f"
+checksum = "195ab08be8e41b1a22dbc74631f004fac6dfcc048c763473b9d9b430ec8fc4e4"
 dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-model"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583eb439e5aaacdea4baea5b2deaa09f9aa4e33b8d4599026faa8cb59b01ace8"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "nv-telemetry-redfish"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb56ffad1f820b38a0698ece885f355c1f45cef6344e228305e956bd4c29411b"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "nv-redfish 0.22.2",
+ "nv-telemetry-model",
+ "nv-telemetry-source",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-source"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "904a06695ea7198bc03f015cdda08e59c7e54b540808251eef09635a34abfefb"
+dependencies = [
+ "nv-telemetry-model",
 ]
 
 [[package]]
@@ -9599,6 +9980,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10237,9 +10628,9 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.65.0"
+version = "0.65.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bb77a4b259312b2abbc541bca1c13cb4e9b61c560a7fd894068c3b92e0c9dc3"
+checksum = "94be3d86c71b9ed220a675c405e35c7a02565a009bf8da2e9cc13a700320a5c5"
 dependencies = [
  "aes 0.9.1",
  "aws-lc-rs",
@@ -10708,6 +11099,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "semver-parser"
@@ -11511,6 +11906,7 @@ dependencies = [
  "carbide-api-db",
  "carbide-api-model",
  "carbide-health-metrics",
+ "carbide-instrument",
  "carbide-macros",
  "carbide-sqlx-testing",
  "carbide-utils",
@@ -11531,6 +11927,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 
@@ -12370,11 +12767,14 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-http",
  "opentelemetry_sdk",
+ "serde",
+ "serde_json",
  "tokio",
  "tower",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -13036,9 +13436,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.11"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]

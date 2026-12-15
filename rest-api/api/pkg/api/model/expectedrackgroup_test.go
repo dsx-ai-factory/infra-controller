@@ -7,13 +7,85 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	validation "github.com/go-ozzo/ozzo-validation/v4"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
 const rackGroupTestSiteID = "550e8400-e29b-41d4-a716-446655440000"
+
+func TestNewAPIExpectedRackGroup(t *testing.T) {
+	site := &cdbm.Site{
+		ID:                          uuid.MustParse(rackGroupTestSiteID),
+		Name:                        "test-site",
+		InfrastructureProviderID:    uuid.New(),
+		Status:                      cdbm.SiteStatusRegistered,
+		RegistrationToken:           cutil.GetPtr("test-registration-token"),
+		RegistrationTokenExpiration: cutil.GetPtr(time.Now()),
+	}
+
+	for _, tc := range []struct {
+		name string
+		site *cdbm.Site
+	}{
+		{name: "unexpanded Site is omitted"},
+		{name: "expanded Site summary omits registration credentials", site: site},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := NewAPIExpectedRackGroup(&cdbm.ExpectedRackGroup{SiteID: site.ID, Site: tc.site})
+			raw, err := json.Marshal(response)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &fields))
+			if tc.site == nil {
+				require.NotContains(t, fields, "site")
+				return
+			}
+			var summary map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(fields["site"], &summary))
+			require.JSONEq(t, `"`+site.ID.String()+`"`, string(summary["id"]))
+			require.NotContains(t, summary, "registrationToken")
+			require.NotContains(t, summary, "registrationTokenExpiration")
+		})
+	}
+}
+
+func TestAPIExpectedRackGroupMember_ToDBModel(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		field   string
+		index   *uint32
+		invalid bool
+	}{
+		{name: "omitted"},
+		{name: "null", field: `,"position":null`},
+		{name: "zero", field: `,"position":0`, index: cutil.GetPtr(uint32(0))},
+		{name: "maximum", field: `,"position":4294967295`, index: cutil.GetPtr(^uint32(0))},
+		{name: "negative", field: `,"position":-1`, invalid: true},
+		{name: "overflow", field: `,"position":4294967296`, invalid: true},
+		{name: "fraction", field: `,"position":0.5`, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var member APIExpectedRackGroupMember
+			err := json.Unmarshal([]byte(`{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01"`+tc.field+`}`), &member)
+			if tc.invalid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			var result APIExpectedRackGroupMember
+			result.FromDBModel(member.ToDBModel())
+			require.Equal(t, tc.index, result.Position)
+			encoded, err := json.Marshal(result)
+			require.NoError(t, err)
+			require.Contains(t, string(encoded), `"position":`)
+		})
+	}
+}
 
 type rackGroupValidationCase struct {
 	name    string
@@ -23,8 +95,15 @@ type rackGroupValidationCase struct {
 
 // Both public write DTOs must enforce the same Core metadata contract.
 func rackGroupValidationCases() []rackGroupValidationCase {
-	device := APIExpectedRackGroupMember{Type: "NVSwitch", Manufacturer: "NVIDIA", ID: "rack-01"}
+	device := APIExpectedRackGroupMember{Type: "NVSwitch", Manufacturer: "NVIDIA", ID: "rack-01", Position: cutil.GetPtr(uint32(0))}
+	legacyDevice := device
+	legacyDevice.Position = nil
+	indexedDevice := device
+	indexedDevice.Position = cutil.GetPtr(uint32(7))
 	return []rackGroupValidationCase{
+		{"missing rack U position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{legacyDevice}}}}, false},
+		{"duplicate device with different position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{device, indexedDevice}}}}, true},
+		{"device in two racks with different position", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{device}}, {RackID: "rack-02", Members: []APIExpectedRackGroupMember{indexedDevice}}}}, true},
 		{"device in two racks", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01", Members: []APIExpectedRackGroupMember{device}}, {RackID: "rack-02", Members: []APIExpectedRackGroupMember{device}}}}, true},
 		{"replace racks", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{{RackID: "rack-01"}, {RackID: "rack-02"}}}, false},
 		{"clear racks", APIExpectedRackGroupUpdateRequest{Racks: []APIExpectedRackGroupRack{}}, false},
@@ -48,6 +127,13 @@ func rackGroupValidationCases() []rackGroupValidationCase {
 }
 
 func TestAPIExpectedRackGroupCreateRequest_Validate(t *testing.T) {
+	for _, field := range []string{"", `,"position":null`} {
+		t.Run("accept unspecified position"+field, func(t *testing.T) {
+			var request APIExpectedRackGroupCreateRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"siteId":"`+rackGroupTestSiteID+`","rackGroupId":"group","topology":"gb200_nvl72r1_c2g4","racks":[{"rackId":"rack-01","members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01"`+field+`}]}]}`), &request))
+			require.NoError(t, request.Validate())
+		})
+	}
 	t.Run("missing protocol", func(t *testing.T) {
 		request := APIExpectedRackGroupCreateRequest{
 			SiteID: rackGroupTestSiteID, RackGroupID: "group", Topology: "gb200_nvl72r1_c2g4",
@@ -146,6 +232,7 @@ func TestAPIExpectedRackGroupRequest_UnmarshalJSON(t *testing.T) {
 		{"null racks", `{"racks":null}`, false, false},
 		{"empty racks", `{"racks":[]}`, false, true},
 		{"nested membership", `{"racks":[{"rackId":"rack-01","members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01"}]}]}`, false, true},
+		{"removed cartridge index", `{"racks":[{"rackId":"rack-01","members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01","position":11,"cartridgeIndex":0}]}]}`, true, false},
 		{"legacy rack IDs", `{"rackIds":["rack-01"]}`, true, false},
 		{"legacy devices", `{"members":[{"type":"NVSwitch","manufacturer":"NVIDIA","id":"switch-01"}]}`, true, false},
 		{"misspelled rack field", `{"racks":[{"rackIds":["rack-01"]}]}`, true, false},

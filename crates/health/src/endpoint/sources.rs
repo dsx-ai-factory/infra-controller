@@ -27,16 +27,13 @@ use nv_redfish::bmc_http::reqwest::Client as ReqwestClient;
 use url::Url;
 
 use crate::HealthError;
-use crate::bmc::{
-    BmcClient, BmcLatencyInstrumentation, CredentialProvider, bmc_latency_endpoint_labels,
-};
+use crate::bmc::{BmcClient, BmcInstrumentation, CredentialProvider, bmc_latency_endpoint_labels};
 use crate::config::{StaticBmcEndpoint, StaticSwitchEndpointRole};
 use crate::endpoint::{
     BmcAddr, BmcEndpoint, BoxFuture, EndpointMetadata, EndpointSnapshot, EndpointSource,
     InventorySnapshot, MachineData, PowerShelfData, SharedSystemUuid, SwitchData,
-    SwitchEndpointRole,
+    SwitchEndpointRole, SwitchLogCheckpointIdentity,
 };
-use crate::metrics::BmcLatencyMetrics;
 
 fn parse_static_nvlink_domain_uuid(
     value: Option<&str>,
@@ -70,12 +67,14 @@ impl StaticEndpointSource {
     }
 
     /// Builds static endpoints using the supplied shared credential provider.
+    /// Builds clients using the supplied Event and optional latency destinations.
+    /// Retain their providers until the source and its clients stop.
     pub fn from_config(
         configs: &[StaticBmcEndpoint],
         reqwest: &ReqwestClient,
         proxy_url: Option<&Url>,
         cache_size: usize,
-        bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+        instrumentation: BmcInstrumentation,
         credential_provider: Arc<dyn CredentialProvider>,
     ) -> Self {
         Self::from_config_with_request_concurrency(
@@ -84,7 +83,7 @@ impl StaticEndpointSource {
             proxy_url,
             cache_size,
             NonZeroUsize::MIN,
-            bmc_latency_metrics,
+            instrumentation,
             credential_provider,
         )
     }
@@ -95,7 +94,7 @@ impl StaticEndpointSource {
         proxy_url: Option<&Url>,
         cache_size: usize,
         bmc_request_concurrency: NonZeroUsize,
-        bmc_latency_metrics: Option<Arc<BmcLatencyMetrics>>,
+        instrumentation: BmcInstrumentation,
         credential_provider: Arc<dyn CredentialProvider>,
     ) -> Self {
         let mut endpoints = Vec::with_capacity(configs.len());
@@ -174,7 +173,10 @@ impl StaticEndpointSource {
                 let nmxt_enabled = switch.nmxt_enabled.unwrap_or(switch.is_primary);
 
                 Some(EndpointMetadata::Switch(SwitchData {
-                    log_checkpoint_identity: None,
+                    log_checkpoint_identity: switch
+                        .serial
+                        .is_none()
+                        .then_some(SwitchLogCheckpointIdentity::StaticSerialFallback),
                     id,
                     serial: Some(serial),
                     slot_number: switch.slot_number,
@@ -232,12 +234,10 @@ impl StaticEndpointSource {
                 mac: Some(mac),
             };
             let rack_id = cfg.rack_id.as_ref().map(|id| RackId::new(id.as_str()));
-            let bmc_latency_instrumentation = bmc_latency_metrics.clone().map(|metrics| {
-                BmcLatencyInstrumentation::new(
-                    metrics,
-                    bmc_latency_endpoint_labels(metadata.as_ref(), rack_id.as_ref()),
-                )
-            });
+            let bmc_instrumentation = instrumentation.for_endpoint(bmc_latency_endpoint_labels(
+                metadata.as_ref(),
+                rack_id.as_ref(),
+            ));
             let bmc = match BmcClient::new(
                 reqwest.clone(),
                 addr.clone(),
@@ -245,7 +245,7 @@ impl StaticEndpointSource {
                 proxy_url.cloned(),
                 cache_size,
                 bmc_request_concurrency,
-                bmc_latency_instrumentation,
+                bmc_instrumentation,
             ) {
                 Ok(client) => Arc::new(client),
                 Err(error) => {
@@ -353,6 +353,8 @@ impl EndpointSource for CompositeEndpointSource {
 mod tests {
     use carbide_uuid::power_shelf::{PowerShelfIdSource, PowerShelfType};
     use carbide_uuid::switch::{SwitchIdSource, SwitchType};
+    use figment::Figment;
+    use figment::providers::{Format, Toml};
     use nv_redfish::bmc_http::reqwest::ClientParams as ReqwestClientParams;
 
     use super::*;
@@ -361,6 +363,11 @@ mod tests {
         StaticSwitchEndpointRole,
     };
     use crate::endpoint::ComponentInventory;
+    use crate::metrics::MetricsManager;
+    use crate::sink::{
+        CollectorEvent, DataSink, EventContext, HealthReport, HealthReportSuccess,
+        HealthReportTarget, Probe, PrometheusSink, ReportSource,
+    };
 
     fn reqwest() -> ReqwestClient {
         ReqwestClient::with_params(ReqwestClientParams::new().accept_invalid_certs(true))
@@ -430,7 +437,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.expect("fetch should work");
@@ -474,7 +481,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();
@@ -493,6 +500,98 @@ mod tests {
                 assert!(s.nmxt_enabled);
             }
             other => panic!("expected Switch metadata, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn component_health_requires_a_real_static_switch_identity() {
+        let switch_id = test_switch_id("switch-a").to_string();
+        let typed_id = format!("id = '{switch_id}'");
+
+        let cases = [
+            ("id = 'bad-id'", "bad-id", None),
+            ("id = 'bad-id', serial = 'SN-001'", "SN-001", Some("SN-001")),
+            (
+                typed_id.as_str(),
+                switch_id.as_str(),
+                Some(switch_id.as_str()),
+            ),
+        ];
+
+        let report = CollectorEvent::HealthReport(Arc::new(HealthReport {
+            source: ReportSource::BmcSensors,
+            target: Some(HealthReportTarget::Switch),
+            observed_at: chrono::DateTime::from_timestamp_secs(100),
+            successes: vec![HealthReportSuccess {
+                probe_id: Probe::Sensor,
+                target: None,
+                attribution: None,
+            }],
+            alerts: Vec::new(),
+        }));
+
+        for (switch, legacy_identity, expected_uid) in cases {
+            let input = format!(
+                "ip = '192.0.2.1'\nmac = '00:11:22:33:44:55'\nrack_id = 'rack-1'\n\
+                 switch = {{ endpoint_role = 'bmc', {switch} }}"
+            );
+
+            let config: StaticBmcEndpoint = Figment::new()
+                .merge(Toml::string(&input))
+                .extract()
+                .unwrap();
+
+            let source = StaticEndpointSource::from_config(
+                &[config],
+                &reqwest(),
+                None,
+                10,
+                crate::bmc::BmcInstrumentation::new(
+                    carbide_instrument::Instrumentation::noop(),
+                    None,
+                ),
+                test_credentials(),
+            );
+
+            let endpoints = source.fetch_bmc_hosts().await.unwrap();
+
+            let [endpoint] = endpoints.as_slice() else {
+                panic!("expected one static switch endpoint for {switch}");
+            };
+
+            let context = EventContext::from_endpoint(endpoint, "sensor_collector");
+            let manager = Arc::new(MetricsManager::new("test").unwrap());
+
+            let sink =
+                PrometheusSink::new_with_component_health_state(manager.clone(), "test", true)
+                    .unwrap();
+
+            sink.try_handle_event(&context, &report).unwrap();
+
+            let scrape = manager.export_metrics().unwrap();
+
+            let samples: Vec<_> = scrape
+                .lines()
+                .filter(|line| line.starts_with("test_component_health_"))
+                .collect();
+
+            assert_eq!(context.switch_serial(), Some(legacy_identity), "{switch}");
+            assert_eq!(endpoint.log_identity(), legacy_identity, "{switch}");
+
+            assert_eq!(
+                samples.len(),
+                2 * usize::from(expected_uid.is_some()),
+                "{switch}: {samples:?}"
+            );
+
+            if let Some(uid) = expected_uid {
+                let label = format!("component_uid=\"{uid}\"");
+
+                assert!(
+                    samples.iter().all(|sample| sample.contains(&label)),
+                    "{switch}: {samples:?}"
+                );
+            }
         }
     }
 
@@ -536,7 +635,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();
@@ -575,7 +674,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();
@@ -615,7 +714,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();
@@ -663,7 +762,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();
@@ -719,7 +818,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();
@@ -752,7 +851,7 @@ mod tests {
             &reqwest(),
             None,
             10,
-            None,
+            crate::bmc::BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
             test_credentials(),
         );
         let endpoints = source.fetch_bmc_hosts().await.unwrap();

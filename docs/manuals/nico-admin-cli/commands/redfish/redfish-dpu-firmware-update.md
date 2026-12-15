@@ -4,19 +4,19 @@
 
 ## NAME
 
-nico-admin-cli-redfish-dpu-firmware-update - Update BMCs FW to the given
-FW package
+nico-admin-cli-redfish-dpu-firmware-update - Update BMC's FW to the
+given FW package
 
 ## SYNOPSIS
 
 ```text
 nico-admin-cli redfish dpu firmware update <-p|--package>
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
 
-Update BMCs FW to the given FW package
+Update BMC's FW to the given FW package
 
 ## OPTIONS
 
@@ -24,27 +24,9 @@ Update BMCs FW to the given FW package
 
 FW package to install
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

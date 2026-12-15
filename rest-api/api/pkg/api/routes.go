@@ -326,7 +326,7 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/ipblock",
 			Method:  http.MethodPost,
-			Handler: apiHandler.NewCreateIPBlockHandler(dbSession, tc, cfg),
+			Handler: apiHandler.NewCreateIPBlockHandler(dbSession, tc, scp, cfg),
 		},
 		{
 			Path:    apiPathPrefix + "/ipblock",
@@ -346,12 +346,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/ipblock/:id",
 			Method:  http.MethodPatch,
-			Handler: apiHandler.NewUpdateIPBlockHandler(dbSession, tc, cfg),
+			Handler: apiHandler.NewUpdateIPBlockHandler(dbSession, tc, scp, cfg),
 		},
 		{
 			Path:    apiPathPrefix + "/ipblock/:id",
 			Method:  http.MethodDelete,
-			Handler: apiHandler.NewDeleteIPBlockHandler(dbSession, tc, cfg),
+			Handler: apiHandler.NewDeleteIPBlockHandler(dbSession, tc, scp, cfg),
 		},
 		// Instance endpoints
 		{
@@ -497,6 +497,32 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/spectrumx-partition/:id",
 			Method:  http.MethodDelete,
 			Handler: apiHandler.NewDeleteSpectrumXPartitionHandler(dbSession, scp, cfg),
+		},
+		// DhcpOptionSet endpoints
+		{
+			Path:    apiPathPrefix + "/dhcp-option-set",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewCreateDhcpOptionSetHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/dhcp-option-set",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllDhcpOptionSetHandler(dbSession, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/dhcp-option-set/:id",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetDhcpOptionSetHandler(dbSession, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/dhcp-option-set/:id",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateDhcpOptionSetHandler(dbSession, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/dhcp-option-set/:id",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteDhcpOptionSetHandler(dbSession, scp, cfg),
 		},
 		// NVLinkLogicalPartition endpoints
 		{
@@ -1201,6 +1227,14 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodDelete,
 			Handler: apiHandler.NewDeleteSkuHandler(dbSession, scp),
 		},
+		{
+			// `/rack/task/power` preserves the inventory rack ID `task` before
+			// `/rack/task/:id` and `/rack/:id/power` can capture it. `power`
+			// is not a task UUID, so valid task lookups still use their route.
+			Path:    apiPathPrefix + "/rack/task/power",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackPowerStateHandler(dbSession, scp).ForRack("task"),
+		},
 		// Task endpoints (Flow). /rack/task/* and /task/* share get/cancel
 		// handlers; filtered lists are also exposed under /rack/{id}/task and
 		// /tray/{id}/task.
@@ -1298,6 +1332,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodPost,
 			Handler: apiHandler.NewCancelTaskRunHandler(dbSession, tc, scp, cfg),
 		},
+		{
+			Path:    apiPathPrefix + "/domain/nvlink/:id/factory-reset",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewFactoryResetNVLinkDomainHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tray/:id/factory-reset",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewFactoryResetTrayHandler(dbSession, scp),
+		},
 		// NVLink Domain endpoints (Flow).
 		{
 			Path:    apiPathPrefix + "/domain/nvlink",
@@ -1328,6 +1372,32 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/domain/nvlink/:id",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetNVLinkDomainHandler(dbSession, tc, scp, cfg),
+		},
+		// DNS Domain (DNS zone) endpoints (Provider Admin).
+		{
+			Path:    apiPathPrefix + "/domain/dns",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewCreateDNSDomainHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/domain/dns",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllDNSDomainHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/domain/dns/:id",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetDNSDomainHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/domain/dns/:id",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateDNSDomainHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/domain/dns/:id",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewDeleteDNSDomainHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/rack",
@@ -1381,6 +1451,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		},
 		{
 			Path:    apiPathPrefix + "/rack/:id/power",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackPowerStateHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/rack/:id/power",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateRackPowerStateHandler(dbSession, tc, scp, cfg),
 		},
@@ -1399,7 +1474,7 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetRackTasksHandler(dbSession, tc, scp, cfg),
 		},
-		// Tray endpoints (Flow)
+		// Tray endpoints
 		{
 			Path:    apiPathPrefix + "/tray",
 			Method:  http.MethodGet,
@@ -1424,6 +1499,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/tray/:id",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetTrayHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/tray/:id/decommission",
+			Method:  http.MethodPost,
+			Handler: apiHandler.NewDecommissionTrayHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/tray/:id/health-report",

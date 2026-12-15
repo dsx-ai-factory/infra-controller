@@ -31,7 +31,6 @@ use axum_template::TemplateEngine;
 use base64::Engine as _;
 use carbide_host_support::agent_config;
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
-use carbide_instrument::emit;
 use carbide_libmlx_model::nvconfig::DpuNvConfigProfile;
 use carbide_uuid::machine::MachineInterfaceId;
 use rpc::forge;
@@ -147,7 +146,7 @@ fn render_user_data(
     let bmc_fw_update = state
         .engine
         .render("bmc_fw_update", HashMap::<String, String>::new())
-        .unwrap_or("".to_string());
+        .unwrap_or_default();
     context.insert("forge_bmc_fw_update".to_string(), bmc_fw_update);
 
     let seconds_since_epoch = SystemTime::now()
@@ -198,7 +197,7 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
         (Some(custom_cloud_init), _) => {
             let mut template_data: HashMap<String, String> = HashMap::new();
             template_data.insert("user_data".to_string(), custom_cloud_init);
-            emit(PxeBootOutcome {
+            state.instrumentation.emit(PxeBootOutcome {
                 endpoint: ENDPOINT,
                 reason: OutcomeReason::Ok,
             });
@@ -218,7 +217,7 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
 
                         match (bootstrap_ca_source, dpu_nvconfig_profile) {
                             (Ok(bootstrap_ca_source), Ok(dpu_nvconfig_profile)) => {
-                                emit(PxeBootOutcome {
+                                state.instrumentation.emit(PxeBootOutcome {
                                     endpoint: ENDPOINT,
                                     reason: OutcomeReason::Ok,
                                 });
@@ -238,6 +237,7 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
                                 )
                             }
                             (Err(error), _) | (_, Err(error)) => log_and_generate_generic_error(
+                                &state.instrumentation,
                                 error,
                                 OutcomeReason::InstructionsInvalid,
                                 ENDPOINT,
@@ -245,12 +245,14 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
                         }
                     }
                     None => log_and_generate_generic_error(
+                        &state.instrumentation,
                         format!("The interface ID should not be null: {interface:?}"),
                         OutcomeReason::InterfaceNotFound,
                         ENDPOINT,
                     ),
                 },
                 (interface, domain) => log_and_generate_generic_error(
+                    &state.instrumentation,
                     format!("The interface and domain were not found: {interface:?}, {domain:?}"),
                     OutcomeReason::InterfaceNotFound,
                     ENDPOINT,
@@ -261,6 +263,7 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
         // there is nothing sensible to serve without instructions -- unlike
         // the tenant path, an empty document would leave it unprovisioned.
         (None, None) => log_and_generate_generic_error(
+            &state.instrumentation,
             "No discovery instructions were found for this DPU".to_string(),
             OutcomeReason::InstructionsEmpty,
             ENDPOINT,
@@ -286,7 +289,7 @@ mod tests {
     use carbide_test_support::{Check, check_values};
 
     use super::*;
-    use crate::common::test_app_state;
+    use crate::common::{test_app_state, test_app_state_with_templates};
 
     const TEST_DATA_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../pxe/test_data");
 
@@ -735,18 +738,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn user_data_renders_ca_and_apt_urls_from_pxe_override() {
+        let state = test_app_state_with_templates();
+        let machine = Machine {
+            instructions: forge::CloudInitInstructions {
+                discovery_instructions: Some(forge::CloudInitDiscoveryInstructions {
+                    machine_interface: Some(forge::MachineInterface {
+                        id: Some("91609f10-c91d-470d-a260-6293ea0c1234".parse().unwrap()),
+                        hostname: "dpu".to_string(),
+                        ..Default::default()
+                    }),
+                    domain: Some(PxeDomain {
+                        domain: Some(forge::pxe_domain::Domain::NewDomain(rpc::dns::Domain {
+                            name: "forge.example.com".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    bootstrap_ca_source: forge::BootstrapCaSource::LegacyDownload as i32,
+                    ..Default::default()
+                }),
+                pxe_url_override: Some("http://boot.example:8080".to_string()),
+                ..Default::default()
+            },
+        };
+
+        let response = user_data(machine, State(state)).await.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert!(body.contains("http://boot.example:8080/api/v0/tls/root_ca"));
+        assert!(body.contains("http://boot.example:8080/public/blobs/internal/apt/ focal main"));
+    }
+
     /// A DPU that resolves to no instructions at all is an error rather than
     /// an empty document: this prefix is only reached by a machine that booted
     /// expecting a kickstart.
     #[tokio::test]
     async fn user_data_without_instructions_counts_instructions_empty() {
-        let metrics = MetricsCapture::start();
+        let state = test_app_state();
+        let metrics = MetricsCapture::for_registry(&state.otel_metrics.registry);
 
         let _ = user_data(
             Machine {
                 instructions: Default::default(),
             },
-            State(test_app_state()),
+            State(state.clone()),
         )
         .await;
 

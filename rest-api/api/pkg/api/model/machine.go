@@ -511,6 +511,48 @@ type APIMachineGPUInfo struct {
 	Frequency *string `json:"frequency"`
 	// PciBusId is the PCI BusId of the Machine's GPU
 	PciBusId *string `json:"pciBusId"`
+	// DeviceId is the PCI device ID of the Machine's GPU, e.g. "0x2330". Nil when not reported by the Site
+	DeviceId *string `json:"deviceId"`
+	// Sku is the SKU ID of the Machine's GPU as reported by the host BMC, null when it is not known
+	Sku *string `json:"sku"`
+}
+
+// APIMachineDisk is the data structure to capture API representation of a disk of a Machine.
+// Clients use it to pick the disk an image-based Operating System is written to (imageDisk).
+type APIMachineDisk struct {
+	// Type is the kind of disk reported by the Machine, for example "nvme" or "disk"
+	Type string `json:"type"`
+	// Model is the model of the disk
+	Model string `json:"model"`
+	// Serial is the serial number of the disk
+	Serial string `json:"serial"`
+	// SizeMb is the size of the disk in megabytes, when the Machine reports it
+	SizeMb *uint32 `json:"sizeMb"`
+	// PciPath is the PCI sysfs path of the disk, when the Machine reports it
+	PciPath *string `json:"pciPath"`
+}
+
+// newAPIMachineDisks lists the NVMe and other block-device disks Core discovered.
+// A block device already reported as NVMe (same serial) is listed once.
+func newAPIMachineDisks(info *corev1.DiscoveryInfo) []APIMachineDisk {
+	disks := []APIMachineDisk{}
+	seen := map[string]bool{}
+
+	for _, nvme := range info.GetNvmeDevices() {
+		disk := APIMachineDisk{Type: "nvme", Model: nvme.Model, Serial: nvme.Serial, SizeMb: nvme.SizeMb}
+		disk.PciPath = nvme.PciPath
+		seen[nvme.Serial] = true
+		disks = append(disks, disk)
+	}
+
+	for _, dev := range info.GetBlockDevices() {
+		if dev.DeviceType != "disk" || (dev.Serial != "" && seen[dev.Serial]) {
+			continue
+		}
+		disks = append(disks, APIMachineDisk{Type: dev.DeviceType, Model: dev.Model, Serial: dev.Serial})
+	}
+
+	return disks
 }
 
 // FromProto populates an APIMachineGPUInfo from its protobuf form.
@@ -526,6 +568,8 @@ func (gpu *APIMachineGPUInfo) FromProto(protoGpu *corev1.Gpu) {
 	gpu.TotalMemory = &protoGpu.TotalMemory
 	gpu.Frequency = &protoGpu.Frequency
 	gpu.PciBusId = &protoGpu.PciBusId
+	gpu.DeviceId = cutil.GetPtrIfNotZero(protoGpu.PciDeviceId)
+	gpu.Sku = protoGpu.Sku
 }
 
 // APIMachineNetworkInterface is the data structure to capture API representation of a Machine's Network Interface Info
@@ -544,6 +588,8 @@ type APIMachineNetworkInterface struct {
 	Description *string `json:"description"`
 	// Slot is the slot number of the Machine's NetworkInterface
 	Slot *string `json:"slot"`
+	// DeviceId is the PCI device ID of the Machine's NetworkInterface, e.g. "0xa2dc". Nil when not reported by the Site
+	DeviceId *string `json:"deviceId"`
 }
 
 // FromProto populates an APIMachineNetworkInterface from its protobuf form.
@@ -559,6 +605,7 @@ func (ni *APIMachineNetworkInterface) FromProto(protoNI *corev1.NetworkInterface
 		ni.NumaNode = &protoNI.PciProperties.NumaNode
 		ni.Description = protoNI.PciProperties.Description
 		ni.Slot = protoNI.PciProperties.Slot
+		ni.DeviceId = protoNI.PciProperties.DeviceId
 	}
 }
 
@@ -578,6 +625,8 @@ type APIMachineInfiniBandInterface struct {
 	Description *string `json:"description"`
 	// Slot is the slot number of the Machine's InfiniBandInterface
 	Slot *string `json:"slot"`
+	// DeviceId is the PCI device ID of the Machine's InfiniBandInterface, e.g. "0x101b". Nil when not reported by the Site
+	DeviceId *string `json:"deviceId"`
 }
 
 // FromProto populates an APIMachineInfiniBandInterface from its protobuf form.
@@ -593,6 +642,7 @@ func (ib *APIMachineInfiniBandInterface) FromProto(protoIB *corev1.InfinibandInt
 		ib.NumaNode = &protoIB.PciProperties.NumaNode
 		ib.Description = protoIB.PciProperties.Description
 		ib.Slot = protoIB.PciProperties.Slot
+		ib.DeviceId = protoIB.PciProperties.DeviceId
 	}
 }
 
@@ -689,6 +739,11 @@ type APIMachineMetadata struct {
 	BMCInfo *APIBMCInfo `json:"bmcInfo"`
 	// GPUInfo is the list of GPUs for the machine
 	GPUs []APIMachineGPUInfo `json:"gpus"`
+	// GPUSkus is the sorted list of distinct GPU SKU IDs the host BMC reports for the machine.
+	// Always rendered, as [] when the GPU SKUs are unknown.
+	GPUSkus []string `json:"gpuSkus"`
+	// Disks is the list of disks of the machine
+	Disks []APIMachineDisk `json:"disks"`
 	// NetworkInterfaces is the list of Ethernet interfaces of the machine
 	NetworkInterfaces []APIMachineNetworkInterface `json:"networkInterfaces"`
 	// InfiniBandInterfaces is the list of InfiniBand interfaces of the machine
@@ -706,6 +761,8 @@ func (m *APIMachineMetadata) FromProto(machine *corev1.Machine) {
 	m.DMIData = nil
 	m.BMCInfo = nil
 	m.GPUs = []APIMachineGPUInfo{}
+	m.GPUSkus = []string{}
+	m.Disks = []APIMachineDisk{}
 	m.NetworkInterfaces = []APIMachineNetworkInterface{}
 	m.InfiniBandInterfaces = []APIMachineInfiniBandInterface{}
 	m.LifecycleState = nil
@@ -715,6 +772,7 @@ func (m *APIMachineMetadata) FromProto(machine *corev1.Machine) {
 	}
 
 	m.BMCInfo = newAPIBMCInfoFromMachine(machine)
+	m.GPUSkus = append(m.GPUSkus, machine.GetStatus().GetGpuSkus()...)
 
 	discoveryInfo := machine.GetStatus().GetDiscoveryInfo()
 	if discoveryInfo != nil {
@@ -728,6 +786,8 @@ func (m *APIMachineMetadata) FromProto(machine *corev1.Machine) {
 			apiGPUInfo.FromProto(gpuInfo)
 			m.GPUs = append(m.GPUs, apiGPUInfo)
 		}
+
+		m.Disks = newAPIMachineDisks(discoveryInfo)
 
 		for _, networkInterface := range discoveryInfo.NetworkInterfaces {
 			apiNetworkInterface := APIMachineNetworkInterface{}
@@ -863,8 +923,8 @@ func NewAPIMachine(dbm *cdbm.Machine, dbmcs []cdbm.MachineCapability, dbmis []cd
 	// Report health info only provider requested
 	if dbm.Health != nil && isProviderOrPrivilegedTenant {
 		// Get the Machine Health json body
-		machineHealth, err := dbm.GetHealth()
-		if err == nil && machineHealth != nil {
+		machineHealth := dbm.GetHealth()
+		if machineHealth != nil {
 			apim.Health = &APIMachineHealth{}
 			apim.Health.FromDBModel(machineHealth)
 		}

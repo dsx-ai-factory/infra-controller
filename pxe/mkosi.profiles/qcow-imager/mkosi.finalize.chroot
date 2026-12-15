@@ -1,0 +1,16 @@
+#!/bin/bash
+
+set -euo pipefail
+
+# Restore the imager's previous firmware footprint, retaining CPU microcode
+# for mkosi to embed in the UKI.
+if [ -d /usr/lib/firmware ]; then
+  find /usr/lib/firmware -mindepth 1 -maxdepth 1 \
+    ! -name intel-ucode \
+    ! -name amd-ucode \
+    -exec rm -rf -- {} +
+fi
+
+# Mkosi already applied presets during the build; preserve that service enablement at boot.
+mkdir -p /etc/systemd/system-preset
+printf 'ignore *\n' >/etc/systemd/system-preset/00-qcow-runtime.preset

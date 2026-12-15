@@ -10,8 +10,7 @@ nico-admin-cli-compute-allocation-delete - Delete a compute allocation
 
 ```text
 nico-admin-cli compute-allocation delete <-i|--id>
-<-t|--tenant-organization-id> [--extended]
-[--sort-by] [-h|--help]
+<-t|--tenant-organization-id> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -28,27 +27,9 @@ Compute allocation ID to delete
 
 Tenant organization ID for the compute allocation
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

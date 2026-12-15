@@ -237,7 +237,7 @@ pub(crate) async fn update(
 
     log_tenant_organization_id(&config.tenant_organization_id);
 
-    if config.tenant_organization_id != partition.tenant_organization_id.to_string() {
+    if config.tenant_organization_id != partition.tenant_organization_id.as_str() {
         return Err(CarbideError::InvalidArgument(
             "tenant organization ID should not be updated".to_string(),
         )
@@ -258,9 +258,14 @@ pub(crate) async fn update(
         }
     };
 
-    let name = metadata.name;
-    let description = metadata.description;
-    match db::nvl_logical_partition::update(&partition, name, description, &mut txn).await? {
+    match db::nvl_logical_partition::update(
+        &partition,
+        &metadata,
+        config.scale_multicast_with_gpu_count,
+        &mut txn,
+    )
+    .await?
+    {
         ConditionalWrite::Applied(_) => {}
         ConditionalWrite::NotApplied(nvl_logical_partition::LogicalPartitionNotCurrent) => {
             // A missing partition here was removed after the initial lookup, so

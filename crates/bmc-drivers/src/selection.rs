@@ -51,15 +51,33 @@ impl Serialize for CapabilitySelection {
 
 impl<'de> Deserialize<'de> for CapabilitySelection {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        match value.as_str() {
-            "standard" => Ok(Self::Standard),
-            "unsupported" => Ok(Self::Unsupported),
-            _ => value
-                .parse()
-                .map(Self::Driver)
-                .map_err(serde::de::Error::custom),
+        struct CapabilitySelectionVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for CapabilitySelectionVisitor {
+            type Value = Result<CapabilitySelection, crate::drivers::PluginIdError>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(match value {
+                    "standard" => Ok(CapabilitySelection::Standard),
+                    "unsupported" => Ok(CapabilitySelection::Unsupported),
+                    _ => value.parse().map(CapabilitySelection::Driver),
+                })
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
         }
+
+        deserializer
+            .deserialize_string(CapabilitySelectionVisitor)?
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -168,6 +186,7 @@ impl<'de> Deserialize<'de> for DriverMap {
 /// broad rule can never outrank a narrower one. Rules parsed as
 /// deployment overrides rank above every built-in rule.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     /// Stable non-empty identifier used in decisions and ambiguity errors.
     pub id: String,
@@ -235,10 +254,18 @@ impl Rule {
 
     /// The rank this rule competes at.
     pub fn precedence(&self) -> Precedence {
-        if self.deployment_override {
-            return Precedence::DeploymentOverride;
+        if !self.deployment_override {
+            return derived_precedence(&self.matchers);
         }
-        derived_precedence(&self.matchers)
+        if self
+            .matchers
+            .iter()
+            .any(|matcher| matcher.field.is_mac_address())
+        {
+            Precedence::DeploymentBmcOverride
+        } else {
+            Precedence::DeploymentOverride
+        }
     }
 
     fn select(&mut self, capability: Capability, selection: CapabilitySelection) {
@@ -281,9 +308,28 @@ impl Serialize for SelectionHash {
 
 impl<'de> Deserialize<'de> for SelectionHash {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        Hash::from_hex(&value)
-            .map(|hash| Self(*hash.as_bytes()))
+        struct SelectionHashVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for SelectionHashVisitor {
+            type Value = Result<SelectionHash, blake3::HexError>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Hash::from_hex(value).map(|hash| SelectionHash(*hash.as_bytes())))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, value: &[u8]) -> Result<Self::Value, E> {
+                let value = std::str::from_utf8(value)
+                    .map_err(|_| E::invalid_value(serde::de::Unexpected::Bytes(value), &self))?;
+                self.visit_str(value)
+            }
+        }
+
+        deserializer
+            .deserialize_string(SelectionHashVisitor)?
             .map_err(serde::de::Error::custom)
     }
 }
@@ -337,6 +383,17 @@ impl Rules {
                         field: matcher.field.clone(),
                     });
                 }
+                if matcher.pattern.is_mac_address_pattern() != matcher.field.is_mac_address() {
+                    return Err(RuleError::MacAddressPatternMismatch {
+                        id: rule.id.clone(),
+                        field: matcher.field.clone(),
+                    });
+                }
+                if matcher.field.is_mac_address() && !rule.deployment_override {
+                    return Err(RuleError::MacAddressInCompiledRule {
+                        id: rule.id.clone(),
+                    });
+                }
                 if !matcher.pattern.has_parseable_bound() {
                     return Err(RuleError::InvalidVersion {
                         id: rule.id.clone(),
@@ -352,26 +409,22 @@ impl Rules {
             }
         }
         rules.sort_by(|left, right| left.id.cmp(&right.id));
-        if has_duplicates(rules.iter().map(|rule| &rule.id)) {
-            return Err(RuleError::DuplicateId);
+        if let Some(pair) = rules.windows(2).find(|pair| pair[0].id == pair[1].id) {
+            return Err(RuleError::DuplicateId {
+                id: pair[0].id.clone(),
+            });
         }
         let hash = hash_rules(&rules);
         Ok(Self { rules, hash })
     }
 
-    /// Layers deployment overrides parsed from TOML over compiled-in rules.
-    ///
-    /// The document holds `[[rules]]` tables in the [`Rule`] wire format.
-    /// Every parsed rule ranks as a deployment override.
-    pub fn with_overrides(mut built_in: Vec<Rule>, overrides: &str) -> Result<Self, RuleError> {
-        #[derive(Deserialize)]
-        struct Overrides {
-            #[serde(default)]
-            rules: Vec<Rule>,
-        }
-        let overrides: Overrides = toml::from_str(overrides)
-            .map_err(|error| RuleError::InvalidOverrides(error.to_string()))?;
-        for mut rule in overrides.rules {
+    /// Layers deployment overrides over compiled-in rules. Every override
+    /// ranks above every built-in rule.
+    pub fn with_overrides(
+        mut built_in: Vec<Rule>,
+        overrides: impl IntoIterator<Item = Rule>,
+    ) -> Result<Self, RuleError> {
+        for mut rule in overrides {
             rule.deployment_override = true;
             built_in.push(rule);
         }
@@ -467,8 +520,8 @@ pub enum RuleError {
     #[error("rule id must not be empty")]
     EmptyId,
     /// Two rules use the same identifier.
-    #[error("rule ids must be unique")]
-    DuplicateId,
+    #[error("rule id {id} is used more than once")]
+    DuplicateId { id: String },
     /// A rule decides nothing.
     #[error("rule {id} selects no capability and adds no quirk")]
     EmptyRule { id: String },
@@ -490,9 +543,15 @@ pub enum RuleError {
     /// A firmware range was attached to a non-version identity field.
     #[error("rule {id} applies a firmware range to non-firmware field {field:?}")]
     VersionRangeOnNonFirmwareField { id: String, field: IdentityField },
-    /// The override document is not valid TOML in the rule wire format.
-    #[error("deployment override rules are invalid: {0}")]
-    InvalidOverrides(String),
+    /// A MAC address pattern was attached to another field, or a MAC address
+    /// field to another pattern.
+    #[error(
+        "rule {id} must match {field:?} with a mac_address pattern, and only MAC address fields"
+    )]
+    MacAddressPatternMismatch { id: String, field: IdentityField },
+    /// A compiled rule names individual BMCs by MAC address.
+    #[error("rule {id} matches a MAC address, which only deployment overrides may do")]
+    MacAddressInCompiledRule { id: String },
 }
 
 /// Failure to choose one rule for an identity.
@@ -553,3 +612,86 @@ fn hash_rules(rules: &[Rule]) -> SelectionHash {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod serde_input_tests {
+    use super::*;
+
+    #[test]
+    fn capability_selection_accepts_string_and_byte_inputs() {
+        use serde::de::value::{
+            BorrowedStrDeserializer, BytesDeserializer, Error, StrDeserializer, StringDeserializer,
+        };
+
+        let input = "standard";
+        let cases = [
+            (
+                "borrowed string",
+                CapabilitySelection::deserialize(BorrowedStrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "transient string",
+                CapabilitySelection::deserialize(StrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "owned string",
+                CapabilitySelection::deserialize(StringDeserializer::<Error>::new(
+                    input.to_string(),
+                )),
+            ),
+            (
+                "bytes",
+                CapabilitySelection::deserialize(BytesDeserializer::<Error>::new(input.as_bytes())),
+            ),
+        ];
+        for (scenario, result) in cases {
+            let value = result.expect(scenario);
+            assert_eq!(value, CapabilitySelection::Standard, "{scenario}");
+        }
+
+        let error = CapabilitySelection::deserialize(BytesDeserializer::<Error>::new(&[0xff]))
+            .expect_err("invalid UTF-8 is rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid value: byte array, expected a string",
+        );
+    }
+
+    #[test]
+    fn selection_hash_accepts_string_and_byte_inputs() {
+        use serde::de::value::{
+            BorrowedStrDeserializer, BytesDeserializer, Error, StrDeserializer, StringDeserializer,
+        };
+
+        let input = "0000000000000000000000000000000000000000000000000000000000000000";
+        let cases = [
+            (
+                "borrowed string",
+                SelectionHash::deserialize(BorrowedStrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "transient string",
+                SelectionHash::deserialize(StrDeserializer::<Error>::new(input)),
+            ),
+            (
+                "owned string",
+                SelectionHash::deserialize(StringDeserializer::<Error>::new(input.to_string())),
+            ),
+            (
+                "bytes",
+                SelectionHash::deserialize(BytesDeserializer::<Error>::new(input.as_bytes())),
+            ),
+        ];
+        for (scenario, result) in cases {
+            let value = result.expect(scenario);
+            assert_eq!(value, SelectionHash([0; 32]), "{scenario}");
+        }
+
+        let error = SelectionHash::deserialize(BytesDeserializer::<Error>::new(&[0xff]))
+            .expect_err("invalid UTF-8 is rejected");
+        assert_eq!(
+            error.to_string(),
+            "invalid value: byte array, expected a string",
+        );
+    }
+}

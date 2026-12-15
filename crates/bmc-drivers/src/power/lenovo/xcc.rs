@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use bmc_platform::{DriverOutcome, OpCx, PlatformError, Power, Quirk};
@@ -12,7 +12,10 @@ use nv_redfish::oem::lenovo::SystemResetType;
 use nv_redfish::resource::{PowerState, ResetType};
 
 use crate::power::standard::StandardPower;
-use crate::power::support::current_power_state;
+use crate::power::support::{RestartLog, current_power_state, restart_logged_since};
+
+/// The audit log message XCC writes when the server restarts.
+const RESTART_MESSAGES: &[&str] = &["The server is restarted by chassis control command."];
 
 /// Lenovo XClarity Controller power behavior.
 ///
@@ -23,6 +26,10 @@ pub(crate) struct XccPower;
 /// How long the host stays off before it is powered back on in place of a
 /// hanging ForceRestart; the host must report off by then.
 const FORCE_RESTART_OFF_TIME: Duration = Duration::from_secs(10);
+
+fn needs_off_then_on<B: Bmc>(cx: &OpCx<'_, B>, reset_type: ResetType) -> bool {
+    reset_type == ResetType::ForceRestart && cx.has_quirk(Quirk::LenovoForceRestartHangs)
+}
 
 async fn off_then_on<B: Bmc>(cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError>
 where
@@ -57,15 +64,17 @@ where
         Ok(true)
     }
 
+    fn may_use_ipmi_restart(&self, cx: &OpCx<'_, B>, reset_type: ResetType) -> bool {
+        !needs_off_then_on(cx, reset_type) && self.standard().may_use_ipmi_restart(cx, reset_type)
+    }
+
     async fn set(
         &self,
         cx: &OpCx<'_, B>,
         reset_type: ResetType,
     ) -> Result<DriverOutcome, PlatformError> {
         match reset_type {
-            ResetType::ForceRestart if cx.has_quirk(Quirk::LenovoForceRestartHangs) => {
-                off_then_on(cx).await
-            }
+            action if needs_off_then_on(cx, action) => off_then_on(cx).await,
             ResetType::FullPowerCycle => cx
                 .system()
                 .await?
@@ -78,6 +87,14 @@ where
                 .map_err(|error| cx.map_redfish_error(error)),
             other => self.standard().set(cx, other).await,
         }
+    }
+
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        restart_logged_since(cx, RestartLog::System("AuditLog"), RESTART_MESSAGES, since).await
     }
 }
 
@@ -115,10 +132,14 @@ mod tests {
                 )
                 .build()
                 .await;
-            let quirks = BTreeSet::from([Quirk::LenovoForceRestartHangs]);
+            let quirks = BTreeSet::from([
+                Quirk::LenovoForceRestartHangs,
+                Quirk::RedfishRestartCutsDpuPower,
+            ]);
             let cx = bmc.cx().await.with_quirks(&quirks);
             let started = Instant::now();
 
+            assert!(!XccPower.may_use_ipmi_restart(&cx, ResetType::ForceRestart));
             let result = XccPower.set(&cx, ResetType::ForceRestart).await;
             if powered_on {
                 assert_eq!(result, Ok(DriverOutcome::complete()), "{power_state}");

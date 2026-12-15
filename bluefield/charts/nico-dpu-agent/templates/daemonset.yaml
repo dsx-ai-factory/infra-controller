@@ -9,6 +9,7 @@
 {{- $bootstrapCaObjectKey = get $bootstrapCaObject "key" -}}
 {{- end -}}
 {{- $certsDir := .Values.certsDir | default "/opt/forge" -}}
+{{- $serviceVpcIpam := .Values.serviceVpcIpam | default dict -}}
 {{- $supplementalNetworkConfig := default (dict) .Values.supplementalNetworkConfig -}}
 {{- $supplementalCmName := default "" (get $supplementalNetworkConfig "name") -}}
 {{- $supplementalCmKey := default "supplemental.json" (get $supplementalNetworkConfig "key") -}}
@@ -47,6 +48,10 @@
   {{- fail "bootstrapCa.source mounted requires certsDir=/opt/forge because the init container installs /opt/forge/forge_root.pem there" -}}
   {{- end -}}
 {{- end -}}
+{{- /* Keep the certificate mount distinct so the init container has unique mountPaths. */ -}}
+{{- if eq $certsDir "/host-cni-bin" -}}
+{{- fail "certsDir must not be /host-cni-bin because the init container reserves that mountPath for service-VPC IPAM installation" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -84,6 +89,12 @@ spec:
         {{- end }}
     spec:
       dnsPolicy: ClusterFirst
+      {{- /* No container in this pod calls the Kubernetes API, so the default
+             service-account token is not mounted. The token's mount point,
+             /var/run/secrets/kubernetes.io/serviceaccount, would land inside
+             the sidecar's read-only host /run mount, and runc cannot create
+             /run/secrets there on a freshly booted DPU. */}}
+      automountServiceAccountToken: false
       {{- if not (empty .Values.serviceDaemonSet.nodeSelector) }}
       affinity:
         nodeAffinity:
@@ -103,6 +114,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           args:
             - init-container
+            - "--service-vpc-cni-bin-dir=/host-cni-bin"
             {{- if eq $bootstrapCaSource "mounted" }}
             - "--bootstrap-ca-source=mounted"
             {{- else if not (empty $bootstrapCaUrl) }}
@@ -117,6 +129,8 @@ spec:
             - name: RUST_LOG
               value: "info"
           volumeMounts:
+            - name: host-cni-bin
+              mountPath: /host-cni-bin
             - name: hw-cache
               mountPath: /data
             - name: sys
@@ -151,8 +165,8 @@ spec:
             - run
             - "--hbn-config-mode=nvue-rest"
             - "--agent-platform-type=containerized"
-            - "--dhcp-grpc-server=http://carbide-dpf-cluster-{{ .Values.dhcp_server.service_name }}.dpf-operator-system.svc.cluster.local:10079"
-            - "--fmds-grpc-server=http://carbide-dpf-cluster-{{ .Values.fmds.service_name }}.dpf-operator-system.svc.cluster.local:50052"
+            - "--dhcp-grpc-server=http://{{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.dhcp_server.service_name) }}:10079"
+            - "--fmds-grpc-server=http://{{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.fmds.service_name) }}:50052"
             {{- if not (empty .Values.dhcp_server.interface_prepend) }}
             - "--dhcp-server-interface-prepend={{ .Values.dhcp_server.interface_prepend }}"
             {{ end }}
@@ -202,7 +216,7 @@ spec:
             - name: IGNORE_MGMT_VRF
               value: "1"
             - name: NVUE_HTTPS_ADDRESS
-              value: carbide-dpf-cluster-{{ .Values.hbn.nvue_https_address }}.dpf-operator-system.svc.cluster.local:8765
+              value: {{ include "nico-dpu-agent.serviceHost" (dict "context" . "name" .Values.hbn.nvue_https_address) }}:8765
             - name: NVUE_USERNAME
               value: "carbide"
             - name: NVUE_PASSWORD
@@ -298,6 +312,10 @@ spec:
         - name: nico-certs
           hostPath:
             path: {{ .Values.certsDir | default "/opt/forge" }}
+            type: DirectoryOrCreate
+        - name: host-cni-bin
+          hostPath:
+            path: {{ get $serviceVpcIpam "cniBinDir" | default "/opt/cni/bin" | quote }}
             type: DirectoryOrCreate
         - name: hw-cache
           emptyDir: {}

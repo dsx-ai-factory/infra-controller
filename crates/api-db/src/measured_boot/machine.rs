@@ -29,7 +29,7 @@ use measured_boot::machine::CandidateMachine;
 use measured_boot::records::{MeasurementBundleState, MeasurementMachineState};
 use model::machine::topology::TopologyData;
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection};
+use sqlx::FromRow;
 
 use crate::db_read::DbReader;
 use crate::measured_boot::interface::bundle::get_measurement_bundle_by_id;
@@ -64,24 +64,28 @@ pub struct CandidateMachineRecord {
     pub updated: chrono::DateTime<Utc>,
 }
 
-pub async fn from_id(
-    txn: &mut PgConnection,
-    machine_id: MachineId,
-) -> DatabaseResult<CandidateMachine> {
-    match get_candidate_machine_record_by_id(txn, machine_id).await? {
-        Some(record) => {
-            let attrs = match &record.topology.discovery_data.info.dmi_data {
-                Some(dmi_data) => Ok(HashMap::from([
-                    (String::from("sys_vendor"), dmi_data.sys_vendor.clone()),
-                    (String::from("product_name"), dmi_data.product_name.clone()),
-                    (String::from("bios_version"), dmi_data.bios_version.clone()),
-                ])),
-                None => Err(DatabaseError::internal(String::from(
-                    "machine missing dmi data",
-                ))),
-            }?;
+impl CandidateMachineRecord {
+    pub(super) fn dmi_attributes(&self) -> Option<HashMap<String, String>> {
+        let dmi = self.topology.discovery_data.info.dmi_data.as_ref()?;
+        Some(HashMap::from([
+            ("sys_vendor".into(), dmi.sys_vendor.clone()),
+            ("product_name".into(), dmi.product_name.clone()),
+            ("bios_version".into(), dmi.bios_version.clone()),
+        ]))
+    }
+}
 
-            let journal = get_latest_journal_for_id(txn, machine_id).await?;
+pub async fn from_id<DB>(conn: &mut DB, machine_id: MachineId) -> DatabaseResult<CandidateMachine>
+where
+    for<'db> &'db mut DB: DbReader<'db>,
+{
+    match get_candidate_machine_record_by_id(&mut *conn, machine_id).await? {
+        Some(record) => {
+            let attrs = record
+                .dmi_attributes()
+                .ok_or_else(|| DatabaseError::internal(String::from("machine missing dmi data")))?;
+
+            let journal = get_latest_journal_for_id(conn, machine_id).await?;
             let state = machine_state_from_journal(&journal);
 
             Ok(CandidateMachine {
@@ -169,16 +173,9 @@ where
         if record.machine_id.machine_type() == MachineType::PredictedHost {
             continue;
         }
-        let attrs = match &record.topology.discovery_data.info.dmi_data {
-            Some(dmi_data) => Ok(HashMap::from([
-                (String::from("sys_vendor"), dmi_data.sys_vendor.clone()),
-                (String::from("product_name"), dmi_data.product_name.clone()),
-                (String::from("bios_version"), dmi_data.bios_version.clone()),
-            ])),
-            None => Err(DatabaseError::internal(String::from(
-                "machine missing dmi data",
-            ))),
-        }?;
+        let attrs = record
+            .dmi_attributes()
+            .ok_or_else(|| DatabaseError::internal(String::from("machine missing dmi data")))?;
 
         let journal = get_latest_journal_for_id(&mut *txn, record.machine_id).await?;
         let state = machine_state_from_journal(&journal);

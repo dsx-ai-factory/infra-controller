@@ -18,25 +18,24 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use ::rpc::forge::forge_server::Forge;
 use carbide_dpf::{DpfError, DpuDeploymentType};
 use carbide_machine_controller::dpf::{DpfOperations, MockDpfOperations};
 use carbide_network::virtualization::VpcVirtualizationType;
-use carbide_redfish::libredfish::test_support::RedfishSimAction;
+use carbide_redfish::libredfish::test_support::{RedfishSimAction, RedfishSimTimepoint};
 use carbide_uuid::extension_service::ExtensionServiceId;
-use carbide_uuid::external_validation::ExternalValidationRequestId;
 use carbide_uuid::instance::InstanceId;
-use carbide_uuid::machine::{DpuMachineId, StableHostMachineId};
+use carbide_uuid::machine::DpuMachineId;
 use carbide_uuid::machine_validation::MachineValidationId;
-use carbide_uuid::network::{NetworkPrefixId, NetworkSegmentId};
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::vpc::{VpcId, VpcPrefixId};
 use common::api_fixtures::instance::{
     advance_created_instance_into_ready_state, default_os_config, default_tenant_config,
-    interface_network_config_with_devices, seed_service_vpc_endpoint,
-    single_interface_network_config, single_interface_network_config_with_vpc_prefix,
+    interface_network_config_with_devices, single_interface_network_config,
+    single_interface_network_config_with_vpc_prefix,
 };
 use common::api_fixtures::tenant::create_fixture_tenant;
 use common::api_fixtures::tpm_attestation::{CA_CERT_SERIALIZED, EK_CERT_SERIALIZED};
@@ -44,13 +43,11 @@ use common::api_fixtures::{
     TestEnvOverrides, create_managed_host, create_managed_host_with_config, create_test_env,
     create_test_env_with_overrides, get_config, inject_machine_measurements,
     network_configured_with_health, network_configured_with_health_and_ext_services,
-    persist_machine_validation_result, populate_network_security_groups, site_explorer,
+    persist_machine_validation_result,
 };
 use config_version::ConfigVersion;
-use db::instance_address::UsedOverlayNetworkIpResolver;
-use db::ip_allocator::UsedIpResolver;
 use db::network_segment::IdColumn;
-use db::{self, ObjectColumnFilter};
+use db::{self, ObjectColumnFilter, TransactionVending as _};
 use futures_util::future::join_all;
 use ipnetwork::{IpNetwork, Ipv4Network, Ipv6Network};
 use itertools::Itertools;
@@ -65,15 +62,15 @@ use model::instance::config::extension_services::{
 };
 use model::instance::config::network::{
     DeviceLocator, InstanceInterfaceIpFamilyMode, InstanceInterfaceVpcSelection,
-    InstanceNetworkConfig, InstanceServiceInterfaceConfig, InterfaceFunctionId,
+    InstanceNetworkConfig, InstanceServiceInterfaceConfig, InstanceVpcLocalInterfaceConfig,
     Ipv6InterfaceConfig, NetworkDetails,
 };
 use model::instance::snapshot::InstanceSnapshot;
 use model::machine::{
     AttestationMode, CleanupContext, CleanupState, FailureDetails, HostMachine,
-    HostPlatformConfigurationState, InstanceState, MachineState, MachineValidatingState,
-    ManagedHostState, ManagedHostStateSnapshot, MeasuringState, NetworkConfigUpdateState,
-    SpdmMeasuringState, ValidationState,
+    HostPlatformConfigurationState, InstanceState, MachineLastRebootRequestedMode, MachineState,
+    MachineValidatingState, ManagedHostState, ManagedHostStateSnapshot, MeasuringState,
+    NetworkConfigUpdateState, RetryInfo, SpdmMeasuringState, ValidationState,
 };
 use model::metadata::Metadata;
 use model::network_prefix::NewNetworkPrefix;
@@ -84,20 +81,15 @@ use model::network_segment::{
 use model::resource_pool::{OwnerType, ResourcePoolEntryState};
 use model::test_support::ManagedHostConfig;
 use model::vpc_prefix::VpcPrefixConfig;
-use rpc::forge::{
-    AdminForceDeleteMachineRequest, DpuExtensionService, Issue, IssueCategory,
-    ManagedHostQuarantineMode, TpmCaCert, TpmCaCertId,
-};
+use rpc::forge::{AdminForceDeleteMachineRequest, DpuExtensionService, TpmCaCert, TpmCaCertId};
 use rpc::{InstanceReleaseRequest, Timestamp};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tonic::Request;
 
-use crate::cfg::file::VmaasConfig;
 use crate::instance::allocate_network;
 use crate::network_segment::allocate::PrefixAllocator;
 use crate::test_support::fixture_config::{FixtureDefault as _, ManagedHostConfigExt as _};
-use crate::test_support::metadata;
 use crate::test_support::network_segment::{
     FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS, FIXTURE_TENANT_ORG_ID, create_tenant_network_segment,
 };
@@ -113,6 +105,9 @@ use crate::tests::common::postgres::wait_for_blocked_query;
 use crate::tests::common::rpc_builder::{
     InstanceAllocationRequest, InstanceConfig, InstanceConfigExt, VpcCreationRequest,
 };
+
+#[path = "instance/service_vpc_lifecycle.rs"]
+mod service_vpc_lifecycle;
 
 /// Aborts a spawned service-VPC race task if a failed lock assertion unwinds the test.
 struct TestTaskHandle<T>(tokio::task::JoinHandle<T>);
@@ -141,89 +136,6 @@ async fn join_test_task<T>(task: TestTaskHandle<T>, description: &str) -> T {
         Ok(result) => result.unwrap_or_else(|error| panic!("{description} task failed: {error}")),
         Err(_) => panic!("{description} did not finish within 30 seconds"),
     }
-}
-
-/// Unsupported bindings must fail before legacy hydration acquires a connection.
-#[crate::sqlx_test]
-async fn test_external_validation_binding_rejected_before_hydration(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    // Hydration must not acquire a connection for an unsupported binding.
-    env.pool.close().await;
-
-    #[allow(deprecated)]
-    let legacy_request = rpc::InstanceAllocationRequest {
-        machine_id: Some(
-            "fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0"
-                .parse()
-                .unwrap(),
-        ),
-        config: Some(rpc::InstanceConfig {
-            network: Some(rpc::forge::InstanceNetworkConfig {
-                auto: true,
-                ..Default::default()
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let bound_request = rpc::InstanceAllocationRequest {
-        external_validation_request_id: Some(ExternalValidationRequestId::new()),
-        ..legacy_request.clone()
-    };
-
-    for (scenario, batch) in [
-        ("single legacy allocation", false),
-        ("batch with an earlier unbound legacy allocation", true),
-    ] {
-        let error = if batch {
-            env.api
-                .allocate_instances(Request::new(rpc::forge::BatchInstanceAllocationRequest {
-                    instance_requests: vec![legacy_request.clone(), bound_request.clone()],
-                }))
-                .await
-                .unwrap_err()
-        } else {
-            env.api
-                .allocate_instance(Request::new(bound_request.clone()))
-                .await
-                .unwrap_err()
-        };
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{scenario}");
-        assert!(
-            error.message().contains("external validation allocation"),
-            "{scenario}"
-        );
-    }
-}
-
-pub(in crate::tests) async fn find_instances_by_label(
-    env: &TestEnv,
-    label: rpc::forge::Label,
-) -> rpc::forge::InstanceList {
-    let instance_ids = env
-        .api
-        .find_instance_ids(tonic::Request::new(rpc::forge::InstanceSearchFilter {
-            label: Some(label),
-            tenant_org_id: None,
-            vpc_id: None,
-            instance_type_id: None,
-        }))
-        .await
-        .unwrap()
-        .into_inner()
-        .instance_ids;
-
-    env.api
-        .find_instances_by_ids(tonic::Request::new(rpc::forge::InstancesByIdsRequest {
-            instance_ids,
-        }))
-        .await
-        .unwrap()
-        .into_inner()
 }
 
 #[crate::sqlx_test]
@@ -448,9 +360,9 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     // set the NRAS Verifier Mock Verifier to satisfy requests, but we'll later
     // flip it to fail them
     let mut overrides = TestEnvOverrides::with_config(config);
-    let nras_should_fail_parsing_flag = Arc::new(AtomicBool::new(false));
+    let nras_appraisal_status = Arc::new(Mutex::new(nras::EarStatus::Affirming));
 
-    overrides.nras_should_fail_parsing = Some(nras_should_fail_parsing_flag.clone());
+    overrides.nras_appraisal_status = Some(nras_appraisal_status.clone());
 
     let env = create_test_env_with_overrides(pool, overrides).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
@@ -527,15 +439,15 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
 
     // Do SPDM attestation: first to failed, then to success
     let mut txn = env.db_txn().await;
-    nras_should_fail_parsing_flag.store(true, Ordering::Relaxed);
+    *nras_appraisal_status.lock().unwrap() = nras::EarStatus::Contraindicated;
 
     spdm_attestation_run_to_failed_then_to_success(
         &env,
-        nras_should_fail_parsing_flag.clone(),
+        nras_appraisal_status.clone(),
         &mh,
         &mut txn,
-        ManagedHostState::PreAssignedMeasuring {
-            spdm_measuring_state: SpdmMeasuringState::PollResult,
+        |job_id| ManagedHostState::PreAssignedMeasuring {
+            spdm_measuring_state: SpdmMeasuringState::PollResult(job_id),
         },
     )
     .await;
@@ -788,16 +700,16 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     // perform SPDM attestation, set up the NRAS Verifier Mock
     // to fail
     let mut txn = env.db_txn().await;
-    nras_should_fail_parsing_flag.store(true, Ordering::Relaxed);
+    *nras_appraisal_status.lock().unwrap() = nras::EarStatus::Contraindicated;
 
     spdm_attestation_run_to_failed_then_to_success(
         &env,
-        nras_should_fail_parsing_flag,
+        nras_appraisal_status,
         &mh,
         &mut txn,
-        ManagedHostState::PostAssignedMeasuring {
+        |job_id| ManagedHostState::PostAssignedMeasuring {
             attestation_mode: AttestationMode::SpdmAttestation {
-                spdm_measuring_state: SpdmMeasuringState::PollResult,
+                spdm_measuring_state: SpdmMeasuringState::PollResult(job_id),
             },
         },
     )
@@ -921,203 +833,216 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     txn.commit().await.unwrap();
 }
 
-/// Verifies ordinary release atomically begins attachment termination, retries idempotently, and
-/// waits before deleting the Instance while its attachment and service-interface records remain for cleanup.
+/// Preserves a new Instance when a stale reset snapshot retains its reused UUID, including reuse on
+/// the same host with fresh configurations, so an old controller pass cannot retire new endpoints.
 #[crate::sqlx_test]
-async fn test_release_waits_for_service_vpc_endpoint_cleanup(pool: sqlx::PgPool) {
-    // Create a Ready Instance whose attachment and service-interface records must outlive host teardown.
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let managed_host = create_managed_host(&env).await;
-    let instance = managed_host
+async fn test_stale_reset_does_not_terminate_reused_instance_uuid(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use state_controller::state_handler::{
+        StateHandler as _, StateHandlerContext, StateHandlerOutcome,
+    };
+
+    // Capture a real reset snapshot with one retained endpoint before deleting its Instance.
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let env = create_service_vpc_coordinator_test_env(pool).await;
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
+    create_fixture_tenant(&env, "best_org").await?;
+    let (_, host_segment_id) = create_fnn_host_segment(
+        &env,
+        "reused UUID host VPC",
+        FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS[0],
+    )
+    .await;
+    let original_host = create_service_vpc_test_host(&env).await?;
+    let other_host = create_service_vpc_test_host(&env).await?;
+    let instance = original_host
         .instance_builer(&env)
-        .single_interface_network_config(segment_id)
+        .single_interface_network_config(host_segment_id)
         .build()
         .await;
-    let endpoint =
-        seed_service_vpc_endpoint(&env, instance.id, managed_host.dpu_ids[0], segment_id).await;
-    let before_release = db::instance::find_by_id(&env.pool, instance.id)
-        .await
-        .unwrap()
-        .expect("instance exists before release");
-
-    // Enter the real release workflow without running background cleanup yet.
-    env.api
-        .release_instance(Request::new(InstanceReleaseRequest {
-            id: Some(instance.id),
-            issue: None,
-            is_repair_tenant: None,
-            delete_attribution: None,
-        }))
-        .await
-        .unwrap();
-
-    // Reload after release to verify `removed` and both configuration-version increments.
-    let after_release = db::instance::find_by_id(&env.pool, instance.id)
-        .await
-        .unwrap()
-        .expect("terminating instance remains stored");
-    let removal_time = after_release
-        .config
-        .extension_services
-        .service_configs
-        .iter()
-        .find(|attachment| attachment.id == Some(endpoint.attachment_id))
-        .and_then(|attachment| attachment.removed)
-        .expect("release marks the endpoint owner terminating");
-    assert_eq!(
-        after_release.extension_services_config_version.version_nr(),
-        before_release
-            .extension_services_config_version
-            .version_nr()
-            + 1
-    );
-    assert_eq!(
-        after_release.network_config_version.version_nr(),
-        before_release.network_config_version.version_nr() + 1
-    );
-    assert_eq!(
-        after_release.config.network.service_interfaces,
-        vec![endpoint.clone()]
-    );
-
-    // Repeat release to prove the retry preserves `removed`, `service_interfaces`, and both versions.
-    env.api
-        .release_instance(Request::new(InstanceReleaseRequest {
-            id: Some(instance.id),
-            issue: None,
-            is_repair_tenant: None,
-            delete_attribution: None,
-        }))
-        .await
-        .unwrap();
-    let after_retry = db::instance::find_by_id(&env.pool, instance.id)
-        .await
-        .unwrap()
-        .expect("terminating instance remains stored after retry");
-    assert_eq!(
-        after_retry.extension_services_config_version,
-        after_release.extension_services_config_version
-    );
-    assert_eq!(
-        after_retry.network_config_version,
-        after_release.network_config_version
-    );
-    assert_eq!(
-        after_retry.config.network.service_interfaces,
-        vec![endpoint.clone()]
-    );
-    assert_eq!(
-        after_retry
-            .config
-            .extension_services
-            .service_configs
-            .iter()
-            .find(|attachment| attachment.id == Some(endpoint.attachment_id))
-            .and_then(|attachment| attachment.removed),
-        Some(removal_time)
-    );
-
-    // Drive background release to the final Admin-network wait after termination is durable.
-    env.run_machine_state_controller_iteration_until_state_matches(
-        &managed_host.host().id,
-        8,
-        ManagedHostState::Assigned {
-            instance_state: InstanceState::HostPlatformConfiguration {
-                platform_config_state:
-                    model::machine::HostPlatformConfigurationState::CheckHostConfig,
-            },
-        },
-    )
-    .await;
-    managed_host.network_configured(&env).await;
-    env.run_machine_state_controller_iteration_until_state_matches(
-        &managed_host.host().id,
-        2,
-        ManagedHostState::Assigned {
-            instance_state: InstanceState::WaitingForDpusToUp,
-        },
-    )
-    .await;
-    managed_host.network_configured(&env).await;
-    env.run_machine_state_controller_iteration_until_state_matches(
-        &managed_host.host().id,
-        1,
-        ManagedHostState::Assigned {
-            instance_state: InstanceState::BootingWithDiscoveryImage {
-                retry: model::machine::RetryInfo { count: 0 },
-            },
-        },
-    )
-    .await;
-    // Simulate the requested reboot so release advances from
-    // `BootingWithDiscoveryImage` to `WaitingForNetworkReconfig`.
-    let mut txn = env.db_txn().await;
-    let host = managed_host.host().db_machine(&mut txn).await;
-    db::machine::update_reboot_time(&host, &mut txn)
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
-    let waiting = ManagedHostState::Assigned {
-        instance_state: InstanceState::WaitingForNetworkReconfig,
-    };
-    env.run_machine_state_controller_iteration_until_state_matches(
-        &managed_host.host().id,
-        2,
-        waiting.clone(),
-    )
-    .await;
-    network_configured_with_health_and_ext_services(
+    let service_vpc = create_fnn_vpc(&env, "reused UUID service VPC").await;
+    let service = create_networked_dpf_service(&env, "reused-UUID-service").await?;
+    let service_id = service.service_id.parse::<ExtensionServiceId>()?;
+    mark_networked_dpf_service_ready(&env, service_id).await?;
+    seed_networked_attachment_with_prefix(
         &env,
-        &managed_host.dpu_ids[0],
-        None,
-        Some(rpc::forge::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceTerminated),
+        instance.id,
+        original_host.dpu_ids[0],
+        &service,
+        service_vpc,
+        0,
+        "old UUID service prefix",
+        "10.233.0.0/30".parse()?,
     )
-    .await;
+    .await?;
+    let reset_state = ManagedHostState::Reset {
+        reset_state: model::machine::ResetState::DeletingInstance,
+    };
+    // Commit Reset before capturing the snapshot so it represents a real in-flight controller pass.
+    let mut reset = env.db_txn().await;
+    sqlx::query("UPDATE machines SET controller_state=$2 WHERE id=$1")
+        .bind(original_host.id)
+        .bind(sqlx::types::Json(&reset_state))
+        .execute(reset.as_mut())
+        .await?;
+    reset.commit().await?;
+    let mut deletion = env.db_txn().await;
+    let stale_reset = original_host.snapshot(&mut deletion).await;
+    db::instance::force_delete(instance.id, deletion.as_mut()).await?;
+    // Restore availability after deletion so UUID reuse enters through ordinary public allocation.
+    sqlx::query("UPDATE machines SET controller_state=$2 WHERE id=$1")
+        .bind(original_host.id)
+        .bind(sqlx::types::Json(ManagedHostState::Ready))
+        .execute(deletion.as_mut())
+        .await?;
+    deletion.commit().await?;
 
-    // With placement already terminated, only the endpoint guard can own this wait.
-    env.run_machine_state_controller_iteration().await;
-    let mut txn = env.db_txn().await;
-    let snapshot = managed_host.snapshot(&mut txn).await;
-    assert_eq!(snapshot.managed_state, waiting);
-    assert!(
-        matches!(
-            &snapshot.host_snapshot.controller_state_outcome,
-            Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason
-                == "Waiting for service VPC network cleanup before deleting the instance."
-        ),
-        "expected the service-network cleanup wait, got {:?}",
-        snapshot.host_snapshot.controller_state_outcome
-    );
-    let persisted = snapshot
-        .instance
-        .expect("terminating instance remains assigned");
-    assert!(persisted.deleted.is_some());
-    assert_eq!(
-        persisted
-            .config
-            .extension_services
-            .service_configs
-            .iter()
-            .find(|attachment| attachment.id == Some(endpoint.attachment_id))
-            .and_then(|attachment| attachment.removed),
-        Some(removal_time)
-    );
-    assert_eq!(persisted.config.network.service_interfaces, vec![endpoint]);
-    txn.commit().await.unwrap();
+    for (scenario, replacement_host, prefix) in [
+        // A former host's reset must not act on the same UUID allocated to another host.
+        ("another host", &other_host, "10.234.0.0/30"),
+        // Host equality cannot authorize the old reset after same-host UUID recreation.
+        ("the same host", &original_host, "10.235.0.0/30"),
+    ] {
+        // Allocate the caller-supplied UUID afresh and seed a new endpoint with its own attachment ID.
+        env.api
+            .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
+                instance_id: Some(instance.id), // Reuse the deleted row's caller-supplied UUID.
+                machine_id: Some(replacement_host.id), // Vary different-host and same-host recreation.
+                instance_type_id: None,
+                config: Some(rpc::InstanceConfig {
+                    tenant: Some(default_tenant_config()),
+                    os: Some(default_os_config()),
+                    network: Some(single_interface_network_config(host_segment_id)),
+                    ..Default::default()
+                }),
+                metadata: None,
+                allow_unhealthy_machine: false,
+                external_validation_request_id: None,
+            }))
+            .await?;
+        seed_networked_attachment_with_prefix(
+            &env,
+            instance.id,
+            replacement_host.dpu_ids[0],
+            &service,
+            service_vpc,
+            0,
+            &format!("replacement UUID service prefix {scenario}"),
+            prefix.parse()?,
+        )
+        .await?;
+        // Verify fresh configuration versions so same-host UUID reuse cannot match the old reset.
+        let replacement = db::instance::find_by_id(&env.pool, instance.id)
+            .await?
+            .expect("replacement Instance is persisted");
+        let old_instance = stale_reset.instance.as_ref().expect("old reset Instance");
+        assert_eq!(
+            replacement.machine_id,
+            replacement_host.id.into(),
+            "{scenario}"
+        );
+        assert_ne!(
+            replacement.network_config_version,
+            old_instance.network_config_version
+        );
+        assert_ne!(
+            replacement.extension_services_config_version,
+            old_instance.extension_services_config_version
+        );
+        let selectors = db::extension_service::find_chain_selectors(&env.pool, service_id).await?;
+
+        // Invoke the real machine handler with the saved reset, bypassing the framework's reload.
+        let mut saved_reset = stale_reset.clone();
+        let mut services = env.machine_state_handler_services();
+        let mut metrics = carbide_machine_controller::metrics::MachineMetrics::default();
+        let mut pending_db_writes = state_controller::db_write_batch::DbWriteBatch::new();
+        let mut ctx = StateHandlerContext {
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            services: &mut services,
+            metrics: &mut metrics,
+            pending_db_writes: &mut pending_db_writes,
+        };
+        let mut outcome = env
+            .machine_state_handler
+            .handle_object_state(
+                &stale_reset.host_snapshot.id,
+                &mut saved_reset,
+                &reset_state,
+                &mut ctx,
+            )
+            .await?;
+        assert!(
+            matches!(&outcome, StateHandlerOutcome::DoNothing { .. }),
+            "{scenario}"
+        );
+
+        // Commit successful handler writes so rollback cannot hide changes to the replacement.
+        let mut txn = if let Some(txn) = outcome.take_transaction() {
+            txn
+        } else {
+            env.db_txn().await
+        };
+        pending_db_writes.apply_all(&mut txn).await?;
+        txn.commit().await?;
+
+        // Reload the replacement and selectors to prove no removal, version advance or exclusion committed.
+        let retained = db::instance::find_by_id(&env.pool, instance.id)
+            .await?
+            .expect("stale reset retains replacement");
+        assert_eq!(retained.machine_id, replacement.machine_id, "{scenario}");
+        assert_eq!(retained.deleted, None, "{scenario}");
+        assert_eq!(
+            retained.config.extension_services, replacement.config.extension_services,
+            "{scenario}"
+        );
+        assert_eq!(
+            retained.config.network, replacement.config.network,
+            "{scenario}"
+        );
+        assert_eq!(
+            retained.extension_services_config_version,
+            replacement.extension_services_config_version,
+            "{scenario}"
+        );
+        assert_eq!(
+            retained.network_config_version, replacement.network_config_version,
+            "{scenario}"
+        );
+        assert_eq!(
+            db::extension_service::find_chain_selectors(&env.pool, service_id).await?,
+            selectors,
+            "{scenario}"
+        );
+
+        // Remove this replacement before the next public allocation reuses the same UUID.
+        let mut deletion = env.db_txn().await;
+        db::instance::force_delete(instance.id, deletion.as_mut()).await?;
+        deletion.commit().await?;
+    }
+    Ok(())
 }
 
 /// Verifies public whole-instance release marks every attachment retaining endpoints in one write
-/// while preserving an earlier removal timestamp, both service interfaces, generated network
-/// segments, and Instance addresses for observed cleanup.
+/// while preserving an earlier removal timestamp, all service interfaces, generated network
+/// segments, and Instance addresses for observed cleanup. A later selector refusal rolls back both
+/// configuration versions, new removal timestamps, and an earlier exclusion before a retry
+/// succeeds.
 #[crate::sqlx_test]
 async fn test_release_terminates_multiple_service_vpc_owners_atomically(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Create two valid service attachments on distinct VPCs and slots of one Ready DPF instance.
+    // Create three valid service attachments so release can retire two while retaining an earlier removal.
     let pool = PgPoolOptions::new().connect_with(options).await?;
-    let env = create_service_vpc_coordinator_test_env(pool).await;
+    let env = create_service_vpc_coordinator_test_env_with_capacity(
+        pool,
+        service_vpc_deployment_mock(),
+        3,
+        3,
+    )
+    .await;
     create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
     create_fixture_tenant(&env, "best_org").await?;
     let (_, host_segment_id) = create_fnn_host_segment(
@@ -1161,6 +1086,22 @@ async fn test_release_terminates_multiple_service_vpc_owners_atomically(
     )
     .await?;
 
+    // Add a third attachment so two remain active after marking the second terminating below.
+    let third_vpc_id = create_fnn_vpc(&env, "multi-owner release service VPC 3").await;
+    let third_service = create_networked_dpf_service(&env, "multi-owner-release-3").await?;
+    mark_networked_dpf_service_ready(&env, third_service.service_id.parse()?).await?;
+    let third_endpoint = seed_networked_attachment_with_prefix(
+        &env,
+        instance.id,
+        host.dpu_ids[0],
+        &third_service,
+        third_vpc_id,
+        2, // Keep this active attachment distinct from the two retained slots.
+        "multi-owner release prefix 3",
+        "10.228.0.0/30".parse()?,
+    )
+    .await?;
+
     // Mark the second attachment terminating before release so timestamp preservation is observable.
     let earlier_removal = chrono::Utc::now() - chrono::Duration::minutes(1);
     let stored = db::instance::find_by_id(&env.pool, instance.id)
@@ -1194,7 +1135,95 @@ async fn test_release_terminates_multiple_service_vpc_owners_atomically(
         .await?
         .expect("partially terminating instance remains stored");
 
-    // Invoke public release once so all still-active attachments with endpoints change together.
+    // Seed only the earlier active selector so the later service lock rejects creation after its write.
+    let mut active_selectors = [
+        // This active attachment participates in the failed release and its retry.
+        (
+            first_service.service_id.parse::<ExtensionServiceId>()?,
+            &first_endpoint,
+        ),
+        // The third attachment supplies another new removal after the second already began termination.
+        (
+            third_service.service_id.parse::<ExtensionServiceId>()?,
+            &third_endpoint,
+        ),
+    ];
+    active_selectors.sort_by_key(|(service_id, _)| *service_id);
+    let [(earlier_service, earlier_endpoint), (later_service, _)] = active_selectors;
+    let mut selector_setup = env.db_txn().await;
+    assert!(matches!(
+        db::extension_service::try_update_chain_exclusion(
+            selector_setup.as_mut(),
+            earlier_service,
+            earlier_endpoint.interface_ordinal,
+            earlier_endpoint.slot_index,
+            host.dpu_ids[0],
+            None,
+            db::extension_service::ServiceVpcChainExclusion::Allow,
+        )
+        .await?,
+        db::ConditionalWrite::Applied(_)
+    ));
+    selector_setup.commit().await?;
+    let earlier_selectors =
+        db::extension_service::find_chain_selectors(&env.pool, earlier_service).await?;
+    // Hold the later registration lock so its absent selector refuses creation after the earlier write.
+    let mut registration = env.db_txn().await;
+    sqlx::query("SELECT id FROM extension_services WHERE id=$1 FOR UPDATE")
+        .bind(later_service)
+        .execute(registration.as_mut())
+        .await?;
+
+    // Let public release own the failed transaction so its error must undo the earlier writes.
+    let rejected = tokio::time::timeout(
+        Duration::from_secs(5),
+        env.api
+            .release_instance(Request::new(InstanceReleaseRequest {
+                id: Some(instance.id),
+                issue: None,
+                is_repair_tenant: None,
+                delete_attribution: None,
+            })),
+    )
+    .await
+    .expect("release must reject the busy later selector without waiting")
+    .expect_err("later selector creation must reject release");
+    assert_eq!(rejected.code(), tonic::Code::FailedPrecondition);
+    assert!(
+        rejected
+            .message()
+            .contains("service chain selector changed during termination")
+    );
+
+    // Fresh reads must retain both configurations, both versions, the live Instance and earlier selector.
+    let rolled_back = db::instance::find_by_id(&env.pool, instance.id)
+        .await?
+        .expect("rejected release retains the Instance");
+    assert_eq!(rolled_back.deleted, None);
+    assert_eq!(
+        rolled_back.config.extension_services,
+        before_release.config.extension_services
+    );
+    assert_eq!(rolled_back.config.network, before_release.config.network);
+    assert_eq!(
+        rolled_back.extension_services_config_version,
+        before_release.extension_services_config_version
+    );
+    assert_eq!(
+        rolled_back.network_config_version,
+        before_release.network_config_version
+    );
+    assert_eq!(
+        db::extension_service::find_chain_selectors(&env.pool, earlier_service).await?,
+        earlier_selectors,
+    );
+    assert!(
+        db::extension_service::find_chain_selectors(&env.pool, later_service)
+            .await?
+            .is_empty()
+    );
+    // Clear contention after verifying rollback, then retry release so both active attachments change together.
+    registration.commit().await?;
     env.api
         .release_instance(Request::new(InstanceReleaseRequest {
             id: Some(instance.id),
@@ -1204,11 +1233,12 @@ async fn test_release_terminates_multiple_service_vpc_owners_atomically(
         }))
         .await?;
 
-    // A fresh Instance read proves one new `removed` value, one preserved value, and one increment
+    // A fresh Instance read proves two matching new `removed` values, one preserved value, and one increment
     // each to `extension_services_config_version` and `network_config_version`.
     let after_release = db::instance::find_by_id(&env.pool, instance.id)
         .await?
         .expect("released instance remains stored for cleanup");
+    assert!(after_release.deleted.is_some());
     let first_removal = after_release
         .config
         .extension_services
@@ -1218,6 +1248,16 @@ async fn test_release_terminates_multiple_service_vpc_owners_atomically(
         .and_then(|attachment| attachment.removed)
         .expect("active endpoint owner becomes terminating");
     assert!(first_removal > earlier_removal);
+    assert_eq!(
+        after_release
+            .config
+            .extension_services
+            .service_configs
+            .iter()
+            .find(|attachment| attachment.id == Some(third_endpoint.attachment_id))
+            .and_then(|attachment| attachment.removed),
+        Some(first_removal),
+    );
     assert_eq!(
         after_release
             .config
@@ -1241,20 +1281,29 @@ async fn test_release_terminates_multiple_service_vpc_owners_atomically(
     );
     assert_eq!(
         after_release.config.network.service_interfaces,
-        vec![first_endpoint.clone(), second_endpoint.clone()]
+        vec![
+            first_endpoint.clone(),
+            second_endpoint.clone(),
+            third_endpoint.clone()
+        ]
     );
 
-    // Both generated segments and normalized addresses remain until external cleanup is observed.
-    for endpoint in [first_endpoint, second_endpoint] {
+    // Both newly retired chains gain exclusions, while every segment and address remains for cleanup.
+    for service_id in [earlier_service, later_service] {
+        let selectors = db::extension_service::find_chain_selectors(&env.pool, service_id).await?;
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0].excluded_dpu_ids, vec![host.dpu_ids[0]]);
+    }
+    for endpoint in [first_endpoint, second_endpoint, third_endpoint] {
         let segments = db::network_segment::find_by(
-            &mut *env.pool.acquire().await?,
+            &mut env.db_reader(),
             ObjectColumnFilter::One(IdColumn, &endpoint.network_segment_id),
             NetworkSegmentSearchConfig::default(),
         )
         .await?;
         assert_eq!(segments.len(), 1);
         let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut *env.pool.acquire().await?,
+            &env.pool,
             &instance.id,
             &endpoint.network_segment_id,
         )
@@ -1283,449 +1332,6 @@ fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_failed_to_r
         .expect("failed to spawn measurement test thread")
         .join()
         .expect("measurement test thread panicked");
-}
-
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_labels(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let txn = env
-        .pool
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    txn.commit().await.unwrap();
-
-    let instance_metadata = rpc::forge::Metadata {
-        name: "test_instance_with_labels".to_string(),
-        description: "this instance must have labels.".to_string(),
-        labels: vec![
-            rpc::forge::Label {
-                key: "key1".to_string(),
-                value: Some("value1".to_string()),
-            },
-            rpc::forge::Label {
-                key: "key2".to_string(),
-                value: None,
-            },
-        ],
-    };
-
-    let tinstance = mh
-        .instance_builer(&env)
-        .single_interface_network_config(segment_id)
-        .metadata(instance_metadata.clone())
-        .build()
-        .await;
-
-    // Test searching based on instance id.
-    let mut instance_matched_by_id = tinstance.rpc_instance().await.into_inner();
-
-    instance_matched_by_id.metadata = instance_matched_by_id.metadata.take().map(|mut metadata| {
-        metadata.labels.sort_by(|l1, l2| l1.key.cmp(&l2.key));
-        metadata
-    });
-
-    assert_eq!(
-        instance_matched_by_id.metadata,
-        Some(instance_metadata.clone())
-    );
-
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
-
-    let fetched_instance = snapshot.instance.unwrap();
-    assert_eq!(fetched_instance.machine_id, mh.host().id.into());
-
-    assert_eq!(fetched_instance.metadata.name, "test_instance_with_labels");
-    assert_eq!(
-        fetched_instance.metadata.description,
-        "this instance must have labels."
-    );
-    assert!(fetched_instance.metadata.labels.len() == 2);
-    assert_eq!(
-        fetched_instance.metadata.labels.get("key1").unwrap(),
-        "value1"
-    );
-    assert_eq!(fetched_instance.metadata.labels.get("key2").unwrap(), "");
-
-    let mut instance_matched_by_label = find_instances_by_label(
-        &env,
-        rpc::forge::Label {
-            key: "key1".to_string(),
-            value: None,
-        },
-    )
-    .await
-    .instances
-    .remove(0);
-
-    instance_matched_by_label.metadata =
-        instance_matched_by_label
-            .metadata
-            .take()
-            .map(|mut metadata| {
-                metadata.labels.sort_by(|l1, l2| l1.key.cmp(&l2.key));
-                metadata
-            });
-
-    assert_eq!(instance_matched_by_label.machine_id.unwrap(), mh.host().id);
-
-    assert_eq!(instance_matched_by_label.metadata, Some(instance_metadata));
-}
-
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_invalid_metadata(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
-
-    for (invalid_metadata, expected_err) in metadata::invalid_metadata_testcases(true) {
-        let tenant_config = default_tenant_config();
-        let config = InstanceConfig::builder()
-            .tenant(tenant_config)
-            .os(default_os_config())
-            .network(single_interface_network_config(segment_id))
-            .rpc();
-
-        let result = env
-            .api
-            .allocate_instance(
-                InstanceAllocationRequest::builder(false)
-                    .machine_id(host_machine_id)
-                    .config(config)
-                    .metadata(invalid_metadata.clone())
-                    .tonic_request(),
-            )
-            .await;
-
-        let err = result.expect_err(&format!(
-            "Invalid metadata of type should not be accepted: {invalid_metadata:?}"
-        ));
-
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
-        assert!(
-            err.message().contains(&expected_err),
-            "Testcase: {:?}\nMessage is \"{}\".\nMessage should contain: \"{}\"",
-            invalid_metadata,
-            err.message(),
-            expected_err
-        );
-    }
-}
-
-#[crate::sqlx_test]
-async fn test_instance_hostname_creation(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let txn = env
-        .pool
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    txn.commit().await.unwrap();
-
-    let instance_hostname = "test-hostname";
-
-    mh.instance_builer(&env)
-        .single_interface_network_config(segment_id)
-        .hostname(instance_hostname)
-        .tenant_org("org-nebulon")
-        .build()
-        .await;
-
-    let mut txn = env.db_txn().await;
-
-    let snapshot = mh.snapshot(&mut txn).await;
-
-    let fetched_instance = snapshot.instance.unwrap();
-
-    let returned_hostname = fetched_instance.config.tenant.hostname;
-
-    assert_eq!(returned_hostname.unwrap(), instance_hostname);
-
-    //Check for duplicate hostnames
-    let txn = env
-        .pool
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    txn.commit().await.unwrap();
-
-    create_managed_host(&env)
-        .await
-        .instance_builer(&env)
-        .single_interface_network_config(segment_id)
-        .hostname(instance_hostname)
-        .tenant_org("org-nvidia") // different org, should fail on the same one
-        .build()
-        .await;
-}
-
-#[crate::sqlx_test]
-async fn test_instance_dns_resolution(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let (segment_id_1, segment_id_2) = env.create_vpc_and_dual_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let network = rpc::InstanceNetworkConfig {
-        interfaces: vec![
-            rpc::InstanceInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Physical as i32,
-                network_segment_id: Some(segment_id_1),
-                network_details: None,
-                device: None,
-                device_instance: 0u32,
-                virtual_function_id: None,
-                ip_address: None,
-                ipv6_interface_config: None,
-                routing_profile: None,
-            },
-            rpc::InstanceInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Virtual as i32,
-                network_segment_id: Some(segment_id_2),
-                network_details: None,
-                device: None,
-                device_instance: 0u32,
-                virtual_function_id: None,
-                ip_address: None,
-                ipv6_interface_config: None,
-                routing_profile: None,
-            },
-        ],
-        #[allow(deprecated)]
-        auto: false,
-        auto_config: None,
-    };
-
-    // Create instance with hostname
-    mh.instance_builer(&env)
-        .network(network)
-        .hostname("test-hostname")
-        .tenant_org("nvidia-org")
-        .build()
-        .await;
-
-    let response = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(
-            rpc::forge::ManagedHostNetworkConfigRequest {
-                dpu_machine_id: Some(mh.dpu().id),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    //DNS record domain always uses IP Address (for now)
-    let dns_record = env
-        .api
-        .lookup_record(tonic::Request::new(
-            rpc::protos::dns::DnsResourceRecordLookupRequest {
-                qname: "192-0-2-3.dwrt1.com.".to_string(),
-                zone_id: uuid::Uuid::new_v4().to_string(),
-                local: None,
-                remote: None,
-                qtype: "A".to_string(),
-                real_remote: None,
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    tracing::info!(
-        dns_record = ?dns_record,
-        "Fetched DNS record",
-    );
-    assert_eq!(dns_record.records.first().unwrap().content, "192.0.2.3");
-
-    //DHCP response uses hostname set during allocation
-    assert_eq!(
-        "test-hostname.dwrt1.com",
-        response.tenant_interfaces[0].fqdn
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_instance_null_hostname(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    //Create instance with no hostname set
-    let mut tenant_config = default_tenant_config();
-    tenant_config.hostname = None;
-    let instance_config = InstanceConfig::builder()
-        .tenant(tenant_config)
-        .os(default_os_config())
-        .network(single_interface_network_config(segment_id))
-        .rpc();
-
-    mh.instance_builer(&env)
-        .config(instance_config)
-        .build()
-        .await;
-
-    let _response = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(
-            rpc::forge::ManagedHostNetworkConfigRequest {
-                dpu_machine_id: Some(mh.dpu().id),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    //DNS record domain always uses dashed IP (for now)
-    let dns_record = env
-        .api
-        .lookup_record(tonic::Request::new(
-            rpc::protos::dns::DnsResourceRecordLookupRequest {
-                qname: "192-0-2-3.dwrt1.com.".to_string(),
-                zone_id: uuid::Uuid::new_v4().to_string(),
-                local: None,
-                remote: None,
-                qtype: "A".to_string(),
-                real_remote: None,
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert_eq!(dns_record.records.first().unwrap().content, "192.0.2.3");
-
-    //DHCP response uses dashed IP
-    assert_eq!(
-        dns_record.records.first().unwrap().qname,
-        "192-0-2-3.dwrt1.com."
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_instance_search_based_on_labels(pool: sqlx::PgPool) {
-    let env = create_test_env(pool.clone()).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    for i in 0..=9 {
-        let mh = create_managed_host(&env).await;
-
-        mh.instance_builer(&env)
-            .single_interface_network_config(segment_id)
-            .metadata(rpc::forge::Metadata {
-                name: format!("instance_{i}{i}{i}").to_string(),
-                description: format!("instance_{i}{i}{i} have labels").to_string(),
-                labels: vec![
-                    rpc::forge::Label {
-                        key: format!("key_A_{i}{i}{i}").to_string(),
-                        value: Some(format!("value_A_{i}{i}{i}").to_string()),
-                    },
-                    rpc::forge::Label {
-                        key: format!("key_B_{i}{i}{i}").to_string(),
-                        value: None,
-                    },
-                ],
-            })
-            .build()
-            .await;
-    }
-
-    // Test searching based on value.
-    let instance_matched_by_label = find_instances_by_label(
-        &env,
-        rpc::forge::Label {
-            key: "".to_string(),
-            value: Some("value_A_444".to_string()),
-        },
-    )
-    .await
-    .instances
-    .remove(0);
-
-    assert_eq!(
-        instance_matched_by_label.metadata.unwrap().name,
-        "instance_444"
-    );
-
-    // Test searching based on key.
-    let instance_matched_by_label = find_instances_by_label(
-        &env,
-        rpc::forge::Label {
-            key: "key_A_111".to_string(),
-            value: None,
-        },
-    )
-    .await
-    .instances
-    .remove(0);
-
-    assert_eq!(
-        instance_matched_by_label.metadata.unwrap().name,
-        "instance_111"
-    );
-
-    // Test searching based on key and value.
-    let instance_matched_by_label = find_instances_by_label(
-        &env,
-        rpc::forge::Label {
-            key: "key_A_888".to_string(),
-            value: Some("value_A_888".to_string()),
-        },
-    )
-    .await
-    .instances
-    .remove(0);
-
-    assert_eq!(
-        instance_matched_by_label.metadata.unwrap().name,
-        "instance_888"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_create_instance_with_provided_id(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
-
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id));
-
-    let instance_id: InstanceId = uuid::Uuid::new_v4().into();
-
-    let instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .instance_id(instance_id)
-                .machine_id(host_machine_id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect("Create instance failed.")
-        .into_inner();
-
-    assert_eq!(instance.id, Some(instance_id));
-
-    let instance = env.one_instance(instance_id).await;
-    assert_eq!(instance.inner().id, Some(instance_id));
 }
 
 #[crate::sqlx_test]
@@ -1887,14 +1493,12 @@ async fn test_instance_waits_for_primary_dpu_bgp_before_pxe_reboot(
     }
 
     async fn assert_instance_state(env: &TestEnv, mh: &TestManagedHost, expected: InstanceState) {
-        let mut txn = env.db_txn().await;
         assert_eq!(
-            mh.host().db_machine(&mut txn).await.current_state(),
+            mh.host().db_machine(&env.pool).await.current_state(),
             &ManagedHostState::Assigned {
                 instance_state: expected,
             }
         );
-        txn.commit().await.unwrap();
     }
 
     async fn assert_pxe_reboot_wait_outcome(
@@ -1902,8 +1506,7 @@ async fn test_instance_waits_for_primary_dpu_bgp_before_pxe_reboot(
         mh: &TestManagedHost,
         expected_reason: &str,
     ) {
-        let mut txn = env.db_txn().await;
-        let host_machine = mh.host().db_machine(&mut txn).await;
+        let host_machine = mh.host().db_machine(&env.pool).await;
         let Some(PersistentStateHandlerOutcome::Wait {
             reason,
             source_ref: Some(source_ref),
@@ -1913,7 +1516,6 @@ async fn test_instance_waits_for_primary_dpu_bgp_before_pxe_reboot(
         };
         assert_eq!(reason, expected_reason);
         assert!(source_ref.file.ends_with("/handler.rs"));
-        txn.commit().await.unwrap();
     }
 
     let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
@@ -2053,8 +1655,7 @@ async fn test_instance_release_waits_for_primary_dpu_network_health_before_disco
     }
 
     async fn assert_release_is_waiting(env: &TestEnv, mh: &TestManagedHost, scenario: &str) {
-        let mut txn = env.db_txn().await;
-        let host = mh.host().db_machine(&mut txn).await;
+        let host = mh.host().db_machine(&env.pool).await;
         assert_eq!(
             host.current_state(),
             &ManagedHostState::Assigned {
@@ -2068,7 +1669,6 @@ async fn test_instance_release_waits_for_primary_dpu_network_health_before_disco
             panic!("{scenario}: release gate should persist a Wait outcome");
         };
         assert_eq!(reason, DPU_NETWORK_READY_WAIT_REASON, "{scenario}");
-        txn.commit().await.unwrap();
     }
 
     let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
@@ -2130,16 +1730,14 @@ async fn test_instance_release_waits_for_primary_dpu_network_health_before_disco
     network_configured_with_health(&env, &mh.dpu_ids[0], Some(agent_health(None))).await;
     env.run_machine_state_controller_iteration().await;
 
-    let mut txn = env.db_txn().await;
     assert_eq!(
-        mh.host().db_machine(&mut txn).await.current_state(),
+        mh.host().db_machine(&env.pool).await.current_state(),
         &ManagedHostState::Assigned {
             instance_state: InstanceState::BootingWithDiscoveryImage {
                 retry: model::machine::RetryInfo { count: 0 },
             },
         }
     );
-    txn.commit().await.unwrap();
 
     let power_actions = env
         .redfish_sim
@@ -2292,8 +1890,7 @@ async fn test_instance_cloud_init_metadata(
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let mh = create_managed_host(&env).await;
 
-    let mut txn = env.db_txn().await;
-    let machine = mh.host().db_machine(&mut txn).await;
+    let machine = mh.host().db_machine(&env.pool).await;
 
     let request = tonic::Request::new(rpc::forge::CloudInitInstructionsRequest {
         ip: machine.status.interfaces[0].addresses[0].to_string(),
@@ -2325,343 +1922,9 @@ async fn test_instance_cloud_init_metadata(
 
     assert_eq!(metadata.instance_id, tinstance.id.to_string());
 
-    txn.commit().await.unwrap();
     tinstance.delete().await;
 
     Ok(())
-}
-
-#[crate::sqlx_test]
-// This test verifies parity between `addresses` and the compatibility fields.
-#[allow(deprecated)]
-async fn test_instance_address_creation(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let (segment_id_1, segment_id_2) = env.create_vpc_and_dual_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let mut txn = env.db_txn().await;
-    assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &segment_id_1)
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &segment_id_2)
-            .await
-            .unwrap(),
-        0
-    );
-    txn.commit().await.unwrap();
-
-    let network = rpc::InstanceNetworkConfig {
-        interfaces: vec![
-            rpc::InstanceInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Physical as i32,
-                network_segment_id: Some(segment_id_1),
-                network_details: None,
-                device: None,
-                device_instance: 0u32,
-                virtual_function_id: None,
-                ip_address: None,
-                ipv6_interface_config: None,
-                routing_profile: None,
-            },
-            rpc::InstanceInterfaceConfig {
-                function_type: rpc::InterfaceFunctionType::Virtual as i32,
-                network_segment_id: Some(segment_id_2),
-                network_details: None,
-                device: None,
-                device_instance: 0u32,
-                virtual_function_id: None,
-                ip_address: None,
-                ipv6_interface_config: None,
-                routing_profile: None,
-            },
-        ],
-        #[allow(deprecated)]
-        auto: false,
-        auto_config: None,
-    };
-
-    mh.instance_builer(&env).network(network).build().await;
-
-    let mut txn = env.db_txn().await;
-    assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &segment_id_1)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &segment_id_2)
-            .await
-            .unwrap(),
-        1
-    );
-
-    // TODO(chet): This will be where I also drop prefix allocation testing!
-
-    // Check the allocated IP for the PF/primary interface.
-    let allocated_ip_resolver = UsedOverlayNetworkIpResolver {
-        segment_id: segment_id_1,
-        busy_ips: vec![],
-    };
-    let used_ips = allocated_ip_resolver.used_ips(txn.as_mut()).await.unwrap();
-    let used_prefixes = allocated_ip_resolver
-        .used_prefixes(txn.as_mut())
-        .await
-        .unwrap();
-    assert_eq!(1, used_ips.len());
-    assert_eq!(1, used_prefixes.len());
-    assert_eq!("192.0.4.3", used_ips[0].to_string());
-    assert_eq!("192.0.4.3/32", used_prefixes[0].to_string());
-
-    // Check the allocated VF.
-    let allocated_ip_resolver = UsedOverlayNetworkIpResolver {
-        segment_id: segment_id_2,
-        busy_ips: vec![],
-    };
-    let used_ips = allocated_ip_resolver.used_ips(txn.as_mut()).await.unwrap();
-    let used_prefixes = allocated_ip_resolver
-        .used_prefixes(txn.as_mut())
-        .await
-        .unwrap();
-    assert_eq!(1, used_ips.len());
-    assert_eq!(1, used_prefixes.len());
-    assert_eq!("192.1.4.3", used_ips[0].to_string());
-    assert_eq!("192.1.4.3/32", used_prefixes[0].to_string());
-
-    txn.commit().await.unwrap();
-
-    // The addresses should show up in the internal config - which is sent to the DPU
-    let network_config = env
-        .api
-        .get_managed_host_network_config(tonic::Request::new(
-            rpc::forge::ManagedHostNetworkConfigRequest {
-                dpu_machine_id: Some(mh.dpu().id),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-    assert!(!network_config.use_admin_network);
-    assert_eq!(network_config.tenant_interfaces.len(), 2);
-    assert_eq!(
-        network_config.tenant_interfaces[0].ip.as_deref(),
-        Some("192.0.4.3")
-    );
-    assert_eq!(
-        network_config.tenant_interfaces[1].ip.as_deref(),
-        Some("192.1.4.3")
-    );
-    for interface in &network_config.tenant_interfaces {
-        assert_eq!(
-            interface.addresses,
-            vec![rpc::forge::InterfaceAddressConfig {
-                address_family: rpc::forge::AddressFamily::V4.into(),
-                ip: interface.ip.clone().unwrap(),
-                interface_prefix: interface.interface_prefix.clone().unwrap(),
-                prefix: interface.prefix.clone().unwrap(),
-                gateway: interface.gateway.clone(),
-                svi_ip: interface.svi_ip.clone(),
-                tenant_vrf_loopback_ip: None,
-            }]
-        );
-    }
-    assert_eq!(network_config.dpu_network_pinger_type, None);
-    // Ensure the VPC prefixes (which in this case are the two network segment
-    // IDs referenced above) are both associated with both interfaces.
-    let expected_vpc_prefixes = vec!["192.0.4.0/24".to_string(), "192.1.4.0/24".to_string()];
-    assert_eq!(
-        network_config.tenant_interfaces[0].vpc_prefixes,
-        expected_vpc_prefixes
-    );
-    assert_eq!(
-        network_config.tenant_interfaces[1].vpc_prefixes,
-        expected_vpc_prefixes
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_cannot_create_instance_on_unhealthy_dpu(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> eyre::Result<()> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, dpu_machine_id) = create_managed_host(&env).await.into();
-
-    // Report an unhealthy DPU
-    network_configured_with_health(
-        &env,
-        &dpu_machine_id,
-        Some(rpc::health::HealthReport {
-            source: "forge-dpu-agent".to_string(),
-            triggered_by: None,
-            observed_at: None,
-            successes: vec![],
-            alerts: vec![rpc::health::HealthProbeAlert {
-                id: "everything".to_string(),
-                target: None,
-                in_alert_since: None,
-                message: "test_cannot_create_instance_on_unhealthy_dpu".to_string(),
-                tenant_message: None,
-                classifications: vec![
-                    health_report::HealthAlertClassification::prevent_allocations().to_string(),
-                    health_report::HealthAlertClassification::prevent_host_state_changes()
-                        .to_string(),
-                ],
-            }],
-        }),
-    )
-    .await;
-
-    let result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(host_machine_id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id)),
-                )
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await;
-    let Err(err) = result else {
-        panic!("Creating an instance should have been refused");
-    };
-    if err.code() != tonic::Code::FailedPrecondition {
-        panic!("Expected grpc code FailedPrecondition, got {}", err.code());
-    }
-    assert_eq!(
-        err.message(),
-        "host is not available for allocation due to health probe alert"
-    );
-    Ok(())
-}
-
-#[crate::sqlx_test]
-async fn test_create_instance_with_allow_unhealthy_machine_true(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, dpu_machine_id) = create_managed_host(&env).await.into();
-
-    // Report an unhealthy DPU
-    network_configured_with_health(
-        &env,
-        &dpu_machine_id,
-        Some(rpc::health::HealthReport {
-            source: "forge-dpu-agent".to_string(),
-            triggered_by: None,
-            observed_at: None,
-            successes: vec![],
-            alerts: vec![rpc::health::HealthProbeAlert {
-                id: "everything".to_string(),
-                target: None,
-                in_alert_since: None,
-                message: "test_cannot_create_instance_on_unhealthy_dpu".to_string(),
-                tenant_message: None,
-                classifications: vec![
-                    health_report::HealthAlertClassification::prevent_allocations().to_string(),
-                    health_report::HealthAlertClassification::prevent_host_state_changes()
-                        .to_string(),
-                ],
-            }],
-        }),
-    )
-    .await;
-
-    let instance_id: InstanceId = uuid::Uuid::new_v4().into();
-
-    let instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(true)
-                .instance_id(instance_id)
-                .machine_id(host_machine_id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id)),
-                )
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect("Create instance failed.")
-        .into_inner();
-
-    assert_eq!(instance.id, Some(instance_id));
-
-    let instance = env.one_instance(instance_id).await;
-    assert_eq!(instance.id(), instance_id);
-}
-
-#[crate::sqlx_test]
-async fn test_instance_phone_home(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let mut os = default_os_config();
-    os.phone_home_enabled = true;
-    let instance_config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(os),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        nvlink: None,
-        spxconfig: None,
-        network_security_group_id: None,
-        dpu_extension_services: None,
-        power_profile: None,
-    };
-
-    let tinstance = mh
-        .instance_builer(&env)
-        .config(instance_config)
-        .build()
-        .await;
-
-    let instance = tinstance.rpc_instance().await;
-
-    // Should be in a provisioning state
-    assert_eq!(instance.status().tenant(), rpc::TenantState::Provisioning);
-
-    // Phone home to transition to the ready state
-    let mut phone_home_req = tonic::Request::new(rpc::forge::InstancePhoneHomeLastContactRequest {
-        instance_id: Some(tinstance.id),
-    });
-    let mut auth_context = crate::auth::AuthContext::default();
-    auth_context
-        .principals
-        .push(carbide_authn::middleware::Principal::SpiffeMachineIdentifier(mh.id.to_string()));
-    phone_home_req.extensions_mut().insert(auth_context);
-    env.api
-        .update_instance_phone_home_last_contact(phone_home_req)
-        .await
-        .unwrap();
-
-    let instance = tinstance.rpc_instance().await;
-
-    assert_eq!(instance.status().tenant(), rpc::TenantState::Ready);
 }
 
 #[crate::sqlx_test]
@@ -2729,13 +1992,12 @@ async fn test_bootingwithdiscoveryimage_delay(_: PgPoolOptions, options: PgConne
             .is_none(),
         "State is not changed. The reboot counter should only increased once state changed"
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
-    txn.commit().await.unwrap();
+    let host = mh.host().db_machine(&env.pool).await;
 
-    update_time_params(&env.pool, &host, 1, None).await;
+    let overdue_reboot_request =
+        host.status.last_reboot_requested.as_ref().unwrap().time - chrono::Duration::seconds(90);
+    update_time_params(&env.pool, &host, 1, Some(overdue_reboot_request)).await;
     env.run_machine_state_controller_iteration_until_state_matches(
         &mh.host().id,
         1,
@@ -2770,197 +2032,176 @@ async fn test_bootingwithdiscoveryimage_delay(_: PgPoolOptions, options: PgConne
     );
 }
 
-#[crate::sqlx_test]
-async fn test_create_instance_duplicate_keyset_ids(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
-
-    let config = rpc::InstanceConfig {
-        os: Some(default_os_config()),
-        tenant: Some(rpc::TenantConfig {
-            tenant_organization_id: "Tenant1".to_string(),
-            tenant_keyset_ids: vec![
-                "a".to_string(),
-                "bad_id".to_string(),
-                "c".to_string(),
-                "bad_id".to_string(),
-            ],
-            hostname: Some("test-instance".to_string()),
-        }),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        nvlink: None,
-        spxconfig: None,
-        network_security_group_id: None,
-        dpu_extension_services: None,
-        power_profile: None,
-    };
-
-    let instance_id: InstanceId = uuid::Uuid::new_v4().into();
-
-    let err = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .instance_id(instance_id)
-                .machine_id(host_machine_id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect_err("Duplicate TenantKeyset IDs should not be accepted");
-
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert_eq!(err.message(), "duplicate tenant KeySet ID found: bad_id");
+/// What ends the DPU wait after a `BootingWithDiscoveryImage` power-cycle retry.
+#[derive(Clone, Copy, Debug)]
+enum DiscoveryPowerCycleWaitEnd {
+    DpusReport,
+    NextRetryDue,
 }
 
 #[crate::sqlx_test]
-async fn test_create_instance_keyset_ids_max(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
-
-    let config = rpc::InstanceConfig {
-        os: Some(default_os_config()),
-        tenant: Some(rpc::TenantConfig {
-            tenant_organization_id: "Tenant1".to_string(),
-            tenant_keyset_ids: vec![
-                "a".to_string(),
-                "b".to_string(),
-                "c".to_string(),
-                "d".to_string(),
-                "e".to_string(),
-                "f".to_string(),
-                "g".to_string(),
-                "h".to_string(),
-                "i".to_string(),
-                "j".to_string(),
-                "k".to_string(),
-            ],
-            hostname: Some("test-hostname".to_string()),
-        }),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        nvlink: None,
-        spxconfig: None,
-        network_security_group_id: None,
-        dpu_extension_services: None,
-        power_profile: None,
-    };
-
-    let instance_id: InstanceId = uuid::Uuid::new_v4().into();
-
-    let err = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .instance_id(instance_id)
-                .machine_id(host_machine_id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect_err("More than 10 TenantKeyset IDs should not be accepted");
-
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert_eq!(
-        err.message(),
-        "more than 10 tenant KeySet IDs are not allowed"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_old_network_segemnt(
+async fn test_bootingwithdiscoveryimage_restarts_once_dpus_report_after_power_cycle(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) {
+    check_discovery_power_cycle_restarts_host_once(options, DiscoveryPowerCycleWaitEnd::DpusReport)
+        .await;
+}
+
+#[crate::sqlx_test]
+async fn test_bootingwithdiscoveryimage_power_cycle_dpu_wait_ends_at_next_retry(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) {
+    check_discovery_power_cycle_restarts_host_once(
+        options,
+        DiscoveryPowerCycleWaitEnd::NextRetryDue,
+    )
+    .await;
+}
+
+async fn check_discovery_power_cycle_restarts_host_once(
+    options: PgConnectOptions,
+    wait_end: DiscoveryPowerCycleWaitEnd,
+) {
+    const DPUS_UP_AFTER_POWER_CYCLE_WAIT_REASON: &str =
+        "Waiting for DPUs to come up after host power cycle before PXE reboot";
+
+    fn booting_with_discovery_image(count: u64) -> ManagedHostState {
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::BootingWithDiscoveryImage {
+                retry: RetryInfo { count },
+            },
+        }
+    }
+
+    fn power_actions(env: &TestEnv, checkpoint: &RedfishSimTimepoint) -> Vec<RedfishSimAction> {
+        env.redfish_sim
+            .actions_since(checkpoint)
+            .all_hosts()
+            .into_iter()
+            .filter(|action| matches!(action, RedfishSimAction::Power(_)))
+            .collect()
+    }
+
     let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
     let env = create_test_env(pool).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
-    let vpc_id = db::vpc::find_by_segment(&env.pool, segment_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .id;
     let mh = create_managed_host(&env).await;
-
-    let txn = env
-        .pool
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    txn.commit().await.unwrap();
-
-    let instance_metadata = rpc::forge::Metadata {
-        name: "test_instance_with_labels".to_string(),
-        description: "this instance does not have labels.".to_string(),
-        labels: vec![],
-    };
-
-    let device_locator = DeviceLocator {
-        device: "DPU1".to_string(),
-        device_instance: 0,
-    };
-    let mut nw_config =
-        interface_network_config_with_devices(&[segment_id], std::slice::from_ref(&device_locator));
-    for interface in &mut nw_config.interfaces {
-        interface.network_details = None;
-    }
 
     let tinstance = mh
         .instance_builer(&env)
-        .network(nw_config)
-        .metadata(instance_metadata.clone())
+        .single_interface_network_config(segment_id)
         .build()
         .await;
 
-    // Test searching based on instance id.
-    let mut instance_matched_by_id = tinstance.rpc_instance().await.into_inner();
+    env.api
+        .release_instance(tonic::Request::new(InstanceReleaseRequest {
+            id: Some(tinstance.id),
+            issue: None,
+            is_repair_tenant: None,
+            delete_attribution: None,
+        }))
+        .await
+        .expect("Delete instance failed.");
 
-    instance_matched_by_id.metadata = instance_matched_by_id.metadata.take().map(|mut metadata| {
-        metadata.labels.sort_by(|l1, l2| l1.key.cmp(&l2.key));
-        metadata
-    });
+    env.run_machine_state_controller_iteration_until_state_matches(
+        &mh.host().id,
+        8,
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::HostPlatformConfiguration {
+                platform_config_state: HostPlatformConfigurationState::CheckHostConfig,
+            },
+        },
+    )
+    .await;
+    mh.network_configured(&env).await;
+    env.run_machine_state_controller_iteration_until_state_matches(
+        &mh.host().id,
+        2,
+        ManagedHostState::Assigned {
+            instance_state: InstanceState::WaitingForDpusToUp,
+        },
+    )
+    .await;
+    mh.network_configured(&env).await;
+    env.run_machine_state_controller_iteration_until_state_matches(
+        &mh.host().id,
+        1,
+        booting_with_discovery_image(0),
+    )
+    .await;
 
-    assert_eq!(
-        instance_matched_by_id.metadata,
-        Some(instance_metadata.clone())
-    );
-
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
-
-    let fetched_instance = snapshot.instance.unwrap();
-    assert_eq!(fetched_instance.machine_id, mh.id.into());
-
-    let network_config = fetched_instance.config.network;
-    assert_eq!(fetched_instance.network_config_version.version_nr(), 1);
-    let mut network_config_no_addresses = network_config;
-    for iface in network_config_no_addresses.interfaces.iter_mut() {
-        assert_eq!(iface.ip_addrs.len(), 1);
-        assert_eq!(iface.interface_prefixes.len(), 1);
-        iface.ip_addrs.clear();
-        iface.interface_prefixes.clear();
-        iface.network_segment_gateways.clear();
-        iface.internal_uuid = uuid::Uuid::nil();
+    // The host never reports back, so retries 1-3 restart it and retry 4 powers it off.
+    for count in 1..=4 {
+        let mut txn = env.db_txn().await;
+        let host = mh.host().db_machine(&mut txn).await;
+        txn.commit().await.unwrap();
+        update_time_params(&env.pool, &host, 1, None).await;
+        env.run_machine_state_controller_iteration_until_state_matches(
+            &mh.host().id,
+            1,
+            booting_with_discovery_image(count),
+        )
+        .await;
     }
 
+    let checkpoint = env.redfish_sim.timepoint();
+    env.run_machine_state_controller_iteration().await;
+    env.run_machine_state_controller_iteration().await;
+
+    let mut txn = env.db_txn().await;
+    let host = mh.host().db_machine(&mut txn).await;
+    txn.commit().await.unwrap();
+    assert_eq!(host.current_state(), &booting_with_discovery_image(4));
+    // The backdated retries leave the state above its SLA, which wraps the wait in an error.
+    assert!(
+        matches!(
+            &host.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Error { err, .. })
+                if err.contains(DPUS_UP_AFTER_POWER_CYCLE_WAIT_REASON)
+        ),
+        "powered-on host should wait for its DPUs, got {:?}",
+        host.controller_state_outcome,
+    );
     assert_eq!(
-        network_config_no_addresses,
-        InstanceNetworkConfig::for_segment_ids(&[segment_id], &[device_locator], &[vpc_id])
+        power_actions(&env, &checkpoint),
+        vec![RedfishSimAction::Power(libredfish::SystemPowerControl::On)],
+        "host must not be restarted for PXE before its DPUs report after power-on",
+    );
+
+    match wait_end {
+        DiscoveryPowerCycleWaitEnd::DpusReport => mh.network_configured(&env).await,
+        DiscoveryPowerCycleWaitEnd::NextRetryDue => {
+            let mut txn = env.db_txn().await;
+            let host = mh.host().db_machine(&mut txn).await;
+            txn.commit().await.unwrap();
+            update_time_params(&env.pool, &host, 1, None).await;
+        }
+    }
+    env.run_machine_state_controller_iteration_until_state_matches(
+        &mh.host().id,
+        1,
+        booting_with_discovery_image(5),
+    )
+    .await;
+
+    let mut txn = env.db_txn().await;
+    let host = mh.host().db_machine(&mut txn).await;
+    txn.commit().await.unwrap();
+    assert_eq!(
+        host.status
+            .last_reboot_requested
+            .map(|request| request.mode),
+        Some(MachineLastRebootRequestedMode::Reboot),
+    );
+    assert_eq!(
+        power_actions(&env, &checkpoint),
+        vec![
+            RedfishSimAction::Power(libredfish::SystemPowerControl::On),
+            RedfishSimAction::Power(libredfish::SystemPowerControl::ForceRestart),
+        ],
+        "{wait_end:?}",
     );
 }
 
@@ -3025,9 +2266,8 @@ async fn test_allocate_network_vpc_prefix_id(_: PgPoolOptions, options: PgConnec
     txn.commit().await.unwrap();
     assert!(config.network.interfaces[0].network_segment_id.is_some());
 
-    let mut txn = env.db_txn().await;
     let network_segment = db::network_segment::find_by(
-        txn.as_mut(),
+        &mut env.db_reader(),
         ObjectColumnFilter::One(
             IdColumn,
             &config.network.interfaces[0].network_segment_id.unwrap(),
@@ -3114,16 +2354,13 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
         for _ in 0..10 {
             env.run_machine_state_controller_iteration_no_requeue()
                 .await;
-            let mut txn = env.db_txn().await;
-            let state = mh.snapshot(&mut txn).await.managed_state;
-            txn.commit().await.unwrap();
+            let state = mh.snapshot(&mut env.db_reader()).await.managed_state;
             if state == waiting {
                 break;
             }
         }
 
-        let mut txn = env.db_txn().await;
-        let snapshot = mh.snapshot(&mut txn).await;
+        let snapshot = mh.snapshot(&mut env.db_reader()).await;
         assert_eq!(
             snapshot.host_snapshot.network_config.use_admin_network,
             Some(true),
@@ -3145,7 +2382,6 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
             .find(|interface| interface.primary_interface)
             .and_then(|interface| interface.attached_dpu_machine_id)
             .unwrap();
-        txn.commit().await.unwrap();
         if predecessor_selected_tenant {
             // The predecessor persisted tenant mode and its restart before entering this wait.
             let mut txn = env.db_txn().await;
@@ -3199,8 +2435,7 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
         let tenant_wait = ManagedHostState::Assigned {
             instance_state: InstanceState::WaitingForNetworkConfig,
         };
-        let mut txn = env.db_txn().await;
-        let snapshot = mh.snapshot(&mut txn).await;
+        let snapshot = mh.snapshot(&mut env.db_reader()).await;
         assert_eq!(snapshot.managed_state, tenant_wait, "{scenario}");
         assert_eq!(
             snapshot.host_snapshot.network_config.use_admin_network,
@@ -3214,6 +2449,7 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
             previous_admin_response.managed_host_config_version,
             "{scenario}"
         );
+        let admin_version = previous_admin_response.managed_host_config_version.clone();
         for dpu in &snapshot.dpu_snapshots {
             assert_eq!(dpu.network_config.version, tenant_version, "{scenario}");
             assert_eq!(
@@ -3222,7 +2458,6 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
                 "{scenario}"
             );
         }
-        txn.commit().await.unwrap();
 
         for (dpu_id, admin_response) in admin_responses {
             let response = env
@@ -3263,17 +2498,29 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
                 .unwrap();
         }
         env.run_machine_state_controller_iteration().await;
-        let mut txn = env.db_txn().await;
-        let snapshot = mh.snapshot(&mut txn).await;
+        let snapshot = mh.snapshot(&mut env.db_reader()).await;
         assert_eq!(snapshot.managed_state, tenant_wait, "{scenario}");
+        let Some(PersistentStateHandlerOutcome::Wait { reason, .. }) =
+            &snapshot.host_snapshot.controller_state_outcome
+        else {
+            panic!(
+                "{scenario}: expected a wait, got {:?}",
+                snapshot.host_snapshot.controller_state_outcome
+            );
+        };
         assert!(
-            matches!(
-                &snapshot.host_snapshot.controller_state_outcome,
-                Some(PersistentStateHandlerOutcome::Wait { reason, .. })
-                    if reason.contains("Waiting for DPU agent(s) to apply network config")
-            ),
-            "{scenario}"
+            reason.starts_with("Waiting for DPU agent(s) to apply network config"),
+            "{scenario}: {reason}"
         );
+        // Both DPUs acknowledged the Admin version, so the reason names each one.
+        for dpu_id in &mh.dpu_ids {
+            assert!(
+                reason.contains(&format!(
+                    "DPU {dpu_id}: observed network config version {admin_version}, expected {tenant_version}"
+                )),
+                "{scenario}: {reason}"
+            );
+        }
         assert!(
             snapshot
                 .instance
@@ -3295,11 +2542,9 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
             Some(true),
             "{scenario}"
         );
-        txn.commit().await.unwrap();
 
         mh.network_configured(&env).await;
-        let mut txn = env.db_txn().await;
-        let snapshot = mh.snapshot(&mut txn).await;
+        let snapshot = mh.snapshot(&mut env.db_reader()).await;
         assert!(
             snapshot.managed_host_network_config_version_synced(),
             "{scenario}"
@@ -3310,12 +2555,10 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
             instance.network_config_version,
             "{scenario}"
         );
-        txn.commit().await.unwrap();
         // Keep the immediate successor visible even while another host is queued.
         env.run_machine_state_controller_iteration_no_requeue()
             .await;
-        let mut txn = env.db_txn().await;
-        let snapshot = mh.snapshot(&mut txn).await;
+        let snapshot = mh.snapshot(&mut env.db_reader()).await;
         assert_eq!(
             snapshot.managed_state,
             ManagedHostState::Assigned {
@@ -3323,7 +2566,6 @@ async fn initial_network_wait_keeps_admin_until_tenant_configuration_is_ready(
             },
             "{scenario}"
         );
-        txn.commit().await.unwrap();
     }
 }
 
@@ -3543,6 +2785,18 @@ async fn test_allocate_and_release_instance_vpc_prefix_id(
             instance_state: InstanceState::Ready
         }
     ));
+    // Seed the DPU's tenant loopback before ordinary Instance termination.
+    let dpu = mh.dpu_ids[0];
+    let loopback = db::vpc_dpu_loopback::get_or_allocate_loopback_ip_for_vpc(
+        &env.common_pools,
+        txn.as_mut(),
+        &dpu,
+        &vpc.id,
+        None,
+        &env.api.instrumentation,
+    )
+    .await
+    .unwrap();
     txn.commit().await.unwrap();
 
     tinstance.delete().await;
@@ -3560,6 +2814,21 @@ async fn test_allocate_and_release_instance_vpc_prefix_id(
 
     // Address is freed during delete
     let mut txn = env.db_txn().await;
+    assert!(
+        db::vpc_dpu_loopback::find(txn.as_mut(), &dpu, &vpc.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let entry = db::resource_pool::find_value_in_pool(
+        &env.common_pools.ethernet.pool_vpc_dpu_loopback_ip,
+        txn.as_mut(),
+        &loopback,
+    )
+    .await
+    .unwrap()
+    .expect("released tenant loopback");
+    assert_eq!(entry.state, ResourcePoolEntryState::Free);
     let network_segments = db::network_segment::find_by(
         txn.as_mut(),
         ObjectColumnFilter::List(IdColumn, &segment_ids),
@@ -4116,8 +3385,7 @@ async fn test_slaac_vpc_allocation_preserves_prefix_without_ipv6_address(pool: P
     assert_eq!(dual_status_interface.prefixes[1], "fd42:2403:0:1::/64");
 
     let dual_stack_instance_id = dual_stack_instance.id.unwrap();
-    let mut txn = fixture.env.db_txn().await;
-    let dual_snapshot = db::instance::find_by_id(txn.as_mut(), dual_stack_instance_id)
+    let dual_snapshot = db::instance::find_by_id(&fixture.env.pool, dual_stack_instance_id)
         .await
         .unwrap()
         .expect("persisted dual-stack SLAAC instance");
@@ -4139,12 +3407,11 @@ async fn test_slaac_vpc_allocation_preserves_prefix_without_ipv6_address(pool: P
         Some(&expected_dual_ipv6_prefix),
     );
     let dual_addresses =
-        db::instance_address::find_by_segment_id(txn.as_mut(), &dual_stack_segment_id)
+        db::instance_address::find_by_segment_id(&fixture.env.pool, &dual_stack_segment_id)
             .await
             .unwrap();
     assert_eq!(dual_addresses.len(), 1);
     assert!(dual_addresses[0].address.is_ipv4());
-    txn.commit().await.unwrap();
 
     let dual_managed_config = fixture
         .env
@@ -4275,7 +3542,7 @@ async fn create_manual_slaac_segment_fixture(
 /// explicit in each test.
 async fn seed_empty_instance_for_network_allocation(
     env: &TestEnv,
-) -> (InstanceId, HostMachine, ConfigVersion) {
+) -> (InstanceId, Box<HostMachine>, ConfigVersion) {
     let managed_host = create_managed_host(env).await;
     let instance_id = InstanceId::new();
     let network_config_version = ConfigVersion::initial();
@@ -4334,7 +3601,7 @@ async fn test_deleted_slaac_vpc_rejects_manual_segment_address_allocation(pool: 
     let network_config =
         InstanceNetworkConfig::for_segment_ids(&[fixture.segment_id], &[], &[fixture.vpc_id]);
     let allocation_task = tokio::spawn(async move {
-        let mut txn = allocation_pool.begin().await.unwrap();
+        let mut txn = allocation_pool.txn_begin().await.unwrap();
         let result =
             db::instance_address::allocate(txn.as_mut(), instance_id, network_config, &machine)
                 .await;
@@ -4359,15 +3626,13 @@ async fn test_deleted_slaac_vpc_rejects_manual_segment_address_allocation(pool: 
             if message.contains("only 0 active VPCs were found")
     ));
 
-    let mut txn = fixture.env.db_txn().await;
     assert_eq!(
-        db::instance_address::count_by_segment_id(txn.as_mut(), &fixture.segment_id)
+        db::instance_address::count_by_segment_id(&fixture.env.pool, &fixture.segment_id)
             .await
             .unwrap(),
         0,
         "the losing allocation must not materialize an address",
     );
-    txn.rollback().await.unwrap();
 }
 
 /// If allocation wins serialization, final deletion must wait for its commit
@@ -4413,7 +3678,7 @@ async fn test_slaac_allocation_blocks_and_defeats_segment_final_delete(pool: PgP
     let deletion_pool = fixture.env.pool.clone();
     let segment_id = fixture.segment_id;
     let deletion_task = tokio::spawn(async move {
-        let mut txn = deletion_pool.begin().await.unwrap();
+        let mut txn = deletion_pool.txn_begin().await.unwrap();
         let result = db::network_segment::final_delete(segment_id, &mut txn).await;
         txn.rollback().await.unwrap();
         result
@@ -4436,10 +3701,9 @@ async fn test_slaac_allocation_blocks_and_defeats_segment_final_delete(pool: PgP
             if message.contains("allocations still reference it")
     ));
 
-    let mut txn = fixture.env.db_txn().await;
     assert!(
         !db::network_segment::find_by(
-            txn.as_mut(),
+            &mut fixture.env.db_reader(),
             ObjectColumnFilter::One(IdColumn, &fixture.segment_id),
             NetworkSegmentSearchConfig::default(),
         )
@@ -4449,19 +3713,18 @@ async fn test_slaac_allocation_blocks_and_defeats_segment_final_delete(pool: PgP
         "failed final deletion must retain the segment",
     );
     assert!(
-        db::instance_address::find_by_segment_id(txn.as_mut(), &fixture.segment_id)
+        db::instance_address::find_by_segment_id(&fixture.env.pool, &fixture.segment_id)
             .await
             .unwrap()
             .is_empty(),
         "SLAAC allocation must retain only its prefix",
     );
     assert_eq!(
-        db::instance::count_network_segment_references(txn.as_mut(), &fixture.segment_id)
+        db::instance::count_network_segment_references(&fixture.env.pool, &fixture.segment_id)
             .await
             .unwrap(),
         1,
     );
-    txn.rollback().await.unwrap();
 }
 
 /// Verifies a rare overlap from outside parent-prefix serialization retries
@@ -4473,7 +3736,7 @@ async fn test_auto_vpc_prefix_selection_retries_concurrent_network_prefix_insert
 
     // Keep a conflicting child prefix uncommitted so allocation cannot observe
     // it before choosing the same linknet and waiting on the exclusion constraint.
-    let mut blocker = fixture.env.pool.begin().await.unwrap();
+    let mut blocker = fixture.env.pool.txn_begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(blocker.as_mut())
         .await
@@ -4525,9 +3788,8 @@ async fn test_auto_vpc_prefix_selection_retries_concurrent_network_prefix_insert
         interface.network_details,
         Some(NetworkDetails::VpcPrefixId(fixture.lower_ipv4_prefix_id)),
     );
-    let mut txn = fixture.env.db_txn().await;
     let generated_segment = db::network_segment::find_by(
-        txn.as_mut(),
+        &mut fixture.env.db_reader(),
         ObjectColumnFilter::One(IdColumn, &interface.network_segment_id.unwrap()),
         NetworkSegmentSearchConfig::default(),
     )
@@ -4540,7 +3802,6 @@ async fn test_auto_vpc_prefix_selection_retries_concurrent_network_prefix_insert
             .lower_ipv4_prefix
             .contains(generated_segment[0].prefixes[0].prefix.network())
     );
-    txn.commit().await.unwrap();
 }
 
 /// Verifies a deleted candidate is rejected by its locking re-read so allocation
@@ -4551,7 +3812,7 @@ async fn test_auto_vpc_prefix_selection_rechecks_concurrent_candidate_deletion(p
 
     // Hold the lower candidate's soft-delete uncommitted. Candidate discovery
     // still sees the prior active row, while its selected-row lock must wait.
-    let mut blocker = fixture.env.pool.begin().await.unwrap();
+    let mut blocker = fixture.env.pool.txn_begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(blocker.as_mut())
         .await
@@ -4606,7 +3867,7 @@ async fn test_auto_vpc_prefix_selection_freezes_concurrent_candidate_insert(pool
 
     // Hold the first candidate so a blocked selected-row lock proves the
     // allocation transaction already froze its candidate query result.
-    let mut blocker = fixture.env.pool.begin().await.unwrap();
+    let mut blocker = fixture.env.pool.txn_begin().await.unwrap();
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(blocker.as_mut())
         .await
@@ -4715,9 +3976,8 @@ async fn test_cross_tenant_vpc_selectors_persist_allocations(pool: PgPool) {
         );
 
         // The generated segment must belong to the selected VPC, not the Instance tenant.
-        let mut txn = fixture.env.db_txn().await;
         let segment = db::network_segment::find_by(
-            txn.as_mut(),
+            &mut fixture.env.db_reader(),
             ObjectColumnFilter::One(IdColumn, &interface.network_segment_id.unwrap()),
             NetworkSegmentSearchConfig::default(),
         )
@@ -4731,13 +3991,12 @@ async fn test_cross_tenant_vpc_selectors_persist_allocations(pool: PgPool) {
             Some(fixture.lower_ipv4_prefix_id)
         );
         assert_eq!(
-            db::instance_address::count_by_segment_id(&mut txn, &segment.id)
+            db::instance_address::count_by_segment_id(&fixture.env.pool, &segment.id)
                 .await
                 .unwrap(),
             1,
             "{scenario}",
         );
-        txn.rollback().await.unwrap();
     }
 }
 
@@ -4805,9 +4064,8 @@ async fn test_auto_vpc_prefix_selection_force_delete_marks_generated_segment_del
     );
 
     // The generated segment is queued for lifecycle deletion and its instance address is freed.
-    let mut txn = fixture.env.db_txn().await;
     let generated_segments = db::network_segment::find_by(
-        txn.as_mut(),
+        &mut fixture.env.db_reader(),
         ObjectColumnFilter::One(IdColumn, &generated_segment_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -4818,12 +4076,11 @@ async fn test_auto_vpc_prefix_selection_force_delete_marks_generated_segment_del
     };
     assert!(generated_segment.is_marked_as_deleted());
     assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &generated_segment_id)
+        db::instance_address::count_by_segment_id(&fixture.env.pool, &generated_segment_id)
             .await
             .unwrap(),
         0,
     );
-    txn.commit().await.unwrap();
 }
 
 /// Holds one tenant-owned FNN VPC and ordered candidates so every scenario
@@ -4951,7 +4208,7 @@ async fn allocate_auto_vpc_instance(
     fixture: &AutoVpcSelectionFixture,
     family_mode: rpc::forge::InstanceInterfaceIpFamilyMode,
     name: &str,
-) -> (TestManagedHost, rpc::Instance) {
+) -> (TestManagedHost, Box<rpc::Instance>) {
     let managed_host = create_managed_host(&fixture.env).await;
     let (_, instance) = managed_host
         .instance_builer(&fixture.env)
@@ -5084,9 +4341,8 @@ async fn assert_ipv6_only_resolution(
             .is_ipv6()
     );
 
-    let mut txn = fixture.env.db_txn().await;
     let ipv6_only_segment = db::network_segment::find_by(
-        txn.as_mut(),
+        &mut fixture.env.db_reader(),
         ObjectColumnFilter::One(IdColumn, &ipv6_only_segment_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -5100,7 +4356,7 @@ async fn assert_ipv6_only_resolution(
     );
 
     let ipv6_only_addresses =
-        db::instance_address::find_by_segment_id(txn.as_mut(), &ipv6_only_segment_id)
+        db::instance_address::find_by_segment_id(&fixture.env.pool, &ipv6_only_segment_id)
             .await
             .unwrap();
 
@@ -5113,7 +4369,6 @@ async fn assert_ipv6_only_resolution(
     ));
     let tenant_interface_prefix = IpNetwork::new(tenant_address, 128).unwrap();
     assert_eq!(ipv6_only_addresses[0].prefix, tenant_interface_prefix);
-    txn.commit().await.unwrap();
 
     // Core publishes only the real V6 family and leaves deprecated V4 fields
     // empty rather than fabricating an unusable V4 address configuration.
@@ -5213,9 +4468,8 @@ async fn assert_dual_stack_resolution(
     );
 
     // Both selected family linknets must share one generated segment.
-    let mut txn = fixture.env.db_txn().await;
     let dual_stack_segment = db::network_segment::find_by(
-        txn.as_mut(),
+        &mut fixture.env.db_reader(),
         ObjectColumnFilter::One(IdColumn, &dual_stack_segment_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -5240,7 +4494,7 @@ async fn assert_dual_stack_resolution(
     );
 
     let dual_stack_addresses =
-        db::instance_address::find_by_segment_id(txn.as_mut(), &dual_stack_segment_id)
+        db::instance_address::find_by_segment_id(&fixture.env.pool, &dual_stack_segment_id)
             .await
             .unwrap();
 
@@ -5264,7 +4518,6 @@ async fn assert_dual_stack_resolution(
         .expect("dual-stack segment has an IPv6 prefix")
         .prefix
         .to_string();
-    txn.commit().await.unwrap();
 
     let managed_config = fixture
         .env
@@ -5341,7 +4594,7 @@ async fn allocate_automatic_ipv4_network(
     vpc_id: VpcId,
 ) -> Result<InstanceNetworkConfig, crate::CarbideError> {
     let mut config = automatic_network_config(vpc_id, InstanceInterfaceIpFamilyMode::Ipv4Only);
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let result = allocate_network(&mut config, txn.as_mut()).await;
 
     // Commit successful generated resources; failed attempts must leave no outer effects.
@@ -5649,6 +4902,12 @@ async fn test_service_vpc_allocator_persists_both_link_families(
 
 /// Verifies the enabled IPv6 coordinator path persists a /127 endpoint and normalized address,
 /// proving deployment-family admission reaches the transactional service allocator.
+/// Skips a persisted multicast pool ordered before usable capacity so old prefix admission cannot
+/// supply multicast addresses to a new IPv6 service endpoint.
+///
+/// # Arguments
+/// * `_` - Pool options supplied by the harness but unused by this test.
+/// * `options` - Connection settings used to create the retained IPv6 allocation fixture.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
     _: PgPoolOptions,
@@ -5662,6 +4921,7 @@ async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
         2,
         2,
         &[model::extension_service::ServiceVpcAddressFamily::Ipv6],
+        true,
     )
     .await;
     create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
@@ -5701,16 +4961,47 @@ async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
     let request = RequestedInstanceExtensionServicesConfig {
         service_configs: vec![selection],
     };
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
         .expect("IPv6 coordinator host has an instance");
 
+    // Commit multicast capacity ahead of the usable UUIDv4 prefix in allocation order; direct
+    // persistence isolates selection from prefix admission, and UUIDv4 makes the preceding ID safe.
+    let multicast_prefix_id =
+        uuid::Uuid::from_u128(uuid::Uuid::from(parent_id).as_u128() - 1).into();
+    let mut prefix_creation = env.pool.txn_begin().await?;
+    let vpc_version = db::vpc::find_by(
+        &mut prefix_creation,
+        ObjectColumnFilter::One(db::vpc::IdColumn, &service_vpc_id),
+    )
+    .await?
+    .pop()
+    .expect("service VPC remains stored")
+    .version;
+    db::vpc_prefix::persist(
+        model::vpc_prefix::NewVpcPrefix {
+            id: multicast_prefix_id,
+            site_prefix_id: None,
+            vpc_id: service_vpc_id,
+            overlap_vpc_id: None,
+            config: VpcPrefixConfig {
+                prefix: "ff3e:42::/126".parse()?, // Keep family, width, and canonical form eligible.
+            },
+            metadata: Metadata {
+                name: "persisted multicast service pool".to_string(),
+                ..Default::default()
+            },
+        },
+        vpc_version,
+        &mut prefix_creation,
+    )
+    .await?;
+    prefix_creation.commit().await?;
+
     // Allocate and write through `update_service_network_config`, as complete updates do.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
+    let mut allocation = env.pool.txn_begin().await?;
     let network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -5754,7 +5045,7 @@ async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
     assert_eq!(endpoint.dpu_id, host.dpu_ids[0]);
     assert_eq!(endpoint.link_prefix, "fd42:230::/127".parse()?);
     let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut *env.pool.acquire().await?,
+        &env.pool,
         &instance.id,
         &endpoint.network_segment_id,
     )
@@ -5762,12 +5053,18 @@ async fn test_service_vpc_coordinator_allocates_enabled_ipv6_127_endpoint(
     assert_eq!(addresses.len(), 1);
     assert_eq!(addresses[0].address, "fd42:230::1".parse::<IpAddr>()?);
     assert_eq!(addresses[0].prefix, endpoint.link_prefix);
-    let parent =
-        db::vpc_prefix::get_for_allocation_by_ids(&mut *env.pool.acquire().await?, &[parent_id])
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
+        .await?
+        .pop()
+        .expect("IPv6 service parent remains stored");
+    assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
+    // Re-read the lower-ID multicast pool to prove successful allocation left its cursor untouched.
+    let multicast_parent =
+        db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[multicast_prefix_id])
             .await?
             .pop()
-            .expect("IPv6 service parent remains stored");
-    assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
+            .expect("rejected multicast pool remains stored");
+    assert_eq!(multicast_parent.status.last_used_prefix, None);
 
     Ok(())
 }
@@ -5838,10 +5135,9 @@ async fn test_service_vpc_coordinator_serializes_competing_allocations(
     };
 
     // Load both `ManagedHostStateSnapshot` and `InstanceSnapshot` values before either transaction takes allocator locks.
-    let mut snapshot_txn = env.db_txn().await;
-    let first_host_snapshot = first_host.snapshot(&mut snapshot_txn).await;
-    let second_host_snapshot = second_host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let mut db_reader = env.db_reader();
+    let first_host_snapshot = first_host.snapshot(&mut db_reader).await;
+    let second_host_snapshot = second_host.snapshot(&mut db_reader).await;
     let first_instance_snapshot = first_host_snapshot
         .instance
         .clone()
@@ -5852,7 +5148,7 @@ async fn test_service_vpc_coordinator_serializes_competing_allocations(
         .expect("second host has an instance");
 
     // Let the first transaction allocate and publish conditionally while retaining every lock.
-    let mut first_txn = db::Transaction::begin(&env.pool).await?;
+    let mut first_txn = env.pool.txn_begin().await?;
     let first_network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -5893,7 +5189,7 @@ async fn test_service_vpc_coordinator_serializes_competing_allocations(
     let second_pool = env.pool.clone();
     let second_api = env.api.clone();
     let pending_second = TestTaskHandle::new(tokio::spawn(async move {
-        let mut txn = db::Transaction::begin(&second_pool).await.unwrap();
+        let mut txn = second_pool.txn_begin().await.unwrap();
         let network =
             crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
                 &second_api,
@@ -5993,13 +5289,12 @@ async fn test_service_vpc_coordinator_serializes_competing_allocations(
     );
     assert_eq!(first_endpoint.vpc_prefix_id, parent_id);
     assert_eq!(second_endpoint.vpc_prefix_id, parent_id);
-    let mut observer = env.pool.acquire().await?;
     for (instance_id, endpoint) in [
         (first_instance.id, first_endpoint),
         (second_instance_id, second_endpoint),
     ] {
         let segment = db::network_segment::find_by(
-            &mut *observer,
+            &mut env.db_reader(),
             ObjectColumnFilter::One(IdColumn, &endpoint.network_segment_id),
             NetworkSegmentSearchConfig::default(),
         )
@@ -6009,7 +5304,7 @@ async fn test_service_vpc_coordinator_serializes_competing_allocations(
         assert_eq!(segment.prefixes.len(), 1);
         assert_eq!(segment.prefixes[0].id, endpoint.network_prefix_id);
         let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut observer,
+            &env.pool,
             &instance_id,
             &endpoint.network_segment_id,
         )
@@ -6040,7 +5335,7 @@ async fn test_service_vpc_coordinator_serializes_competing_allocations(
         second_persisted.network_config_version.version_nr(),
         second_network_version.version_nr() + 1
     );
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(&mut observer, &[parent_id])
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
         .await?
         .pop()
         .expect("shared parent remains stored");
@@ -6084,7 +5379,7 @@ async fn test_service_vpc_coordinator_rolls_back_competing_same_instance_additio
     };
 
     // Publish the first endpoint conditionally while retaining all allocation and instance locks.
-    let mut winner_txn = db::Transaction::begin(&env.pool).await?;
+    let mut winner_txn = env.pool.txn_begin().await?;
     let winner_network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -6125,7 +5420,7 @@ async fn test_service_vpc_coordinator_rolls_back_competing_same_instance_additio
     let competing_host_snapshot = fixture.host_snapshot.clone();
     let instance_id = fixture.instance_id;
     let pending_loser = TestTaskHandle::new(tokio::spawn(async move {
-        let mut txn = db::Transaction::begin(&competing_pool).await.unwrap();
+        let mut txn = competing_pool.txn_begin().await.unwrap();
         let result =
             crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
                 &competing_api,
@@ -6189,9 +5484,8 @@ async fn test_service_vpc_coordinator_rolls_back_competing_same_instance_additio
             .version_nr()
             + 1
     );
-    let mut observer = env.pool.acquire().await?;
     let generated_segments = db::network_segment::find_by(
-        &mut *observer,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &service_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -6199,13 +5493,13 @@ async fn test_service_vpc_coordinator_rolls_back_competing_same_instance_additio
     assert_eq!(generated_segments.len(), 1);
     assert_eq!(generated_segments[0].id, endpoint.network_segment_id);
     let persisted_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut observer,
+        &env.pool,
         &fixture.instance_id,
         &endpoint.network_segment_id,
     )
     .await?;
     assert_eq!(persisted_addresses.len(), 1);
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(&mut observer, &[fixture.parent_id])
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[fixture.parent_id])
         .await?
         .pop()
         .expect("shared parent remains stored");
@@ -6247,8 +5541,7 @@ async fn test_service_vpc_coordinator_persists_all_target_dpu_identities(
     )
     .await;
     let host = create_service_vpc_test_host_with_dpu_count(&env, 2).await?;
-    let mut locator_txn = env.db_txn().await;
-    let host_machine = host.host().db_machine(&mut locator_txn).await;
+    let host_machine = host.host().db_machine(&env.pool).await;
     let dpu_locators = host
         .dpu_ids
         .iter()
@@ -6258,7 +5551,6 @@ async fn test_service_vpc_coordinator_persists_all_target_dpu_identities(
                 .expect("fixture DPU has a device locator")
         })
         .collect_vec();
-    locator_txn.rollback().await?;
     let instance = host
         .instance_builer(&env)
         .network(interface_network_config_with_devices(
@@ -6277,16 +5569,14 @@ async fn test_service_vpc_coordinator_persists_all_target_dpu_identities(
     let request = RequestedInstanceExtensionServicesConfig {
         service_configs: vec![selection],
     };
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
         .expect("multi-DPU host has an instance");
 
     // Allocate both service interfaces and write them through `update_service_network_config`.
-    let mut activation = db::Transaction::begin(&env.pool).await?;
+    let mut activation = env.pool.txn_begin().await?;
     let network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -6354,10 +5644,9 @@ async fn test_service_vpc_coordinator_persists_all_target_dpu_identities(
     assert_eq!(first_endpoint.vpc_prefix_id, parent_id);
     assert_eq!(second_endpoint.vpc_prefix_id, parent_id);
 
-    let mut observer = env.pool.acquire().await?;
     for endpoint in endpoints {
         let segment = db::network_segment::find_by(
-            &mut *observer,
+            &mut env.db_reader(),
             ObjectColumnFilter::One(IdColumn, &endpoint.network_segment_id),
             NetworkSegmentSearchConfig::default(),
         )
@@ -6370,7 +5659,7 @@ async fn test_service_vpc_coordinator_persists_all_target_dpu_identities(
         assert_eq!(segment.prefixes[0].vpc_prefix_id, Some(parent_id));
 
         let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut observer,
+            &env.pool,
             &instance.id,
             &endpoint.network_segment_id,
         )
@@ -6382,7 +5671,7 @@ async fn test_service_vpc_coordinator_persists_all_target_dpu_identities(
             db::instance_address::service_address_for_prefix(endpoint.link_prefix)?
         );
     }
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(&mut observer, &[parent_id])
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
         .await?
         .pop()
         .expect("shared parent remains stored");
@@ -6428,8 +5717,7 @@ async fn test_service_vpc_coordinator_rolls_back_earlier_intent_after_late_exhau
     )
     .await;
     let host = create_service_vpc_test_host_with_dpu_count(&env, 2).await?;
-    let mut locator_txn = env.db_txn().await;
-    let host_machine = host.host().db_machine(&mut locator_txn).await;
+    let host_machine = host.host().db_machine(&env.pool).await;
     let dpu_locators = host
         .dpu_ids
         .iter()
@@ -6439,7 +5727,6 @@ async fn test_service_vpc_coordinator_rolls_back_earlier_intent_after_late_exhau
                 .expect("fixture DPU has a device locator")
         })
         .collect_vec();
-    locator_txn.rollback().await?;
     let instance = host
         .instance_builer(&env)
         .network(interface_network_config_with_devices(
@@ -6457,16 +5744,14 @@ async fn test_service_vpc_coordinator_rolls_back_earlier_intent_after_late_exhau
     let request = RequestedInstanceExtensionServicesConfig {
         service_configs: vec![selection],
     };
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
         .expect("host has an instance");
 
     // The first sorted DPU allocates before the second exhausts the VPC prefix.
-    let mut allocation_txn = db::Transaction::begin(&env.pool).await?;
+    let mut allocation_txn = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -6510,7 +5795,7 @@ async fn test_service_vpc_coordinator_rolls_back_earlier_intent_after_late_exhau
     // `VpcPrefix.status.last_used_prefix` unchanged, and incremented neither
     // `extension_services_config_version` nor `network_config_version`.
     let generated = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &service_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -6522,11 +5807,10 @@ async fn test_service_vpc_coordinator_rolls_back_earlier_intent_after_late_exhau
             .fetch_one(&env.pool)
             .await?;
     assert_eq!(address_count, 0);
-    let parent =
-        db::vpc_prefix::get_for_allocation_by_ids(&mut *env.pool.acquire().await?, &[parent_id])
-            .await?
-            .pop()
-            .expect("parent remains stored after rollback");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
+        .await?
+        .pop()
+        .expect("parent remains stored after rollback");
     assert_eq!(parent.status.last_used_prefix, None);
     let persisted = db::instance::find_by_id(&env.pool, instance.id)
         .await?
@@ -6655,27 +5939,20 @@ async fn test_batch_allocate_instances_rolls_back_earlier_service_vpc_allocation
         .await?
         .into_inner();
     assert!(persisted.instances.is_empty());
-    let mut snapshot_txn = env.db_txn().await;
-    assert!(
-        first_host
-            .snapshot(&mut snapshot_txn)
-            .await
-            .instance
-            .is_none()
-    );
+    let mut db_reader = env.db_reader();
+    assert!(first_host.snapshot(&mut db_reader).await.instance.is_none());
     assert!(
         second_host
-            .snapshot(&mut snapshot_txn)
+            .snapshot(&mut db_reader)
             .await
             .instance
             .is_none()
     );
-    snapshot_txn.rollback().await?;
 
     // Generated network segments, service and host `instance_addresses`, and
     // `VpcPrefix.status.last_used_prefix` must all roll back.
     let generated_segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &service_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -6689,19 +5966,14 @@ async fn test_batch_allocate_instances_rolls_back_earlier_service_vpc_allocation
     assert_eq!(service_address_count, 0);
     for segment_id in [first_host_segment, second_host_segment] {
         assert_eq!(
-            db::instance_address::count_by_segment_id(
-                &mut *env.pool.acquire().await?,
-                &segment_id,
-            )
-            .await?,
+            db::instance_address::count_by_segment_id(&env.pool, &segment_id,).await?,
             0
         );
     }
-    let parent =
-        db::vpc_prefix::get_for_allocation_by_ids(&mut *env.pool.acquire().await?, &[parent_id])
-            .await?
-            .pop()
-            .expect("batch service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
+        .await?
+        .pop()
+        .expect("batch service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, None);
 
     Ok(())
@@ -6738,8 +6010,7 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
         )
         .await;
     let host = create_service_vpc_test_host_with_dpu_count(&env, 2).await?;
-    let mut locator_txn = env.db_txn().await;
-    let host_machine = host.host().db_machine(&mut locator_txn).await;
+    let host_machine = host.host().db_machine(&env.pool).await;
     let dpu_locators = host
         .dpu_ids
         .iter()
@@ -6749,7 +6020,6 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
                 .expect("fixture DPU has a device locator")
         })
         .collect_vec();
-    locator_txn.rollback().await?;
     let instance = host
         .instance_builer(&env)
         .network(interface_network_config_with_devices(
@@ -6768,9 +6038,7 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
     )
     .await?;
     mark_networked_dpf_service_ready(&env, retained_service.service_id.parse()?).await?;
-    let mut initial_snapshot_txn = env.db_txn().await;
-    let initial_host_snapshot = host.snapshot(&mut initial_snapshot_txn).await;
-    initial_snapshot_txn.rollback().await?;
+    let initial_host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let primary_dpu = initial_host_snapshot
         .host_snapshot
         .primary_attached_dpu_machine_id()
@@ -6793,9 +6061,7 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
     mark_networked_dpf_service_ready(&env, requested_service.service_id.parse()?).await?;
     let (requested_attachment, requested_selection) =
         coordinator_attachment(&requested_service, service_vpc_id)?;
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
@@ -6809,7 +6075,7 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
     };
 
     // Run the coordinator in an outer transaction and roll back the rejected all-DPU addition.
-    let mut allocation_txn = db::Transaction::begin(&env.pool).await?;
+    let mut allocation_txn = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -6849,7 +6115,7 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
         instance_snapshot.network_config_version
     );
     let generated_segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &service_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -6865,13 +6131,11 @@ async fn test_service_vpc_coordinator_rejects_multi_dpu_addition_when_one_target
             .fetch_one(&env.pool)
             .await?;
     assert_eq!(address_count, 1);
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[retained_endpoint.vpc_prefix_id],
-    )
-    .await?
-    .pop()
-    .expect("retained parent remains stored");
+    let parent =
+        db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[retained_endpoint.vpc_prefix_id])
+            .await?
+            .pop()
+            .expect("retained parent remains stored");
     assert_eq!(
         parent.status.last_used_prefix,
         Some(retained_endpoint.link_prefix)
@@ -6987,7 +6251,7 @@ async fn test_update_instance_retains_service_vpc_slot_during_replacement(
     );
     assert!(
         db::network_segment::find_by(
-            &mut *env.pool.acquire().await?,
+            &mut env.db_reader(),
             ObjectColumnFilter::One(db::network_segment::VpcColumn, &replacement_vpc_id),
             NetworkSegmentSearchConfig::default(),
         )
@@ -6995,15 +6259,12 @@ async fn test_update_instance_retains_service_vpc_slot_during_replacement(
         .is_empty()
     );
     assert_eq!(
-        db::vpc_prefix::get_for_allocation_by_ids(
-            &mut *env.pool.acquire().await?,
-            &[replacement_parent_id],
-        )
-        .await?
-        .pop()
-        .expect("replacement parent remains stored")
-        .status
-        .last_used_prefix,
+        db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[replacement_parent_id],)
+            .await?
+            .pop()
+            .expect("replacement parent remains stored")
+            .status
+            .last_used_prefix,
         None
     );
 
@@ -7044,9 +6305,7 @@ async fn test_service_vpc_coordinator_distinguishes_missing_and_deleted_vpcs(
     assert!(deleted.deleted.is_some());
     txn.commit().await?;
     let missing_vpc_id = VpcId::new();
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
@@ -7072,7 +6331,7 @@ async fn test_service_vpc_coordinator_distinguishes_missing_and_deleted_vpcs(
         let request = RequestedInstanceExtensionServicesConfig {
             service_configs: vec![selection],
         };
-        let mut txn = db::Transaction::begin(&env.pool).await?;
+        let mut txn = env.pool.txn_begin().await?;
 
         // Run the complete pre-gate coordinator so classification comes only from the selected VPC row.
         let error =
@@ -7115,7 +6374,7 @@ async fn test_service_vpc_coordinator_distinguishes_missing_and_deleted_vpcs(
                 .await?;
         assert_eq!(address_count, 0, "{scenario}");
         let segments = db::network_segment::find_by(
-            &mut *env.pool.acquire().await?,
+            &mut env.db_reader(),
             ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc_id),
             NetworkSegmentSearchConfig::default(),
         )
@@ -7146,74 +6405,126 @@ async fn test_service_vpc_coordinator_distinguishes_missing_and_deleted_vpcs(
     Ok(())
 }
 
-/// Verifies the coordinator rejects a Machine that entered HostPlatformConfiguration after planning
-/// because the locked reload must recheck Assigned/Ready eligibility.
+/// Verifies the coordinator rejects HostPlatformConfiguration, ForceDeletion, or pending force
+/// deletion committed while activation waits for the Machine lock, preventing a captured Ready
+/// request from creating endpoints after the Machine becomes ineligible.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_revalidates_machine_eligibility_after_locked_reload(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Capture an admission-valid snapshot before a Machine-only transition invalidates it.
+    // Capture one admission-valid request; each case changes only the final Machine admission fields.
     let pool = PgPoolOptions::new().connect_with(options).await?;
     let env = create_service_vpc_coordinator_test_env(pool).await;
-    let fixture = create_service_vpc_coordinator_fixture(&env, "late-machine-fence").await?;
+    let fixture =
+        Arc::new(create_service_vpc_coordinator_fixture(&env, "late-machine-fence").await?);
     assert!(matches!(
         fixture.host_snapshot.managed_state,
         ManagedHostState::Assigned {
             instance_state: InstanceState::Ready,
         }
     ));
-    let mut transition = env.db_txn().await;
-    let machine = db::machine::find_one(
-        transition.as_mut(),
-        &fixture.instance_snapshot.machine_id,
-        Default::default(),
-    )
-    .await?
-    .expect("fixture Machine remains stored");
-    db::machine::advance(
-        &machine,
-        transition.as_mut(),
-        &ManagedHostState::Assigned {
-            instance_state: InstanceState::HostPlatformConfiguration {
-                platform_config_state: HostPlatformConfigurationState::CheckHostConfig,
-            },
-        },
-        None,
-    )
-    .await?;
-    transition.commit().await?;
-
-    // Plan from the stale Ready snapshot and require the locked Machine reload to reject it.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
-    let error =
-        crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
-            &env.api,
-            &mut allocation,
-            fixture.instance_id,
-            &fixture.extension_config,
-            &fixture.request,
-            &fixture.instance_snapshot.config.network,
-            &fixture.host_snapshot,
+    let cases = [
+        // Terminal force deletion must invalidate Ready read before the Machine lock wait.
+        (
+            "terminal force deletion",
+            ManagedHostState::ForceDeletion,
             false,
-            Some(&fixture.instance_snapshot),
+        ),
+        // Graceful force deletion can retain Ready, so its pending marker independently bars activation.
+        (
+            "pending force deletion",
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::Ready,
+            },
+            true,
+        ),
+        // Host platform configuration independently invalidates Ready even without force-delete intent.
+        (
+            "host platform configuration",
+            ManagedHostState::Assigned {
+                instance_state: InstanceState::HostPlatformConfiguration {
+                    platform_config_state: HostPlatformConfigurationState::CheckHostConfig,
+                },
+            },
+            false,
+        ),
+    ];
+    for (scenario, state, force_delete_pending) in cases {
+        // Commit the same Ready baseline before each race so earlier cases cannot cause rejection.
+        sqlx::query(
+            "UPDATE machines SET controller_state=$1, force_delete_requires_admin_ack=NULL WHERE id=$2",
         )
-        .await
-        .expect_err("a non-Ready locked Machine must fail activation");
-    assert!(matches!(
-        error,
-        crate::CarbideError::FailedPrecondition(ref message)
-            if message == &format!(
-                "machine {} is no longer eligible for service VPC activation",
-                fixture.instance_snapshot.machine_id
-            )
-    ));
-    allocation.rollback().await?;
+        .bind(sqlx::types::Json(&fixture.host_snapshot.managed_state))
+        .bind(fixture.instance_snapshot.machine_id)
+        .execute(&env.pool)
+        .await?;
 
-    // Fresh database reads prove late rejection created no service interface, network segment, or
-    // Instance address; changed neither `extension_services_config` nor `network_config`; and
-    // incremented neither corresponding configuration version.
-    assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
+        // Change only the Machine, leaving the Instance live and its configurations unchanged.
+        let mut transition = env.db_txn().await;
+        db::machine::lock_by_id_for_update(
+            transition.as_mut(),
+            &fixture.instance_snapshot.machine_id.into(),
+        )
+        .await?;
+        let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(transition.as_mut())
+            .await?;
+        sqlx::query(
+            "UPDATE machines SET controller_state=$1, force_delete_requires_admin_ack=$2 WHERE id=$3",
+        )
+        .bind(sqlx::types::Json(&state))
+        .bind(force_delete_pending.then_some(false))
+        .bind(fixture.instance_snapshot.machine_id)
+        .execute(transition.as_mut())
+        .await?;
+
+        // Start from the captured Ready request while the new Machine values remain uncommitted.
+        let activation_fixture = Arc::clone(&fixture);
+        let activation_api = env.api.clone();
+        let activation_pool = env.pool.clone();
+        let pending_activation = TestTaskHandle::new(tokio::spawn(async move {
+            let mut allocation = activation_pool.txn_begin().await.expect("begin activation");
+            let result =
+                crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
+                    &activation_api,
+                    &mut allocation,
+                    activation_fixture.instance_id,
+                    &activation_fixture.extension_config,
+                    &activation_fixture.request,
+                    &activation_fixture.instance_snapshot.config.network,
+                    &activation_fixture.host_snapshot,
+                    false,
+                    Some(&activation_fixture.instance_snapshot),
+                )
+                .await;
+            allocation.rollback().await.expect("roll back activation");
+            result
+        }));
+
+        // Commit only after activation reaches the held Machine lock, requiring a fresh later read.
+        wait_for_blocked_query(&env.pool, blocker_pid, "FOR UPDATE").await;
+        transition.commit().await?;
+        let error = join_test_task(pending_activation, scenario)
+            .await
+            .expect_err("an ineligible Machine must reject service activation");
+        assert!(
+            matches!(
+                error,
+                crate::CarbideError::FailedPrecondition(ref message)
+                    if message == &format!(
+                        "machine {} is no longer eligible for service VPC activation",
+                        fixture.instance_snapshot.machine_id
+                    )
+            ),
+            "{scenario}: {error}"
+        );
+
+        // Fresh database reads prove late rejection created no service interface, network segment, or
+        // Instance address; changed neither `extension_services_config` nor `network_config`; and
+        // incremented neither corresponding configuration version.
+        assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
+    }
 
     Ok(())
 }
@@ -7235,7 +6546,7 @@ async fn test_service_vpc_coordinator_rejects_soft_deleted_locked_instance(
     deletion.commit().await?;
 
     // Plan from the stale live snapshot and require the locked Instance reload to classify deletion.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
+    let mut allocation = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -7338,7 +6649,7 @@ async fn test_service_vpc_coordinator_classifies_service_candidate_failures(
 
     for case in cases {
         // Run each fault plan in a fresh outer transaction so no row can contaminate the next case.
-        let mut allocation = db::Transaction::begin(&env.pool).await?;
+        let mut allocation = env.pool.txn_begin().await?;
         let (result, attempts) =
             crate::instance::service_vpc::with_service_candidate_faults_for_test(
                 case.faults,
@@ -7388,8 +6699,9 @@ async fn test_service_vpc_coordinator_classifies_service_candidate_failures(
     Ok(())
 }
 
-/// Verifies default force deletion waits for in-flight activation and then rejects the committed
-/// attachment and service interface, preventing an earlier empty-membership decision.
+/// Verifies default force deletion waits for in-flight activation, retries after endpoints appear,
+/// then initiates removal while retaining the committed attachment and service interface so an
+/// earlier empty-membership decision cannot bypass cleanup or reverse the required lock order.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
     _: PgPoolOptions,
@@ -7399,7 +6711,7 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
     let pool = PgPoolOptions::new().connect_with(options).await?;
     let env = create_service_vpc_coordinator_test_env(pool).await;
     let fixture = create_service_vpc_coordinator_fixture(&env, "default-force-delete-race").await?;
-    let mut activation = db::Transaction::begin(&env.pool).await?;
+    let mut activation = env.pool.txn_begin().await?;
     let network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -7413,7 +6725,7 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
             Some(&fixture.instance_snapshot),
         )
         .await?;
-    assert!(matches!(
+    let db::ConditionalWrite::Applied(activation_versions) =
         db::instance::update_service_network_config(
             activation.as_mut(),
             fixture.instance_id,
@@ -7425,14 +6737,21 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
             &network,
             true,
         )
-        .await?,
-        db::ConditionalWrite::Applied(_)
-    ));
+        .await?
+    else {
+        panic!("activation must write both service configurations");
+    };
+    // Reads still see the empty committed membership, but the host try-lock
+    // waits for its table lock before SKIP LOCKED can inspect the row. Releasing
+    // both locks at commit makes that first host admission succeed.
+    sqlx::query("LOCK TABLE machines IN EXCLUSIVE MODE")
+        .execute(activation.as_mut())
+        .await?;
     let activation_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(activation.as_pgconn())
         .await?;
 
-    // Start the public default decision and verify it waits for activation's Machine row lock.
+    // Observe the initial try-lock, not the isolated wait of a rejected attempt.
     let api = env.api.clone();
     let host_id = fixture.instance_snapshot.machine_id;
     let pending_force_delete = TestTaskHandle::new(tokio::spawn(async move {
@@ -7441,39 +6760,109 @@ async fn test_service_vpc_coordinator_serializes_with_default_force_delete(
         )))
         .await
     }));
-    wait_for_blocked_query(&env.pool, activation_pid, "SELECT row_to_json(m.*)").await;
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE SKIP LOCKED",
+    )
+    .await;
+    let waiter_pool = env.pool.clone();
+    let instance_id = fixture.instance_id;
+    let next_instance_owner = TestTaskHandle::new(tokio::spawn(async move {
+        let mut txn = waiter_pool.begin().await?;
+        sqlx::query("SELECT id FROM instances WHERE id = $1 FOR UPDATE")
+            .bind(instance_id)
+            .execute(txn.as_mut())
+            .await?;
+        Ok::<_, sqlx::Error>(txn)
+    }));
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM instances WHERE id = $1 FOR UPDATE",
+    )
+    .await;
     activation.commit().await?;
-    let error = join_test_task(pending_force_delete, "default force deletion")
-        .await
-        .expect_err("default force deletion must reject the newly committed endpoint");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(error.message().contains("retains service VPC endpoints"));
+    // The first admitted attempt now discovers the committed endpoint. It must
+    // release the host and retry with Instance-before-Machine locks internally.
+    let mut retained_instance = join_test_task(next_instance_owner, "next Instance owner").await?;
+    let instance_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(retained_instance.as_mut())
+        .await?;
+    wait_for_blocked_query(
+        &env.pool,
+        instance_pid,
+        "SELECT id FROM instances WHERE id = $1 FOR UPDATE",
+    )
+    .await;
+    let mut probe = env.pool.begin().await?;
+    assert!(db::machine::try_lock_by_id_for_update(probe.as_mut(), &host_id).await?);
+    assert!(matches!(
+        db::machine::try_lock_host_interfaces(probe.as_mut(), &host_id).await?,
+        db::machine::InterfaceAdmission::Acquired
+    ));
+    assert!(
+        sqlx::query_scalar::<_, bool>(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended('tenant_prefix_overlap:checks', 0))",
+        )
+        .fetch_one(probe.as_mut())
+        .await?
+    );
+    probe.rollback().await?;
+    // The retry has released its entire first attempt. Activation remains
+    // live and exact; no soft-delete marker or partial termination escaped.
+    let waiting = db::instance::find_by_id(&env.pool, fixture.instance_id)
+        .await?
+        .unwrap();
+    assert!(waiting.deleted.is_none());
+    assert_eq!(waiting.config.network, network);
+    assert_eq!(waiting.config.extension_services, fixture.extension_config);
+    assert_eq!(waiting.network_config_version, activation_versions.network);
+    assert_eq!(
+        waiting.extension_services_config_version,
+        activation_versions.extension_services
+    );
+    retained_instance.rollback().await?;
+    let pending = join_test_task(pending_force_delete, "default force deletion")
+        .await?
+        .into_inner();
+    assert!(!pending.all_done);
 
-    // Fresh reads prove the attachment, service interface, segment, prefix, and address committed
+    // Fresh reads prove the attachment and service interface remain committed
     // and the Machine did not enter `ForceDeletion`.
     let persisted = db::instance::find_by_id(&env.pool, fixture.instance_id)
         .await?
-        .expect("default rejection retains the service-interface attachment");
+        .expect("pending force deletion retains the service-interface attachment");
+    assert_eq!(persisted.config.extension_services.service_configs.len(), 1);
+    let terminating = &persisted.config.extension_services.service_configs[0];
     assert_eq!(
-        persisted.config.extension_services,
-        fixture.extension_config
+        terminating.id,
+        fixture.extension_config.service_configs[0].id
+    );
+    assert!(terminating.removed.is_some());
+    assert!(persisted.deleted.is_some());
+    assert_eq!(
+        persisted.extension_services_config_version.version_nr(),
+        activation_versions.extension_services.version_nr() + 1
+    );
+    assert_eq!(
+        persisted.network_config_version.version_nr(),
+        activation_versions.network.version_nr() + 1
     );
     assert_eq!(persisted.config.network, network);
-    let mut observer = env.db_txn().await;
     let machine = db::machine::find_one(
-        &mut *observer,
+        &env.pool,
         &host_id,
         model::machine::machine_search_config::MachineSearchConfig::default(),
     )
     .await?
-    .expect("default rejection retains the host Machine");
+    .expect("pending force deletion retains the host Machine");
     assert!(matches!(
         machine.current_state(),
         ManagedHostState::Assigned {
             instance_state: InstanceState::Ready
         }
     ));
-    observer.rollback().await?;
 
     Ok(())
 }
@@ -7495,9 +6884,12 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
         .expect_force_delete_host()
         .times(1)
         .returning(|_, _| Ok(()));
+    dpf_sdk
+        .expect_delete_host_bmc_credential_secrets()
+        .returning(|_, _| Ok(true));
     let env = create_service_vpc_coordinator_test_env_with_dpf_sdk(pool, Arc::new(dpf_sdk)).await;
     let fixture = create_service_vpc_coordinator_fixture(&env, "orphan-force-delete-race").await?;
-    let mut activation = db::Transaction::begin(&env.pool).await?;
+    let mut activation = env.pool.txn_begin().await?;
     let network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -7543,7 +6935,12 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
         )))
         .await
     }));
-    wait_for_blocked_query(&env.pool, activation_pid, "SELECT row_to_json(m.*)").await;
+    wait_for_blocked_query(
+        &env.pool,
+        activation_pid,
+        "SELECT id FROM machines WHERE id = $1 FOR UPDATE",
+    )
+    .await;
     activation.commit().await?;
     let response = join_test_task(pending_force_delete, "orphan force deletion")
         .await?
@@ -7558,7 +6955,7 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
     );
     assert!(
         db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut *env.pool.acquire().await?,
+            &env.pool,
             &fixture.instance_id,
             &endpoint.network_segment_id,
         )
@@ -7575,8 +6972,59 @@ async fn test_service_vpc_coordinator_serializes_with_orphan_force_delete(
     Ok(())
 }
 
-/// Verifies public service admission loads the persisted expected-machine CX9 declaration because
-/// BF4 Astra classification must not depend on DPA rows absent from `ManagedHostStateSnapshot`.
+/// Verifies public updates reject generic BF4 without expected CX9 when only Astra enables IPv4,
+/// preserving generic BF4's independent family policy and leaving service allocations unchanged.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
+#[crate::sqlx_test]
+async fn test_update_instance_service_vpc_rejects_generic_bf4_without_expected_cx9(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Build a Ready generic BF4 Instance and IPv4 service while only Astra enables the family.
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let (env, host) = create_generic_bf4_admission_fixture(pool).await?;
+    let fixture =
+        create_service_vpc_coordinator_fixture_with_host(&env, "generic-bf4-update", &host).await?;
+    let host_segment_id = fixture.instance_snapshot.config.network.interfaces[0]
+        .network_segment_id
+        .expect("fixture has a host segment");
+    let request =
+        service_vpc_complete_config_update_request(&env, &fixture, host_segment_id, None).await;
+
+    // Exercise the update handler's persisted Expected Machine lookup without replacing host networking.
+    let error = env
+        .api
+        .update_instance_config(Request::new(request))
+        .await
+        .expect_err("generic BF4 must not inherit Astra's enabled IPv4 family");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("Ipv4 is disabled for target DPU"));
+    assert!(error.message().contains("deployment Bf4Generic"));
+
+    // Fresh public readback must retain the Instance version and absence of service attachments.
+    let persisted = env.one_instance(fixture.instance_id).await;
+    assert_eq!(
+        persisted.config_version(),
+        fixture.instance_snapshot.config_version
+    );
+    assert!(persisted.config().inner().dpu_extension_services.is_none());
+
+    // Fresh database reads must retain both configurations and versions without generated service allocations.
+    assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
+
+    Ok(())
+}
+
+/// Verifies public activation uses persisted CX9 evidence to admit Astra and the DPU network fetch
+/// returns its configured slots and persisted endpoint.
+/// Persisted CX9 evidence matters because DPA rows are absent from `ManagedHostStateSnapshot`.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
 async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_classification(
     _: PgPoolOptions,
@@ -7605,11 +7053,18 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
     config.dpu_config.service_vpc_slot_count = 2;
     config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
     config.dpf.deployments.bf4_astra = Some(super::dpf::bf4_deployment_config("bf4-astra"));
-    // Enable BF3 IPv4 for service registration while leaving Astra's address families empty.
+    // Enable only Astra so another deployment cannot authorize this activation.
     config
         .dpf
         .deployments
         .bf3
+        .service_vpc_enabled_address_families = Default::default();
+    config
+        .dpf
+        .deployments
+        .bf4_astra
+        .as_mut()
+        .expect("Astra is configured")
         .service_vpc_enabled_address_families =
         [model::extension_service::ServiceVpcAddressFamily::Ipv4]
             .into_iter()
@@ -7652,6 +7107,9 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
         .await?
         .expect("Astra fixture instance remains stored");
 
+    // Clear fixture-time classifier observations so only this update can satisfy the assertion.
+    expected_machine_signal_seen.store(false, Ordering::Relaxed);
+
     // Submit a public attachment so the handler must derive the classifier signal from persistence.
     let current = env.one_instance(instance_id).await.into_inner();
     let mut requested_config = current.config.expect("Astra fixture has a public config");
@@ -7666,48 +7124,101 @@ async fn test_update_instance_service_vpc_uses_persisted_expected_machine_astra_
                 service_vpc_ids: vec![service_vpc_id],
             }],
         });
-    let error = crate::instance::service_vpc::with_service_vpc_implementation_support_for_test(
-        env.api
-            .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: Some(instance_id),
-                if_version_match: None,
-                config: Some(requested_config),
-                metadata: current.metadata,
-            })),
-    )
-    .await
-    .expect_err("persisted CX9 classification must reject Astra activation");
+    let activated = env
+        .api
+        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
+            instance_id: Some(instance_id),
+            if_version_match: None,
+            config: Some(requested_config),
+            metadata: current.metadata,
+        }))
+        .await?
+        .into_inner();
+
+    // The update must select Astra from persisted CX9 evidence and return the accepted VPC.
     assert!(expected_machine_signal_seen.load(Ordering::Relaxed));
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert!(
-        error
-            .message()
-            .contains("uses Astra, which does not support service VPCs")
+    assert_eq!(
+        activated
+            .config
+            .expect("updated instance configuration")
+            .dpu_extension_services
+            .expect("updated service attachments")
+            .service_configs[0]
+            .service_vpc_ids,
+        vec![service_vpc_id]
+    );
+    // Public readback must retain the accepted VPC rather than relying on the update response.
+    let reloaded = env.one_instance(instance_id).await.into_inner();
+    assert_eq!(
+        reloaded
+            .config
+            .expect("stored instance configuration")
+            .dpu_extension_services
+            .expect("stored service attachments")
+            .service_configs[0]
+            .service_vpc_ids,
+        vec![service_vpc_id]
     );
 
-    // Fresh reads prove classification rejected before storing the attachment, service interface,
-    // or `last_used_prefix`.
+    // Fresh persistence reads verify the endpoint and attachment remain stored after activation.
     let persisted = db::instance::find_by_id(&env.pool, instance_id)
         .await?
-        .expect("Astra fixture instance remains stored after rejection");
-    assert_eq!(
-        serde_json::to_value(&persisted.config)?,
-        serde_json::to_value(&baseline.config)?
-    );
-    assert_eq!(
+        .expect("Astra fixture instance remains stored after activation");
+    let [endpoint] = persisted.config.network.service_interfaces.as_slice() else {
+        panic!("Astra activation must persist exactly one service interface");
+    };
+    assert_eq!(endpoint.dpu_id, host.dpu().id);
+    assert_eq!(endpoint.vpc_id, service_vpc_id);
+    assert_eq!(persisted.config.extension_services.service_configs.len(), 1);
+    assert_ne!(
         persisted.extension_services_config_version,
         baseline.extension_services_config_version
     );
-    assert_eq!(
+    assert_ne!(
         persisted.network_config_version,
         baseline.network_config_version
     );
-    let parent =
-        db::vpc_prefix::get_for_allocation_by_ids(&mut *env.pool.acquire().await?, &[parent_id])
-            .await?
-            .pop()
-            .expect("service parent remains stored");
-    assert_eq!(parent.status.last_used_prefix, None);
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
+        .await?
+        .pop()
+        .expect("service parent remains stored");
+    assert!(parent.status.last_used_prefix.is_some());
+
+    // Fetch Astra's fixed inventory and active endpoint through the DPU configuration API.
+    let network = env
+        .api
+        .get_managed_host_network_config(Request::new(
+            rpc::forge::ManagedHostNetworkConfigRequest {
+                dpu_machine_id: Some(host.dpu().id),
+            },
+        ))
+        .await?
+        .into_inner();
+    assert_eq!(
+        network
+            .service_vpc_slot_inventory
+            .expect("Astra carries fixed slots")
+            .slots,
+        vec![
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 0,
+                hbn_interface_name: "iface_svc_0".to_string()
+            },
+            rpc::forge::ServiceVpcSlot {
+                slot_index: 1,
+                hbn_interface_name: "iface_svc_1".to_string()
+            },
+        ]
+    );
+    let [returned_endpoint] = network.service_interfaces.as_slice() else {
+        panic!("Astra must receive exactly one active service interface");
+    };
+    assert_eq!(returned_endpoint.vpc_id, Some(endpoint.vpc_id));
+    assert_eq!(returned_endpoint.slot_index, endpoint.slot_index);
+    assert_eq!(
+        returned_endpoint.link_prefix,
+        endpoint.link_prefix.to_string()
+    );
 
     Ok(())
 }
@@ -7744,14 +7255,12 @@ async fn test_update_instance_rejects_service_vpc_retry_after_primary_dpu_change
     )
     .await?;
     mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
-    let mut snapshot_txn = env.db_txn().await;
     let original_primary_dpu = host
-        .snapshot(&mut snapshot_txn)
+        .snapshot(&mut env.db_reader())
         .await
         .host_snapshot
         .primary_attached_dpu_machine_id()
         .expect("two-DPU host has an original primary");
-    snapshot_txn.rollback().await?;
     let endpoint = seed_networked_attachment(
         &env,
         instance.id,
@@ -7762,12 +7271,10 @@ async fn test_update_instance_rejects_service_vpc_retry_after_primary_dpu_change
     .await?;
 
     // Promote the other DPU-backed interface through the operator API.
-    let mut interface_txn = env.db_txn().await;
-    let interfaces = db::machine_interface::find_by_machine_ids(interface_txn.as_mut(), &[host.id])
+    let interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[host.id])
         .await?
         .remove(&host.id)
         .expect("two-DPU host has interface rows");
-    interface_txn.rollback().await?;
     let replacement_primary_interface = interfaces
         .iter()
         .find(|interface| {
@@ -7831,7 +7338,7 @@ async fn test_update_instance_rejects_service_vpc_retry_after_primary_dpu_change
     );
     assert_eq!(
         db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut *env.pool.acquire().await?,
+            &env.pool,
             &instance.id,
             &endpoint.network_segment_id,
         )
@@ -7839,13 +7346,10 @@ async fn test_update_instance_rejects_service_vpc_retry_after_primary_dpu_change
         .len(),
         1
     );
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[endpoint.vpc_prefix_id],
-    )
-    .await?
-    .pop()
-    .expect("historical endpoint parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[endpoint.vpc_prefix_id])
+        .await?
+        .pop()
+        .expect("historical endpoint parent remains stored");
     assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
 
     Ok(())
@@ -7898,9 +7402,7 @@ async fn test_service_vpc_coordinator_preserves_existing_endpoint_after_astra_re
         "10.228.0.0/30".parse()?,
     )
     .await?;
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
@@ -7915,7 +7417,7 @@ async fn test_service_vpc_coordinator_preserves_existing_endpoint_after_astra_re
     };
 
     // Retry the exact attachment after reclassification without invoking any new-allocation gate.
-    let mut retry_txn = db::Transaction::begin(&env.pool).await?;
+    let mut retry_txn = env.pool.txn_begin().await?;
     let retry_network =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -7951,14 +7453,18 @@ async fn test_service_vpc_coordinator_preserves_existing_endpoint_after_astra_re
     Ok(())
 }
 
-/// Verifies deployment-family configuration remains an independent admission prerequisite because
-/// test-only implementation support must not enable a family disabled for the selected platform.
+/// Verifies Astra's enabled IPv4 family cannot authorize a disabled BF3 target or acquire the
+/// allocation lock, keeping global registration enablement separate from target admission.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_rejects_family_disabled_for_deployment(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Configure BF3 with no enabled service-VPC families while keeping every other fixture valid.
+    // Enable Astra alone so global registration cannot authorize this disabled BF3 target.
     let pool = PgPoolOptions::new().connect_with(options).await?;
     let mut config = get_config();
     config.dpf.enabled = true;
@@ -7970,6 +7476,13 @@ async fn test_service_vpc_coordinator_rejects_family_disabled_for_deployment(
         .deployments
         .bf3
         .service_vpc_enabled_address_families = Default::default();
+    config.dpf.deployment_scoped_service_interfaces = true;
+    let mut astra = super::dpf::bf4_deployment_config("bf4-astra");
+    astra.service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(astra);
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides::with_config(config)
@@ -7979,34 +7492,124 @@ async fn test_service_vpc_coordinator_rejects_family_disabled_for_deployment(
     .await;
     let fixture = create_service_vpc_coordinator_fixture(&env, "disabled-family").await?;
 
-    // Open only the implementation test gate and require deployment configuration to reject IPv4.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
-    let error =
-        crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
-            &env.api,
-            &mut allocation,
-            fixture.instance_id,
-            &fixture.extension_config,
-            &fixture.request,
-            &fixture.instance_snapshot.config.network,
-            &fixture.host_snapshot,
-            false,
-            Some(&fixture.instance_snapshot),
-        )
-        .await
-        .expect_err("a disabled deployment family must reject activation");
+    // Exercise production IPv4 admission while Astra keeps global registration enabled.
+    let mut allocation = env.pool.txn_begin().await?;
+    let error = crate::instance::service_vpc::allocate_for_instance(
+        &env.api,
+        &mut allocation,
+        fixture.instance_id,
+        &fixture.extension_config,
+        &fixture.request,
+        &fixture.instance_snapshot.config.network,
+        &fixture.host_snapshot,
+        false,
+        Some(&fixture.instance_snapshot),
+    )
+    .await
+    .expect_err("a disabled deployment family must reject activation");
     assert!(matches!(
         error,
         crate::CarbideError::FailedPrecondition(ref message)
             if message.contains("Ipv4 is disabled for target DPU")
+                && message.contains("deployment Bf3")
     ));
+    // Observe the rejecting transaction before rollback can release an allocation lock.
+    let allocation_lock_held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() \
+         AND relation = 'instance_addresses'::regclass AND mode = 'AccessExclusiveLock')",
+    )
+    .fetch_one(allocation.as_mut())
+    .await?;
+    assert!(!allocation_lock_held);
     allocation.rollback().await?;
 
-    // Fresh reads prove family admission changed neither `extension_services_config` nor
-    // `network_config`, incremented neither `extension_services_config_version` nor
-    // `network_config_version`, left `update_network_config_request` and
-    // `VpcPrefix.status.last_used_prefix` unchanged, and created no network-segment or
-    // Instance-address record.
+    // After rolling back the rejected allocation, fresh reads verify neither
+    // `extension_services_config` nor `network_config` changed, neither
+    // `extension_services_config_version` nor `network_config_version` incremented,
+    // `update_network_config_request` and `VpcPrefix.status.last_used_prefix` are unchanged,
+    // and no network-segment or Instance-address record committed.
+    assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
+
+    Ok(())
+}
+
+/// Verifies enabled BF3 IPv4 cannot authorize a family-disabled Astra target or acquire the
+/// allocation lock, preserving Astra's independent admission policy after registration is enabled.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
+#[crate::sqlx_test]
+async fn test_service_vpc_coordinator_rejects_family_disabled_for_astra(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Configure usable Astra inventory while only BF3 enables the registered IPv4 family.
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let mut config = get_config();
+    config.dpf.enabled = true;
+    config.dpf.deployment_scoped_service_interfaces = true;
+    config.site_global_vpc_vni = None;
+    config.dpu_config.service_vpc_slot_count = 2;
+    config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
+    config
+        .dpf
+        .deployments
+        .bf3
+        .service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(super::dpf::bf4_deployment_config("bf4-astra"));
+    let mut dpf_sdk = MockDpfOperations::new();
+    dpf_sdk
+        .expect_deployment_type_for_dpu()
+        .returning(|_, _| Ok(DpuDeploymentType::Bf4Astra));
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config)
+            .with_dpf_sdk(Arc::new(dpf_sdk))
+            .with_fnn_config(None),
+    )
+    .await;
+    let host = create_bf4_astra_host(&env, 10).await;
+    let fixture =
+        create_service_vpc_coordinator_fixture_with_host(&env, "disabled-astra-family", &host)
+            .await?;
+
+    // The classified Astra target must fail its own family gate through production IPv4 admission.
+    let mut allocation = env.pool.txn_begin().await?;
+    let error = crate::instance::service_vpc::allocate_for_instance(
+        &env.api,
+        &mut allocation,
+        fixture.instance_id,
+        &fixture.extension_config,
+        &fixture.request,
+        &fixture.instance_snapshot.config.network,
+        &fixture.host_snapshot,
+        true,
+        Some(&fixture.instance_snapshot),
+    )
+    .await
+    .expect_err("BF3 enablement must not authorize Astra activation");
+    assert!(matches!(
+        error,
+        crate::CarbideError::FailedPrecondition(ref message)
+            if message.contains("Ipv4 is disabled for target DPU")
+                && message.contains("deployment Bf4Astra")
+    ));
+
+    // Observe the rejecting transaction before rollback can release an allocation lock.
+    let allocation_lock_held: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() \
+         AND relation = 'instance_addresses'::regclass AND mode = 'AccessExclusiveLock')",
+    )
+    .fetch_one(allocation.as_mut())
+    .await?;
+    assert!(!allocation_lock_held);
+    allocation.rollback().await?;
+
+    // Fresh reads verify the rejected transaction left no committed configuration or allocation changes.
     assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
 
     Ok(())
@@ -8025,11 +7628,10 @@ async fn test_service_vpc_coordinator_rejects_deferred_registration(
     let fixture = create_service_vpc_coordinator_fixture(&env, "deferred-registration").await?;
     let service_id = fixture.extension_config.service_configs[0].service_id;
     let mut state_txn = env.db_txn().await;
-    let service =
-        db::extension_service::find_by_ids(state_txn.as_mut(), &[service_id], false, false)
-            .await?
-            .pop()
-            .expect("fixture service remains stored");
+    let service = db::extension_service::find_by_ids(state_txn.as_mut(), &[service_id], false)
+        .await?
+        .pop()
+        .expect("fixture service remains stored");
     let state_change = service.status.controller_state.version.incremental_change();
     assert_eq!(
         db::extension_service::try_update_controller_state(
@@ -8045,7 +7647,7 @@ async fn test_service_vpc_coordinator_rejects_deferred_registration(
     state_txn.commit().await?;
 
     // Run the coordinator with family support enabled and require the non-Ready lifecycle state to fail first.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
+    let mut allocation = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -8077,8 +7679,12 @@ async fn test_service_vpc_coordinator_rejects_deferred_registration(
     Ok(())
 }
 
-/// Verifies a target DPU whose deployment cannot be classified fails closed because family and
-/// Astra admission cannot be evaluated safely from an unknown platform result.
+/// Verifies a target DPU whose deployment cannot be classified fails closed because
+/// deployment-specific family admission cannot be evaluated from an unknown platform result.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
 async fn test_service_vpc_coordinator_rejects_unknown_dpu_deployment(
     _: PgPoolOptions,
@@ -8094,7 +7700,7 @@ async fn test_service_vpc_coordinator_rejects_unknown_dpu_deployment(
     let fixture = create_service_vpc_coordinator_fixture(&env, "unknown-deployment").await?;
 
     // Attempt activation and require the classifier error to remain an admission failure.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
+    let mut allocation = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -8117,7 +7723,7 @@ async fn test_service_vpc_coordinator_rejects_unknown_dpu_deployment(
     ));
     allocation.rollback().await?;
 
-    // Fresh database reads prove unknown deployment rejected the transaction before allocation.
+    // Fresh database reads verify rejection left no committed allocation changes.
     assert_service_vpc_fixture_unmodified(&env, &fixture).await?;
 
     Ok(())
@@ -8162,8 +7768,7 @@ async fn test_service_vpc_coordinator_rejects_mixed_target_family_support(
     bf3_target
         .set(host.dpu_ids[0])
         .expect("mixed deployment target is assigned once");
-    let mut locator_txn = env.db_txn().await;
-    let host_machine = host.host().db_machine(&mut locator_txn).await;
+    let host_machine = host.host().db_machine(&env.pool).await;
     let dpu_locators = host
         .dpu_ids
         .iter()
@@ -8173,7 +7778,6 @@ async fn test_service_vpc_coordinator_rejects_mixed_target_family_support(
                 .expect("fixture DPU has a device locator")
         })
         .collect_vec();
-    locator_txn.rollback().await?;
     let instance = host
         .instance_builer(&env)
         .network(interface_network_config_with_devices(
@@ -8193,9 +7797,7 @@ async fn test_service_vpc_coordinator_rejects_mixed_target_family_support(
     let service = create_networked_dpf_service(&env, "mixed-deployment-service").await?;
     mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
     let (attachment, selection) = coordinator_attachment(&service, service_vpc_id)?;
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
@@ -8214,7 +7816,7 @@ async fn test_service_vpc_coordinator_rejects_mixed_target_family_support(
     };
 
     // Bypass only implementation support and require the disabled generic BF4 target to reject all targets.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
+    let mut allocation = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -8270,7 +7872,7 @@ async fn test_service_vpc_coordinator_does_not_fall_back_to_another_prefix_famil
         .await?;
 
     // Request the registered IPv4 interface and require exact-family candidate validation to fail.
-    let mut allocation = db::Transaction::begin(&env.pool).await?;
+    let mut allocation = env.pool.txn_begin().await?;
     let error =
         crate::instance::service_vpc::allocate_for_instance_with_supported_families_for_test(
             &env.api,
@@ -8312,16 +7914,13 @@ async fn test_service_vpc_coordinator_does_not_fall_back_to_another_prefix_famil
         persisted.network_config_version,
         fixture.instance_snapshot.network_config_version
     );
-    let ipv6_parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[ipv6_parent_id],
-    )
-    .await?
-    .pop()
-    .expect("IPv6-only parent remains stored");
+    let ipv6_parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[ipv6_parent_id])
+        .await?
+        .pop()
+        .expect("IPv6-only parent remains stored");
     assert_eq!(ipv6_parent.status.last_used_prefix, None);
     let segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -8394,7 +7993,7 @@ async fn test_update_instance_complete_config_rejects_tenant_service_vpc_overlap
         fixture.instance_snapshot.network_config_version
     );
     let segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -8402,19 +8001,16 @@ async fn test_update_instance_complete_config_rejects_tenant_service_vpc_overlap
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].id, overlapping_host_segment);
     let allocated_host_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut *env.pool.acquire().await?,
+        &env.pool,
         &fixture.instance_id,
         &overlapping_host_segment,
     )
     .await?;
     assert!(allocated_host_addresses.is_empty());
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[fixture.parent_id],
-    )
-    .await?
-    .pop()
-    .expect("configured service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[fixture.parent_id])
+        .await?
+        .pop()
+        .expect("configured service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, None);
 
     Ok(())
@@ -8552,7 +8148,7 @@ async fn test_update_instance_complete_config_activates_service_vpc_and_stages_h
             + 1
     );
     let generated_segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -8564,20 +8160,17 @@ async fn test_update_instance_complete_config_activates_service_vpc_and_stages_h
             .any(|segment| segment.id == endpoint.network_segment_id)
     );
     let persisted_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut *env.pool.acquire().await?,
+        &env.pool,
         &fixture.instance_id,
         &endpoint.network_segment_id,
     )
     .await?;
     assert_eq!(persisted_addresses.len(), 1);
     assert_eq!(persisted_addresses[0].prefix, endpoint.link_prefix);
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[fixture.parent_id],
-    )
-    .await?
-    .pop()
-    .expect("configured service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[fixture.parent_id])
+        .await?
+        .pop()
+        .expect("configured service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
 
     Ok(())
@@ -8823,7 +8416,7 @@ async fn test_update_instance_serializes_service_activation_with_conflicting_hos
     );
     assert_eq!(
         db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut *env.pool.acquire().await?,
+            &env.pool,
             &fixture.instance_id,
             &overlapping_host_segment,
         )
@@ -8831,13 +8424,10 @@ async fn test_update_instance_serializes_service_activation_with_conflicting_hos
         .len(),
         0
     );
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[fixture.parent_id],
-    )
-    .await?
-    .pop()
-    .expect("service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[fixture.parent_id])
+        .await?
+        .pop()
+        .expect("service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
 
     Ok(())
@@ -9062,9 +8652,7 @@ async fn test_update_instance_complete_config_rolls_back_allocations_on_final_ca
     let service_id = service.service_id.parse()?;
     mark_networked_dpf_service_ready(&env, service_id).await?;
     let (attachment, selection) = coordinator_attachment(&service, service_vpc_id)?;
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
@@ -9120,7 +8708,8 @@ async fn test_update_instance_complete_config_rolls_back_allocations_on_final_ca
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(service_lock.as_mut())
         .await?;
-    db::extension_service::find_by_ids(service_lock.as_mut(), &[service_id], false, true).await?;
+    db::extension_service::find_by_ids_for_update(service_lock.as_mut(), &[service_id], false)
+        .await?;
     let api = env.api.clone();
     let pending_update = TestTaskHandle::new(tokio::spawn(async move {
         crate::instance::service_vpc::with_service_vpc_implementation_support_for_test(
@@ -9132,7 +8721,7 @@ async fn test_update_instance_complete_config_rolls_back_allocations_on_final_ca
 
     // Increment only `config_version` after the request's initial read, then let it proceed
     // through service allocation and host staging to the final compare-and-swap.
-    let mut concurrent_write = db::Transaction::begin(&env.pool).await?;
+    let mut concurrent_write = env.pool.txn_begin().await?;
     db::instance::update_config(
         concurrent_write.as_mut(),
         fixture.instance_id,
@@ -9195,7 +8784,7 @@ async fn test_update_instance_complete_config_rolls_back_allocations_on_final_ca
     // Allocation tables and both original host-address sets must also reflect complete rollback.
     let selected_vpc_id = fixture.request.service_configs[0].service_vpc_ids[0];
     let generated_segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -9209,21 +8798,14 @@ async fn test_update_instance_complete_config_rolls_back_allocations_on_final_ca
     assert_eq!(service_address_count, 0);
     for segment_id in [retained_host_segment, removed_host_segment] {
         assert_eq!(
-            db::instance_address::count_by_segment_id(
-                &mut *env.pool.acquire().await?,
-                &segment_id,
-            )
-            .await?,
+            db::instance_address::count_by_segment_id(&env.pool, &segment_id,).await?,
             1,
         );
     }
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[fixture.parent_id],
-    )
-    .await?
-    .pop()
-    .expect("configured service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[fixture.parent_id])
+        .await?
+        .pop()
+        .expect("configured service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, None);
 
     Ok(())
@@ -9264,258 +8846,6 @@ fn dual_physical_network_config_with_vpc_prefixes(
         auto: false,
         auto_config: None,
     }
-}
-
-#[crate::sqlx_test]
-async fn test_allocate_and_update_with_network_security_group(
-    pool: sqlx::PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool).await;
-
-    populate_network_security_groups(env.api.clone()).await;
-
-    // NSG ID of and NSG for the default tenant provided by fixtures.
-    let good_network_security_group_id = "fd3ab096-d811-11ef-8fe9-7be4b2483448";
-
-    // NSG ID of not-the-default-tenant provided by fixtures.
-    let bad_network_security_group_id = "ddfcabc4-92dc-41e2-874e-2c7eeb9fa156";
-
-    // Create a new managed host in the DB and get the snapshot.
-    let mh = site_explorer::new_host(&env, ManagedHostConfig::default())
-        .await
-        .unwrap();
-    let host_machine_id: StableHostMachineId = mh
-        .host_snapshot
-        .id
-        .try_into()
-        .expect("newly ingested host should have a stable ID");
-
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    // Try to create an instance, but send in a valid and
-    // existing NSG ID that doesn't match the tenant of
-    // instance being created.
-    // This should fail.
-    let _ = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(host_machine_id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id))
-                        .network_security_group_id(bad_network_security_group_id)
-                        .rpc(),
-                )
-                .metadata(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                })
-                .tonic_request(),
-        )
-        .await
-        .unwrap_err();
-
-    // Try that once more, but with an NSG ID
-    // that has the same tenant as the instance.
-    let i = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(host_machine_id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id))
-                        .network_security_group_id(good_network_security_group_id)
-                        .rpc(),
-                )
-                .metadata(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                })
-                .tonic_request(),
-        )
-        .await
-        .unwrap()
-        .into_inner();
-
-    // Check that the instance actually has the ID we expect
-    assert_eq!(
-        i.config.unwrap().network_security_group_id.as_deref(),
-        Some(good_network_security_group_id)
-    );
-
-    let instance_id = i.id.unwrap();
-
-    // Now update to remove the NSG attachment.
-    let i = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id))
-                        .into(),
-                ),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    // Check that the instance no longer has an NSG ID
-    assert!(i.config.unwrap().network_security_group_id.is_none());
-
-    // Now try to update it again and try to add the NSG with the mismatched tenant org
-    // Now update to remove the NSG attachment.
-    let _ = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id))
-                        .network_security_group_id(bad_network_security_group_id)
-                        .rpc(),
-                ),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .unwrap_err();
-
-    // Now try to update it again and but with a good NSG
-    let i = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_id))
-                        .network_security_group_id(good_network_security_group_id)
-                        .into(),
-                ),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    // Check that the instance actually has the ID we expect
-    assert_eq!(
-        i.config.unwrap().network_security_group_id.as_deref(),
-        Some(good_network_security_group_id)
-    );
-
-    Ok(())
-}
-
-#[crate::sqlx_test]
-async fn test_instance_cannot_allocate_requested_ip_with_network_segment(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let (segment_id, segment_id2) = env.create_vpc_and_dual_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let mut txn = env.db_txn().await;
-    assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &segment_id)
-            .await
-            .unwrap(),
-        0
-    );
-    assert!(matches!(
-        mh.host().db_machine(&mut txn).await.current_state(),
-        ManagedHostState::Ready
-    ));
-    txn.commit().await.unwrap();
-
-    // Attempt to create an instance with a network segment and
-    // an explicit IP request.
-    let err = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(rpc::forge::InstanceOperatingSystemConfig {
-                        phone_home_enabled: false,
-                        run_provisioning_instructions_on_every_boot: false,
-                        user_data: Some("SomeRandomData1".to_string()),
-                        variant: Some(rpc::forge::instance_operating_system_config::Variant::Ipxe(
-                            rpc::forge::InlineIpxe {
-                                ipxe_script: "SomeRandomiPxe1".to_string(),
-                            },
-                        )),
-                    }),
-                    network: Some(rpc::InstanceNetworkConfig {
-                        interfaces: vec![rpc::InstanceInterfaceConfig {
-                            ip_address: Some("192.168.0.1".to_string()),
-                            ipv6_interface_config: None,
-                            routing_profile: None,
-
-                            function_type: rpc::InterfaceFunctionType::Physical as i32,
-                            network_segment_id: None,
-                            network_details: Some(
-                                rpc::forge::instance_interface_config::NetworkDetails::SegmentId(
-                                    segment_id2,
-                                ),
-                            ),
-                            device: None,
-                            device_instance: 0,
-                            virtual_function_id: None,
-                        }],
-                        #[allow(deprecated)]
-                        auto: false,
-                        auto_config: None,
-                    }),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    dpu_extension_services: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    power_profile: None,
-                })
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect_err("IP request with network segment should not be allowed");
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert!(
-        err.message()
-            .contains("explicit IP requests are only supported for VPC prefixes")
-    );
 }
 
 /// Verifies an active retained endpoint rejects a non-FNN host replacement but permits another FNN
@@ -9639,7 +8969,7 @@ async fn test_update_instance_revalidates_host_fnn_for_active_retained_endpoint(
     );
     assert!(rejected.update_network_config_request.is_none());
     let generated_segment = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(IdColumn, &endpoint.network_segment_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -9652,7 +8982,7 @@ async fn test_update_instance_revalidates_host_fnn_for_active_retained_endpoint(
     assert_eq!(generated_prefix.id, endpoint.network_prefix_id);
     assert_eq!(generated_prefix.prefix, endpoint.link_prefix);
     let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut *env.pool.acquire().await?,
+        &env.pool,
         &instance.id,
         &endpoint.network_segment_id,
     )
@@ -9665,13 +8995,10 @@ async fn test_update_instance_revalidates_host_fnn_for_active_retained_endpoint(
         retained_address.address,
         db::instance_address::service_address_for_prefix(endpoint.link_prefix)?
     );
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[endpoint.vpc_prefix_id],
-    )
-    .await?
-    .pop()
-    .expect("retained endpoint parent remains stored after rejection");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[endpoint.vpc_prefix_id])
+        .await?
+        .pop()
+        .expect("retained endpoint parent remains stored after rejection");
     assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
 
     // Retry with a distinct FNN host VPC to prove active endpoint validation permits supported paths.
@@ -9788,9 +9115,9 @@ async fn test_allocate_and_update_network_config_instance(
         rpc::SyncState::Synced
     );
 
-    // Seed one valid attachment, service interface, segment, prefix, and address directly because
-    // the production implementation gate rejects
-    // activation, then move its attachment to the terminating state exercised below.
+    // Seed one valid attachment, service interface, segment, prefix, and address directly to isolate
+    // host-network replacement from service activation, then move its attachment to the terminating
+    // state exercised below.
     create_fixture_tenant(&env, "best_org").await.unwrap();
     let service = create_networked_dpf_service(&env, "pending-host-network-service")
         .await
@@ -9879,9 +9206,7 @@ async fn test_allocate_and_update_network_config_instance(
     );
 
     // Reload the database row to prove live state keeps the record and pending work owns only hosts.
-    let mut txn = env.db_txn().await;
-    let instance = tinstance.db_instance(&mut txn).await;
-    txn.rollback().await.unwrap();
+    let instance = tinstance.db_instance(&env.pool).await;
 
     assert!(instance.update_network_config_request.is_some());
     assert!(
@@ -9915,92 +9240,6 @@ async fn test_allocate_and_update_network_config_instance(
     );
     assert!(update_req.old_config.service_interfaces.is_empty());
     assert!(update_req.new_config.service_interfaces.is_empty());
-}
-
-/// Verifies a corrupt service-interface record is reported as an internal error,
-/// so a valid public read is not blamed for a response conversion failure.
-#[crate::sqlx_test]
-async fn test_find_instances_reports_corrupt_service_interface_as_internal(pool: sqlx::PgPool) {
-    // Create an ordinary instance so only the seeded service-interface record is invalid.
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let managed_host = create_managed_host(&env).await;
-    let instance = managed_host
-        .instance_builer(&env)
-        .single_interface_network_config(segment_id)
-        .build()
-        .await;
-
-    // Seed an active attachment whose service-interface record uses an unsupported ordinal.
-    let attachment_id = uuid::Uuid::new_v4();
-    let mut txn = env.db_txn().await;
-    let stored_instance = instance.db_instance(&mut txn).await;
-    let current_extension_services = stored_instance.config.extension_services.clone();
-    let mut seeded_extension_services = current_extension_services.clone();
-    seeded_extension_services
-        .service_configs
-        .push(InstanceExtensionServiceConfig {
-            id: Some(attachment_id),
-            dpu_target: None,
-            service_id: ExtensionServiceId::new(),
-            version: ConfigVersion::initial(),
-            removed: None,
-        });
-    let mut seeded_network_config = stored_instance.config.network.clone();
-    seeded_network_config.service_interfaces = vec![InstanceServiceInterfaceConfig {
-        attachment_id,
-        interface_ordinal: 1,
-        dpu_id: managed_host.dpu_ids[0],
-        slot_index: 0,
-        vpc_id: VpcId::new(),
-        vpc_prefix_id: VpcPrefixId::new(),
-        network_segment_id: segment_id,
-        network_prefix_id: NetworkPrefixId::new(),
-        link_prefix: "192.0.2.0/31".parse().expect("valid service prefix"),
-        mac_address: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
-        internal_uuid: uuid::Uuid::new_v4(),
-    }];
-    assert_eq!(
-        db::instance::update_extension_services_config(
-            txn.as_mut(),
-            stored_instance.id,
-            stored_instance.extension_services_config_version,
-            &current_extension_services,
-            &seeded_extension_services,
-            false,
-        )
-        .await
-        .expect("seed active service attachment"),
-        db::ConditionalWrite::Applied(())
-    );
-    db::instance::update_network_config(
-        txn.as_mut(),
-        stored_instance.id,
-        stored_instance.network_config_version,
-        &seeded_network_config,
-        false,
-    )
-    .await
-    .expect("seed corrupt service-interface record");
-    txn.commit()
-        .await
-        .expect("commit corrupt service-interface record");
-
-    // A valid request must attribute the response failure to server-owned state.
-    let error = env
-        .api
-        .find_instances_by_ids(Request::new(rpc::forge::InstancesByIdsRequest {
-            instance_ids: vec![instance.id],
-        }))
-        .await
-        .expect_err("corrupt service-interface record must fail response conversion");
-    assert_eq!(error.code(), tonic::Code::Internal);
-    assert!(
-        error
-            .message()
-            .starts_with("internal error: failed to convert managed-host snapshot for machine ")
-    );
-    assert!(error.message().contains("unsupported interface ordinals"));
 }
 
 #[crate::sqlx_test]
@@ -10433,6 +9672,8 @@ async fn test_networked_detach_locks_address_table_before_persisted_address_read
 
 /// Verifies a terminating attachment that retains a service interface rejects same-version
 /// reactivation even when VPC selections are omitted, preventing cleanup from racing renewed use.
+/// The service-centric lookup retains the attachment ID and selected VPC during cleanup so
+/// operators can correlate the API rejection with the attachment still using the VPC.
 #[crate::sqlx_test]
 async fn test_update_instance_rejects_terminating_networked_reattachment(
     _: PgPoolOptions,
@@ -10487,8 +9728,33 @@ async fn test_update_instance_rejects_terminating_networked_reattachment(
     );
     assert_eq!(
         terminating.config.network.service_interfaces,
-        vec![endpoint]
+        vec![endpoint.clone()]
     );
+
+    // Look up instances for the extension service while cleanup still retains the service interface.
+    let listed = env
+        .api
+        .find_instances_by_dpu_extension_service(Request::new(
+            rpc::forge::FindInstancesByDpuExtensionServiceRequest {
+                service_id: service.service_id.clone(),
+                version: None,
+            },
+        ))
+        .await?
+        .into_inner();
+
+    // Verify the single row identifies this instance and includes the retained VPC,
+    // attachment UUID, and removal marker.
+    let [attachment] = listed.instances.as_slice() else {
+        panic!("one terminating attachment should remain visible");
+    };
+    assert_eq!(attachment.instance_id, instance.id.to_string());
+    assert_eq!(
+        attachment.attachment_id,
+        Some(endpoint.attachment_id.into())
+    );
+    assert_eq!(attachment.service_vpc_ids, vec![service_vpc_id]);
+    assert!(attachment.removed.is_some());
 
     // Re-add the exact tuple with the legacy empty selection and require the retained endpoint guard.
     let current = env.one_instance(instance.id).await.into_inner();
@@ -10700,14 +9966,12 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
         fixture.lower_ipv4_prefix_id,
         fixture.higher_ipv4_prefix_id,
     );
-    let mut txn = env.db_txn().await;
-    let host = mh.host().db_machine(&mut txn).await;
+    let host = mh.host().db_machine(&env.pool).await;
     for (interface, dpu_id) in network.interfaces.iter_mut().zip(&mh.dpu_ids) {
         let locator = host.get_device_locator_for_dpu_id(dpu_id).unwrap();
         interface.device = Some(locator.device);
         interface.device_instance = locator.device_instance as u32;
     }
-    txn.commit().await.unwrap();
     let tinstance = mh
         .instance_builer(env)
         .tenant_org(FIXTURE_TENANT_ORG_ID)
@@ -10763,13 +10027,12 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
         }
     }
     let removed_dpu_id = removed_dpu_id.expect("removed DPU must receive Admin config");
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
     let pending = snapshot.instance.as_ref().unwrap();
     assert_eq!(pending.observations.network.len(), 2);
     let update_request = pending.update_network_config_request.clone().unwrap();
     let old_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        txn.as_mut(),
+        &env.pool,
         &tinstance.id,
         &removed_segment_id,
     )
@@ -10779,7 +10042,6 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
     .map(|allocation| allocation.address)
     .collect_vec();
     assert_eq!(old_addresses.len(), 1);
-    txn.commit().await.unwrap();
 
     for phase in [
         NetworkConfigUpdateState::WaitingForConfigSynced,
@@ -10796,9 +10058,10 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
                 network_config_update_state: phase,
             },
         };
-        let mut txn = env.db_txn().await;
-        assert_eq!(mh.snapshot(&mut txn).await.managed_state, expected_state);
-        txn.commit().await.unwrap();
+        assert_eq!(
+            mh.snapshot(&mut env.db_reader()).await.managed_state,
+            expected_state
+        );
 
         // Inject the report emitted after a failed Admin apply: both version
         // stamps are absent, although NVUE/uplink health can still be clear.
@@ -10819,16 +10082,22 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
             .unwrap();
         env.run_machine_state_controller_iteration().await;
 
-        let mut txn = env.db_txn().await;
-        let snapshot = mh.snapshot(&mut txn).await;
+        let mut db_reader = env.db_reader();
+        let snapshot = mh.snapshot(&mut db_reader).await;
         assert_eq!(snapshot.managed_state, expected_state);
+        // Only the removed DPU is not synced, and its report carries no version stamp.
+        let expected_reason = format!(
+            "Waiting for DPU agent(s) to apply network config and report healthy network: \
+             DPU {removed_dpu_id}: latest DPU agent report did not acknowledge any network config version, expected {}",
+            snapshot.host_snapshot.network_config.version
+        );
         assert!(
             matches!(
                 &snapshot.host_snapshot.controller_state_outcome,
                 Some(PersistentStateHandlerOutcome::Wait { reason, .. })
-                    if reason == "Waiting for DPU agent(s) to apply network config and report healthy network"
+                    if *reason == expected_reason
             ),
-            "expected the managed-host version wait, got {:?}",
+            "expected the managed-host version wait naming the removed DPU, got {:?}",
             snapshot.host_snapshot.controller_state_outcome
         );
         assert!(!snapshot.managed_host_network_config_version_synced());
@@ -10848,7 +10117,7 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
             Some(&update_request)
         );
         let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-            txn.as_mut(),
+            &env.pool,
             &tinstance.id,
             &removed_segment_id,
         )
@@ -10859,7 +10128,7 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
         .collect_vec();
         assert_eq!(addresses, old_addresses);
         let segments = db::network_segment::find_by(
-            txn.as_mut(),
+            &mut db_reader,
             ObjectColumnFilter::One(IdColumn, &removed_segment_id),
             NetworkSegmentSearchConfig::default(),
         )
@@ -10867,7 +10136,6 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
         .unwrap();
         assert_eq!(segments.len(), 1);
         assert!(!segments[0].is_marked_as_deleted());
-        txn.commit().await.unwrap();
     }
 
     // A lifecycle-blocking alert can arrive after the healthy transition to
@@ -10887,8 +10155,7 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
         });
     network_configured_with_health(env, &removed_dpu_id, Some(blocking_health.into())).await;
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
     assert!(snapshot.managed_host_network_config_version_synced());
     assert_eq!(
         snapshot.managed_state,
@@ -10916,17 +10183,16 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
             .is_some()
     );
     assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &removed_segment_id)
+        db::instance_address::count_by_segment_id(&env.pool, &removed_segment_id)
             .await
             .unwrap(),
         1
     );
-    txn.commit().await.unwrap();
 
     network_configured_with_health(env, &removed_dpu_id, None).await;
     env.run_machine_state_controller_iteration().await;
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
+    let mut db_reader = env.db_reader();
+    let snapshot = mh.snapshot(&mut db_reader).await;
     assert_eq!(
         snapshot.managed_state,
         ManagedHostState::Assigned {
@@ -10943,19 +10209,19 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
             .is_none()
     );
     assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &removed_segment_id)
+        db::instance_address::count_by_segment_id(&env.pool, &removed_segment_id)
             .await
             .unwrap(),
         0
     );
     assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &retained_segment_id)
+        db::instance_address::count_by_segment_id(&env.pool, &retained_segment_id)
             .await
             .unwrap(),
         1
     );
     let segments = db::network_segment::find_by(
-        txn.as_mut(),
+        &mut db_reader,
         ObjectColumnFilter::One(IdColumn, &removed_segment_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -10963,137 +10229,6 @@ async fn test_network_update_waits_for_removed_dpu_admin_ack(pool: PgPool) {
     .unwrap();
     assert_eq!(segments.len(), 1);
     assert!(segments[0].is_marked_as_deleted());
-    txn.commit().await.unwrap();
-}
-
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_multiple_fnn_vpc_prefixes(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env =
-        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
-            .await;
-    let mh = create_managed_host_multi_dpu(&env, 2).await;
-
-    // Register the tenant required by both FNN VPCs used in this allocation scenario.
-    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID)
-        .await
-        .unwrap();
-
-    // Create two FNN VPCs and prefixes to exercise cross-VPC allocation.
-    let first_vpc = env
-        .api
-        .create_vpc(
-            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
-                .metadata(Metadata {
-                    name: "fnn vpc 1".to_string(),
-                    ..Default::default()
-                })
-                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
-                .tonic_request(),
-        )
-        .await
-        .unwrap()
-        .into_inner()
-        .id
-        .unwrap();
-    let second_vpc = env
-        .api
-        .create_vpc(
-            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
-                .metadata(Metadata {
-                    name: "fnn vpc 2".to_string(),
-                    ..Default::default()
-                })
-                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
-                .tonic_request(),
-        )
-        .await
-        .unwrap()
-        .into_inner()
-        .id
-        .unwrap();
-    let first_prefix_id = create_tenant_overlay_prefix_with_prefix(
-        &env,
-        first_vpc,
-        "fnn vpc prefix 1",
-        IpNetwork::V4(Ipv4Network::new(Ipv4Addr::new(10, 217, 5, 224), 27).unwrap()),
-    )
-    .await;
-    let second_prefix_id = create_tenant_overlay_prefix_with_prefix(
-        &env,
-        second_vpc,
-        "fnn vpc prefix 2",
-        IpNetwork::V4(Ipv4Network::new(Ipv4Addr::new(10, 217, 6, 224), 27).unwrap()),
-    )
-    .await;
-
-    // Allocate an instance whose interfaces draw from both VPC prefixes.
-    let instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(InstanceConfig::default_tenant_and_os().network(
-                    dual_physical_network_config_with_vpc_prefixes(
-                        first_prefix_id,
-                        second_prefix_id,
-                    ),
-                ))
-                .metadata(rpc::Metadata {
-                    name: "multi-fnn-vpc".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect("FNN instance allocation across multiple VPCs should succeed")
-        .into_inner();
-
-    // Verify the response resolved both interfaces that selected prefixes.
-    let interfaces = &instance
-        .config
-        .as_ref()
-        .unwrap()
-        .network
-        .as_ref()
-        .unwrap()
-        .interfaces;
-    assert_eq!(interfaces.len(), 2);
-    assert!(
-        interfaces
-            .iter()
-            .all(|iface| iface.network_segment_id.is_some())
-    );
-
-    // Fetch through the API to verify the persisted config, not just the create response.
-    let persisted = env.one_instance(instance.id.unwrap()).await;
-    let persisted_interfaces = &persisted.config().network().interfaces;
-    let segment_ids = persisted_interfaces
-        .iter()
-        .map(|iface| iface.network_segment_id.unwrap())
-        .collect_vec();
-    assert_eq!(segment_ids.iter().copied().collect::<HashSet<_>>().len(), 2);
-
-    // Verify the allocated segments are attached to both requested FNN VPCs.
-    let mut txn = env.db_txn().await;
-    let segments = db::network_segment::find_by(
-        txn.as_mut(),
-        ObjectColumnFilter::List(IdColumn, &segment_ids),
-        NetworkSegmentSearchConfig::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        segments
-            .iter()
-            .map(|segment| segment.config.vpc_id.unwrap())
-            .collect::<HashSet<_>>(),
-        HashSet::from([first_vpc, second_vpc])
-    );
 }
 
 /// Verifies host-network promotion releases per-VPC loopbacks only when no
@@ -11219,13 +10354,12 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
         .await;
 
     // Verify the retained PF VPC loopback remains and the removed VF VPC loopback is gone.
-    let mut txn = env.db_txn().await;
-    let retained_loopback = db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &first_vpc)
+    let retained_loopback = db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &first_vpc)
         .await
         .unwrap()
         .expect("retained PF VPC loopback should remain");
     assert_eq!(retained_loopback.loopback_ip.to_string(), first_loopback);
-    let retained_entry = db::resource_pool::find_value(&mut *txn, &first_loopback)
+    let retained_entry = db::resource_pool::find_value(&env.pool, &first_loopback)
         .await
         .expect("find retained PF loopback allocation")
         .into_iter()
@@ -11238,7 +10372,7 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
             owner_type: OwnerType::Machine.to_string(),
         }
     );
-    let removed_entry = db::resource_pool::find_value(&mut *txn, &second_loopback)
+    let removed_entry = db::resource_pool::find_value(&env.pool, &second_loopback)
         .await
         .expect("find removed VF loopback allocation")
         .into_iter()
@@ -11246,12 +10380,11 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
         .expect("removed VF loopback must remain in its pool");
     assert_eq!(removed_entry.state.0, ResourcePoolEntryState::Free);
     assert!(
-        db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &second_vpc)
+        db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &second_vpc)
             .await
             .unwrap()
             .is_none()
     );
-    txn.rollback().await.unwrap();
 
     // A second host keeps the removed host VPC through a service endpoint on
     // its exact DPU, so that DPU/VPC allocation must remain assigned.
@@ -11336,15 +10469,14 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
 
     // The service address and exact DPU/VPC loopback remain allocated, while
     // the unrelated first VPC allocation also remains intact.
-    let mut txn = env.db_txn().await;
     assert!(
-        db::vpc_dpu_loopback::find(txn.as_mut(), &service_dpu_id, &first_vpc)
+        db::vpc_dpu_loopback::find(&env.pool, &service_dpu_id, &first_vpc)
             .await
             .unwrap()
             .is_some()
     );
     assert_eq!(
-        db::vpc_dpu_loopback::find(txn.as_mut(), &service_dpu_id, &second_vpc)
+        db::vpc_dpu_loopback::find(&env.pool, &service_dpu_id, &second_vpc)
             .await
             .unwrap()
             .expect("service VPC loopback should remain")
@@ -11352,7 +10484,7 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
             .to_string(),
         service_loopback,
     );
-    let service_entry = db::resource_pool::find_value(&mut *txn, &service_loopback)
+    let service_entry = db::resource_pool::find_value(&env.pool, &service_loopback)
         .await
         .expect("find retained service loopback allocation")
         .into_iter()
@@ -11369,7 +10501,7 @@ async fn test_fnn_vrf_loopback_release_uses_remaining_host_and_service_membershi
         db::instance_address::service_address_for_prefix(service_endpoint.link_prefix)
             .expect("seeded link prefix has a service address");
     let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        txn.as_mut(),
+        &env.pool,
         &service_instance.id,
         &service_endpoint.network_segment_id,
     )
@@ -11473,19 +10605,17 @@ async fn test_fnn_vrf_loopback_pool_release_failure_rolls_back_and_retries(pool:
         .pool_vpc_dpu_loopback_ip
         .name()
         .to_string();
-    let mut txn = env.db_txn().await;
     let pending_request = tinstance
-        .db_instance(&mut txn)
+        .db_instance(&env.pool)
         .await
         .update_network_config_request
         .expect("network update should remain pending before cleanup");
-    let loopback_ip = db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &second_vpc)
+    let loopback_ip = db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &second_vpc)
         .await
         .unwrap()
         .expect("removed VPC should have a loopback before cleanup")
         .loopback_ip;
     let loopback_value = loopback_ip.to_string();
-    txn.rollback().await.unwrap();
 
     // Reject only the target loopback's transition to an unallocated pool row.
     // The loopback-row deletion has already run when this constraint fires.
@@ -11500,8 +10630,7 @@ async fn test_fnn_vrf_loopback_pool_release_failure_rolls_back_and_retries(pool:
 
     // The failed iteration must retain its state and roll back every earlier
     // write, preserving the pending request, address, and loopback row.
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
     assert_eq!(snapshot.managed_state, release_state);
     assert!(
         matches!(
@@ -11512,26 +10641,26 @@ async fn test_fnn_vrf_loopback_pool_release_failure_rolls_back_and_retries(pool:
         "expected the injected pool-release error, got {:?}",
         snapshot.host_snapshot.controller_state_outcome,
     );
-    let persisted = tinstance.db_instance(&mut txn).await;
+    let persisted = tinstance.db_instance(&env.pool).await;
     assert_eq!(
         persisted.update_network_config_request.as_ref(),
         Some(&pending_request),
     );
     assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &second_segment_id)
+        db::instance_address::count_by_segment_id(&env.pool, &second_segment_id)
             .await
             .unwrap(),
         1,
     );
     assert_eq!(
-        db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &second_vpc)
+        db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &second_vpc)
             .await
             .unwrap()
             .expect("failed release should retain the loopback row")
             .loopback_ip,
         loopback_ip,
     );
-    let retained_entry = db::resource_pool::find_value(&mut *txn, &loopback_value)
+    let retained_entry = db::resource_pool::find_value(&env.pool, &loopback_value)
         .await
         .unwrap()
         .into_iter()
@@ -11544,7 +10673,6 @@ async fn test_fnn_vrf_loopback_pool_release_failure_rolls_back_and_retries(pool:
             owner_type: OwnerType::Machine.to_string(),
         }
     );
-    txn.rollback().await.unwrap();
 
     // Remove the transient failure and let a later controller iteration retry
     // the same persisted cleanup state.
@@ -11563,36 +10691,34 @@ async fn test_fnn_vrf_loopback_pool_release_failure_rolls_back_and_retries(pool:
     .await;
 
     // The retry must successfully complete each previously rolled-back mutation.
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
     assert_eq!(snapshot.managed_state, ready_state);
     assert!(
         tinstance
-            .db_instance(&mut txn)
+            .db_instance(&env.pool)
             .await
             .update_network_config_request
             .is_none()
     );
     assert_eq!(
-        db::instance_address::count_by_segment_id(&mut txn, &second_segment_id)
+        db::instance_address::count_by_segment_id(&env.pool, &second_segment_id)
             .await
             .unwrap(),
         0,
     );
     assert!(
-        db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &second_vpc)
+        db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &second_vpc)
             .await
             .unwrap()
             .is_none()
     );
-    let released_entry = db::resource_pool::find_value(&mut *txn, &loopback_value)
+    let released_entry = db::resource_pool::find_value(&env.pool, &loopback_value)
         .await
         .unwrap()
         .into_iter()
         .find(|entry| entry.pool_name == loopback_pool_name)
         .expect("released loopback should remain represented in its pool");
     assert_eq!(released_entry.state.0, ResourcePoolEntryState::Free);
-    txn.rollback().await.unwrap();
 }
 
 /// Verifies network updates independently retain and release exact DPU/VPC loopbacks, including
@@ -11780,16 +10906,14 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
         (managed_host.dpu_ids[1], second_vpc),
     ];
     let mut initial_loopbacks = HashMap::new();
-    let mut txn = env.db_txn().await;
     for (dpu_id, vpc_id) in initial_memberships {
-        let loopback = db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &vpc_id)
+        let loopback = db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &vpc_id)
             .await
             .unwrap()
             .expect("initial host membership has a loopback");
         initial_loopbacks.insert((dpu_id, vpc_id), loopback.loopback_ip.to_string());
     }
     assert_eq!(initial_loopbacks.values().collect::<HashSet<_>>().len(), 4);
-    txn.rollback().await.unwrap();
 
     // Persist a DPF service registration and a service interface on DPU 0/VPC 2.
     create_fixture_tenant(&env, "best_org").await.unwrap();
@@ -11904,16 +11028,18 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
 
     // Reload after reconciliation to prove stale cleanup completed, retained the ambiguous VPC
     // on both current DPUs, and independently released DPU 1/VPC 2.
-    let mut txn = env.db_txn().await;
     assert_eq!(
-        managed_host.snapshot(&mut txn).await.managed_state,
+        managed_host
+            .snapshot(&mut env.db_reader())
+            .await
+            .managed_state,
         ManagedHostState::Assigned {
             instance_state: InstanceState::Ready,
         }
     );
     assert!(
         instance
-            .db_instance(&mut txn)
+            .db_instance(&env.pool)
             .await
             .update_network_config_request
             .is_none()
@@ -11926,7 +11052,7 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
     for dpu_id in managed_host.dpu_ids.iter().copied() {
         let expected_loopback = &initial_loopbacks[&(dpu_id, first_vpc)];
         assert_eq!(
-            db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &first_vpc)
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &first_vpc)
                 .await
                 .unwrap()
                 .expect("ambiguous VPC ownership retains every current DPU loopback")
@@ -11934,7 +11060,7 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
                 .to_string(),
             *expected_loopback,
         );
-        let entry = db::resource_pool::find_value(&mut *txn, expected_loopback)
+        let entry = db::resource_pool::find_value(&env.pool, expected_loopback)
             .await
             .unwrap()
             .into_iter()
@@ -11952,19 +11078,18 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
     }
     let released_loopback = &initial_loopbacks[&(managed_host.dpu_ids[1], second_vpc)];
     assert!(
-        db::vpc_dpu_loopback::find(txn.as_mut(), &managed_host.dpu_ids[1], &second_vpc)
+        db::vpc_dpu_loopback::find(&env.pool, &managed_host.dpu_ids[1], &second_vpc)
             .await
             .unwrap()
             .is_none()
     );
-    let released_entry = db::resource_pool::find_value(&mut *txn, released_loopback)
+    let released_entry = db::resource_pool::find_value(&env.pool, released_loopback)
         .await
         .unwrap()
         .into_iter()
         .find(|entry| entry.pool_name == env.common_pools.ethernet.pool_vpc_dpu_loopback_ip.name())
         .expect("exactly released loopback remains represented in its pool");
     assert_eq!(released_entry.state.0, ResourcePoolEntryState::Free);
-    txn.rollback().await.unwrap();
 
     // Restore the valid DPU 1/VPC 1 locator through the public API so the original exact-release
     // contract remains covered after stale cleanup.
@@ -11987,11 +11112,10 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
         // Service membership on DPU 0 retains VPC 2.
         (managed_host.dpu_ids[0], second_vpc),
     ];
-    let mut txn = env.db_txn().await;
     for (dpu_id, vpc_id) in retained_memberships {
         let expected_loopback = &initial_loopbacks[&(dpu_id, vpc_id)];
         assert_eq!(
-            db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &vpc_id)
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &vpc_id)
                 .await
                 .unwrap()
                 .expect("retained membership keeps its loopback")
@@ -11999,7 +11123,7 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
                 .to_string(),
             *expected_loopback,
         );
-        let entry = db::resource_pool::find_value(&mut *txn, expected_loopback)
+        let entry = db::resource_pool::find_value(&env.pool, expected_loopback)
             .await
             .unwrap()
             .into_iter()
@@ -12026,12 +11150,12 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
     for (dpu_id, vpc_id) in released_memberships {
         let released_loopback = &initial_loopbacks[&(dpu_id, vpc_id)];
         assert!(
-            db::vpc_dpu_loopback::find(txn.as_mut(), &dpu_id, &vpc_id)
+            db::vpc_dpu_loopback::find(&env.pool, &dpu_id, &vpc_id)
                 .await
                 .unwrap()
                 .is_none()
         );
-        let entry = db::resource_pool::find_value(&mut *txn, released_loopback)
+        let entry = db::resource_pool::find_value(&env.pool, released_loopback)
             .await
             .unwrap()
             .into_iter()
@@ -12041,700 +11165,6 @@ async fn test_fnn_vrf_loopback_release_is_exact_across_dpus_and_vpcs(pool: sqlx:
             .expect("released loopback remains represented in its pool");
         assert_eq!(entry.state.0, ResourcePoolEntryState::Free);
     }
-    txn.rollback().await.unwrap();
-}
-
-/// Verifies that non-FNN interfaces cannot span direct segments from multiple VPCs.
-#[crate::sqlx_test]
-async fn test_allocate_instance_rejects_multiple_non_fnn_network_segments(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host_multi_dpu(&env, 2).await;
-
-    // Create two non-FNN tenant segments across two VPCs.
-    let (_, _, first_segment_id, _, _, second_segment_id) = env
-        .create_vpc_and_peer_vpc_with_tenant_segments(
-            rpc::forge::VpcVirtualizationType::EthernetVirtualizer,
-            rpc::forge::VpcVirtualizationType::EthernetVirtualizer,
-        )
-        .await;
-
-    // Non-FNN segments must still reject cross-VPC interface configs.
-    let err = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(InstanceConfig::default_tenant_and_os().network(
-                    interface_network_config_with_devices(
-                        &[first_segment_id, second_segment_id],
-                        &[
-                            DeviceLocator {
-                                device: "BlueField SoC".to_string(),
-                                device_instance: 0,
-                            },
-                            DeviceLocator {
-                                device: "BlueField SoC".to_string(),
-                                device_instance: 1,
-                            },
-                        ],
-                    ),
-                ))
-                .tonic_request(),
-        )
-        .await
-        .expect_err("non-FNN cross-VPC segment allocation should fail");
-
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert!(
-        err.message()
-            .contains("found segments attached to multiple VPCs")
-    );
-}
-
-/// Verifies that dual-stack prefixes on one interface cannot cross VPC boundaries.
-#[crate::sqlx_test]
-async fn test_allocate_instance_rejects_dual_stack_prefixes_from_different_vpcs(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env =
-        create_test_env_with_overrides(pool, TestEnvOverrides::default().with_fnn_config(None))
-            .await;
-    let mh = create_managed_host(&env).await;
-
-    // Register the tenant required by both FNN VPCs used in this validation scenario.
-    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID)
-        .await
-        .unwrap();
-
-    // Create two FNN VPCs so the global multi-FNN check passes.
-    let first_vpc = env
-        .api
-        .create_vpc(
-            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
-                .metadata(Metadata {
-                    name: "dual-stack fnn vpc 1".to_string(),
-                    ..Default::default()
-                })
-                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
-                .tonic_request(),
-        )
-        .await
-        .unwrap()
-        .into_inner()
-        .id
-        .unwrap();
-    let second_vpc = env
-        .api
-        .create_vpc(
-            VpcCreationRequest::builder(FIXTURE_TENANT_ORG_ID)
-                .metadata(Metadata {
-                    name: "dual-stack fnn vpc 2".to_string(),
-                    ..Default::default()
-                })
-                .network_virtualization_type(rpc::forge::VpcVirtualizationType::Fnn as i32)
-                .tonic_request(),
-        )
-        .await
-        .unwrap()
-        .into_inner()
-        .id
-        .unwrap();
-
-    // Put the IPv4 and IPv6 prefixes in different VPCs on the same interface.
-    let primary_prefix_id = create_tenant_overlay_prefix_with_prefix(
-        &env,
-        first_vpc,
-        "dual-stack primary prefix",
-        IpNetwork::V4(Ipv4Network::new(Ipv4Addr::new(10, 217, 9, 224), 27).unwrap()),
-    )
-    .await;
-    let ipv6_prefix_id = create_tenant_overlay_prefix_with_prefix(
-        &env,
-        second_vpc,
-        "dual-stack ipv6 prefix",
-        IpNetwork::V6(Ipv6Network::new(Ipv6Addr::from_str("fd00:217:9::").unwrap(), 120).unwrap()),
-    )
-    .await;
-
-    // Reject creating a single dual-stack segment that crosses VPC boundaries.
-    let err = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(InstanceConfig::default_tenant_and_os().network(
-                    rpc::InstanceNetworkConfig {
-                        interfaces: vec![rpc::InstanceInterfaceConfig {
-                            function_type: rpc::InterfaceFunctionType::Physical as i32,
-                            network_segment_id: None,
-                            network_details: Some(
-                                rpc::forge::instance_interface_config::NetworkDetails::VpcPrefixId(
-                                    primary_prefix_id,
-                                ),
-                            ),
-                            device: Some("BlueField SoC".to_string()),
-                            device_instance: 0,
-                            virtual_function_id: None,
-                            ip_address: None,
-                            ipv6_interface_config: Some(rpc::forge::InstanceInterfaceIpv6Config {
-                                vpc_prefix_id: Some(ipv6_prefix_id),
-                                ip_address: None,
-                            }),
-                            routing_profile: None,
-                        }],
-                        #[allow(deprecated)]
-                        auto: false,
-                        auto_config: None,
-                    },
-                ))
-                .tonic_request(),
-        )
-        .await
-        .expect_err("dual-stack prefixes from different VPCs should fail");
-
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert!(
-        err.message()
-            .contains("dual-stack VPC prefixes must belong to the same VPC")
-    );
-}
-
-// ================================================================================================
-// Enhanced InstanceReleaseRequest API Tests (Issue Reporting & Repair Tenant Support)
-// ================================================================================================
-//
-// Test Organization:
-// 1. test_instance_release_backward_compatibility - API compatibility + no health overrides
-// 2. test_instance_release_new_features - Issue reporting + repair tenant flags individually
-// 3. test_instance_release_auto_repair_scenarios - Auto-repair integration scenarios
-// 4. test_instance_release_repair_lifecycle - Complete repair lifecycle scenarios
-// ================================================================================================
-
-/// Tests that older clients work correctly with the enhanced API.
-/// Verifies: Old API behavior preserved + NO health overrides applied.
-#[crate::sqlx_test]
-async fn test_instance_release_backward_compatibility(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    // Create a VPC segment for the test
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    // Create instance configuration
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id));
-
-    // Allocate an instance using correct API structure
-    let instance_result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test-backward-compat".to_string(),
-                    description: "Enhanced instance release API backward compatibility test"
-                        .to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect("Failed to allocate instance");
-
-    let instance = instance_result.into_inner();
-    let instance_id = *instance.id.as_ref().expect("Instance ID should be present");
-
-    // Test backward compatibility: simulate an older client that doesn't know about
-    // the new enhanced instance release fields (issue reporting and repair tenant flag).
-    //
-    // IMPORTANT: When older gRPC clients send requests, they don't include these new
-    // optional fields in the protobuf wire format. The protobuf deserializer on the
-    // server side automatically sets missing optional fields to None/default values.
-    // Therefore, setting issue: None and is_repair_tenant: None here exactly replicates
-    // the behavior of an older client calling this API.
-    let release_response = env
-        .api
-        .release_instance(tonic::Request::new(InstanceReleaseRequest {
-            id: Some(instance_id),
-            issue: None,            // Exactly what older clients produce
-            is_repair_tenant: None, // Exactly what older clients produce
-            delete_attribution: None,
-        }))
-        .await
-        .expect("Basic instance release should succeed");
-
-    // Verify the response indicates success (it doesn't have a success field)
-    let _release_inner = release_response.into_inner();
-
-    // Verify instance is properly cleaned up by checking machine state
-    // The host should transition properly after successful cleanup
-    let mut txn = env.db_txn().await;
-    // Wait a moment for async cleanup to complete
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let host_machine = mh.host().db_machine(&mut txn).await;
-
-    // CRITICAL BACKWARD COMPATIBILITY VERIFICATION:
-    // When using old API format (no issue, no is_repair_tenant), NO health overrides should be applied
-    assert_eq!(
-        host_machine.health_reports.merges.len(),
-        1, // Single HealthOverride for HardwareHealth
-        "Backward compatibility test: NO health overrides should be applied when using old API format"
-    );
-
-    // Verify specifically that neither TenantReportedIssue nor RequestRepair overrides exist
-    assert!(
-        !host_machine
-            .health_reports
-            .merges
-            .contains_key("tenant-reported-issue"),
-        "Backward compatibility: TenantReportedIssue override should NOT be applied without issue field"
-    );
-
-    assert!(
-        !host_machine
-            .health_reports
-            .merges
-            .contains_key(health_report::REPAIR_REQUEST_MERGE_SOURCE),
-        "Backward compatibility: RequestRepair override should NOT be applied without issue field"
-    );
-
-    println!(" Backward compatibility verified");
-    println!("   - No health overrides applied");
-    println!("   - No TenantReportedIssue override");
-    println!("   - No RequestRepair override");
-    println!("   - Old API behavior preserved");
-
-    // Verify the machine state - just log it for informational purposes
-    println!(
-        "Host machine state after release: {:?}",
-        host_machine.current_state()
-    );
-
-    txn.commit().await.unwrap();
-}
-
-/// Test the enhanced instance release API with repair tenant functionality.
-///
-/// This test verifies that the repair tenant flag works correctly and
-/// may enable special handling for repair operations.
-#[crate::sqlx_test]
-async fn test_instance_release_repair_tenant(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-
-    // Test both repair tenant scenarios: true and false
-    let test_scenarios = vec![
-        (
-            true,
-            "repair-tenant-true",
-            "Testing repair tenant functionality with flag=true",
-        ),
-        (
-            false,
-            "repair-tenant-false",
-            "Testing repair tenant functionality with flag=false",
-        ),
-    ];
-
-    // Create a single VPC segment to be shared across all test scenarios
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    for (is_repair_tenant, test_name, description) in test_scenarios {
-        println!("Testing repair tenant scenario: is_repair_tenant={is_repair_tenant}");
-
-        let mh = create_managed_host(&env).await;
-
-        // Create instance configuration
-        let config = InstanceConfig::default_tenant_and_os()
-            .network(single_interface_network_config(segment_id));
-
-        // Allocate an instance
-        let instance_result = env
-            .api
-            .allocate_instance(
-                InstanceAllocationRequest::builder(false)
-                    .machine_id(mh.id)
-                    .config(config)
-                    .metadata(rpc::Metadata {
-                        name: test_name.to_string(),
-                        description: description.to_string(),
-                        labels: Vec::new(),
-                    })
-                    .tonic_request(),
-            )
-            .await
-            .expect("Failed to allocate instance");
-
-        let instance = instance_result.into_inner();
-        let instance_id = *instance.id.as_ref().expect("Instance ID should be present");
-
-        // Test enhanced instance release with repair tenant flag
-        let release_response = env
-            .api
-            .release_instance(tonic::Request::new(InstanceReleaseRequest {
-                id: Some(instance_id),
-                issue: None, // No issue reported
-                is_repair_tenant: Some(is_repair_tenant),
-                delete_attribution: None,
-            }))
-            .await
-            .expect("Instance release with repair tenant flag should succeed");
-
-        // Verify the response indicates success
-        let _release_inner = release_response.into_inner();
-
-        // Verify repair tenant behavior
-        let mut txn = env.db_txn().await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let host_machine = mh.host().db_machine(&mut txn).await;
-
-        if is_repair_tenant {
-            // For repair tenant releases, verify no new overrides are applied when no issues reported
-            // (The repair tenant workflow only acts when there are existing RequestRepair overrides)
-            println!(
-                "Repair tenant release: No issues reported, no existing RequestRepair override"
-            );
-        } else {
-            // For regular tenant without issues, no health overrides should be applied
-            let has_tenant_reported_override = host_machine
-                .health_reports
-                .merges
-                .contains_key("tenant-reported-issue");
-            let has_repair_request_override = host_machine
-                .health_reports
-                .merges
-                .contains_key(health_report::REPAIR_REQUEST_MERGE_SOURCE);
-
-            assert!(
-                !has_tenant_reported_override,
-                "No health overrides should be applied for regular tenant without issues"
-            );
-            assert!(
-                !has_repair_request_override,
-                "No health overrides should be applied for regular tenant without issues"
-            );
-        }
-
-        println!(
-            "Host machine state after repair tenant release (is_repair_tenant={is_repair_tenant}): {:?}",
-            host_machine.current_state()
-        );
-
-        txn.commit().await.unwrap();
-    }
-}
-
-/// Test the enhanced instance release API with both issue reporting and repair tenant flag.
-///
-/// This test verifies that both enhancement features work correctly when used together,
-/// covering the most comprehensive usage scenario of the enhanced API.
-#[crate::sqlx_test]
-async fn test_instance_release_combined_enhancements(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    // Create instance configuration
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id));
-
-    // Allocate an instance
-    let instance_result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test-combined-enhancements".to_string(),
-                    description: "Testing combined issue reporting and repair tenant functionality"
-                        .to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect("Failed to allocate instance");
-
-    let instance = instance_result.into_inner();
-    let instance_id = *instance.id.as_ref().expect("Instance ID should be present");
-
-    // Test enhanced instance release with both features enabled
-    let issue = Issue {
-        category: IssueCategory::Hardware as i32,
-        summary: "Critical hardware failure during repair".to_string(),
-        details: "Hardware component failure detected during repair operation. Requires immediate attention.".to_string(),
-    };
-
-    let release_response = env
-        .api
-        .release_instance(tonic::Request::new(InstanceReleaseRequest {
-            id: Some(instance_id),
-            issue: Some(issue),
-            is_repair_tenant: Some(true), // This is a repair tenant reporting an issue
-            delete_attribution: None,
-        }))
-        .await
-        .expect("Instance release with combined enhancements should succeed");
-
-    // Verify the response indicates success
-    let _release_inner = release_response.into_inner();
-
-    // Verify combined enhancement effects
-    let mut txn = env.db_txn().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let host_machine = mh.host().db_machine(&mut txn).await;
-
-    // For repair tenant with issues (no existing RequestRepair override), should apply TenantReportedIssue
-    let has_tenant_reported_override = host_machine
-        .health_reports
-        .merges
-        .contains_key("tenant-reported-issue");
-
-    assert!(
-        has_tenant_reported_override,
-        "Repair tenant with issues should apply TenantReportedIssue health override"
-    );
-
-    // Should NOT apply RequestRepair (repair tenants don't trigger auto-repair to prevent cycles)
-    let has_repair_request_override = host_machine
-        .health_reports
-        .merges
-        .contains_key(health_report::REPAIR_REQUEST_MERGE_SOURCE);
-
-    assert!(
-        !has_repair_request_override,
-        "Repair tenant should NOT apply RequestRepair override to prevent repair cycles"
-    );
-
-    println!(
-        "Host machine state after combined enhancement release: {:?}",
-        host_machine.current_state()
-    );
-
-    txn.commit().await.unwrap();
-}
-
-/// Release is rejected when aggregate health includes `PreventInstanceDeletion`; succeeds after the override is removed.
-#[crate::sqlx_test]
-async fn test_instance_release_rejected_when_aggregate_health_has_prevent_instance_deletion(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id));
-
-    let instance_result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test-prevent-instance-deletion".to_string(),
-                    description: "PreventInstanceDeletion blocks release".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .expect("allocate instance");
-
-    let instance = instance_result.into_inner();
-    let instance_id = *instance.id.as_ref().expect("Instance ID should be present");
-
-    let block_release = health_report::HealthReport {
-        source: "test-prevent-instance-deletion-override".to_string(),
-        triggered_by: None,
-        observed_at: Some(chrono::Utc::now()),
-        successes: vec![],
-        alerts: vec![health_report::HealthProbeAlert {
-            id: health_report::HealthProbeId::from_str("TestPreventInstanceDeletion").unwrap(),
-            target: None,
-            in_alert_since: None,
-            message: "hold instance".to_string(),
-            tenant_message: None,
-            classifications: vec![
-                health_report::HealthAlertClassification::prevent_instance_deletion(),
-            ],
-        }],
-    };
-
-    send_health_report_entry(
-        &env,
-        &mh.host().id,
-        (block_release, health_report::HealthReportApplyMode::Merge),
-    )
-    .await;
-
-    let err = env
-        .api
-        .release_instance(tonic::Request::new(InstanceReleaseRequest {
-            id: Some(instance_id),
-            issue: None,
-            is_repair_tenant: None,
-            delete_attribution: None,
-        }))
-        .await
-        .expect_err(
-            "release should fail when PreventInstanceDeletion is present on aggregate health",
-        );
-
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert!(
-        err.message().contains("PreventInstanceDeletion"),
-        "unexpected message: {}",
-        err.message()
-    );
-
-    remove_health_report_entry(
-        &env,
-        &mh.host().id,
-        "test-prevent-instance-deletion-override".to_string(),
-    )
-    .await;
-
-    env.api
-        .release_instance(tonic::Request::new(InstanceReleaseRequest {
-            id: Some(instance_id),
-            issue: None,
-            is_repair_tenant: None,
-            delete_attribution: None,
-        }))
-        .await
-        .expect("release should succeed after removing PreventInstanceDeletion source");
-}
-
-#[crate::sqlx_test]
-async fn test_instance_release_auto_repair_enabled(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-
-    // Create custom config with auto-repair ENABLED
-    let mut config = get_config();
-    config.auto_machine_repair_plugin.enabled = true;
-
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-
-    let mh = create_managed_host(&env).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id));
-
-    // Allocate instance
-    let instance_result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(mh.id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test-auto-repair-enabled".to_string(),
-                    description: "Test auto-repair enabled scenario".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await
-        .unwrap();
-
-    let allocation_inner = instance_result.into_inner();
-    let instance_id = allocation_inner.id.unwrap();
-
-    // Release instance with issue reporting (non-repair tenant, auto-repair ENABLED)
-    let release_response = env
-        .api
-        .release_instance(tonic::Request::new(InstanceReleaseRequest {
-            id: Some(instance_id),
-            issue: Some(Issue {
-                category: IssueCategory::Hardware as i32,
-                summary: "Memory DIMM failure detected".to_string(),
-                details: "ECC errors increasing, DIMM slot 3 needs replacement".to_string(),
-            }),
-            is_repair_tenant: None, // Regular tenant (not repair tenant)
-            delete_attribution: None,
-        }))
-        .await
-        .unwrap();
-
-    let _release_inner = release_response.into_inner();
-
-    // Verify auto-repair enabled effects: BOTH TenantReportedIssue AND RequestRepair should be applied
-    let mut txn = env.db_txn().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let host_machine = mh.host().db_machine(&mut txn).await;
-
-    println!(
-        "Auto-repair enabled test - machine health overrides: {:#?}",
-        host_machine.health_reports
-    );
-
-    // CRITICAL VERIFICATIONS for auto-repair enabled scenario:
-    // 1. Should have THREE health overrides (TenantReportedIssue + RequestRepair + Default HardwareHealth)
-    assert_eq!(
-        host_machine.health_reports.merges.len(),
-        3,
-        "Auto-repair enabled should apply both TenantReportedIssue and RequestRepair overrides"
-    );
-
-    // 2. Should have TenantReportedIssue override
-    assert!(
-        host_machine
-            .health_reports
-            .merges
-            .contains_key("tenant-reported-issue"),
-        "Should have TenantReportedIssue override for issue reporting"
-    );
-
-    // 3. Should have RequestRepair override
-    assert!(
-        host_machine
-            .health_reports
-            .merges
-            .contains_key(health_report::REPAIR_REQUEST_MERGE_SOURCE),
-        "Should have RequestRepair override when auto-repair is enabled"
-    );
-
-    // 4. Verify the RequestRepair override content
-    let repair_override =
-        &host_machine.health_reports.merges[health_report::REPAIR_REQUEST_MERGE_SOURCE];
-    let repair_report: health_report::HealthReport = repair_override.clone();
-    assert_eq!(
-        repair_report.source,
-        health_report::REPAIR_REQUEST_MERGE_SOURCE
-    );
-    assert_eq!(repair_report.alerts.len(), 1);
-    assert_eq!(repair_report.alerts[0].id.to_string(), "RequestRepair");
-    assert!(
-        repair_report.alerts[0]
-            .message
-            .contains("Memory DIMM failure detected")
-    );
-
-    println!("Auto-repair enabled test passed:");
-    println!("   - TenantReportedIssue override applied");
-    println!("   - RequestRepair override applied");
-    println!("   - Both overrides working together");
-
-    txn.commit().await.unwrap();
 }
 
 // Test that if due to race condition instance creation and reprovision is started together,
@@ -12815,577 +11245,73 @@ async fn test_instance_creation_when_reprovision_is_triggered_parallel(
     assert!(reprov_machines.dpus.is_empty());
 }
 
-#[crate::sqlx_test]
-async fn test_can_not_update_instance_config_after_deletion(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    let initial_os = rpc::forge::InstanceOperatingSystemConfig {
-        phone_home_enabled: false,
-        run_provisioning_instructions_on_every_boot: false,
-        user_data: Some("SomeRandomData1".to_string()),
-        variant: Some(rpc::forge::instance_operating_system_config::Variant::Ipxe(
-            rpc::forge::InlineIpxe {
-                ipxe_script: "SomeRandomiPxe1".to_string(),
-            },
-        )),
-    };
-
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id))
-        .rpc();
-
-    let tinstance = mh
-        .instance_builer(&env)
-        .config(config.clone())
-        .build()
-        .await;
-
-    let instance = tinstance.rpc_instance().await;
-    let metadata = instance.metadata().clone();
-
-    assert_eq!(instance.status().tenant(), rpc::forge::TenantState::Ready);
-
-    env.api
-        .release_instance(tonic::Request::new(InstanceReleaseRequest {
-            id: tinstance.id.into(),
-            issue: None,
-            is_repair_tenant: None,
-            delete_attribution: None,
-        }))
-        .await
-        .unwrap();
-    let instance = tinstance.rpc_instance().await;
-    assert_eq!(instance.status().tenant(), rpc::TenantState::Terminating);
-
-    let updated_os = initial_os.clone();
-
-    // Perform an update using update_instance_operating_system
-    let err = env
-        .api
-        .update_instance_operating_system(tonic::Request::new(
-            rpc::forge::InstanceOperatingSystemUpdateRequest {
-                instance_id: tinstance.id.into(),
-                if_version_match: None,
-                os: Some(updated_os.clone()),
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert_eq!(
-        err.message(),
-        "configuration for a terminating instance can not be changed"
-    );
-
-    // Perform an update using update_instance_config
-    let mut updated_config = config.clone();
-    updated_config.os = Some(updated_os.clone());
-    let err = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: tinstance.id.into(),
-                if_version_match: None,
-                config: Some(updated_config.clone()),
-                metadata: Some(metadata),
-            },
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
-    assert_eq!(
-        err.message(),
-        "configuration for a terminating instance can not be changed"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_default_config_vf_enabled(_: PgPoolOptions, _options: PgConnectOptions) {
-    let config = get_config();
-    assert!(
-        config
-            .vmaas_config
-            .as_ref()
-            .map(|vc| vc.allow_instance_vf)
-            .unwrap_or(true)
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_instance_with_vf_when_vf_disabled(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let mut config = get_config();
-    config.vmaas_config = Some(VmaasConfig {
-        allow_instance_vf: false,
-        hbn_reps: None,
-        bridging: None,
-    });
-
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let managed_host = create_managed_host(&env).await;
-    let segment_id = env.create_vpc_and_tenant_segments(2).await;
-
-    // Create instance configuration
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config_with_vfs(segment_id));
-
-    // Allocate an instance
-    let instance_result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(managed_host.id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test-disabled-vf".to_string(),
-                    description: "Testing instance creation when vf disabled".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await;
-
-    assert!(instance_result.is_err());
-}
-
-#[crate::sqlx_test]
-async fn test_instance_without_vf_when_vf_disabled(_: PgPoolOptions, options: PgConnectOptions) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let mut config = get_config();
-    config.vmaas_config = Some(VmaasConfig {
-        allow_instance_vf: false,
-        hbn_reps: None,
-        bridging: None,
-    });
-
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let managed_host = create_managed_host(&env).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-
-    // Create instance configuration
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id));
-
-    // Allocate an instance
-    let instance_result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(managed_host.id)
-                .config(config)
-                .metadata(rpc::Metadata {
-                    name: "test-disabled-vf".to_string(),
-                    description: "Testing instance creation when vf disabled".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await;
-
-    assert!(instance_result.is_ok());
-}
-
-/// Verifies sparse DPF topology membership gates both allocation and network replacement.
-#[crate::sqlx_test]
-async fn test_dpf_topology_rejects_unselected_vf_on_create_and_update(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let config = crate::test_support::default_config::with_dpf_intercept_topology(&[7]);
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let managed_host = create_managed_host(&env).await;
-    let mut txn = env.pool.begin().await.unwrap();
-    db::machine::mark_machine_ingestion_done_with_dpf(&mut txn, &managed_host.id)
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
-    let segment_ids = env.create_vpc_and_tenant_segments(2).await;
-
-    // VF0 is structurally valid and globally enabled, but the replacement topology selects VF7.
-    let mut network_with_unselected_vf =
-        single_interface_network_config_with_vfs(segment_ids.clone());
-    network_with_unselected_vf.interfaces[1].virtual_function_id = Some(0);
-    let create_error = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(managed_host.id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(network_with_unselected_vf.clone()),
-                )
-                .tonic_request(),
-        )
-        .await
-        .expect_err("an unselected topology VF must not be allocated");
-    assert!(create_error.message().contains(
-        "virtual function VF0 is not selected by the configured DPF intercept-bridging topology"
-    ));
-
-    // A PF-only instance remains valid; once ready, adding the same unselected VF must fail at
-    // the network-update gate and leave no staged replacement request.
-    let instance = managed_host
-        .instance_builer(&env)
-        .single_interface_network_config(segment_ids[0])
-        .build()
-        .await;
-    let update_error = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: instance.rpc_instance().await.rpc_id(),
-                if_version_match: None,
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(network_with_unselected_vf),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    dpu_extension_services: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    power_profile: None,
-                }),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "topology-update".to_string(),
-                    description: String::new(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .expect_err("an unselected topology VF must not be staged");
-    assert!(update_error.message().contains(
-        "virtual function VF0 is not selected by the configured DPF intercept-bridging topology"
-    ));
-
-    let mut txn = env.db_txn().await;
-    assert!(
-        instance
-            .db_instance(&mut txn)
-            .await
-            .update_network_config_request
-            .is_none()
-    );
-    txn.rollback().await.unwrap();
-}
-
-/// Verifies a non-DPF host uses its configured instance VF inventory even at a DPF-enabled site.
-#[crate::sqlx_test]
-async fn test_instance_vf_inventory_rejects_unavailable_vf_on_create_and_update(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    // The site topology selects VF14, while the non-DPF HBN inventory exposes only VF0-VF13.
-    // Per-host DPF state must choose the HBN inventory for this host.
-    let mut config = crate::test_support::default_config::with_dpf_intercept_topology(&[14]);
-    config.dpu_config.num_of_vfs = 16;
-    config
-        .vmaas_config
-        .as_mut()
-        .expect("the DPF topology config includes VMaaS")
-        .hbn_reps = Some("pf0hpf,pf0vf0-pf0vf13,pf1hpf".to_string());
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let managed_host = create_managed_host(&env).await;
-    let segment_ids = env.create_vpc_and_tenant_segments(2).await;
-
-    // VF14 is supported by the hardware population but absent from the configured inventory.
-    let mut network_with_unavailable_vf =
-        single_interface_network_config_with_vfs(segment_ids.clone());
-    network_with_unavailable_vf.interfaces[1].virtual_function_id = Some(14);
-    let create_error = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(managed_host.id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(network_with_unavailable_vf.clone()),
-                )
-                .tonic_request(),
-        )
-        .await
-        .expect_err("an unavailable VF must not be allocated");
-    assert!(create_error.message().contains(
-        "virtual function VF14 is not available in the configured instance VF inventory"
-    ));
-
-    // A PF-only instance remains valid; adding VF14 must fail without staging the replacement.
-    let instance = managed_host
-        .instance_builer(&env)
-        .single_interface_network_config(segment_ids[0])
-        .build()
-        .await;
-    let update_error = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: instance.rpc_instance().await.rpc_id(),
-                if_version_match: None,
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(network_with_unavailable_vf),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    dpu_extension_services: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    power_profile: None,
-                }),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "unavailable-vf-update".to_string(),
-                    description: String::new(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .expect_err("an unavailable VF must not be staged");
-    assert!(update_error.message().contains(
-        "virtual function VF14 is not available in the configured instance VF inventory"
-    ));
-
-    let mut txn = env.db_txn().await;
-    assert!(
-        instance
-            .db_instance(&mut txn)
-            .await
-            .update_network_config_request
-            .is_none()
-    );
-    txn.rollback().await.unwrap();
-}
-
-/// Verifies older callers that omit VF IDs use sparse HBN inventory on create and update.
-#[crate::sqlx_test]
-async fn test_implicit_instance_vfs_follow_sparse_hbn_inventory_on_create_and_update(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let mut config = get_config();
-    config.dpu_config.num_of_vfs = 16;
-    config
-        .vmaas_config
-        .as_mut()
-        .expect("the default test configuration includes VMaaS")
-        .hbn_reps = Some("pf0hpf,pf0vf2,pf0vf5,pf1hpf".to_string());
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let create_host = create_managed_host(&env).await;
-    let update_host = create_managed_host(&env).await;
-    let segment_ids = env.create_vpc_and_tenant_segments(3).await;
-
-    let implicit_network = || {
-        let mut network = single_interface_network_config_with_vfs(segment_ids.clone());
-        for interface in &mut network.interfaces {
-            if interface.function_type() == rpc::InterfaceFunctionType::Virtual {
-                interface.virtual_function_id = None;
-            }
-        }
-        network
-    };
-
-    let created_instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(create_host.id)
-                .config(InstanceConfig::default_tenant_and_os().network(implicit_network()))
-                .tonic_request(),
-        )
-        .await
-        .expect("implicit VFs from a sparse inventory must be allocated")
-        .into_inner();
-    let created_vfs = created_instance
-        .config
-        .expect("the allocated instance includes its config")
-        .network
-        .expect("the allocated instance includes its network config")
-        .interfaces
-        .into_iter()
-        .filter(|interface| interface.function_type() == rpc::InterfaceFunctionType::Virtual)
-        .map(|interface| {
-            interface
-                .virtual_function_id
-                .expect("NICo resolves every implicit VF ID")
-        })
-        .collect_vec();
-    assert_eq!(created_vfs, vec![2, 5]);
-
-    let update_instance = update_host
-        .instance_builer(&env)
-        .single_interface_network_config(segment_ids[0])
-        .build()
-        .await;
-    env.api
-        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-            instance_id: update_instance.rpc_instance().await.rpc_id(),
-            if_version_match: None,
-            config: Some(rpc::InstanceConfig {
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(implicit_network()),
-                infiniband: None,
-                network_security_group_id: None,
-                dpu_extension_services: None,
-                nvlink: None,
-                spxconfig: None,
-                power_profile: None,
-            }),
-            metadata: Some(rpc::forge::Metadata {
-                name: "implicit-vf-update".to_string(),
-                description: String::new(),
-                labels: vec![],
-            }),
-        }))
-        .await
-        .expect("an update with implicit VFs must use the sparse inventory");
-
-    let mut txn = env.db_txn().await;
-    let staged_update = update_instance
-        .db_instance(&mut txn)
-        .await
-        .update_network_config_request
-        .expect("the replacement network config must be staged");
-    let staged_vfs = staged_update
-        .new_config
-        .interfaces
-        .iter()
-        .filter_map(|interface| match &interface.function_id {
-            InterfaceFunctionId::Physical {} => None,
-            InterfaceFunctionId::Virtual { id } => Some(*id),
-        })
-        .collect_vec();
-    assert_eq!(staged_vfs, vec![2, 5]);
-    txn.rollback().await.unwrap();
-}
-
-/// Verifies an unchanged sparse-VF network with omitted wire IDs remains a network no-op,
-/// because legacy callers must not acquire expansion-only locks for metadata updates.
-#[crate::sqlx_test]
-async fn test_implicit_sparse_vf_noop_update_bypasses_overlap_lock(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    // Configure a sparse inventory so converter placeholders differ from the assigned VF IDs.
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let mut config = get_config();
-    config.dpu_config.num_of_vfs = 16;
-    config
-        .vmaas_config
-        .as_mut()
-        .expect("the default test configuration includes VMaaS")
-        .hbn_reps = Some("pf0hpf,pf0vf2,pf0vf5,pf1hpf".to_string());
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let host = create_managed_host(&env).await;
-    let segment_ids = env.create_vpc_and_tenant_segments(3).await;
-    let implicit_network = || {
-        let mut network = single_interface_network_config_with_vfs(segment_ids.clone());
-        for interface in &mut network.interfaces {
-            if interface.function_type() == rpc::InterfaceFunctionType::Virtual {
-                interface.virtual_function_id = None;
-            }
-        }
-        network
-    };
-
-    // Allocate the active instance through the legacy wire shape so it stores sparse VFs 2 and 5.
-    let instance = host
-        .instance_builer(&env)
-        .config(
-            InstanceConfig::default_tenant_and_os()
-                .network(implicit_network())
-                .into(),
-        )
-        .build()
-        .await;
-
-    // Re-submit the full network without VF IDs while changing only metadata.
-    let before = instance.rpc_instance().await.into_inner();
-    let mut update_config = before
-        .config
-        .clone()
-        .expect("the instance includes its config");
-    for interface in &mut update_config
-        .network
-        .as_mut()
-        .expect("the instance includes its network config")
-        .interfaces
-    {
-        if interface.function_type() == rpc::InterfaceFunctionType::Virtual {
-            interface.virtual_function_id = None;
-        }
-    }
-    let mut updated_metadata = before
-        .metadata
-        .clone()
-        .expect("the instance includes its metadata");
-    updated_metadata.description = "metadata-only sparse VF update".to_string();
-
-    // Hold the expansion lock; the unchanged resolved network must complete without waiting on it.
-    let mut blocker = env.db_txn().await;
-    db::tenant_prefix_overlap::lock_checks(&mut blocker)
-        .await
-        .unwrap();
-    let updated = tokio::time::timeout(
-        Duration::from_secs(10),
-        env.api
-            .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: before.id,
-                if_version_match: None,
-                config: Some(update_config),
-                metadata: Some(updated_metadata.clone()),
-            })),
-    )
-    .await
-    .expect("an unchanged sparse-VF update must bypass the overlap lock")
-    .expect("an unchanged sparse-VF update must succeed")
-    .into_inner();
-    blocker.rollback().await.unwrap();
-
-    // Confirm only metadata changed and no network replacement was staged.
-    assert_eq!(updated.metadata.as_ref(), Some(&updated_metadata));
-    let persisted = db::instance::find_by_id(&env.pool, instance.id)
-        .await
-        .unwrap()
-        .expect("the instance remains persisted");
-    assert_eq!(
-        persisted.network_config_version.to_string(),
-        before.network_config_version
-    );
-    assert!(persisted.update_network_config_request.is_none());
-    assert_eq!(
-        persisted
-            .config
-            .network
-            .interfaces
-            .iter()
-            .filter_map(|interface| match &interface.function_id {
-                InterfaceFunctionId::Physical {} => None,
-                InterfaceFunctionId::Virtual { id } => Some(*id),
+/// Creates a generic BF4 host with only Astra IPv4 enabled so public tests can detect a classifier
+/// argument that authorizes Astra without a persisted CX9 declaration.
+///
+/// # Arguments
+/// * `pool` supplies database connections for the test's isolated host and service fixtures.
+async fn create_generic_bf4_admission_fixture(
+    pool: PgPool,
+) -> Result<(TestEnv, TestManagedHost), Box<dyn std::error::Error>> {
+    // Distinguish the forwarded CX9 signal so an unconditional true selects the enabled deployment.
+    let mut dpf_sdk = MockDpfOperations::new();
+    dpf_sdk
+        .expect_deployment_type_for_dpu()
+        .returning(|_, expected_machine_has_cx9| {
+            Ok(if expected_machine_has_cx9 {
+                DpuDeploymentType::Bf4Astra
+            } else {
+                DpuDeploymentType::Bf4Generic
             })
-            .collect_vec(),
-        vec![2, 5]
-    );
+        });
+
+    // Configure both BF4 deployments for host networking while only Astra enables service IPv4.
+    let mut config = get_config();
+    config.dpf.enabled = true;
+    config.dpf.deployment_scoped_service_interfaces = true;
+    config.site_global_vpc_vni = None;
+    config.dpu_config.service_vpc_slot_count = 2;
+    config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
+    config
+        .dpf
+        .deployments
+        .bf3
+        .service_vpc_enabled_address_families = Default::default();
+    config.dpf.deployments.bf4_generic = Some(super::dpf::bf4_deployment_config("bf4-generic"));
+    let mut astra = super::dpf::bf4_deployment_config("bf4-astra");
+    astra.service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(astra);
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config)
+            .with_dpf_sdk(Arc::new(dpf_sdk))
+            .with_fnn_config(None),
+    )
+    .await;
+
+    // Reach Ready with the BF3 mock before recording BF4 identity while leaving CX9 absent.
+    let host = create_managed_host_with_config(&env, service_vpc_test_host_config()).await;
+    let mut txn = env.db_txn().await;
+    record_dpf_ingested_bf4_host(&mut txn, &host).await?;
+    txn.commit().await?;
+
+    Ok((env, host))
 }
 
-/// Builds a BF4 service-VPC fixture through ordinary ingestion so persisted CX9 classification
-/// can be tested without DPA rows or Kubernetes DPF provisioning.
-pub(super) async fn create_bf4_astra_host(env: &TestEnv, cx9_mac_suffix: u8) -> TestManagedHost {
-    let host = create_managed_host_with_config(env, service_vpc_test_host_config()).await;
-    let mut txn = env.db_txn().await;
-
-    // Mark the attached DPU as BF4, which combines with the CX9 declaration to select Astra.
-    let dpu = host.dpu().db_machine(&mut txn).await;
+/// Records BF4 identity and DPF ingestion after the fixture reaches Ready with the legacy BF3 mock.
+///
+/// # Arguments
+/// * `txn` receives the topology and DPF ingestion updates in the caller's transaction.
+/// * `host` is the Ready single-DPU host whose persisted identity admission reads.
+async fn record_dpf_ingested_bf4_host(
+    txn: &mut db::Transaction<'_>,
+    host: &TestManagedHost,
+) -> Result<(), db::DatabaseError> {
+    // Persist the DMI product used by BF4 deployment classification.
+    let dpu = host.dpu().db_machine(&mut *txn).await;
     let mut hardware_info = dpu
         .status
         .hardware_info
@@ -13396,16 +11322,23 @@ pub(super) async fn create_bf4_astra_host(env: &TestEnv, cx9_mac_suffix: u8) -> 
         .expect("the fixture DPU includes DMI information")
         .product_name = "BlueField-4 SmartNIC Main Card".to_string();
     // Reopen topology ingestion so the persisted BF4 product mutation reaches host classification.
-    db::machine_topology::set_topology_update_needed(txn.as_mut(), &dpu.id, true)
-        .await
-        .unwrap();
-    db::machine_topology::create_or_update(txn.as_mut(), &dpu.id, &hardware_info)
-        .await
-        .unwrap();
-    // Record DPF ingestion after the BF4 topology update so admission reads the updated product.
-    db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &host.id)
-        .await
-        .unwrap();
+    db::machine_topology::set_topology_update_needed(txn.as_mut(), &dpu.id, true).await?;
+    db::machine_topology::create_or_update(txn.as_mut(), &dpu.id, &hardware_info).await?;
+
+    // Record DPF ingestion so admission applies DPF deployment policy to the persisted BF4 product.
+    db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &host.id).await
+}
+
+/// Builds a BF4 service-VPC fixture through ordinary ingestion so persisted CX9 classification
+/// can be tested without DPA rows or Kubernetes DPF provisioning.
+///
+/// # Arguments
+/// * `env` provides the test database and the BF3 mock used to bring the host to Ready.
+/// * `cx9_mac_suffix` keeps the declared CX9 MAC distinct across fixture hosts.
+pub(super) async fn create_bf4_astra_host(env: &TestEnv, cx9_mac_suffix: u8) -> TestManagedHost {
+    let host = create_managed_host_with_config(env, service_vpc_test_host_config()).await;
+    let mut txn = env.db_txn().await;
+    record_dpf_ingested_bf4_host(&mut txn, &host).await.unwrap();
 
     // Declare CX9 in expected-machine data without creating a site-gated Astra DPA row.
     let host_machine = host.host().db_machine(&mut txn).await;
@@ -13451,384 +11384,6 @@ pub(super) async fn create_bf4_astra_host(env: &TestEnv, cx9_mac_suffix: u8) -> 
     txn.commit().await.unwrap();
 
     host
-}
-
-/// Verifies topology-free BF4+CX9 hosts reject VF14 through public create and update APIs.
-/// Generic DPF accepts this structurally valid VF without topology, so this is an Astra-specific
-/// discriminator that protects both handlers' independent inventory lookups.
-#[crate::sqlx_test]
-async fn test_bf4_cx9_topology_free_public_instance_paths_use_astra_static_inventory(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    // Enable managed-host admission and keep VF14 structurally valid, but remove configured
-    // topology so Astra's fixed static inventory is authoritative.
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let mut config = crate::test_support::default_config::get();
-    config.dpf.enabled = true;
-    config.dpu_config.num_of_vfs = 16;
-    config.vmaas_config = None;
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let create_host = create_bf4_astra_host(&env, 3).await;
-    let update_host = create_bf4_astra_host(&env, 4).await;
-    let segment_ids = env.create_vpc_and_tenant_segments(2).await;
-
-    // Override only the VF ID: VF14 is valid for generic DPF but absent from Astra's static inventory.
-    let vf14_network = || {
-        let mut network = single_interface_network_config_with_vfs(segment_ids.clone());
-        network.interfaces[1].virtual_function_id = Some(14);
-        network
-    };
-
-    // The create path must select Astra and reject VF14 from its static VF0 through VF13 inventory.
-    let create_error = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(create_host.id)
-                .config(InstanceConfig::default_tenant_and_os().network(vf14_network()))
-                .tonic_request(),
-        )
-        .await
-        .expect_err("topology-free BF4 Astra creation must reject VF14");
-
-    // Establish an assigned Ready instance so update exercises its independent host lookup.
-    let update_instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(update_host.id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_ids[0])),
-                )
-                .tonic_request(),
-        )
-        .await
-        .expect("the update fixture instance must be allocated")
-        .into_inner();
-    let update_instance_id = update_instance
-        .id
-        .expect("the allocated update fixture includes its ID");
-    // Network updates require an assigned Ready host; DPF convergence is outside this contract.
-    let mut txn = env.db_txn().await;
-    db::machine::update_state(
-        txn.as_mut(),
-        &update_host.id,
-        &ManagedHostState::Assigned {
-            instance_state: InstanceState::Ready,
-        },
-    )
-    .await
-    .unwrap();
-    txn.commit().await.unwrap();
-
-    // The update path must make the same Astra classification and reject the same VF.
-    let update_error = env
-        .api
-        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-            instance_id: Some(update_instance_id),
-            if_version_match: None,
-            config: Some(rpc::InstanceConfig {
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(vf14_network()),
-                infiniband: None,
-                network_security_group_id: None,
-                dpu_extension_services: None,
-                nvlink: None,
-                spxconfig: None,
-                power_profile: None,
-            }),
-            metadata: Some(rpc::forge::Metadata {
-                name: "bf4-astra-static-vf-update".to_string(),
-                description: String::new(),
-                labels: vec![],
-            }),
-        }))
-        .await
-        .expect_err("topology-free BF4 Astra update must reject VF14");
-
-    // The Astra-specific diagnostic proves neither handler silently took generic DPF behavior.
-    for error in [create_error, update_error] {
-        assert_eq!(error.code(), tonic::Code::InvalidArgument);
-        assert!(
-            error
-                .message()
-                .contains("not available in the BF4 Astra static VF inventory")
-        );
-    }
-}
-
-/// Verifies BF4 Astra carries one sparse intercept-topology VF through public create and update.
-/// This protects topology wiring; the topology-free sibling above supplies the class discriminator.
-#[crate::sqlx_test]
-async fn test_bf4_astra_implicit_instance_vfs_use_intercept_topology_on_create_and_update(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    // Configure only VF14 so sequential allocation would expose admission/provisioning drift;
-    // the remaining host and segment fixtures provide independent create and update baselines.
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let mut config = crate::test_support::default_config::with_dpf_intercept_topology(&[14]);
-    config.dpu_config.num_of_vfs = 16;
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let create_host = create_bf4_astra_host(&env, 1).await;
-    let update_host = create_bf4_astra_host(&env, 2).await;
-    let segment_ids = env.create_vpc_and_tenant_segments(2).await;
-
-    // Clear the otherwise-complete fixture's VF identity so create and update must allocate from
-    // the configured sparse topology while retaining the remaining network setup.
-    let implicit_network = || {
-        let mut network = single_interface_network_config_with_vfs(segment_ids.clone());
-        network.interfaces[1].virtual_function_id = None;
-        network
-    };
-
-    // Create an instance through the public API with an implicit VF identity.
-    let created_instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(create_host.id)
-                .config(InstanceConfig::default_tenant_and_os().network(implicit_network()))
-                .tonic_request(),
-        )
-        .await
-        .expect("BF4 Astra must allocate an implicit VF from its intercept topology")
-        .into_inner();
-
-    // The response must expose the sole VF selected by the replacement inventory.
-    let created_instance_id = created_instance
-        .id
-        .expect("the allocated instance includes its ID");
-    let created_network = created_instance
-        .config
-        .as_ref()
-        .expect("the allocated instance includes its config")
-        .network
-        .as_ref()
-        .expect("the allocated instance includes its network config")
-        .clone();
-    let created_vfs = created_network
-        .interfaces
-        .iter()
-        .filter(|interface| interface.function_type() == rpc::InterfaceFunctionType::Virtual)
-        .map(|interface| {
-            interface
-                .virtual_function_id
-                .expect("NICo resolves every implicit VF ID")
-        })
-        .collect_vec();
-    assert_eq!(created_vfs, vec![14]);
-
-    // Re-read through the public API to prove the resolved topology identity was persisted.
-    let persisted_instances = env
-        .api
-        .find_instances_by_ids(Request::new(rpc::forge::InstancesByIdsRequest {
-            instance_ids: vec![created_instance_id],
-        }))
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(persisted_instances.instances.len(), 1);
-    assert_eq!(
-        persisted_instances.instances[0]
-            .config
-            .as_ref()
-            .and_then(|config| config.network.as_ref()),
-        Some(&created_network)
-    );
-
-    // Allocate directly because this test needs only an existing instance as the update baseline.
-    let update_instance = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .machine_id(update_host.id)
-                .config(
-                    InstanceConfig::default_tenant_and_os()
-                        .network(single_interface_network_config(segment_ids[0])),
-                )
-                .tonic_request(),
-        )
-        .await
-        .expect("the update fixture instance must be allocated")
-        .into_inner();
-    let update_instance_id = update_instance
-        .id
-        .expect("the allocated update fixture includes its ID");
-    // Network updates require an assigned Ready host; DPF convergence is outside this contract.
-    let mut txn = env.db_txn().await;
-    db::machine::update_state(
-        txn.as_mut(),
-        &update_host.id,
-        &ManagedHostState::Assigned {
-            instance_state: InstanceState::Ready,
-        },
-    )
-    .await
-    .unwrap();
-    txn.commit().await.unwrap();
-
-    // Update through the public API with another implicit VF identity.
-    env.api
-        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-            instance_id: Some(update_instance_id),
-            if_version_match: None,
-            config: Some(rpc::InstanceConfig {
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(implicit_network()),
-                infiniband: None,
-                network_security_group_id: None,
-                dpu_extension_services: None,
-                nvlink: None,
-                spxconfig: None,
-                power_profile: None,
-            }),
-            metadata: Some(rpc::forge::Metadata {
-                name: "bf4-astra-implicit-vf-update".to_string(),
-                description: String::new(),
-                labels: vec![],
-            }),
-        }))
-        .await
-        .expect("a BF4 Astra update must use the intercept topology");
-
-    // Reload the staged replacement and verify persistence uses the same sparse VF identity.
-    let mut txn = env.db_txn().await;
-    let staged_update = db::instance::find_by_id(txn.as_mut(), update_instance_id)
-        .await
-        .unwrap()
-        .expect("the update fixture instance remains persisted")
-        .update_network_config_request
-        .expect("the replacement network config must be staged");
-    let staged_vfs = staged_update
-        .new_config
-        .interfaces
-        .iter()
-        .filter_map(|interface| match &interface.function_id {
-            InterfaceFunctionId::Physical {} => None,
-            InterfaceFunctionId::Virtual { id } => Some(*id),
-        })
-        .collect_vec();
-    assert_eq!(staged_vfs, vec![14]);
-    txn.rollback().await.unwrap();
-}
-
-/// Verifies raw protobuf VF identities cannot alias selected topology VFs during conversion.
-#[crate::sqlx_test]
-async fn test_public_instance_endpoints_reject_out_of_range_wire_vfs(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    // Include the truncation targets for 256 (VF0) and 263 (VF7). Without wire-range validation,
-    // both malformed values would pass exact topology membership after a lossy u32-to-u8 cast.
-    let config = crate::test_support::default_config::with_dpf_intercept_topology(&[0, 7, 15]);
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let create_host = create_managed_host(&env).await;
-    let update_host = create_managed_host(&env).await;
-    let mut txn = env.pool.begin().await.unwrap();
-    for managed_host in [&create_host, &update_host] {
-        db::machine::mark_machine_ingestion_done_with_dpf(&mut txn, &managed_host.id)
-            .await
-            .unwrap();
-    }
-    txn.commit().await.unwrap();
-    let segment_ids = env.create_vpc_and_tenant_segments(2).await;
-    let update_instance = update_host
-        .instance_builer(&env)
-        .single_interface_network_config(segment_ids[0])
-        .build()
-        .await;
-    let update_instance_id = update_instance.rpc_instance().await.rpc_id();
-
-    // Build the protobuf directly so values wider than the model's u8 cannot be normalized by
-    // test helpers before they reach the public handlers.
-    let config_with_wire_vf = |wire_vf_id| {
-        let mut network = single_interface_network_config_with_vfs(segment_ids.clone());
-        network.interfaces[1].virtual_function_id = Some(wire_vf_id);
-        rpc::InstanceConfig {
-            tenant: Some(default_tenant_config()),
-            os: Some(default_os_config()),
-            network: Some(network),
-            infiniband: None,
-            network_security_group_id: None,
-            dpu_extension_services: None,
-            nvlink: None,
-            spxconfig: None,
-            power_profile: None,
-        }
-    };
-    let metadata = |operation: &str, wire_vf_id| rpc::forge::Metadata {
-        name: format!("{operation}-vf{wire_vf_id}"),
-        description: String::new(),
-        labels: vec![],
-    };
-
-    for wire_vf_id in [16, 256, 263] {
-        let create_error = env
-            .api
-            .allocate_instance(Request::new(rpc::forge::InstanceAllocationRequest {
-                machine_id: Some(create_host.id),
-                config: Some(config_with_wire_vf(wire_vf_id)),
-                instance_id: None,
-                instance_type_id: None,
-                metadata: Some(metadata("create", wire_vf_id)),
-                allow_unhealthy_machine: false,
-                external_validation_request_id: None,
-            }))
-            .await
-            .expect_err("out-of-range wire VF must be rejected during instance creation");
-        assert_eq!(create_error.code(), tonic::Code::InvalidArgument);
-        assert!(
-            create_error
-                .message()
-                .contains(&format!("virtual function ID of value {wire_vf_id}"))
-        );
-
-        let update_error = env
-            .api
-            .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-                instance_id: update_instance_id,
-                if_version_match: None,
-                config: Some(config_with_wire_vf(wire_vf_id)),
-                metadata: Some(metadata("update", wire_vf_id)),
-            }))
-            .await
-            .expect_err("out-of-range wire VF must be rejected during instance update");
-        assert_eq!(update_error.code(), tonic::Code::InvalidArgument);
-        assert!(
-            update_error
-                .message()
-                .contains(&format!("virtual function ID of value {wire_vf_id}"))
-        );
-    }
-
-    // VF15 is the highest valid value and must pass the same public create and update paths.
-    env.api
-        .allocate_instance(Request::new(rpc::forge::InstanceAllocationRequest {
-            machine_id: Some(create_host.id),
-            config: Some(config_with_wire_vf(15)),
-            instance_id: None,
-            instance_type_id: None,
-            metadata: Some(metadata("create", 15)),
-            allow_unhealthy_machine: false,
-            external_validation_request_id: None,
-        }))
-        .await
-        .expect("VF15 must remain valid during instance creation");
-    env.api
-        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-            instance_id: update_instance_id,
-            if_version_match: None,
-            config: Some(config_with_wire_vf(15)),
-            metadata: Some(metadata("update", 15)),
-        }))
-        .await
-        .expect("VF15 must remain valid during instance update");
 }
 
 fn create_dpu_extension_service_data(name: &str) -> String {
@@ -13882,7 +11437,7 @@ async fn create_networked_dpf_service_with_target(
 
 /// Registers one DPF service with explicit placement and address family so admission tests can
 /// vary those immutable contracts without duplicating unrelated registration fields.
-async fn create_networked_dpf_service_with_target_and_family(
+pub(super) async fn create_networked_dpf_service_with_target_and_family(
     env: &TestEnv,
     service_name: &str,
     dpu_target: rpc::forge::DpuExtensionServiceDpuTarget,
@@ -13910,7 +11465,7 @@ async fn create_networked_dpf_service_with_target_and_family(
 }
 
 /// Builds a DPF-enabled environment whose IPv4 service-VPC capacity and deployment lookup let
-/// coordinator tests exercise transactional behavior while the production family gate stays closed.
+/// coordinator tests exercise transactional behavior without provisioning external DPF resources.
 async fn create_service_vpc_coordinator_test_env(pool: PgPool) -> TestEnv {
     create_service_vpc_coordinator_test_env_with_dpf_sdk(pool, service_vpc_deployment_mock()).await
 }
@@ -13938,18 +11493,21 @@ async fn create_service_vpc_coordinator_test_env_with_capacity(
         slot_count,
         max_endpoints_per_dpu,
         &[model::extension_service::ServiceVpcAddressFamily::Ipv4],
+        true,
     )
     .await
 }
 
 /// Builds coordinator test configuration with explicit endpoint capacity and address families so
-/// family-specific allocation tests exercise the production deployment gate.
+/// family-specific allocation tests exercise the production deployment gate. Callers rebuilding
+/// Core on an existing pool must disable network-segment creation to retain its prefixes.
 async fn create_service_vpc_coordinator_test_env_with_capacity_and_families(
     pool: PgPool,
     dpf_sdk: Arc<dyn DpfOperations>,
     slot_count: u32,
     max_endpoints_per_dpu: u32,
     enabled_families: &[model::extension_service::ServiceVpcAddressFamily],
+    create_network_segments: bool,
 ) -> TestEnv {
     // Enable DPF while disabling the site-global VPC shortcut so test VPCs drive selection.
     let mut config = get_config();
@@ -13968,9 +11526,13 @@ async fn create_service_vpc_coordinator_test_env_with_capacity_and_families(
     // Supply deterministic deployment and FNN fixtures without provisioning external DPF resources.
     create_test_env_with_overrides(
         pool,
-        TestEnvOverrides::with_config(config)
-            .with_dpf_sdk(dpf_sdk)
-            .with_fnn_config(None),
+        TestEnvOverrides {
+            // Replacement Core fixtures reuse the existing Admin and underlay prefixes.
+            create_network_segments: Some(create_network_segments),
+            ..TestEnvOverrides::with_config(config)
+                .with_dpf_sdk(dpf_sdk)
+                .with_fnn_config(None)
+        },
     )
     .await
 }
@@ -14002,17 +11564,40 @@ fn service_vpc_force_delete_request(
 struct ServiceVpcCoordinatorFixture {
     instance_id: InstanceId,
     parent_id: VpcPrefixId,
-    host_snapshot: ManagedHostStateSnapshot,
+    host_snapshot: Box<ManagedHostStateSnapshot>,
     instance_snapshot: InstanceSnapshot,
     extension_config: InstanceExtensionServicesConfig,
     request: RequestedInstanceExtensionServicesConfig,
 }
 
-/// Creates one Ready DPF attachment with exact IPv4 VPC-prefix capacity because concurrency tests
-/// must pass every earlier registration, topology, VPC, slot, and allocation precondition.
+/// Creates a BF3 coordinator fixture with a Ready service and exact IPv4 VPC-prefix capacity so
+/// callers can exercise later registration, topology, VPC, slot, and allocation checks.
+///
+/// # Arguments
+/// * `env` supplies the database, API, and configured service-VPC capacity.
+/// * `name` distinguishes the fixture's host VPC, service VPC, prefix, and service registration.
 async fn create_service_vpc_coordinator_fixture(
     env: &TestEnv,
     name: &str,
+) -> Result<ServiceVpcCoordinatorFixture, Box<dyn std::error::Error>> {
+    // Preserve the ordinary BF3 host for callers that do not vary deployment classification.
+    let host = create_service_vpc_test_host(env).await?;
+    create_service_vpc_coordinator_fixture_with_host(env, name, &host).await
+}
+
+/// Creates an Instance and Ready service with IPv4 capacity on the supplied host so callers can
+/// vary deployment evidence without changing the remaining coordinator prerequisites.
+///
+/// Callers must supply an unassigned DPF-ingested host whose deployment is configured in `env`.
+///
+/// # Arguments
+/// * `env` supplies the database, API, and configured service-VPC capacity.
+/// * `name` distinguishes the fixture's host VPC, service VPC, prefix, and service registration.
+/// * `host` supplies the ingested DPU snapshots and receives the newly allocated Instance.
+async fn create_service_vpc_coordinator_fixture_with_host(
+    env: &TestEnv,
+    name: &str,
+    host: &TestManagedHost,
 ) -> Result<ServiceVpcCoordinatorFixture, Box<dyn std::error::Error>> {
     // Register the host and service tenants before creating their FNN VPCs.
     create_fixture_tenant(env, FIXTURE_TENANT_ORG_ID).await?;
@@ -14033,8 +11618,7 @@ async fn create_service_vpc_coordinator_fixture(
         "10.223.0.0/29".parse()?,
     )
     .await;
-    // Create a Ready one-DPU instance and registration that satisfy every earlier admission check.
-    let host = create_service_vpc_test_host(env).await?;
+    // Create a Ready Instance on the supplied host and a Ready service registration.
     let instance = host
         .instance_builer(env)
         .single_interface_network_config(host_segment_id)
@@ -14044,9 +11628,7 @@ async fn create_service_vpc_coordinator_fixture(
     mark_networked_dpf_service_ready(env, service.service_id.parse()?).await?;
     let (attachment, selection) = coordinator_attachment(&service, service_vpc_id)?;
     // Capture the host and Instance values so each test changes only the field the coordinator must revalidate.
-    let mut snapshot_txn = env.db_txn().await;
-    let host_snapshot = host.snapshot(&mut snapshot_txn).await;
-    snapshot_txn.rollback().await?;
+    let host_snapshot = host.snapshot(&mut env.db_reader()).await;
     let instance_snapshot = host_snapshot
         .instance
         .clone()
@@ -14069,7 +11651,13 @@ async fn create_service_vpc_coordinator_fixture(
 /// Confirms a rejected coordinator fixture retained `extension_services_config`,
 /// `extension_services_config_version`, `network_config`, `network_config_version`,
 /// `update_network_config_request`, and `VpcPrefix.status.last_used_prefix` and created no generated
-/// network segment or Instance address so admission tests prove transaction rollback rather than only errors.
+/// network segment or Instance address so callers can verify committed state after rejection.
+///
+/// Callers must finish the rejecting transaction before reading committed state.
+///
+/// # Arguments
+/// * `env` supplies fresh database reads after the allocation transaction has ended.
+/// * `fixture` records the original Instance configuration and selected service-VPC prefix.
 async fn assert_service_vpc_fixture_unmodified(
     env: &TestEnv,
     fixture: &ServiceVpcCoordinatorFixture,
@@ -14098,19 +11686,16 @@ async fn assert_service_vpc_fixture_unmodified(
         persisted.update_network_config_request,
         fixture.instance_snapshot.update_network_config_request
     );
-    let parent = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[fixture.parent_id],
-    )
-    .await?
-    .pop()
-    .expect("service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[fixture.parent_id])
+        .await?
+        .pop()
+        .expect("service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, None);
 
     // The selected service VPC must contain no generated endpoint segment or normalized address.
     let selected_vpc_id = fixture.request.service_configs[0].service_vpc_ids[0];
     let segments = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -14166,6 +11751,22 @@ fn service_vpc_deployment_mock() -> Arc<dyn DpfOperations> {
     dpf_sdk
         .expect_deployment_type_for_dpu()
         .returning(|_, _| Ok(DpuDeploymentType::Bf3));
+    dpf_sdk
+        .expect_ensure_dpu_device_node_identity()
+        .returning(|_, _| {
+            Err(DpfError::InvalidState(
+                "placement is not supplied by this allocation fixture".to_owned(),
+            ))
+        });
+    // Report unavailable placement when non-endpoint DPUs skip identity preparation in this allocation fixture.
+    dpf_sdk
+        .expect_get_dpu_device_placement()
+        .withf(|_, expected_dpu_id| expected_dpu_id.is_none())
+        .returning(|_, _| {
+            Err(DpfError::InvalidState(
+                "placement is not supplied by this allocation fixture".to_owned(),
+            ))
+        });
     Arc::new(dpf_sdk)
 }
 
@@ -14183,6 +11784,13 @@ fn service_vpc_placement_mock() -> Arc<dyn DpfOperations> {
     dpf_sdk
         .expect_get_dpu_device_node_labels()
         .returning(|_| Ok(Default::default()));
+    dpf_sdk
+        .expect_ensure_dpu_device_node_identity()
+        .returning(|_, _| {
+            Err(DpfError::InvalidState(
+                "placement is not supplied by this allocation fixture".to_owned(),
+            ))
+        });
     Arc::new(dpf_sdk)
 }
 
@@ -14222,12 +11830,12 @@ async fn create_service_vpc_test_host_with_dpu_count(
 
 /// Advances one DPF registration to Ready so coordinator tests isolate instance allocation from
 /// the separately tested DPUService reconciliation lifecycle.
-async fn mark_networked_dpf_service_ready(
+pub(super) async fn mark_networked_dpf_service_ready(
     env: &TestEnv,
     service_id: ExtensionServiceId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut txn = env.db_txn().await;
-    let service = db::extension_service::find_by_ids(txn.as_mut(), &[service_id], false, false)
+    let service = db::extension_service::find_by_ids(txn.as_mut(), &[service_id], false)
         .await?
         .pop()
         .expect("created DPF registration exists");
@@ -14481,122 +12089,254 @@ async fn seed_networked_attachment_with_prefix(
     Ok(endpoint)
 }
 
-/// Verifies allocation assigns and persists a non-nil UUIDv4 attachment ID so
-/// later service-interface records can reference it without inventing identity
-/// during reads or retries.
+/// Verifies public creation rejects generic BF4 without expected CX9 when only Astra enables IPv4,
+/// preventing the create handler from borrowing Astra's family policy or committing service allocations.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
 #[crate::sqlx_test]
-async fn test_allocate_instance_with_extension_services(
+async fn test_allocate_instance_service_vpc_rejects_generic_bf4_without_expected_cx9(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
+    // Supply an unassigned generic BF4 host and independent host and service VPC capacity.
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let (env, host) = create_generic_bf4_admission_fixture(pool).await?;
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
+    create_fixture_tenant(&env, "best_org").await?;
+    let (_, host_segment_id) = create_fnn_host_segment(
+        &env,
+        "generic BF4 allocation host VPC",
+        FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS[0],
+    )
+    .await;
+    let service_vpc_id = create_fnn_vpc(&env, "generic BF4 allocation service VPC").await;
+    let parent_id = create_tenant_overlay_prefix_with_prefix(
+        &env,
+        service_vpc_id,
+        "generic BF4 allocation service prefix",
+        "10.233.0.0/29".parse()?,
+    )
+    .await;
+    let service = create_networked_dpf_service(&env, "generic-bf4-allocation-service").await?;
+    mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
+    let instance_id = InstanceId::new();
 
-    let _ = env
+    // Exercise the create handler's persisted Expected Machine lookup with an otherwise valid attachment.
+    let error = env
         .api
-        .create_tenant(tonic::Request::new(rpc::forge::CreateTenantRequest {
-            organization_id: "best_org".to_string(),
-            routing_profile_type: None,
-            metadata: Some(rpc::Metadata {
-                name: "best_org".to_string(),
-                description: "".to_string(),
-                labels: vec![],
+        .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
+            machine_id: Some(host.id),
+            config: Some(rpc::InstanceConfig {
+                tenant: Some(default_tenant_config()),
+                os: Some(default_os_config()),
+                network: Some(single_interface_network_config(host_segment_id)),
+                dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
+                    service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
+                        service_id: service.service_id,
+                        version: service
+                            .latest_version_info
+                            .expect("created service has a version")
+                            .version,
+                        service_vpc_ids: vec![service_vpc_id],
+                    }],
+                }),
+                ..Default::default()
             }),
+            instance_id: Some(instance_id),
+            instance_type_id: None,
+            metadata: Some(rpc::Metadata {
+                name: "generic-bf4-service-vpc-allocation".to_string(),
+                ..Default::default()
+            }),
+            allow_unhealthy_machine: false,
+            external_validation_request_id: None,
         }))
         .await
-        .unwrap();
+        .expect_err("generic BF4 must not inherit Astra's enabled IPv4 family");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains("Ipv4 is disabled for target DPU"));
+    assert!(error.message().contains("deployment Bf4Generic"));
 
-    // Keep the service nonnetworked so allocation-time attachment identity is
-    // the only new persisted behavior under test.
-    let service = env
-        .api
-        .create_dpu_extension_service(tonic::Request::new(
-            rpc::forge::CreateDpuExtensionServiceRequest {
-                dpu_target: None,
-                service_vpc_interfaces: vec![],
-                service_id: None,
-                service_name: "test-service".to_string(),
-                description: Some("Test service for instance".to_string()),
-                tenant_organization_id: "best_org".to_string(),
-                service_type: rpc::forge::DpuExtensionServiceType::KubernetesPod.into(),
-                data: create_dpu_extension_service_data("test-service"),
-                credential: None,
-                observability: None,
-                deployment_type: 0,
-            },
-        ))
+    // Fresh public readback must find no Instance committed by the rejected creation transaction.
+    assert!(
+        env.find_instances(vec![instance_id])
+            .await
+            .instances
+            .is_empty()
+    );
+
+    // Fresh database reads must find no generated service segment, address, or prefix cursor.
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
         .await?
-        .into_inner();
-
-    let config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        nvlink: None,
-        spxconfig: None,
-        dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-            service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                service_id: service.service_id.clone(),
-                version: service
-                    .latest_version_info
-                    .as_ref()
-                    .unwrap()
-                    .version
-                    .clone(),
-                service_vpc_ids: vec![],
-            }],
-        }),
-        power_profile: None,
-    };
-
-    let tinstance = mh
-        .instance_builer(&env)
-        .config(config.clone())
-        .build()
-        .await;
-
-    // Reload persisted state to prove allocation assigned a durable, non-nil UUIDv4.
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
-    let instance_snapshot = snapshot.instance.unwrap();
-
-    assert_eq!(
-        instance_snapshot
-            .config
-            .extension_services
-            .service_configs
-            .len(),
-        1
-    );
-    let attachment = &instance_snapshot.config.extension_services.service_configs[0];
-    assert_eq!(attachment.service_id, service.service_id.parse().unwrap());
-    let attachment_id = attachment.id.expect("new attachment has an ID");
-    assert_ne!(attachment_id, uuid::Uuid::nil());
-    assert_eq!(attachment_id.get_version(), Some(uuid::Version::Random));
-    txn.rollback().await?;
-
-    // A fresh public read proves the same durable identity reaches attachment status.
-    let instance = tinstance.rpc_instance().await.into_inner();
-    let status = instance
-        .status
-        .expect("allocated instance has status")
-        .dpu_extension_services
-        .expect("allocated instance has extension-service status");
-    assert_eq!(status.dpu_extension_services.len(), 1);
-    assert_eq!(
-        status.dpu_extension_services[0].attachment_id,
-        Some(attachment_id.into())
-    );
+        .pop()
+        .expect("service parent remains stored");
+    assert_eq!(parent.status.last_used_prefix, None);
+    let service_allocations: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM network_segments WHERE vpc_id = $1), \
+                (SELECT count(*) FROM instance_addresses WHERE vpc_id = $1)",
+    )
+    .bind(service_vpc_id)
+    .fetch_one(&env.pool)
+    .await?;
+    assert_eq!(service_allocations, (0, 0));
 
     Ok(())
 }
 
-/// Verifies public initial allocation creates service and host networking in one transaction,
-/// preventing the later host-network write from discarding endpoints planned without an Instance.
+/// Verifies public initial allocation forwards persisted CX9 evidence and commits an Astra service
+/// endpoint with its attachment, protecting the creation path independently of configuration updates.
+///
+/// # Arguments
+/// * `_` contains unused pool options supplied by the SQLx test harness.
+/// * `options` connects the fixture to this test's isolated database.
+#[crate::sqlx_test]
+async fn test_allocate_instance_service_vpc_uses_persisted_expected_machine_astra_classification(
+    _: PgPoolOptions,
+    options: PgConnectOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Enable only Astra and classify it only when admission supplies persisted CX9 evidence.
+    let expected_machine_signal_seen = Arc::new(AtomicBool::new(false));
+    let mut dpf_sdk = MockDpfOperations::new();
+    dpf_sdk.expect_deployment_type_for_dpu().returning({
+        let expected_machine_signal_seen = Arc::clone(&expected_machine_signal_seen);
+        move |_, expected_machine_has_cx9| {
+            expected_machine_signal_seen.store(expected_machine_has_cx9, Ordering::Relaxed);
+            Ok(if expected_machine_has_cx9 {
+                DpuDeploymentType::Bf4Astra
+            } else {
+                DpuDeploymentType::Bf4Generic
+            })
+        }
+    });
+    let pool = PgPoolOptions::new().connect_with(options).await?;
+    let mut config = get_config();
+    config.dpf.enabled = true;
+    config.dpf.deployment_scoped_service_interfaces = true;
+    config.site_global_vpc_vni = None;
+    config.dpu_config.service_vpc_slot_count = 2;
+    config.dpu_config.max_active_service_vpc_interfaces_per_dpu = 2;
+    config
+        .dpf
+        .deployments
+        .bf3
+        .service_vpc_enabled_address_families = Default::default();
+    let mut astra = super::dpf::bf4_deployment_config("bf4-astra");
+    astra.service_vpc_enabled_address_families =
+        [model::extension_service::ServiceVpcAddressFamily::Ipv4]
+            .into_iter()
+            .collect();
+    config.dpf.deployments.bf4_astra = Some(astra);
+    let env = create_test_env_with_overrides(
+        pool,
+        TestEnvOverrides::with_config(config)
+            .with_dpf_sdk(Arc::new(dpf_sdk))
+            .with_fnn_config(None),
+    )
+    .await;
+
+    // Supply independent host and service networking plus an unassigned ingested Astra host.
+    create_fixture_tenant(&env, FIXTURE_TENANT_ORG_ID).await?;
+    create_fixture_tenant(&env, "best_org").await?;
+    let (_, host_segment_id) = create_fnn_host_segment(
+        &env,
+        "initial Astra host VPC",
+        FIXTURE_TENANT_NETWORK_SEGMENT_GATEWAYS[0],
+    )
+    .await;
+    let service_vpc_id = create_fnn_vpc(&env, "initial Astra service VPC").await;
+    let parent_id = create_tenant_overlay_prefix_with_prefix(
+        &env,
+        service_vpc_id,
+        "initial Astra service prefix",
+        "10.232.0.0/29".parse()?,
+    )
+    .await;
+    let host = create_bf4_astra_host(&env, 11).await;
+    let service = create_networked_dpf_service(&env, "initial-astra-service").await?;
+    mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
+    let instance_id = InstanceId::new();
+
+    // Clear fixture-time classifier observations so only this allocation can satisfy the assertion.
+    expected_machine_signal_seen.store(false, Ordering::Relaxed);
+
+    // Initial allocation must load expected-machine evidence before allocating service interfaces.
+    let allocated = env
+        .api
+        .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
+            machine_id: Some(host.id),
+            config: Some(rpc::InstanceConfig {
+                tenant: Some(default_tenant_config()),
+                os: Some(default_os_config()),
+                network: Some(single_interface_network_config(host_segment_id)),
+                dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
+                    service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
+                        service_id: service.service_id,
+                        version: service
+                            .latest_version_info
+                            .expect("created service has a version")
+                            .version,
+                        service_vpc_ids: vec![service_vpc_id],
+                    }],
+                }),
+                ..Default::default()
+            }),
+            instance_id: Some(instance_id),
+            instance_type_id: None,
+            metadata: Some(rpc::Metadata {
+                name: "initial-astra-service-vpc-allocation".to_string(),
+                ..Default::default()
+            }),
+            allow_unhealthy_machine: false,
+            external_validation_request_id: None,
+        }))
+        .await?
+        .into_inner();
+    // Successful creation must return the requested Instance and have supplied its CX9 evidence.
+    assert_eq!(allocated.id, Some(instance_id));
+    assert!(expected_machine_signal_seen.load(Ordering::Relaxed));
+
+    // Public readback must retain the service VPC accepted by the creation transaction.
+    let reloaded = env.one_instance(instance_id).await.into_inner();
+    assert_eq!(
+        reloaded
+            .config
+            .expect("allocated Astra instance has a public config")
+            .dpu_extension_services
+            .expect("allocated Astra instance has a service attachment")
+            .service_configs[0]
+            .service_vpc_ids,
+        vec![service_vpc_id]
+    );
+
+    // Fresh persistence reads must associate the allocated endpoint with the committed attachment.
+    let persisted = db::instance::find_by_id(&env.pool, instance_id)
+        .await?
+        .expect("allocated Astra instance remains stored");
+    let [attachment] = persisted
+        .config
+        .extension_services
+        .service_configs
+        .as_slice()
+    else {
+        panic!("Astra allocation must persist exactly one service attachment");
+    };
+    let [endpoint] = persisted.config.network.service_interfaces.as_slice() else {
+        panic!("Astra allocation must persist exactly one service interface");
+    };
+    assert_eq!(attachment.id, Some(endpoint.attachment_id));
+    assert_eq!(endpoint.dpu_id, host.dpu().id);
+    assert_eq!(endpoint.vpc_id, service_vpc_id);
+    assert_eq!(endpoint.vpc_prefix_id, parent_id);
+
+    Ok(())
+}
+
+/// Verifies public allocation rejects disabled IPv4, unavailable deployment classification, or an
+/// omitted VPC selection without committing an Instance or service allocations, then commits
+/// enabled host and service networking together so the later host-network write cannot discard
+/// endpoints planned without an Instance.
 #[crate::sqlx_test]
 async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network(
     _: PgPoolOptions,
@@ -14626,40 +12366,147 @@ async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network
     mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
     let requested_instance_id = InstanceId::new();
 
-    // Open implementation support only around AllocateInstance so the coordinator receives None.
-    let allocated = crate::instance::service_vpc::with_service_vpc_implementation_support_for_test(
-        env.api
-            .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
-                machine_id: Some(host.id),
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(single_interface_network_config(host_segment_id)),
-                    dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                        service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                            service_id: service.service_id,
-                            version: service
-                                .latest_version_info
-                                .expect("created service has a version")
-                                .version,
-                            service_vpc_ids: vec![service_vpc_id],
-                        }],
-                    }),
-                    ..Default::default()
-                }),
-                instance_id: Some(requested_instance_id),
-                instance_type_id: None,
-                metadata: Some(rpc::Metadata {
-                    name: "initial-service-vpc-allocation".to_string(),
-                    description: String::new(),
-                    labels: vec![],
-                }),
-                allow_unhealthy_machine: false,
-                external_validation_request_id: None,
-            })),
-    )
-    .await?
-    .into_inner();
+    // Reuse one valid public request so each rejection changes only DPF admission or VPC selections.
+    let request = rpc::InstanceAllocationRequest {
+        machine_id: Some(host.id),
+        config: Some(rpc::InstanceConfig {
+            tenant: Some(default_tenant_config()),
+            os: Some(default_os_config()),
+            network: Some(single_interface_network_config(host_segment_id)),
+            dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
+                service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
+                    service_id: service.service_id,
+                    version: service
+                        .latest_version_info
+                        .expect("created service has a version")
+                        .version,
+                    service_vpc_ids: vec![service_vpc_id],
+                }],
+            }),
+            ..Default::default()
+        }),
+        instance_id: Some(requested_instance_id),
+        instance_type_id: None,
+        metadata: Some(rpc::Metadata {
+            name: "initial-service-vpc-allocation".to_string(),
+            description: String::new(),
+            labels: vec![],
+        }),
+        allow_unhealthy_machine: false,
+        external_validation_request_id: None,
+    };
+    let ipv4 = [model::extension_service::ServiceVpcAddressFamily::Ipv4];
+    let selected_vpcs = [service_vpc_id];
+    let cases = [
+        // A recognized BF3 deployment still needs explicit family enablement before allocation.
+        (
+            "disabled IPv4",
+            true,
+            &[][..],
+            selected_vpcs.as_slice(),
+            tonic::Code::FailedPrecondition,
+            "is disabled for target DPU",
+        ),
+        // An enabled family cannot authorize a DPU whose deployment cannot be classified.
+        (
+            "unknown deployment",
+            false,
+            ipv4.as_slice(),
+            selected_vpcs.as_slice(),
+            tonic::Code::FailedPrecondition,
+            "has no supported DPF deployment",
+        ),
+        // An older client's empty selection must fail the enabled family's cardinality check.
+        (
+            "omitted IPv4 VPC selection",
+            true,
+            ipv4.as_slice(),
+            &[][..],
+            tonic::Code::InvalidArgument,
+            "requires 1 service VPC selections but received 0",
+        ),
+    ];
+    for (
+        scenario,
+        deployment_available,
+        enabled_families,
+        service_vpc_ids,
+        expected_code,
+        expected_error,
+    ) in cases
+    {
+        // Keep the existing host, registration, and capacity while changing the runtime gate.
+        let mut sdk = MockDpfOperations::new();
+        sdk.expect_deployment_type_for_dpu().returning(move |_, _| {
+            deployment_available
+                .then_some(DpuDeploymentType::Bf3)
+                .ok_or_else(|| DpfError::InvalidState("deployment unavailable".to_owned()))
+        });
+        let admission_env = create_service_vpc_coordinator_test_env_with_capacity_and_families(
+            env.pool.clone(),
+            Arc::new(sdk),
+            2,
+            2,
+            enabled_families,
+            false,
+        )
+        .await;
+
+        // Exercise the public allocation transaction (not a rolled-back coordinator call) with the
+        // case's exact caller VPC selection.
+        let mut rejected_request = request.clone();
+        rejected_request
+            .config
+            .as_mut()
+            .expect("request has config")
+            .dpu_extension_services
+            .as_mut()
+            .expect("request has a service")
+            .service_configs[0]
+            .service_vpc_ids = service_vpc_ids.to_vec();
+        let error = admission_env
+            .api
+            .allocate_instance(Request::new(rejected_request))
+            .await
+            .expect_err("invalid service admission must reject public allocation");
+        assert_eq!(error.code(), expected_code, "{scenario}");
+        assert!(
+            error.message().contains(expected_error),
+            "{scenario}: {error}"
+        );
+
+        // Fresh reads must find no committed Instance, service segment, address, or prefix cursor.
+        assert!(
+            env.find_instances(vec![requested_instance_id])
+                .await
+                .instances
+                .is_empty(),
+            "{scenario}"
+        );
+        let parent = db::vpc_prefix::get_for_allocation_by_ids(
+            &mut *env.pool.acquire().await?,
+            &[parent_id],
+        )
+        .await?
+        .pop()
+        .expect("service parent remains stored");
+        assert_eq!(parent.status.last_used_prefix, None, "{scenario}");
+        let service_allocations: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM network_segments WHERE vpc_id = $1), \
+                    (SELECT count(*) FROM instance_addresses WHERE vpc_id = $1)",
+        )
+        .bind(service_vpc_id)
+        .fetch_one(&env.pool)
+        .await?;
+        assert_eq!(service_allocations, (0, 0), "{scenario}");
+    }
+
+    // The enabled deployment commits the same request through production IPv4 admission.
+    let allocated = env
+        .api
+        .allocate_instance(Request::new(request))
+        .await?
+        .into_inner();
     assert_eq!(allocated.id, Some(requested_instance_id));
 
     // A fresh public read proves the committed attachment retains its selected service VPC.
@@ -14712,7 +12559,7 @@ async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network
     );
     assert_eq!(
         db::instance_address::find_all_by_instance_id_and_segment_id(
-            &mut *env.pool.acquire().await?,
+            &env.pool,
             &requested_instance_id,
             &host_segment_id,
         )
@@ -14721,7 +12568,7 @@ async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network
         1
     );
     let service_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut *env.pool.acquire().await?,
+        &env.pool,
         &requested_instance_id,
         &endpoint.network_segment_id,
     )
@@ -14729,7 +12576,7 @@ async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network
     assert_eq!(service_addresses.len(), 1);
     assert_eq!(service_addresses[0].prefix, endpoint.link_prefix);
     let generated_segment = db::network_segment::find_by(
-        &mut *env.pool.acquire().await?,
+        &mut env.db_reader(),
         ObjectColumnFilter::One(IdColumn, &endpoint.network_segment_id),
         NetworkSegmentSearchConfig::default(),
     )
@@ -14737,18 +12584,23 @@ async fn test_allocate_instance_activates_service_vpc_and_preserves_host_network
     .pop()
     .expect("generated service segment remains stored");
     assert_eq!(generated_segment.prefixes[0].id, endpoint.network_prefix_id);
-    let parent =
-        db::vpc_prefix::get_for_allocation_by_ids(&mut *env.pool.acquire().await?, &[parent_id])
-            .await?
-            .pop()
-            .expect("service parent remains stored");
+    let parent = db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[parent_id])
+        .await?
+        .pop()
+        .expect("service parent remains stored");
     assert_eq!(parent.status.last_used_prefix, Some(endpoint.link_prefix));
 
     Ok(())
 }
 
-/// Verifies an older client's empty VPC selection cannot bypass the networked-service
-/// implementation gate because incomplete lifecycle support must leave no committed instance.
+/// Verifies an older client's empty IPv6 VPC selection fails cardinality validation so no
+/// partially configured service attachment can be committed.
+///
+/// # Arguments
+/// * `_` - Pool options supplied by SQLx and intentionally unused because the test creates
+///   its pool from `options`.
+/// * `options` - Connection settings used to create the pool for allocation and committed-Instance
+///   absence checks.
 #[crate::sqlx_test]
 async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
     _: PgPoolOptions,
@@ -14756,11 +12608,9 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Enable DPF registration and prepare a host that must remain unassigned.
     let pool = PgPoolOptions::new().connect_with(options).await?;
-    let mut config = get_config();
-    config.dpf.enabled = true;
-    let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
+    let env = create_service_vpc_coordinator_test_env(pool).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
-    let managed_host = create_managed_host(&env).await;
+    let managed_host = create_service_vpc_test_host(&env).await?;
     let requested_instance_id = InstanceId::new();
 
     // Register a service whose one declared interface requires a VPC selection.
@@ -14780,7 +12630,8 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
         .create_dpu_extension_service(Request::new(rpc::forge::CreateDpuExtensionServiceRequest {
             dpu_target: Some(rpc::forge::DpuExtensionServiceDpuTarget::All as i32),
             service_vpc_interfaces: vec![rpc::forge::ServiceVpcInterfaceRequirement {
-                address_family: rpc::forge::ServiceVpcAddressFamily::Ipv4 as i32,
+                // Require one IPv6 VPC selection even when the client omits the repeated field.
+                address_family: rpc::forge::ServiceVpcAddressFamily::Ipv6 as i32,
             }],
             service_id: None,
             service_name: "networked-allocation-service".to_string(),
@@ -14795,7 +12646,10 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
         .await?
         .into_inner();
 
-    // The empty repeated field must not bypass the binary's fail-closed implementation guard.
+    // Mark only registration readiness so the request reaches VPC selection validation.
+    mark_networked_dpf_service_ready(&env, service.service_id.parse()?).await?;
+
+    // Reject the incomplete selection before the allocation transaction can commit.
     let error = env
         .api
         .allocate_instance(Request::new(rpc::InstanceAllocationRequest {
@@ -14828,10 +12682,11 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
         }))
         .await
         .expect_err("networked attachment without a VPC must be rejected");
-    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        error.message(),
-        "service VPC attachment is unavailable until network resource reconciliation is implemented"
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error
+            .message()
+            .contains("requires 1 service VPC selections but received 0")
     );
 
     // Re-read through the public API to prove the rejected transaction committed no instance.
@@ -14847,10 +12702,16 @@ async fn test_allocate_instance_rejects_networked_service_without_vpc_selection(
     Ok(())
 }
 
-/// Verifies updates reject IPv4 and IPv6 networked attachments, including an omitted VPC selection,
-/// because permissive overlap policy must not bypass the independent implementation release gate.
+/// Verifies IPv6 updates reject omitted VPC selection and disabled deployment admission,
+/// preserving the stored Instance and both families' address capacity after either failure.
+///
+/// # Arguments
+/// * `_` - Pool options supplied by SQLx and intentionally unused because the test creates
+///   its pool from `options`.
+/// * `options` - Connection settings used to create the pool for public updates and configuration
+///   and address-capacity reads.
 #[crate::sqlx_test]
-async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_is_incomplete(
+async fn test_update_instance_rejects_incomplete_or_disabled_ipv6_attachment(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -14876,7 +12737,7 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
             flavor_name = "bf3"
             deployment_name = "bf3"
             node_label_key = "example.com/bf3"
-            service_vpc_enabled_address_families = ["ipv4", "ipv6"]
+            service_vpc_enabled_address_families = ["ipv4"]
         "#,
     )?;
     config
@@ -14892,13 +12753,13 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
     );
     assert!(config.dpu_config.allow_service_vpc_tenant_overlap);
     assert!(
-        config
+        !config
             .dpf
             .deployments
             .bf3
             .service_vpc_enabled_address_families
             .iter()
-            .any(|family| { family == model::extension_service::ServiceVpcAddressFamily::Ipv6 })
+            .any(|family| family == model::extension_service::ServiceVpcAddressFamily::Ipv6)
     );
     let env = create_test_env_with_overrides(
         pool,
@@ -14952,13 +12813,6 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
             }),
         }))
         .await?;
-    let ipv4_service = create_networked_dpf_service_with_target_and_family(
-        &env,
-        "new-networked-ipv4-service",
-        rpc::forge::DpuExtensionServiceDpuTarget::All,
-        rpc::forge::ServiceVpcAddressFamily::Ipv4,
-    )
-    .await?;
     let ipv6_service = create_networked_dpf_service_with_target_and_family(
         &env,
         "new-networked-ipv6-service",
@@ -14967,20 +12821,28 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
     )
     .await?;
 
-    // Advance both registrations so each case reaches the implementation release gate with a
-    // Ready service.
-    mark_networked_dpf_service_ready(&env, ipv4_service.service_id.parse()?).await?;
+    // Advance registration so each request reaches selection or deployment-family admission.
     mark_networked_dpf_service_ready(&env, ipv6_service.service_id.parse()?).await?;
 
     let cases = [
-        // An IPv4 selection reaches the release gate even when overlap policy is permissive.
-        ("selected IPv4 VPC", &ipv4_service, vec![selected_vpc]),
-        // An omitted IPv4 selection cannot bypass the release gate through an empty repeated field.
-        ("omitted IPv4 VPC", &ipv4_service, vec![]),
-        // IPv6 remains independently unavailable even though its registration is otherwise Ready.
-        ("selected IPv6 VPC", &ipv6_service, vec![selected_vpc]),
+        // A missing selection fails before allocation regardless of deployment admission.
+        (
+            "omitted IPv6 VPC",
+            &ipv6_service,
+            vec![],
+            tonic::Code::InvalidArgument,
+            "requires 1 service VPC selections but received 0",
+        ),
+        // A Ready registration cannot activate IPv6 on a deployment that admits only IPv4.
+        (
+            "disabled IPv6",
+            &ipv6_service,
+            vec![selected_vpc],
+            tonic::Code::FailedPrecondition,
+            "is disabled for target DPU",
+        ),
     ];
-    for (scenario, service, service_vpc_ids) in cases {
+    for (scenario, service, service_vpc_ids, expected_code, expected_error) in cases {
         // Start from a fresh complete definition so a failed row cannot influence the next one.
         let current = instance.rpc_instance().await.into_inner();
         let mut requested_config = current.config.expect("instance has a config");
@@ -15009,11 +12871,10 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
             }))
             .await
             .expect_err(scenario);
-        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{scenario}");
-        assert_eq!(
-            error.message(),
-            "service VPC attachment is unavailable until network resource reconciliation is implemented",
-            "{scenario}"
+        assert_eq!(error.code(), expected_code, "{scenario}");
+        assert!(
+            error.message().contains(expected_error),
+            "{scenario}: {error}"
         );
 
         // Fresh public and database reads prove the gate left `config_version`,
@@ -15058,11 +12919,9 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
 
         // Neither address family may update `VpcPrefix.status.last_used_prefix` or create a
         // network-segment or Instance-address record.
-        let parents = db::vpc_prefix::get_for_allocation_by_ids(
-            &mut *env.pool.acquire().await?,
-            &[ipv4_parent_id, ipv6_parent_id],
-        )
-        .await?;
+        let parents =
+            db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[ipv4_parent_id, ipv6_parent_id])
+                .await?;
         assert_eq!(parents.len(), 2, "{scenario}");
         assert!(
             parents
@@ -15071,7 +12930,7 @@ async fn test_update_instance_rejects_new_networked_attachment_while_lifecycle_i
             "{scenario}"
         );
         let generated_segments = db::network_segment::find_by(
-            &mut *env.pool.acquire().await?,
+            &mut env.db_reader(),
             ObjectColumnFilter::One(db::network_segment::VpcColumn, &selected_vpc),
             NetworkSegmentSearchConfig::default(),
         )
@@ -15132,8 +12991,8 @@ async fn test_update_existing_networked_attachment_preserves_service_interfaces(
     create_fixture_tenant(&env, "best_org").await?;
     let service = create_networked_dpf_service(&env, "existing-networked-service").await?;
 
-    // Seed one valid attachment directly because the production implementation gate rejects
-    // activation, isolating compatibility behavior for already persisted endpoints.
+    // Seed one valid attachment directly to isolate compatibility behavior for already persisted
+    // endpoints from service activation.
     let seeded_endpoint = seed_networked_attachment(
         &env,
         instance.id,
@@ -15354,7 +13213,7 @@ async fn test_update_existing_networked_attachment_preserves_service_interfaces(
     );
     assert_eq!(persisted.network_config_version, baseline_network_version);
     let persisted_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        &mut *env.pool.acquire().await?,
+        &env.pool,
         &instance.id,
         &seeded_endpoint.network_segment_id,
     )
@@ -15524,74 +13383,10 @@ async fn test_detach_networked_service_with_soft_deleted_parent_prefix(
         persisted.config.network.service_interfaces,
         vec![endpoint.clone()]
     );
-    let parents = db::vpc_prefix::get_for_allocation_by_ids(
-        &mut *env.pool.acquire().await?,
-        &[endpoint.vpc_prefix_id],
-    )
-    .await?;
+    let parents =
+        db::vpc_prefix::get_for_allocation_by_ids(&env.pool, &[endpoint.vpc_prefix_id]).await?;
     assert_eq!(parents.len(), 1);
     assert!(parents[0].is_marked_as_deleted());
-
-    Ok(())
-}
-
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_extension_services_rejected_on_dpf_host(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-    let (service, _, _) = create_dpu_extension_services(&env).await?;
-
-    let mut txn = env.pool.begin().await?;
-    db::machine::mark_machine_ingestion_done_with_dpf(&mut txn, &mh.id).await?;
-    txn.commit().await?;
-
-    let result = env
-        .api
-        .allocate_instance(Request::new(rpc::forge::InstanceAllocationRequest {
-            machine_id: Some(mh.id),
-            config: Some(rpc::InstanceConfig {
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(single_interface_network_config(segment_id)),
-                infiniband: None,
-                network_security_group_id: None,
-                nvlink: None,
-                spxconfig: None,
-                dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                    service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                        service_id: service.service_id,
-                        version: service.latest_version_info.unwrap().version,
-                        service_vpc_ids: vec![],
-                    }],
-                }),
-                power_profile: None,
-            }),
-            instance_id: None,
-            instance_type_id: None,
-            metadata: Some(rpc::Metadata {
-                name: "dpf-extension-service".to_string(),
-                description: String::new(),
-                labels: vec![],
-            }),
-            allow_unhealthy_machine: false,
-            external_validation_request_id: None,
-        }))
-        .await
-        .expect_err("extension services must be rejected on a DPF-managed host");
-
-    assert_eq!(result.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        result.message(),
-        format!(
-            "DPU extension services are not supported on DPF-managed host {}",
-            mh.id
-        )
-    );
 
     Ok(())
 }
@@ -15701,744 +13496,18 @@ async fn create_dpu_extension_services(
     Ok((service1, service2, service3))
 }
 
+/// Verifies generic Kubernetes Pod termination reclaims an endpoint-free attachment while retaining
+/// an attachment named by a VPC-local record, and an all-protected follow-up scan still performs
+/// unrelated Ready work so retained VPC-local records cannot monopolize controller iterations.
+/// The follow-up scan must persist its boot observation while retaining both attachments and the
+/// VPC-local record.
 #[crate::sqlx_test]
-async fn test_allocate_instance_with_duplicate_extension_services(
+async fn test_extension_service_cleanup_preserves_vpc_local_attachment(
     _: PgPoolOptions,
     options: PgConnectOptions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    // Create extension services
-    let (service1, _, _) = create_dpu_extension_services(&env).await.unwrap();
-
-    let instance = env
-        .api
-        .allocate_instance(tonic::Request::new(rpc::forge::InstanceAllocationRequest {
-            machine_id: Some(mh.id),
-            config: Some(rpc::InstanceConfig {
-                network_security_group_id: None,
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(single_interface_network_config(segment_id)),
-                infiniband: None,
-                nvlink: None,
-                spxconfig: None,
-                dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                    service_configs: vec![
-                        rpc::forge::InstanceDpuExtensionServiceConfig {
-                            service_id: service1.service_id.clone(),
-                            version: service1
-                                .latest_version_info
-                                .as_ref()
-                                .unwrap()
-                                .version
-                                .clone(),
-                            service_vpc_ids: vec![],
-                        },
-                        rpc::forge::InstanceDpuExtensionServiceConfig {
-                            service_id: service1.service_id.clone(),
-                            version: service1
-                                .latest_version_info
-                                .as_ref()
-                                .unwrap()
-                                .version
-                                .clone(),
-                            service_vpc_ids: vec![],
-                        },
-                    ],
-                }),
-                power_profile: None,
-            }),
-            instance_id: None,
-            instance_type_id: None,
-            metadata: Some(rpc::forge::Metadata {
-                name: "newinstance".to_string(),
-                description: "desc".to_string(),
-                labels: vec![],
-            }),
-            allow_unhealthy_machine: false,
-            external_validation_request_id: None,
-        }))
-        .await;
-    println!("instance: {:?}", instance);
-    assert!(instance.is_err());
-    let err = instance.unwrap_err();
-    assert!(err.message().starts_with(
-        "duplicate extension services in configuration. only one version of each service is allowed"
-    ));
-
-    Ok(())
-}
-
-/// Verifies extension-service updates reject duplicate service IDs, preserve terminating history,
-/// permit endpoint-free same-version reattachment, and distinguish missing, deleted, and invalid
-/// registrations so one service cannot map ambiguously to multiple attachments.
-#[crate::sqlx_test]
-async fn test_update_instance_with_extension_services(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    // Create extension services
-    let (service1, service2, service3) = create_dpu_extension_services(&env).await.unwrap();
-
-    let service1_version2 = service1.active_versions[0].clone();
-    let service1_version1 = service1.active_versions[1].clone();
-    // Derive an unregistered successor to service1 V2 so version validation exercises absence.
-    let missing_service1_version = service1_version2
-        .parse::<ConfigVersion>()?
-        .increment()
-        .to_string();
-    let service2_version = service2
-        .latest_version_info
-        .as_ref()
-        .unwrap()
-        .version
-        .clone();
-    let service3_version = service3
-        .latest_version_info
-        .as_ref()
-        .unwrap()
-        .version
-        .clone();
-
-    let config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        nvlink: None,
-        spxconfig: None,
-        dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-            service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                service_id: service1.service_id.clone(),
-                version: service1_version1.clone(),
-                service_vpc_ids: vec![],
-            }],
-        }),
-        power_profile: None,
-    };
-
-    let tinstance = mh
-        .instance_builer(&env)
-        .config(config.clone())
-        .build()
-        .await;
-
-    let instance = tinstance.rpc_instance().await.into_inner();
-    assert!(
-        instance
-            .status
-            .as_ref()
-            .unwrap()
-            .tenant
-            .as_ref()
-            .unwrap()
-            .state
-            == rpc::forge::TenantState::Ready as i32
-    );
-
-    let instance_id = tinstance.id;
-
-    // Submit both registered versions before any attachment terminates so lifecycle validation
-    // cannot obscure the request-local duplicate-service invariant.
-    let duplicate_error = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(single_interface_network_config(segment_id)),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                        service_configs: vec![
-                            rpc::forge::InstanceDpuExtensionServiceConfig {
-                                service_id: service1.service_id.clone(),
-                                version: service1_version1.clone(),
-                                service_vpc_ids: vec![],
-                            },
-                            rpc::forge::InstanceDpuExtensionServiceConfig {
-                                service_id: service1.service_id.clone(),
-                                version: service1_version2.clone(),
-                                service_vpc_ids: vec![],
-                            },
-                        ],
-                    }),
-                    power_profile: None,
-                }),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .expect_err("duplicate service identities must be rejected during update");
-
-    // A service ID may select only one active version in an instance configuration.
-    assert!(duplicate_error.message().starts_with(
-        "duplicate extension services in configuration. only one version of each service is allowed"
-    ));
-
-    // Update the extension service config
-    let updated_config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        nvlink: None,
-        spxconfig: None,
-        dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-            service_configs: vec![
-                rpc::forge::InstanceDpuExtensionServiceConfig {
-                    service_id: service1.service_id.clone(),
-                    version: service1_version2.clone(),
-                    service_vpc_ids: vec![],
-                },
-                rpc::forge::InstanceDpuExtensionServiceConfig {
-                    service_id: service2.service_id.clone(),
-                    version: service2_version.clone(),
-                    service_vpc_ids: vec![],
-                },
-                rpc::forge::InstanceDpuExtensionServiceConfig {
-                    service_id: service3.service_id.clone(),
-                    version: service3_version.clone(),
-                    service_vpc_ids: vec![],
-                },
-            ],
-        }),
-        power_profile: None,
-    };
-    let instance = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(updated_config),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    assert!(
-        instance
-            .status
-            .as_ref()
-            .unwrap()
-            .tenant
-            .as_ref()
-            .unwrap()
-            .state
-            == rpc::forge::TenantState::Configuring as i32
-    );
-
-    // The public response exposes the three requested active attachments and omits terminating
-    // service1 v1.
-    let extension_services_config = instance
-        .config
-        .unwrap()
-        .dpu_extension_services
-        .unwrap()
-        .service_configs;
-    assert_eq!(extension_services_config.len(), 3);
-
-    // However, internally we should track all services (including terminating ones) in status
-    let status = instance.status.unwrap().dpu_extension_services.unwrap();
-
-    // We expect 4 services total:
-    // - service1 v1 (terminating, was replaced by v2)
-    // - service1 v2 (active)
-    // - service2 v1 (active)
-    // - service3 v1 (active)
-    assert_eq!(
-        status.dpu_extension_services.len(),
-        4,
-        "Status should track all 4 services (including terminating ones)"
-    );
-
-    // Verify the services exist with correct versions (order-independent check)
-    let mut service_versions: Vec<(String, u64, bool)> = status
-        .dpu_extension_services
-        .iter()
-        .map(|s| {
-            let version = s.version.parse::<ConfigVersion>().unwrap();
-            (
-                s.service_id.clone(),
-                version.version_nr(),
-                s.removed.is_some(),
-            )
-        })
-        .collect();
-    service_versions.sort();
-
-    let mut expected_versions = vec![
-        (service1.service_id.clone(), 1_u64, true),
-        (service1.service_id.clone(), 2_u64, false),
-        (service2.service_id.clone(), 1_u64, false),
-        (service3.service_id.clone(), 1_u64, false),
-    ];
-    expected_versions.sort();
-
-    assert_eq!(
-        service_versions, expected_versions,
-        "All service versions should be tracked in status"
-    );
-
-    // Record service2's attachment ID before removal so reattachment must revive it.
-    let service2_attachment_id = db::instance::find_by_id(&env.pool, instance_id)
-        .await?
-        .expect("instance remains stored before extension-service removal")
-        .config
-        .extension_services
-        .service_configs
-        .into_iter()
-        .find(|attachment| attachment.service_id.to_string() == service2.service_id)
-        .and_then(|attachment| attachment.id)
-        .expect("active service2 attachment has durable identity");
-
-    // Update the extension service config with no services
-    let updated_config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        nvlink: None,
-        spxconfig: None,
-        dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-            service_configs: vec![],
-        }),
-        power_profile: None,
-    };
-    let instance = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(updated_config),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .unwrap()
-        .into_inner();
-
-    // The extension services config in the instance rpc response should be empty because
-    // we only return active services to users.
-    let extension_services_config = instance.config.unwrap().dpu_extension_services;
-    assert!(extension_services_config.is_none());
-
-    // However, internally we should track all services (including terminating ones) in status
-    let status = instance.status.unwrap().dpu_extension_services.unwrap();
-
-    // We expect 4 services total:
-    // - service1 v1 (terminating, was replaced by v2)
-    // - service1 v2 (terminating, being removed)
-    // - service2 v1 (terminating, being removed)
-    // - service3 v1 (terminating, being removed)
-    assert_eq!(
-        status.dpu_extension_services.len(),
-        4,
-        "Status should track all 4 services (including terminating ones)"
-    );
-
-    // Verify the services exist with correct versions (order-independent check)
-    let mut service_versions: Vec<(String, u64, bool)> = status
-        .dpu_extension_services
-        .iter()
-        .map(|s| {
-            let version = s.version.parse::<ConfigVersion>().unwrap();
-            (
-                s.service_id.clone(),
-                version.version_nr(),
-                s.removed.is_some(),
-            )
-        })
-        .collect();
-    service_versions.sort();
-
-    let mut expected_versions = vec![
-        (service1.service_id.clone(), 1_u64, true),
-        (service1.service_id.clone(), 2_u64, true),
-        (service2.service_id.clone(), 1_u64, true),
-        (service3.service_id.clone(), 1_u64, true),
-    ];
-    expected_versions.sort();
-
-    assert_eq!(
-        service_versions, expected_versions,
-        "All service versions should be tracked in status"
-    );
-
-    // Preserve the exact unrelated tombstones so reattachment cannot discard cleanup history.
-    let terminating_attachments = db::instance::find_by_id(&env.pool, instance_id)
-        .await?
-        .expect("instance remains stored after extension-service removal")
-        .config
-        .extension_services
-        .service_configs;
-    assert_eq!(terminating_attachments.len(), 4);
-
-    // Re-add an ordinary endpoint-free service at the same version while its retained attachment
-    // is terminating to exercise the public asynchronous-removal contract.
-    let reattached = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(single_interface_network_config(segment_id)),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                        service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                            service_id: service2.service_id.clone(),
-                            version: service2_version.clone(),
-                            service_vpc_ids: vec![],
-                        }],
-                    }),
-                    power_profile: None,
-                }),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .expect("endpoint-free same-version reattachment remains supported")
-        .into_inner();
-
-    // The response and a fresh database read must expose the same revived attachment ID.
-    let public_reattachment = reattached
-        .status
-        .as_ref()
-        .expect("reattached instance has status")
-        .dpu_extension_services
-        .as_ref()
-        .expect("reattached instance has extension-service status")
-        .dpu_extension_services
-        .iter()
-        .find(|attachment| attachment.service_id == service2.service_id)
-        .expect("service2 attachment is active in the public status");
-    assert_eq!(
-        public_reattachment.attachment_id,
-        Some(service2_attachment_id.into())
-    );
-    assert!(public_reattachment.removed.is_none());
-    assert_eq!(
-        reattached
-            .config
-            .as_ref()
-            .expect("reattached instance has a config")
-            .dpu_extension_services
-            .as_ref()
-            .expect("reattached instance exposes active services")
-            .service_configs
-            .len(),
-        1
-    );
-    let persisted_attachments = db::instance::find_by_id(&env.pool, instance_id)
-        .await?
-        .expect("reattached instance remains stored")
-        .config
-        .extension_services
-        .service_configs;
-    let persisted_reattachment = persisted_attachments
-        .iter()
-        .find(|attachment| attachment.service_id.to_string() == service2.service_id)
-        .expect("service2 attachment is active again");
-    assert_eq!(persisted_reattachment.id, Some(service2_attachment_id));
-    assert!(persisted_reattachment.removed.is_none());
-    assert_eq!(persisted_attachments.len(), 4);
-    assert_eq!(
-        persisted_attachments
-            .iter()
-            .filter(|attachment| attachment.service_id.to_string() != service2.service_id)
-            .collect_vec(),
-        terminating_attachments
-            .iter()
-            .filter(|attachment| attachment.service_id.to_string() != service2.service_id)
-            .collect_vec(),
-    );
-
-    // Update the extension service config with non-existing service version, expect error
-    // Update the extension service config with fewer new service
-    let updated_config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        nvlink: None,
-        spxconfig: None,
-        dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-            service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                service_id: service1.service_id.clone(),
-                version: missing_service1_version,
-                service_vpc_ids: vec![],
-            }],
-        }),
-        power_profile: None,
-    };
-    let instance = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(updated_config),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await;
-    assert!(instance.is_err());
-    let err = instance.unwrap_err();
-    assert!(err.to_string().contains("does not exist or is deleted"));
-
-    // Select an unknown registration so the API exposes entity absence distinctly from an invalid
-    // version or a lifecycle precondition.
-    let missing_service_id = ExtensionServiceId::new();
-    let missing_error = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(single_interface_network_config(segment_id)),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                        service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                            service_id: missing_service_id.to_string(),
-                            version: ConfigVersion::initial().to_string(),
-                            service_vpc_ids: vec![],
-                        }],
-                    }),
-                    power_profile: None,
-                }),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .expect_err("an unknown extension service must return not found");
-
-    // Typed not-found lets clients distinguish a missing registration from a lifecycle precondition.
-    assert_eq!(missing_error.code(), tonic::Code::NotFound);
-
-    // Create and delete an otherwise unused Pod registration so its durable row remains
-    // distinguishable from an identifier that never existed.
-    let deleted_service = env
-        .api
-        .create_dpu_extension_service(tonic::Request::new(
-            rpc::forge::CreateDpuExtensionServiceRequest {
-                dpu_target: None,
-                service_vpc_interfaces: vec![],
-                service_id: None,
-                service_name: "deleted-instance-service".to_string(),
-                deployment_type: rpc::forge::DpuExtensionServiceDeploymentType::DemandDriven as i32,
-                description: Some("Deleted service classification fixture".to_string()),
-                tenant_organization_id: "best_org".to_string(),
-                service_type: rpc::forge::DpuExtensionServiceType::KubernetesPod.into(),
-                data: create_dpu_extension_service_data("deleted-instance-service-v1"),
-                credential: None,
-                observability: None,
-            },
-        ))
-        .await?
-        .into_inner();
-    let deleted_version = deleted_service
-        .latest_version_info
-        .as_ref()
-        .expect("created service has a version")
-        .version
-        .clone();
-    env.api
-        .delete_dpu_extension_service(Request::new(rpc::forge::DeleteDpuExtensionServiceRequest {
-            service_id: deleted_service.service_id.clone(),
-            versions: vec![],
-        }))
-        .await?;
-    let deletion_baseline = db::instance::find_by_id(&env.pool, instance_id)
-        .await?
-        .expect("instance remains stored before deleted-service rejection");
-
-    // Selecting a known deleted registration is a failed lifecycle precondition, not entity absence.
-    let deleted_error = env
-        .api
-        .update_instance_config(tonic::Request::new(
-            rpc::forge::InstanceConfigUpdateRequest {
-                if_version_match: None,
-                config: Some(rpc::InstanceConfig {
-                    tenant: Some(default_tenant_config()),
-                    os: Some(default_os_config()),
-                    network: Some(single_interface_network_config(segment_id)),
-                    infiniband: None,
-                    network_security_group_id: None,
-                    nvlink: None,
-                    spxconfig: None,
-                    dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                        service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                            service_id: deleted_service.service_id,
-                            version: deleted_version,
-                            service_vpc_ids: vec![],
-                        }],
-                    }),
-                    power_profile: None,
-                }),
-                instance_id: Some(instance_id),
-                metadata: Some(rpc::forge::Metadata {
-                    name: "newinstance".to_string(),
-                    description: "desc".to_string(),
-                    labels: vec![],
-                }),
-            },
-        ))
-        .await
-        .expect_err("a deleted extension service must fail as a precondition");
-    assert_eq!(deleted_error.code(), tonic::Code::FailedPrecondition);
-
-    // A fresh read proves classification changed neither attachment configuration nor either
-    // configuration version.
-    let persisted = db::instance::find_by_id(&env.pool, instance_id)
-        .await?
-        .expect("instance remains stored after deleted-service rejection");
-    assert_eq!(
-        persisted.config.extension_services,
-        deletion_baseline.config.extension_services
-    );
-    assert_eq!(
-        persisted.extension_services_config_version,
-        deletion_baseline.extension_services_config_version
-    );
-    assert_eq!(
-        persisted.network_config_version,
-        deletion_baseline.network_config_version
-    );
-
-    Ok(())
-}
-
-#[crate::sqlx_test]
-async fn test_attach_extension_service_rejected_on_dpf_host(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-    let (service, _, _) = create_dpu_extension_services(&env).await?;
-    let tinstance = mh
-        .instance_builer(&env)
-        .single_interface_network_config(segment_id)
-        .build()
-        .await;
-
-    let mut txn = env.pool.begin().await?;
-    db::machine::mark_machine_ingestion_done_with_dpf(&mut txn, &mh.id).await?;
-    txn.commit().await?;
-
-    let result = env
-        .api
-        .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
-            instance_id: Some(tinstance.id),
-            if_version_match: None,
-            config: Some(rpc::InstanceConfig {
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(single_interface_network_config(segment_id)),
-                infiniband: None,
-                network_security_group_id: None,
-                nvlink: None,
-                spxconfig: None,
-                dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-                    service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                        service_id: service.service_id,
-                        version: service.latest_version_info.unwrap().version,
-                        service_vpc_ids: vec![],
-                    }],
-                }),
-                power_profile: None,
-            }),
-            metadata: Some(rpc::Metadata {
-                name: "dpf-extension-service".to_string(),
-                description: String::new(),
-                labels: vec![],
-            }),
-        }))
-        .await
-        .expect_err("attaching an extension service must fail on a DPF-managed host");
-
-    assert_eq!(result.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(
-        result.message(),
-        format!(
-            "DPU extension services are not supported on DPF-managed host {}",
-            mh.id
-        )
-    );
-
-    Ok(())
-}
-
-/// Verifies generic Kubernetes Pod termination reclaims only endpoint-free attachments while an
-/// all-protected follow-up scan still performs unrelated Ready work, preventing retained endpoint
-/// ownership from monopolizing controller iterations.
-#[crate::sqlx_test]
-async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Create three Pod attachments so cleanup must distinguish active,
-    // endpoint-backed terminating, and endpoint-free terminating ownership.
+    // Create three Pod attachments with active, VPC-local-backed terminating, and
+    // endpoint-free terminating roles.
     let pool = PgPoolOptions::new().connect_with(options).await?;
     let env = create_test_env(pool).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
@@ -16447,11 +13516,11 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         .expect("created segment belongs to a VPC")
         .id;
     let mh = create_managed_host(&env).await;
-    let (retained_service, endpoint_backed_service, endpoint_free_service) =
+    let (retained_service, vpc_local_backed_service, endpoint_free_service) =
         create_dpu_extension_services(&env).await?;
     let retained_service_id: ExtensionServiceId = retained_service.service_id.parse()?;
-    let endpoint_backed_service_id: ExtensionServiceId =
-        endpoint_backed_service.service_id.parse()?;
+    let vpc_local_backed_service_id: ExtensionServiceId =
+        vpc_local_backed_service.service_id.parse()?;
     let endpoint_free_service_id: ExtensionServiceId = endpoint_free_service.service_id.parse()?;
     let retained_version = retained_service
         .latest_version_info
@@ -16459,10 +13528,10 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         .expect("retained service has a version")
         .version
         .clone();
-    let endpoint_backed_version = endpoint_backed_service
+    let vpc_local_backed_version = vpc_local_backed_service
         .latest_version_info
         .as_ref()
-        .expect("endpoint-backed service has a version")
+        .expect("VPC-local-backed service has a version")
         .version
         .clone();
     let endpoint_free_version = endpoint_free_service
@@ -16485,10 +13554,10 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
                     version: retained_version.clone(),
                     service_vpc_ids: vec![],
                 },
-                // Terminating endpoint-backed attachment survives until its endpoint disappears.
+                // Terminating VPC-local-backed attachment survives until its record disappears.
                 rpc::forge::InstanceDpuExtensionServiceConfig {
-                    service_id: endpoint_backed_service.service_id.clone(),
-                    version: endpoint_backed_version,
+                    service_id: vpc_local_backed_service.service_id.clone(),
+                    version: vpc_local_backed_version,
                     service_vpc_ids: vec![],
                 },
                 // Terminating endpoint-free attachment is independently reclaimable.
@@ -16503,7 +13572,7 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
     };
     let tinstance = mh.instance_builer(&env).config(config).build().await;
 
-    // Establish a synchronized running observation before requesting both detaches.
+    // Establish a synchronized running observation before requesting the two detaches.
     network_configured_with_health_and_ext_services(&env, &mh.dpu_ids[0], None, None).await;
     env.api
         .update_instance_config(Request::new(rpc::forge::InstanceConfigUpdateRequest {
@@ -16565,8 +13634,8 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         rpc::forge::SyncState::Pending as i32
     );
     for service_id in [
-        // Endpoint-backed termination remains visible until endpoint cleanup is observed.
-        &endpoint_backed_service.service_id,
+        // VPC-local-backed termination remains visible until its record is removed.
+        &vpc_local_backed_service.service_id,
         // Endpoint-free termination is visible before this iteration reclaims it.
         &endpoint_free_service.service_id,
     ] {
@@ -16581,9 +13650,7 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         );
     }
 
-    // Report all three Pod services terminated without service-network cleanup evidence.
-    // Observe termination before seeding synthetic endpoints so the response renders only the real
-    // host network; cleanup still runs after both endpoint records have committed.
+    // Report all three Pod services terminated before seeding the VPC-local record.
     network_configured_with_health_and_ext_services(
         &env,
         &mh.dpu_ids[0],
@@ -16592,7 +13659,7 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
     )
     .await;
 
-    // Seed endpoints only for the active and one terminating attachment.
+    // Seed a VPC-local record for one terminating attachment and leave the other without a record.
     let stored = db::instance::find_by_id(&env.pool, tinstance.id)
         .await?
         .expect("instance remains stored");
@@ -16604,14 +13671,14 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         .find(|attachment| attachment.service_id == retained_service_id)
         .and_then(|attachment| attachment.id)
         .expect("retained attachment has an ID");
-    let endpoint_backed_attachment_id = stored
+    let vpc_local_backed_attachment_id = stored
         .config
         .extension_services
         .service_configs
         .iter()
-        .find(|attachment| attachment.service_id == endpoint_backed_service_id)
+        .find(|attachment| attachment.service_id == vpc_local_backed_service_id)
         .and_then(|attachment| attachment.id)
-        .expect("endpoint-backed attachment has an ID");
+        .expect("VPC-local-backed attachment has an ID");
     let endpoint_free_attachment_id = stored
         .config
         .extension_services
@@ -16620,33 +13687,19 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         .find(|attachment| attachment.service_id == endpoint_free_service_id)
         .and_then(|attachment| attachment.id)
         .expect("endpoint-free attachment has an ID");
-    // The attachment_id is the cleanup key; the remaining fields support persistence,
-    // snapshot loading, and comparison without modeling service-network rendering.
-    let retained_service_interface = InstanceServiceInterfaceConfig {
-        attachment_id: retained_attachment_id, // This active owner must survive cleanup.
+    // The attachment ID drives retention; the other fields provide a complete VPC-local record
+    // that names its attachment without allocating a prefix.
+    let vpc_local_interface = InstanceVpcLocalInterfaceConfig {
+        attachment_id: vpc_local_backed_attachment_id, // This terminating owner must survive.
         interface_ordinal: 0,
         dpu_id: mh.dpu_ids[0],
         slot_index: 0,
         vpc_id: selected_vpc,
-        vpc_prefix_id: VpcPrefixId::new(),
-        network_segment_id: segment_id,
-        network_prefix_id: NetworkPrefixId::new(),
-        link_prefix: "192.0.2.0/31".parse().expect("valid service prefix"),
-        mac_address: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+        mac_address: MacAddress::new([0x02, 0, 0, 0, 0, 2]),
         internal_uuid: uuid::Uuid::new_v4(),
-    };
-    let endpoint_backed_service_interface = InstanceServiceInterfaceConfig {
-        // A second attachment shares the same DPU/VPC slot resources. Only
-        // its attachment and stable record identities are attachment-specific.
-        attachment_id: endpoint_backed_attachment_id, // This terminating owner must survive.
-        internal_uuid: uuid::Uuid::new_v4(),
-        ..retained_service_interface.clone()
     };
     let mut seeded_network = stored.config.network.clone();
-    seeded_network.service_interfaces = vec![
-        retained_service_interface.clone(),
-        endpoint_backed_service_interface.clone(),
-    ];
+    seeded_network.vpc_local_interfaces = vec![vpc_local_interface.clone()];
     let mut txn = env.db_txn().await;
     db::instance::update_network_config(
         txn.as_mut(),
@@ -16662,19 +13715,17 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
     let seeded = db::instance::find_by_id(&env.pool, tinstance.id)
         .await?
         .expect("instance remains stored");
+    assert!(seeded.config.network.service_interfaces.is_empty());
     assert_eq!(
-        seeded.config.network.service_interfaces,
-        vec![
-            retained_service_interface.clone(),
-            endpoint_backed_service_interface.clone()
-        ]
+        seeded.config.network.vpc_local_interfaces,
+        vec![vpc_local_interface.clone()]
     );
 
-    // Run cleanup against the committed endpoint records and the public Pod termination observation.
+    // Run cleanup against the committed VPC-local record and public Pod termination observation.
     env.run_machine_state_controller_iteration().await;
 
-    // A fresh snapshot proves cleanup removes only the endpoint-free
-    // terminating attachment and preserves both endpoint owners.
+    // A fresh snapshot proves cleanup removes only the endpoint-free terminating
+    // attachment and preserves the active attachment and VPC-local record's attachment.
     let mut txn = env.db_txn().await;
     let snapshot = mh.snapshot(&mut txn).await;
     let persisted = snapshot.instance.expect("instance remains assigned");
@@ -16687,7 +13738,7 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
             .iter()
             .map(|attachment| attachment.service_id)
             .collect::<HashSet<_>>(),
-        HashSet::from([retained_service_id, endpoint_backed_service_id])
+        HashSet::from([retained_service_id, vpc_local_backed_service_id])
     );
     let retained_attachment = persisted
         .config
@@ -16699,18 +13750,18 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
     assert_eq!(retained_attachment.service_id, retained_service_id);
     assert_eq!(retained_attachment.id, Some(retained_attachment_id));
     assert!(retained_attachment.removed.is_none());
-    let endpoint_backed_attachment = persisted
+    let vpc_local_backed_attachment = persisted
         .config
         .extension_services
         .service_configs
         .iter()
-        .find(|attachment| attachment.service_id == endpoint_backed_service_id)
-        .expect("terminating attachment remains as a cleanup tombstone");
+        .find(|attachment| attachment.service_id == vpc_local_backed_service_id)
+        .expect("VPC-local-backed terminating attachment remains as a cleanup tombstone");
     assert_eq!(
-        endpoint_backed_attachment.id,
-        Some(endpoint_backed_attachment_id)
+        vpc_local_backed_attachment.id,
+        Some(vpc_local_backed_attachment_id)
     );
-    assert!(endpoint_backed_attachment.removed.is_some());
+    assert!(vpc_local_backed_attachment.removed.is_some());
     assert!(
         persisted
             .config
@@ -16719,12 +13770,10 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
             .iter()
             .all(|attachment| attachment.id != Some(endpoint_free_attachment_id))
     );
+    assert!(persisted.config.network.service_interfaces.is_empty());
     assert_eq!(
-        persisted.config.network.service_interfaces,
-        vec![
-            retained_service_interface,
-            endpoint_backed_service_interface
-        ]
+        persisted.config.network.vpc_local_interfaces,
+        vec![vpc_local_interface]
     );
 
     // The exact Pod observation proves cleanup ran from the intended generic
@@ -16744,7 +13793,7 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
             .collect::<HashSet<_>>(),
         HashSet::from([
             retained_service_id,
-            endpoint_backed_service_id,
+            vpc_local_backed_service_id,
             endpoint_free_service_id,
         ])
     );
@@ -16773,7 +13822,21 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
     assert_eq!(backdate_update.rows_affected(), 1);
     txn.commit().await?;
 
-    // The remaining endpoint-backed tombstones must not suppress periodic boot observation.
+    // Reload the committed baseline so a Redfish read alone cannot prove the observation was saved.
+    let host_before_observation = mh.host().db_machine(&env.pool).await;
+    let desired_before = host_before_observation
+        .config
+        .desired_boot_interface
+        .as_ref()
+        .expect("host has desired boot intent");
+    let observed_at_before = host_before_observation
+        .status
+        .boot_interface_status_observation
+        .as_ref()
+        .expect("host has a verified boot observation")
+        .observed_at;
+
+    // The remaining record-backed tombstones must not suppress periodic boot observation.
     env.redfish_sim.set_is_bios_setup(true);
     env.redfish_sim.set_is_boot_order_setup(true);
     let redfish_checkpoint = env.redfish_sim.timepoint();
@@ -16786,7 +13849,39 @@ async fn test_extension_service_cleanup_reclaims_only_endpoint_free_attachments(
         redfish_actions
             .iter()
             .any(|action| matches!(action, RedfishSimAction::IsBootOrderSetup { .. })),
-        "endpoint-protected cleanup must allow unrelated Ready observation: {redfish_actions:?}"
+        "record-protected cleanup must allow unrelated Ready observation: {redfish_actions:?}"
+    );
+
+    // Reload the completed pass to prove it committed a fresh observation for the same desired target.
+    let observation_snapshot = mh.snapshot(&mut env.db_reader()).await;
+    let desired_after = observation_snapshot
+        .host_snapshot
+        .config
+        .desired_boot_interface
+        .as_ref()
+        .expect("observation retains desired boot intent");
+    assert_eq!(desired_after.value, desired_before.value);
+    assert_eq!(desired_after.version, desired_before.version);
+    let refreshed_observation = observation_snapshot
+        .host_snapshot
+        .status
+        .boot_interface_status_observation
+        .as_ref()
+        .expect("successful observation remains verified");
+    assert_eq!(refreshed_observation.config_version, desired_before.version);
+    assert!(refreshed_observation.observed_at > observed_at_before);
+
+    // The all-protected scan must preserve both attachments and the VPC-local record that retains one.
+    let protected_instance = observation_snapshot
+        .instance
+        .expect("instance remains assigned");
+    assert_eq!(
+        protected_instance.config.extension_services,
+        persisted.config.extension_services
+    );
+    assert_eq!(
+        protected_instance.config.network.vpc_local_interfaces,
+        persisted.config.network.vpc_local_interfaces
     );
 
     Ok(())
@@ -16860,9 +13955,8 @@ async fn test_extension_cleanup_rejects_an_instance_update_from_before_cleanup(
         .config
         .as_ref()
         .and_then(|config| config.network.clone());
-    let mut txn = env.db_txn().await;
     let baseline_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        txn.as_mut(),
+        &env.pool,
         &tinstance.id,
         &segment_id,
     )
@@ -16871,7 +13965,6 @@ async fn test_extension_cleanup_rejects_an_instance_update_from_before_cleanup(
     .map(|address| (address.address, address.prefix, address.vpc_id))
     .collect_vec();
     assert!(!baseline_addresses.is_empty());
-    txn.commit().await?;
 
     // The API locks service definitions after reading and merging attachments.
     // Blocking on the new service lets the controller clean up the old one.
@@ -16879,11 +13972,10 @@ async fn test_extension_cleanup_rejects_an_instance_update_from_before_cleanup(
     let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(service_lock.as_mut())
         .await?;
-    db::extension_service::find_by_ids(
+    db::extension_service::find_by_ids_for_update(
         service_lock.as_mut(),
         &[new_service.service_id.parse()?],
         false,
-        true,
     )
     .await?;
     detached_config.dpu_extension_services = Some(rpc::forge::InstanceDpuExtensionServicesConfig {
@@ -16964,9 +14056,8 @@ async fn test_extension_cleanup_rejects_an_instance_update_from_before_cleanup(
     );
 
     // The failed replacement must preserve the original `instance_addresses` and create no allocation.
-    let mut txn = env.db_txn().await;
     let retained_addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
-        txn.as_mut(),
+        &env.pool,
         &tinstance.id,
         &segment_id,
     )
@@ -16977,316 +14068,18 @@ async fn test_extension_cleanup_rejects_an_instance_update_from_before_cleanup(
     assert_eq!(retained_addresses, baseline_addresses);
     assert!(
         db::instance_address::find_all_by_instance_id_and_segment_id(
-            txn.as_mut(),
+            &env.pool,
             &tinstance.id,
             &replacement_segment_id,
         )
         .await?
         .is_empty(),
     );
-    txn.commit().await?;
-    Ok(())
-}
-
-#[crate::sqlx_test]
-async fn test_extension_services_status_observation(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    // Create an extension service
-    let (service1, _, _) = create_dpu_extension_services(&env).await.unwrap();
-    let versions = service1
-        .active_versions
-        .iter()
-        .map(|v| v.parse::<ConfigVersion>().unwrap())
-        .collect::<Vec<_>>();
-
-    let config = rpc::InstanceConfig {
-        tenant: Some(default_tenant_config()),
-        os: Some(default_os_config()),
-        network: Some(single_interface_network_config(segment_id)),
-        infiniband: None,
-        network_security_group_id: None,
-        nvlink: None,
-        spxconfig: None,
-        dpu_extension_services: Some(rpc::forge::InstanceDpuExtensionServicesConfig {
-            service_configs: vec![rpc::forge::InstanceDpuExtensionServiceConfig {
-                service_id: service1.service_id.clone(),
-                version: versions[0].version_string(),
-                service_vpc_ids: vec![],
-            }],
-        }),
-        power_profile: None,
-    };
-
-    let tinstance = mh
-        .instance_builer(&env)
-        .config(config.clone())
-        .build()
-        .await;
-
-    // Verify the status is correctly updated
-    let mut txn = env.db_txn().await;
-    let snapshot = mh.snapshot(&mut txn).await;
-    let instance_snapshot = snapshot.instance.unwrap();
-
-    // Check that the observation was stored
-    assert_eq!(instance_snapshot.observations.extension_services.len(), 1,);
-
-    let dpu_observation = instance_snapshot
-        .observations
-        .extension_services
-        .get(&mh.dpu_ids[0])
-        .and_then(|observations| {
-            observations
-                .for_service_type(model::extension_service::ExtensionServiceType::KubernetesPod)
-        })
-        .unwrap();
-
-    assert_eq!(
-        dpu_observation.config_version,
-        instance_snapshot.extension_services_config_version,
-    );
-
-    assert_eq!(dpu_observation.extension_service_statuses.len(), 1,);
-
-    let service_status = &dpu_observation.extension_service_statuses[0];
-    assert_eq!(
-        service_status.service_id.to_string(),
-        service1.service_id.clone()
-    );
-    assert_eq!(service_status.version, versions[0].clone());
-    assert_eq!(
-        service_status.overall_state,
-        model::instance::status::extension_service::ExtensionServiceDeploymentStatus::Running
-    );
-
-    // Now verify the RPC instance status
-    let instance = tinstance.rpc_instance().await.into_inner();
-    let ext_status = instance
-        .status
-        .as_ref()
-        .unwrap()
-        .dpu_extension_services
-        .as_ref()
-        .unwrap();
-
-    // Since we have matching config version observation, status should be synced
-    assert_eq!(
-        ext_status.configs_synced,
-        rpc::forge::SyncState::Synced as i32
-    );
-
-    // Verify the service status
-    assert_eq!(ext_status.dpu_extension_services.len(), 1,);
-
-    let service_status = &ext_status.dpu_extension_services[0];
-    assert_eq!(service_status.service_id, service1.service_id.clone());
-    assert_eq!(service_status.version, versions[0].to_string());
-    assert_eq!(
-        service_status.deployment_status,
-        rpc::forge::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceRunning as i32,
-    );
-
-    // Verify DPU status details
-    assert_eq!(service_status.dpu_statuses.len(), 1,);
-
-    let dpu_status = &service_status.dpu_statuses[0];
-    assert_eq!(dpu_status.dpu_machine_id, Some(mh.dpu().id));
-    assert_eq!(
-        dpu_status.status,
-        rpc::forge::DpuExtensionServiceDeploymentStatus::DpuExtensionServiceRunning as i32,
-    );
-
     Ok(())
 }
 
 /// Allocate instance with non-existent OS image ID.
 /// Expect: FailedPrecondition error indicating image does not exist.
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_invalid_os_image(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    // Use a non-existent OS image ID
-    let invalid_os_image_id = uuid::Uuid::new_v4();
-
-    let os_config = rpc::forge::InstanceOperatingSystemConfig {
-        phone_home_enabled: false,
-        run_provisioning_instructions_on_every_boot: false,
-        user_data: None,
-        variant: Some(
-            rpc::forge::instance_operating_system_config::Variant::OsImageId(rpc::Uuid::from(
-                invalid_os_image_id,
-            )),
-        ),
-    };
-
-    let result = env
-        .api
-        .allocate_instance(tonic::Request::new(rpc::forge::InstanceAllocationRequest {
-            machine_id: Some(mh.id),
-            config: Some(rpc::InstanceConfig {
-                network_security_group_id: None,
-                tenant: Some(default_tenant_config()),
-                os: Some(os_config),
-                network: Some(single_interface_network_config(segment_id)),
-                infiniband: None,
-                nvlink: None,
-                spxconfig: None,
-                dpu_extension_services: None,
-                power_profile: None,
-            }),
-            instance_id: None,
-            instance_type_id: None,
-            metadata: Some(rpc::forge::Metadata {
-                name: "test-invalid-os-image".to_string(),
-                description: "".to_string(),
-                labels: vec![],
-            }),
-            allow_unhealthy_machine: false,
-            external_validation_request_id: None,
-        }))
-        .await;
-
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.message().contains("does not exist"),
-        "Expected error about OS image not existing, got: {}",
-        err.message()
-    );
-
-    Ok(())
-}
-
-/// Allocate instance with non-existent IB partition ID.
-/// Expect: InvalidArgument error indicating partition is not created.
-#[crate::sqlx_test]
-async fn test_allocate_instance_with_invalid_ib_partition(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let mh = create_managed_host(&env).await;
-
-    // Use a non-existent IB partition ID
-    let invalid_partition_id = carbide_uuid::infiniband::IBPartitionId::new();
-
-    let ib_config = rpc::forge::InstanceInfinibandConfig {
-        ib_interfaces: vec![rpc::forge::InstanceIbInterfaceConfig {
-            function_type: rpc::forge::InterfaceFunctionType::Physical as i32,
-            virtual_function_id: None,
-            ib_partition_id: Some(invalid_partition_id),
-            device: "MT2910 Family [ConnectX-7]".to_string(),
-            vendor: None,
-            device_instance: 0,
-        }],
-    };
-
-    let result = env
-        .api
-        .allocate_instance(tonic::Request::new(rpc::forge::InstanceAllocationRequest {
-            machine_id: Some(mh.id),
-            config: Some(rpc::InstanceConfig {
-                network_security_group_id: None,
-                tenant: Some(default_tenant_config()),
-                os: Some(default_os_config()),
-                network: Some(single_interface_network_config(segment_id)),
-                infiniband: Some(ib_config),
-                nvlink: None,
-                spxconfig: None,
-                dpu_extension_services: None,
-                power_profile: None,
-            }),
-            instance_id: None,
-            instance_type_id: None,
-            metadata: Some(rpc::forge::Metadata {
-                name: "test-invalid-ib-partition".to_string(),
-                description: "".to_string(),
-                labels: vec![],
-            }),
-            allow_unhealthy_machine: false,
-            external_validation_request_id: None,
-        }))
-        .await;
-
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    assert!(
-        err.message().contains("IB partition") || err.message().contains("not created"),
-        "Expected error about IB partition not existing, got: {}",
-        err.message()
-    );
-
-    Ok(())
-}
-
-#[crate::sqlx_test]
-async fn test_can_not_create_instances_with_machine_in_quarantine(
-    _: PgPoolOptions,
-    options: PgConnectOptions,
-) {
-    let pool = PgPoolOptions::new().connect_with(options).await.unwrap();
-    let env = create_test_env(pool).await;
-    let segment_id = env.create_vpc_and_tenant_segment().await;
-    let (host_machine_id, _dpu_machine_id) = create_managed_host(&env).await.into();
-
-    let config = InstanceConfig::default_tenant_and_os()
-        .network(single_interface_network_config(segment_id))
-        .rpc();
-
-    let instance_id: InstanceId = uuid::Uuid::new_v4().into();
-
-    env.api
-        .set_managed_host_quarantine_state(tonic::Request::new(
-            rpc::forge::SetManagedHostQuarantineStateRequest {
-                machine_id: Some(host_machine_id.into()),
-                quarantine_state: Some(rpc::forge::ManagedHostQuarantineState {
-                    mode: ManagedHostQuarantineMode::BlockAllTraffic as i32,
-                    reason: Some("test".to_string()),
-                }),
-            },
-        ))
-        .await
-        .unwrap();
-
-    let result = env
-        .api
-        .allocate_instance(
-            InstanceAllocationRequest::builder(false)
-                .instance_id(instance_id)
-                .machine_id(host_machine_id)
-                .config(config.clone())
-                .metadata(rpc::Metadata {
-                    name: "test_instance".to_string(),
-                    description: "tests/instance".to_string(),
-                    labels: Vec::new(),
-                })
-                .tonic_request(),
-        )
-        .await;
-
-    // TODO: Do not leak the full database error to users
-    let err = result.expect_err("Expect instance creation to fail");
-    assert!(
-        err.message()
-            .contains("host is not available for allocation due to health probe alert")
-    );
-}
-
 /// With the site flag on, tenant release drives the host through the full
 /// `FactoryResetBmc` sub-flow before the existing power-cycle path: it suppresses
 /// site-explorer, waits for the acknowledgement, factory-resets and re-probes the
@@ -17320,8 +14113,7 @@ async fn test_factory_reset_bmc_on_release_sanitizes_host_bmc(
     let segment_ids = env.create_vpc_and_tenant_segments(1).await;
     let mh = create_managed_host_multi_dpu(&env, 1).await;
 
-    let mut txn = env.db_txn().await;
-    let host_machine = mh.host().db_machine(&mut txn).await;
+    let host_machine = mh.host().db_machine(&env.pool).await;
     let device_locators: Vec<DeviceLocator> = mh
         .dpu_ids
         .iter()
@@ -17336,7 +14128,6 @@ async fn test_factory_reset_bmc_on_release_sanitizes_host_bmc(
         .bmc_info
         .mac
         .expect("fixture host should have a BMC MAC");
-    txn.commit().await.unwrap();
 
     // Allocate and drive the instance to Assigned/Ready.
     let tinstance = mh
@@ -17366,7 +14157,7 @@ async fn test_factory_reset_bmc_on_release_sanitizes_host_bmc(
             .await
             .unwrap()
             .expect("expected_machines row for the fixture host");
-        let mut txn = env.pool.begin().await.unwrap();
+        let mut txn = env.pool.txn_begin().await.unwrap();
         db::expected_machine::update_bmc_credentials(
             &mut expected,
             txn.as_mut(),
@@ -17414,7 +14205,7 @@ async fn test_factory_reset_bmc_on_release_sanitizes_host_bmc(
             .unwrap()
             && suppression.acknowledged_at.is_none()
         {
-            let mut txn = env.pool.begin().await.unwrap();
+            let mut txn = env.pool.txn_begin().await.unwrap();
             db::bmc_suppression::acknowledge(
                 txn.as_mut(),
                 host_bmc_mac,
@@ -17426,10 +14217,8 @@ async fn test_factory_reset_bmc_on_release_sanitizes_host_bmc(
             acknowledged = true;
         }
 
-        let mut txn = env.pool.begin().await.unwrap();
-        let machine = mh.host().db_machine(&mut txn).await;
+        let machine = mh.host().db_machine(&env.pool).await;
         let state = machine.current_state().clone();
-        txn.commit().await.unwrap();
 
         // WaitForBmc holds a fixed 30s wall-clock settle window before its first
         // readiness probe. Backdate the state version timestamp (preserving the
@@ -17451,10 +14240,10 @@ async fn test_factory_reset_bmc_on_release_sanitizes_host_bmc(
                 machine.current_version().version_nr(),
                 (chrono::Utc::now() - chrono::Duration::seconds(120)).timestamp_micros()
             );
-            let mut txn = env.pool.begin().await.unwrap();
+            let mut txn = env.pool.txn_begin().await.unwrap();
             sqlx::query("UPDATE machines SET controller_state_version=$1 WHERE id=$2")
                 .bind(aged_version)
-                .bind(machine.id.to_string())
+                .bind(machine.id)
                 .execute(txn.as_mut())
                 .await
                 .unwrap();

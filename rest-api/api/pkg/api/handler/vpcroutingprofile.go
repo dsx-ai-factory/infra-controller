@@ -219,6 +219,9 @@ func (h ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
 	var raw corev1.VpcReleaseInactiveVniResult
 	apiErr = common.ExecuteCoreGRPC(ctx, stc, corev1.Forge_ReleaseVpcInactiveVni_FullMethodName, req.ToProto(), &raw, "")
 	if apiErr != nil {
+		if apiErr.Code == http.StatusPreconditionFailed {
+			apiErr.Message += "; if an earlier release timed out, this rejection does not establish whether it completed; inspect VPC routing state"
+		}
 		return vpcRoutingMutationError(c, logger, apiErr)
 	}
 

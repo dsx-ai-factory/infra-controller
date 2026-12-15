@@ -11,8 +11,7 @@ nico-admin-cli-site-explorer-get-report-endpoint - Get Endpoint details.
 ```text
 nico-admin-cli site-explorer get-report endpoint
 [-v|--vendor] [--unpairedonly] [--erroronly]
-[--successonly] [--extended] [--sort-by]
-[-h|--help] [ADDRESS]
+[--successonly] [-h|--help] [ADDRESS]
 ```
 
 ## DESCRIPTION
@@ -38,27 +37,9 @@ Show only endpoints which have error.
 
 Show only endpoints which have no error.
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 [*ADDRESS*]
 

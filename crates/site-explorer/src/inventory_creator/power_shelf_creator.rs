@@ -16,16 +16,17 @@
  */
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use carbide_uuid::power_shelf::{PowerShelfIdSource, PowerShelfType};
-use db::{DatabaseError, ObjectColumnFilter, power_shelf as db_power_shelf};
+use db::{ObjectColumnFilter, TransactionVending as _, power_shelf as db_power_shelf};
 use mac_address::MacAddress;
 use model::expected_power_shelf::ExpectedPowerShelf;
 use model::power_shelf::{NewPowerShelf, PowerShelfConfig};
-use model::site_explorer::{EndpointExplorationReport, EndpointType, ExploredEndpoint};
+use model::site_explorer::{EndpointType, ExploredEndpoint};
 use sqlx::PgPool;
 
-use super::Config;
+use super::{Config, load_completed_bmc_report};
 use crate::errors::{SiteExplorerError, SiteExplorerResult};
 use crate::explored_endpoint_index::ExploredEndpointIndex;
 use crate::metrics::SiteExplorationMetrics;
@@ -41,26 +42,31 @@ impl PowerShelfCreator {
         &self,
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
-    ) -> SiteExplorerResult<Vec<(ExploredEndpoint, EndpointExplorationReport)>> {
-        let mut txn = self
-            .database_connection
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::new("load find_all_preingestion_complete data", e))?;
+        completed_endpoints: Option<&[ExploredEndpoint]>,
+    ) -> SiteExplorerResult<Vec<IpAddr>> {
+        let refreshed_endpoints;
+        let explored_endpoints = match completed_endpoints {
+            Some(endpoints) => endpoints,
+            None => {
+                let addresses = expected_endpoint_index
+                    .expected_power_shelf_addresses()
+                    .collect::<Vec<_>>();
+                refreshed_endpoints = db::explored_endpoints::find_preingestion_complete_by_ips(
+                    &self.database_connection,
+                    &addresses,
+                )
+                .await?;
+                &refreshed_endpoints
+            }
+        };
 
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&mut txn).await?;
-
-        txn.commit()
-            .await
-            .map_err(|e| DatabaseError::new("end find_all_preingestion_complete data", e))?;
-
-        let mut explored_power_shelves = Vec::new();
-        for ep in explored_endpoints.into_iter() {
-            if let Some(expected) =
-                expected_endpoint_index.matched_expected_power_shelf(&ep.address)
-                && suppressed_bmc_macs.contains(&expected.bmc_mac_address)
-            {
+        let mut power_shelf_addresses = Vec::new();
+        for ep in explored_endpoints {
+            let Some(expected) = expected_endpoint_index.matched_expected_power_shelf(&ep.address)
+            else {
+                continue;
+            };
+            if suppressed_bmc_macs.contains(&expected.bmc_mac_address) {
                 tracing::info!(
                     bmc_ip_address = %ep.address,
                     bmc_mac_address = %expected.bmc_mac_address,
@@ -73,12 +79,12 @@ impl PowerShelfCreator {
                 continue;
             }
             if ep.report.is_power_shelf() {
-                explored_power_shelves.push((ep.clone(), ep.report.clone()));
+                power_shelf_addresses.push(ep.address);
             }
             //ignore other endpoints
         }
 
-        Ok(explored_power_shelves)
+        Ok(power_shelf_addresses)
     }
 
     /// Creates a power-shelf creator with the supplied database and configuration.
@@ -92,7 +98,7 @@ impl PowerShelfCreator {
     pub(super) async fn create_power_shelves(
         &self,
         metrics: &mut SiteExplorationMetrics,
-        explored_power_shelves: Vec<(ExploredEndpoint, EndpointExplorationReport)>,
+        power_shelf_addresses: Vec<IpAddr>,
         expected_endpoint_index: &ExploredEndpointIndex,
     ) -> SiteExplorerResult<()> {
         // One query replaces a per-shelf transaction for shelves that already
@@ -109,7 +115,12 @@ impl PowerShelfCreator {
         }
 
         let mut skipped_existing_power_shelves = 0usize;
-        for (endpoint, _report) in explored_power_shelves {
+        let power_shelves = power_shelf_addresses.into_iter().filter_map(|address| {
+            expected_endpoint_index
+                .matched_expected_power_shelf(&address)
+                .map(|expected| (address, expected))
+        });
+        for (address, expected_power_shelf) in power_shelves {
             // The cap counts every pass of the run, so a later pass starts
             // from where the earlier ones left the count.
             if metrics.created_power_shelves_count as u64
@@ -117,17 +128,6 @@ impl PowerShelfCreator {
             {
                 break;
             }
-            let address = endpoint.address;
-            let Some(expected_power_shelf) =
-                expected_endpoint_index.matched_expected_power_shelf(&endpoint.address)
-            else {
-                tracing::info!(
-                    bmc_ip_address = ?endpoint.address,
-                    "No expected power shelf found"
-                );
-                continue;
-            };
-
             if power_shelf_already_exists(expected_power_shelf, &existing_bmc_macs, &existing_names)
             {
                 skipped_existing_power_shelves += 1;
@@ -135,7 +135,7 @@ impl PowerShelfCreator {
             }
 
             match self
-                .create_power_shelf(endpoint, expected_power_shelf, &self.database_connection)
+                .create_power_shelf(address, expected_power_shelf, &self.database_connection)
                 .await
             {
                 Ok(true) => {
@@ -164,16 +164,17 @@ impl PowerShelfCreator {
 
     /// Creates a power shelf and associates its BMC interface and expected rack.
     /// Returns `false` if its BMC MAC or non-empty name already belongs to a power shelf.
+    /// Also returns `false` if the candidate IP no longer belongs to this BMC,
+    /// any allocated BMC address is unexplored or has incomplete preingestion,
+    /// or the current candidate
+    /// report is not a power-shelf BMC. Identity comes from that current report.
     pub async fn create_power_shelf(
         &self,
-        explored_endpoint: ExploredEndpoint,
+        bmc_ip_address: IpAddr,
         expected_shelf: &ExpectedPowerShelf,
         pool: &PgPool,
     ) -> SiteExplorerResult<bool> {
-        let mut txn = pool
-            .begin()
-            .await
-            .map_err(|e| DatabaseError::new("begin load create_power_shelf", e))?;
+        let mut txn = pool.txn_begin().await?;
 
         // Defense against the duplicate-power-shelves bug: if a power shelf
         // already exists in the database for this BMC MAC, don't make another
@@ -187,12 +188,10 @@ impl PowerShelfCreator {
             tracing::warn!(
                 bmc_mac_address = %expected_shelf.bmc_mac_address,
                 existing_power_shelf_id = %existing.id,
-                bmc_ip_address = %explored_endpoint.address,
+                %bmc_ip_address,
                 "Power shelf already exists; skipping discovery",
             );
-            txn.rollback()
-                .await
-                .map_err(|e| DatabaseError::new("rollback create_power_shelf", e))?;
+            txn.rollback().await?;
             return Ok(false);
         }
 
@@ -209,19 +208,34 @@ impl PowerShelfCreator {
                 if existing_ps.config.name == expected_shelf.metadata.name {
                     tracing::info!(
                         power_shelf_name = %expected_shelf.metadata.name,
-                        bmc_ip_address = %explored_endpoint.address,
+                        %bmc_ip_address,
                         "Power shelf already exists; skipping creation"
                     );
-                    txn.rollback()
-                        .await
-                        .map_err(|e| DatabaseError::new("rollback create_power_shelf", e))?;
+                    txn.rollback().await?;
                     return Ok(false);
                 }
             }
         }
 
+        let Some(report) =
+            load_completed_bmc_report(&mut txn, expected_shelf.bmc_mac_address, bmc_ip_address)
+                .await?
+        else {
+            txn.rollback().await?;
+            return Ok(false);
+        };
+        if report.endpoint_type != EndpointType::Bmc || !report.is_power_shelf() {
+            tracing::info!(
+                %bmc_ip_address,
+                bmc_mac_address = %expected_shelf.bmc_mac_address,
+                "Selected endpoint is no longer a power shelf BMC",
+            );
+            txn.rollback().await?;
+            return Ok(false);
+        }
+
         tracing::info!(
-            bmc_ip_address = %explored_endpoint.address,
+            %bmc_ip_address,
             "Creating power shelf"
         );
 
@@ -232,21 +246,14 @@ impl PowerShelfCreator {
         // power shelf, falling back to the first chassis if none match.
         // Fall back to sensible defaults if the chassis is missing fields so
         // that we can still mint a stable id during exploration.
-        let chassis_list = &explored_endpoint.report.chassis;
+        let chassis_list = &report.chassis;
         let power_shelf_chassis = chassis_list
             .iter()
             .find(|c| c.id.to_lowercase().contains("powershelf"))
             .or_else(|| chassis_list.first());
 
-        if power_shelf_chassis.is_none() {
-            tracing::warn!(
-                bmc_ip_address = %explored_endpoint.address,
-                "No chassis reported for power shelf endpoint; falling back to defaults for id generation",
-            );
-        }
-
         let power_shelf_serial = power_shelf_chassis
-            .and_then(|c| c.serial_number.as_deref())
+            .and_then(|c| c.inventory_serial_number())
             .unwrap_or(expected_shelf.metadata.name.as_str());
         let power_shelf_vendor = power_shelf_chassis
             .and_then(|c| c.manufacturer.as_deref())
@@ -309,13 +316,11 @@ impl PowerShelfCreator {
             let _ = crate::ensure_rack_exists(txn.as_mut(), rack_id).await?;
         }
         // No need to update the power shelf name again; it was already set in config above.
-        txn.commit()
-            .await
-            .map_err(|e| DatabaseError::new("end create_power_shelf", e))?;
+        txn.commit().await?;
 
         tracing::info!(
             %power_shelf_id,
-            bmc_ip_address = %explored_endpoint.address,
+            %bmc_ip_address,
             "Created power shelf"
         );
 

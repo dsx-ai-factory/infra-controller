@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"time"
 
+	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operationrules"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
@@ -43,13 +44,16 @@ const (
 	// StatusFailed - execution finished with an error.
 	StatusFailed Status = "failed"
 	// StatusSkipped - the rule lists this step's ComponentType but the
-	// task targets no components of that type, so the workflow will not
-	// invoke it.
+	// task targets no components of that type, or every target was excluded
+	// by a preceding BestEffort failure, so the workflow will not invoke it.
 	StatusSkipped Status = "skipped"
 )
 
 // Report is the JSON document stored in task.report.
 type Report struct {
+	// TargetResolution reports skipped targets independently of per-step execution progress.
+	TargetResolution *taskcommon.TargetResolution `json:"target_resolution,omitempty"`
+
 	Version int           `json:"version"`
 	Stages  []StageRecord `json:"stages"`
 	// Error is set to the failure summary of the first stage that fails
@@ -72,15 +76,27 @@ type StageRecord struct {
 	Error string `json:"error,omitempty"`
 }
 
+// TargetRecord records an attempted or excluded target for a BestEffort step.
+// Unknown means execution did not yield a confirmed outcome; skipped means a
+// preceding step failed or was unknown. IdentifierType disambiguates MACs and IDs.
+type TargetRecord struct {
+	Identifier     string `json:"identifier"`
+	IdentifierType string `json:"identifier_type"`
+	Status         string `json:"status"`
+	Error          string `json:"error"`
+}
+
 // StepRecord captures the execution state of one rule SequenceStep. It
 // pairs 1:1 with operationrules.SequenceStep within the containing stage
 // and shares its index.
 //
 // Per-component counters describe components of ComponentType targeted
 // by this step in the current task. The remainder (TotalComponents -
-// CompletedComponents - FailedComponents) has no reported terminal outcome;
+// CompletedComponents - FailedComponents) includes BestEffort Unknown and
+// Skipped targets as well as targets without a reported success or failure;
 // it does not imply that those components are still running.
 type StepRecord struct {
+	Targets []TargetRecord `json:"targets,omitempty"`
 	// ComponentType mirrors operationrules.SequenceStep.ComponentType.
 	ComponentType string `json:"component_type"`
 	Status        Status `json:"status"`
@@ -93,9 +109,9 @@ type StepRecord struct {
 	TotalComponents int `json:"total_components,omitempty"`
 
 	// CompletedComponents and FailedComponents contain the latest
-	// per-component terminal outcomes reported by actions that expose that
-	// detail. Missing and non-terminal components remain unconfirmed,
-	// including when the step fails or times out.
+	// per-component success and failure counts. BestEffort counts terminal
+	// completed and failed targets, excluding unknown and skipped outcomes.
+	// Strict retains the outcomes reported by actions that expose that detail.
 	CompletedComponents int `json:"completed_components,omitempty"`
 	FailedComponents    int `json:"failed_components,omitempty"`
 

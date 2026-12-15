@@ -43,8 +43,16 @@ pub enum AuthError {
 pub enum PlatformError {
     #[error("operation is unsupported")]
     Unsupported,
-    #[error("BMC is unreachable")]
-    Unreachable,
+    /// Preparation failed before any mutation in this operation was dispatched.
+    /// A composed operation must not return this after an earlier mutation began.
+    #[error("BMC operation was not sent: {source}")]
+    NotSent { source: Box<PlatformError> },
+    /// `message` is the transport's own account of the failure.
+    #[error("BMC is unreachable: {cause}: {message}")]
+    Unreachable {
+        cause: UnreachableCause,
+        message: String,
+    },
     #[error("BMC operation is blocked by lockdown")]
     LockedDown,
     #[error("BMC user not found: {identifier}")]
@@ -83,6 +91,37 @@ pub enum PlatformError {
     NotReady { message: String },
 }
 
+/// How a request failed to reach the BMC.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnreachableCause {
+    /// No connection could be made: refused, unresolvable, or failing TLS.
+    #[error("no connection could be made")]
+    ConnectFailed,
+    /// The connection or the response timed out.
+    #[error("the request timed out")]
+    TimedOut,
+    /// The transport failed after connecting.
+    #[error("the transport failed")]
+    Other,
+}
+
+impl UnreachableCause {
+    /// The cause an HTTP client reports for a failed request; a connection
+    /// that could not be made counts as that even when it also timed out.
+    /// Takes the client's own predicates because libredfish and nv-redfish
+    /// build on different `reqwest` versions.
+    pub const fn from_transport(is_connect: bool, is_timeout: bool) -> Self {
+        if is_connect {
+            Self::ConnectFailed
+        } else if is_timeout {
+            Self::TimedOut
+        } else {
+            Self::Other
+        }
+    }
+}
+
 /// ` (<MessageId>)` when the BMC named one.
 fn message_id_suffix(message_id: &Option<String>) -> String {
     message_id
@@ -116,6 +155,53 @@ impl PlatformError {
             },
         }
     }
+    /// Transforms every text-bearing field in this error with `f` (recursing
+    /// into [`Self::NotSent`]), so callers can apply secret redaction without
+    /// duplicating the exhaustive match over error variants.
+    pub fn map_messages(self, f: &mut impl FnMut(&str) -> String) -> Self {
+        match self {
+            Self::Bmc {
+                status,
+                message_id,
+                message,
+            } => Self::Bmc {
+                status,
+                message_id: message_id.map(|id| f(&id)),
+                message: f(&message),
+            },
+            Self::InvalidResponse { message } => Self::InvalidResponse {
+                message: f(&message),
+            },
+            Self::UserNotFound { identifier } => Self::UserNotFound {
+                identifier: f(&identifier),
+            },
+            Self::MissingBootOption { description } => Self::MissingBootOption {
+                description: f(&description),
+            },
+            Self::ManualInterventionRequired { code } => {
+                Self::ManualInterventionRequired { code: f(&code) }
+            }
+            Self::Timeout { message } => Self::Timeout {
+                message: f(&message),
+            },
+            Self::NotReady { message } => Self::NotReady {
+                message: f(&message),
+            },
+            Self::NotSent { source } => Self::NotSent {
+                source: Box::new(source.map_messages(f)),
+            },
+            Self::Unreachable { cause, message } => Self::Unreachable {
+                cause,
+                message: f(&message),
+            },
+            Self::Unsupported
+            | Self::LockedDown
+            | Self::TooManyUsers
+            | Self::NoDpu
+            | Self::NoContent
+            | Self::Auth(_) => self,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -126,7 +212,16 @@ mod tests {
     fn platform_errors_round_trip_without_losing_typed_data() {
         let errors = [
             PlatformError::Unsupported,
-            PlatformError::Unreachable,
+            PlatformError::Unreachable {
+                cause: UnreachableCause::TimedOut,
+                message: "operation timed out".to_string(),
+            },
+            PlatformError::NotSent {
+                source: Box::new(PlatformError::Unreachable {
+                    cause: UnreachableCause::ConnectFailed,
+                    message: "connection refused".to_string(),
+                }),
+            },
             PlatformError::LockedDown,
             PlatformError::UserNotFound {
                 identifier: "operator".to_string(),
@@ -192,6 +287,91 @@ mod tests {
                 message: "busy".to_string(),
             };
             assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn map_messages_transforms_every_message_bearing_variant() {
+        let cases = [
+            (
+                PlatformError::Bmc {
+                    status: 400,
+                    message_id: Some("Base.1.0.alpha".to_string()),
+                    message: "alpha".to_string(),
+                },
+                PlatformError::Bmc {
+                    status: 400,
+                    message_id: Some("Base.1.0.REDACTED".to_string()),
+                    message: "REDACTED".to_string(),
+                },
+            ),
+            (
+                PlatformError::InvalidResponse {
+                    message: "alpha".to_string(),
+                },
+                PlatformError::InvalidResponse {
+                    message: "REDACTED".to_string(),
+                },
+            ),
+            (
+                PlatformError::Timeout {
+                    message: "alpha".to_string(),
+                },
+                PlatformError::Timeout {
+                    message: "REDACTED".to_string(),
+                },
+            ),
+            (
+                PlatformError::NotSent {
+                    source: Box::new(PlatformError::NotReady {
+                        message: "alpha".to_string(),
+                    }),
+                },
+                PlatformError::NotSent {
+                    source: Box::new(PlatformError::NotReady {
+                        message: "REDACTED".to_string(),
+                    }),
+                },
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                input.map_messages(&mut |text| text.replace("alpha", "REDACTED")),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_connection_is_the_cause_even_when_it_also_timed_out() {
+        let cases = [
+            (
+                "could not connect",
+                (true, false),
+                UnreachableCause::ConnectFailed,
+            ),
+            (
+                "connect timed out",
+                (true, true),
+                UnreachableCause::ConnectFailed,
+            ),
+            (
+                "timed out after connecting",
+                (false, true),
+                UnreachableCause::TimedOut,
+            ),
+            (
+                "failed after connecting",
+                (false, false),
+                UnreachableCause::Other,
+            ),
+        ];
+        for (scenario, (is_connect, is_timeout), expected) in cases {
+            assert_eq!(
+                UnreachableCause::from_transport(is_connect, is_timeout),
+                expected,
+                "{scenario}"
+            );
         }
     }
 }

@@ -11,14 +11,13 @@ while retaining the previous VNI
 
 ```text
 nico-admin-cli vpc change-routing-profile [--if-version-match]
-[--vni] [--extended] [--sort-by]
-[-h|--help] <ID> <ROUTING_PROFILE_TYPE>
+[--vni] [-h|--help] <ID> <ROUTING_PROFILE_TYPE>
 ```
 
 ## DESCRIPTION
 
 Change a supported FNN VPC between configured profiles with opposite
-internal settings. Core validates the destination against the tenants
+internal settings. Core validates the destination against the tenant's
 access tier and retains the previous VNI until an explicit release. A
 Core commit does not prove DPU/fabric convergence or guarantee that a
 later change back will be accepted.
@@ -70,27 +69,9 @@ without falling back. Omission reuses a retained destination VNI or
 allocates automatically. Use only when every serving Core supports this
 field: older Core may ignore it and choose another VNI
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<ID>`
 
@@ -98,7 +79,7 @@ VPC ID whose routing profile will change
 
 `<ROUTING_PROFILE_TYPE>`
 
-Nonempty destination profile name from the sites Core configuration
+Nonempty destination profile name from the site's Core configuration
 
 ## Examples
 

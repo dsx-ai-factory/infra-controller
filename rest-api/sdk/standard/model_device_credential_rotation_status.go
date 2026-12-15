@@ -28,21 +28,21 @@ type DeviceCredentialRotationStatus struct {
 	// The device this status describes.
 	DeviceMac string `json:"deviceMac"`
 	// Credential version live on the hardware. Null when not yet established.
-	CurrentVersion NullableUint32 `json:"currentVersion,omitempty"`
+	CurrentVersion NullableUint32 `json:"currentVersion"`
 	// Set while a rotation is mid-flight on this device.
-	RotatingToVersion NullableUint32 `json:"rotatingToVersion,omitempty"`
+	RotatingToVersion NullableUint32 `json:"rotatingToVersion"`
 	// True once the current version reaches the site-wide target.
 	Converged bool `json:"converged"`
 	// True while the device is in a rotation backoff window.
 	Quarantined bool `json:"quarantined"`
 	// When the current backoff window expires; set only while quarantined.
-	QuarantinedUntil NullableTime `json:"quarantinedUntil,omitempty"`
+	QuarantinedUntil NullableTime `json:"quarantinedUntil"`
 	// Number of rotation attempts recorded for this device.
 	RotateAttempts uint32 `json:"rotateAttempts"`
 	// When the last rotation attempt ran; null if none.
-	LastAttempted NullableTime `json:"lastAttempted,omitempty"`
+	LastAttempted NullableTime `json:"lastAttempted"`
 	// Redacted last-error string for observability; never a secret.
-	LastError NullableString `json:"lastError,omitempty"`
+	LastError NullableString `json:"lastError"`
 }
 
 type _DeviceCredentialRotationStatus DeviceCredentialRotationStatus
@@ -51,12 +51,17 @@ type _DeviceCredentialRotationStatus DeviceCredentialRotationStatus
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDeviceCredentialRotationStatus(deviceMac string, converged bool, quarantined bool, rotateAttempts uint32) *DeviceCredentialRotationStatus {
+func NewDeviceCredentialRotationStatus(deviceMac string, currentVersion NullableUint32, rotatingToVersion NullableUint32, converged bool, quarantined bool, quarantinedUntil NullableTime, rotateAttempts uint32, lastAttempted NullableTime, lastError NullableString) *DeviceCredentialRotationStatus {
 	this := DeviceCredentialRotationStatus{}
 	this.DeviceMac = deviceMac
+	this.CurrentVersion = currentVersion
+	this.RotatingToVersion = rotatingToVersion
 	this.Converged = converged
 	this.Quarantined = quarantined
+	this.QuarantinedUntil = quarantinedUntil
 	this.RotateAttempts = rotateAttempts
+	this.LastAttempted = lastAttempted
+	this.LastError = lastError
 	return &this
 }
 
@@ -92,16 +97,18 @@ func (o *DeviceCredentialRotationStatus) SetDeviceMac(v string) {
 	o.DeviceMac = v
 }
 
-// GetCurrentVersion returns the CurrentVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetCurrentVersion returns the CurrentVersion field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DeviceCredentialRotationStatus) GetCurrentVersion() uint32 {
-	if o == nil || IsNil(o.CurrentVersion.Get()) {
+	if o == nil || o.CurrentVersion.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.CurrentVersion.Get()
 }
 
-// GetCurrentVersionOk returns a tuple with the CurrentVersion field value if set, nil otherwise
+// GetCurrentVersionOk returns a tuple with the CurrentVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DeviceCredentialRotationStatus) GetCurrentVersionOk() (*uint32, bool) {
@@ -111,40 +118,23 @@ func (o *DeviceCredentialRotationStatus) GetCurrentVersionOk() (*uint32, bool) {
 	return o.CurrentVersion.Get(), o.CurrentVersion.IsSet()
 }
 
-// HasCurrentVersion returns a boolean if a field has been set.
-func (o *DeviceCredentialRotationStatus) HasCurrentVersion() bool {
-	if o != nil && o.CurrentVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetCurrentVersion gets a reference to the given NullableUint32 and assigns it to the CurrentVersion field.
+// SetCurrentVersion sets field value
 func (o *DeviceCredentialRotationStatus) SetCurrentVersion(v uint32) {
 	o.CurrentVersion.Set(&v)
 }
 
-// SetCurrentVersionNil sets the value for CurrentVersion to be an explicit nil
-func (o *DeviceCredentialRotationStatus) SetCurrentVersionNil() {
-	o.CurrentVersion.Set(nil)
-}
-
-// UnsetCurrentVersion ensures that no value is present for CurrentVersion, not even an explicit nil
-func (o *DeviceCredentialRotationStatus) UnsetCurrentVersion() {
-	o.CurrentVersion.Unset()
-}
-
-// GetRotatingToVersion returns the RotatingToVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetRotatingToVersion returns the RotatingToVersion field value
+// If the value is explicit nil, the zero value for uint32 will be returned
 func (o *DeviceCredentialRotationStatus) GetRotatingToVersion() uint32 {
-	if o == nil || IsNil(o.RotatingToVersion.Get()) {
+	if o == nil || o.RotatingToVersion.Get() == nil {
 		var ret uint32
 		return ret
 	}
+
 	return *o.RotatingToVersion.Get()
 }
 
-// GetRotatingToVersionOk returns a tuple with the RotatingToVersion field value if set, nil otherwise
+// GetRotatingToVersionOk returns a tuple with the RotatingToVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DeviceCredentialRotationStatus) GetRotatingToVersionOk() (*uint32, bool) {
@@ -154,28 +144,9 @@ func (o *DeviceCredentialRotationStatus) GetRotatingToVersionOk() (*uint32, bool
 	return o.RotatingToVersion.Get(), o.RotatingToVersion.IsSet()
 }
 
-// HasRotatingToVersion returns a boolean if a field has been set.
-func (o *DeviceCredentialRotationStatus) HasRotatingToVersion() bool {
-	if o != nil && o.RotatingToVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetRotatingToVersion gets a reference to the given NullableUint32 and assigns it to the RotatingToVersion field.
+// SetRotatingToVersion sets field value
 func (o *DeviceCredentialRotationStatus) SetRotatingToVersion(v uint32) {
 	o.RotatingToVersion.Set(&v)
-}
-
-// SetRotatingToVersionNil sets the value for RotatingToVersion to be an explicit nil
-func (o *DeviceCredentialRotationStatus) SetRotatingToVersionNil() {
-	o.RotatingToVersion.Set(nil)
-}
-
-// UnsetRotatingToVersion ensures that no value is present for RotatingToVersion, not even an explicit nil
-func (o *DeviceCredentialRotationStatus) UnsetRotatingToVersion() {
-	o.RotatingToVersion.Unset()
 }
 
 // GetConverged returns the Converged field value
@@ -226,16 +197,18 @@ func (o *DeviceCredentialRotationStatus) SetQuarantined(v bool) {
 	o.Quarantined = v
 }
 
-// GetQuarantinedUntil returns the QuarantinedUntil field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetQuarantinedUntil returns the QuarantinedUntil field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *DeviceCredentialRotationStatus) GetQuarantinedUntil() time.Time {
-	if o == nil || IsNil(o.QuarantinedUntil.Get()) {
+	if o == nil || o.QuarantinedUntil.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.QuarantinedUntil.Get()
 }
 
-// GetQuarantinedUntilOk returns a tuple with the QuarantinedUntil field value if set, nil otherwise
+// GetQuarantinedUntilOk returns a tuple with the QuarantinedUntil field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DeviceCredentialRotationStatus) GetQuarantinedUntilOk() (*time.Time, bool) {
@@ -245,28 +218,9 @@ func (o *DeviceCredentialRotationStatus) GetQuarantinedUntilOk() (*time.Time, bo
 	return o.QuarantinedUntil.Get(), o.QuarantinedUntil.IsSet()
 }
 
-// HasQuarantinedUntil returns a boolean if a field has been set.
-func (o *DeviceCredentialRotationStatus) HasQuarantinedUntil() bool {
-	if o != nil && o.QuarantinedUntil.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetQuarantinedUntil gets a reference to the given NullableTime and assigns it to the QuarantinedUntil field.
+// SetQuarantinedUntil sets field value
 func (o *DeviceCredentialRotationStatus) SetQuarantinedUntil(v time.Time) {
 	o.QuarantinedUntil.Set(&v)
-}
-
-// SetQuarantinedUntilNil sets the value for QuarantinedUntil to be an explicit nil
-func (o *DeviceCredentialRotationStatus) SetQuarantinedUntilNil() {
-	o.QuarantinedUntil.Set(nil)
-}
-
-// UnsetQuarantinedUntil ensures that no value is present for QuarantinedUntil, not even an explicit nil
-func (o *DeviceCredentialRotationStatus) UnsetQuarantinedUntil() {
-	o.QuarantinedUntil.Unset()
 }
 
 // GetRotateAttempts returns the RotateAttempts field value
@@ -293,16 +247,18 @@ func (o *DeviceCredentialRotationStatus) SetRotateAttempts(v uint32) {
 	o.RotateAttempts = v
 }
 
-// GetLastAttempted returns the LastAttempted field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLastAttempted returns the LastAttempted field value
+// If the value is explicit nil, the zero value for time.Time will be returned
 func (o *DeviceCredentialRotationStatus) GetLastAttempted() time.Time {
-	if o == nil || IsNil(o.LastAttempted.Get()) {
+	if o == nil || o.LastAttempted.Get() == nil {
 		var ret time.Time
 		return ret
 	}
+
 	return *o.LastAttempted.Get()
 }
 
-// GetLastAttemptedOk returns a tuple with the LastAttempted field value if set, nil otherwise
+// GetLastAttemptedOk returns a tuple with the LastAttempted field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DeviceCredentialRotationStatus) GetLastAttemptedOk() (*time.Time, bool) {
@@ -312,40 +268,23 @@ func (o *DeviceCredentialRotationStatus) GetLastAttemptedOk() (*time.Time, bool)
 	return o.LastAttempted.Get(), o.LastAttempted.IsSet()
 }
 
-// HasLastAttempted returns a boolean if a field has been set.
-func (o *DeviceCredentialRotationStatus) HasLastAttempted() bool {
-	if o != nil && o.LastAttempted.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLastAttempted gets a reference to the given NullableTime and assigns it to the LastAttempted field.
+// SetLastAttempted sets field value
 func (o *DeviceCredentialRotationStatus) SetLastAttempted(v time.Time) {
 	o.LastAttempted.Set(&v)
 }
 
-// SetLastAttemptedNil sets the value for LastAttempted to be an explicit nil
-func (o *DeviceCredentialRotationStatus) SetLastAttemptedNil() {
-	o.LastAttempted.Set(nil)
-}
-
-// UnsetLastAttempted ensures that no value is present for LastAttempted, not even an explicit nil
-func (o *DeviceCredentialRotationStatus) UnsetLastAttempted() {
-	o.LastAttempted.Unset()
-}
-
-// GetLastError returns the LastError field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLastError returns the LastError field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *DeviceCredentialRotationStatus) GetLastError() string {
-	if o == nil || IsNil(o.LastError.Get()) {
+	if o == nil || o.LastError.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.LastError.Get()
 }
 
-// GetLastErrorOk returns a tuple with the LastError field value if set, nil otherwise
+// GetLastErrorOk returns a tuple with the LastError field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *DeviceCredentialRotationStatus) GetLastErrorOk() (*string, bool) {
@@ -355,28 +294,9 @@ func (o *DeviceCredentialRotationStatus) GetLastErrorOk() (*string, bool) {
 	return o.LastError.Get(), o.LastError.IsSet()
 }
 
-// HasLastError returns a boolean if a field has been set.
-func (o *DeviceCredentialRotationStatus) HasLastError() bool {
-	if o != nil && o.LastError.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLastError gets a reference to the given NullableString and assigns it to the LastError field.
+// SetLastError sets field value
 func (o *DeviceCredentialRotationStatus) SetLastError(v string) {
 	o.LastError.Set(&v)
-}
-
-// SetLastErrorNil sets the value for LastError to be an explicit nil
-func (o *DeviceCredentialRotationStatus) SetLastErrorNil() {
-	o.LastError.Set(nil)
-}
-
-// UnsetLastError ensures that no value is present for LastError, not even an explicit nil
-func (o *DeviceCredentialRotationStatus) UnsetLastError() {
-	o.LastError.Unset()
 }
 
 func (o DeviceCredentialRotationStatus) MarshalJSON() ([]byte, error) {
@@ -390,52 +310,18 @@ func (o DeviceCredentialRotationStatus) MarshalJSON() ([]byte, error) {
 func (o DeviceCredentialRotationStatus) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["deviceMac"] = o.DeviceMac
-	if o.CurrentVersion.IsSet() {
-		toSerialize["currentVersion"] = o.CurrentVersion.Get()
-	}
-	if o.RotatingToVersion.IsSet() {
-		toSerialize["rotatingToVersion"] = o.RotatingToVersion.Get()
-	}
+	toSerialize["currentVersion"] = o.CurrentVersion.Get()
+	toSerialize["rotatingToVersion"] = o.RotatingToVersion.Get()
 	toSerialize["converged"] = o.Converged
 	toSerialize["quarantined"] = o.Quarantined
-	if o.QuarantinedUntil.IsSet() {
-		toSerialize["quarantinedUntil"] = o.QuarantinedUntil.Get()
-	}
+	toSerialize["quarantinedUntil"] = o.QuarantinedUntil.Get()
 	toSerialize["rotateAttempts"] = o.RotateAttempts
-	if o.LastAttempted.IsSet() {
-		toSerialize["lastAttempted"] = o.LastAttempted.Get()
-	}
-	if o.LastError.IsSet() {
-		toSerialize["lastError"] = o.LastError.Get()
-	}
+	toSerialize["lastAttempted"] = o.LastAttempted.Get()
+	toSerialize["lastError"] = o.LastError.Get()
 	return toSerialize, nil
 }
 
 func (o *DeviceCredentialRotationStatus) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"deviceMac",
-		"converged",
-		"quarantined",
-		"rotateAttempts",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varDeviceCredentialRotationStatus := _DeviceCredentialRotationStatus{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -448,6 +334,54 @@ func (o *DeviceCredentialRotationStatus) UnmarshalJSON(data []byte) (err error) 
 	*o = DeviceCredentialRotationStatus(varDeviceCredentialRotationStatus)
 
 	return err
+}
+
+func (o *DeviceCredentialRotationStatus) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"deviceMac",
+		"converged",
+		"quarantined",
+		"rotateAttempts",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DeviceCredentialRotationStatus")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["currentVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "currentVersion")
+	}
+	if _, exists := allProperties["rotatingToVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "rotatingToVersion")
+	}
+	if _, exists := allProperties["quarantinedUntil"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "quarantinedUntil")
+	}
+	if _, exists := allProperties["lastAttempted"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastAttempted")
+	}
+	if _, exists := allProperties["lastError"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "lastError")
+	}
+
+	varDeviceCredentialRotationStatus := _DeviceCredentialRotationStatus{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDeviceCredentialRotationStatus)
+	if err != nil {
+		return err
+	}
+
+	*o = DeviceCredentialRotationStatus(varDeviceCredentialRotationStatus)
+	return nil
 }
 
 type NullableDeviceCredentialRotationStatus struct {

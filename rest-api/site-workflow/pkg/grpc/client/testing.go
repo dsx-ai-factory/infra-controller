@@ -147,10 +147,19 @@ func incrementMAC(mac net.HardwareAddr) {
 type MockCoreGrpcServiceClient struct {
 	corev1.ForgeClient
 	BuildCapabilities []corev1.BuildCapability
+	// VersionFunc overrides Version when a test needs to observe its request or call order.
+	VersionFunc func(context.Context, *corev1.VersionRequest) (*corev1.BuildInfo, error)
+	// GetNetworkSecurityGroupPropagationStatusFunc supplies a response after ID-count validation.
+	GetNetworkSecurityGroupPropagationStatusFunc func(context.Context, *corev1.GetNetworkSecurityGroupPropagationStatusRequest) (*corev1.GetNetworkSecurityGroupPropagationStatusResponse, error)
+	DeleteDpuExtensionServiceFunc                func(context.Context, *corev1.DeleteDpuExtensionServiceRequest) (*corev1.DeleteDpuExtensionServiceResponse, error)
+	FindDpuExtensionServicesByIdsFunc            func(context.Context, *corev1.DpuExtensionServicesByIdsRequest) (*corev1.DpuExtensionServiceList, error)
 }
 
 /* Version mock methods */
 func (mcgsc *MockCoreGrpcServiceClient) Version(ctx context.Context, in *corev1.VersionRequest, opts ...grpc.CallOption) (*corev1.BuildInfo, error) {
+	if mcgsc.VersionFunc != nil {
+		return mcgsc.VersionFunc(ctx, in)
+	}
 	versionErr, ok := ctx.Value(mockSitePrefixVersionErrorKey).(error)
 	if ok {
 		return nil, versionErr
@@ -368,6 +377,41 @@ func (mcgsc *MockCoreGrpcServiceClient) FindSpxPartitionsByIds(ctx context.Conte
 	if in != nil {
 		for _, id := range in.SpxPartitionIds {
 			out.SpxPartitions = append(out.SpxPartitions, &corev1.SpxPartition{
+				Id: id,
+			})
+		}
+	}
+
+	return out, nil
+}
+
+/* DHCP Option Set mock methods */
+func (mcgsc *MockCoreGrpcServiceClient) FindDhcpOptionSetIds(ctx context.Context, in *corev1.FindDhcpOptionSetIdsRequest, opts ...grpc.CallOption) (*corev1.FindDhcpOptionSetIdsResponse, error) {
+	if err, ok := ctx.Value(MockWantError).(error); ok {
+		return nil, status.Error(status.Code(err), "failed to retrieve dhcp option set ids")
+	}
+
+	out := &corev1.FindDhcpOptionSetIdsResponse{}
+
+	count, ok := ctx.Value(MockWantCount).(int)
+	if ok {
+		for range count {
+			out.Ids = append(out.Ids, &corev1.DhcpOptionSetId{Value: uuid.NewString()})
+		}
+	}
+
+	return out, nil
+}
+
+func (mcgsc *MockCoreGrpcServiceClient) FindDhcpOptionSetsByIds(ctx context.Context, in *corev1.FindDhcpOptionSetsByIdsRequest, opts ...grpc.CallOption) (*corev1.FindDhcpOptionSetsByIdsResponse, error) {
+	if err, ok := ctx.Value(MockWantError).(error); ok {
+		return nil, status.Error(status.Code(err), "failed to retrieve dhcp option sets")
+	}
+
+	out := &corev1.FindDhcpOptionSetsByIdsResponse{}
+	if in != nil {
+		for _, id := range in.Ids {
+			out.DhcpOptionSets = append(out.DhcpOptionSets, &corev1.DhcpOptionSet{
 				Id: id,
 			})
 		}
@@ -1049,6 +1093,19 @@ func (mcgsc *MockCoreGrpcServiceClient) GetNetworkSecurityGroupAttachments(ctx c
 }
 
 func (mcgsc *MockCoreGrpcServiceClient) GetNetworkSecurityGroupPropagationStatus(ctx context.Context, in *corev1.GetNetworkSecurityGroupPropagationStatusRequest, opts ...grpc.CallOption) (*corev1.GetNetworkSecurityGroupPropagationStatusResponse, error) {
+	// Core applies its ID limit to the combined selectors, including enrichment
+	// requests from inventory. Unconfigured mocks retain their existing capacity.
+	idCount := len(in.GetInstanceIds()) + len(in.GetVpcIds())
+	maxFindByIDs, hasMaxFindByIDs := ctx.Value(mockSitePrefixMaxFindByIDsKey).(uint32)
+	if hasMaxFindByIDs && uint64(idCount) > uint64(maxFindByIDs) {
+		return nil, status.Errorf(codes.InvalidArgument, "no more than %d IDs combined can be submitted", maxFindByIDs)
+	}
+	if idCount == 0 {
+		return nil, status.Error(codes.InvalidArgument, "at least one VPC ID or instance ID must be provided")
+	}
+	if mcgsc.GetNetworkSecurityGroupPropagationStatusFunc != nil {
+		return mcgsc.GetNetworkSecurityGroupPropagationStatusFunc(ctx, in)
+	}
 	out := &corev1.GetNetworkSecurityGroupPropagationStatusResponse{}
 	return out, nil
 }
@@ -1643,6 +1700,9 @@ func (mcgsc *MockCoreGrpcServiceClient) UpdateDpuExtensionService(ctx context.Co
 }
 
 func (mcgsc *MockCoreGrpcServiceClient) DeleteDpuExtensionService(ctx context.Context, in *corev1.DeleteDpuExtensionServiceRequest, opts ...grpc.CallOption) (*corev1.DeleteDpuExtensionServiceResponse, error) {
+	if mcgsc.DeleteDpuExtensionServiceFunc != nil {
+		return mcgsc.DeleteDpuExtensionServiceFunc(ctx, in)
+	}
 	out := new(corev1.DeleteDpuExtensionServiceResponse)
 	return out, nil
 }
@@ -1663,6 +1723,9 @@ func (mcgsc *MockCoreGrpcServiceClient) FindDpuExtensionServiceIds(ctx context.C
 }
 
 func (mcgsc *MockCoreGrpcServiceClient) FindDpuExtensionServicesByIds(ctx context.Context, in *corev1.DpuExtensionServicesByIdsRequest, opts ...grpc.CallOption) (*corev1.DpuExtensionServiceList, error) {
+	if mcgsc.FindDpuExtensionServicesByIdsFunc != nil {
+		return mcgsc.FindDpuExtensionServicesByIdsFunc(ctx, in)
+	}
 	out := &corev1.DpuExtensionServiceList{}
 	if in != nil {
 		for _, id := range in.ServiceIds {
@@ -2282,4 +2345,8 @@ func NewMockFlowGrpcClient() *FlowGrpcClient {
 	return &FlowGrpcClient{
 		grpcServiceClient: &MockFlowGrpcServiceClient{},
 	}
+}
+
+func (mfgsc *MockFlowGrpcServiceClient) FactoryResetSwitches(ctx context.Context, in *flowv1.FactoryResetSwitchesRequest, opts ...grpc.CallOption) (*flowv1.SubmitTaskResponse, error) {
+	return &flowv1.SubmitTaskResponse{TaskIds: []*flowv1.UUID{{Id: uuid.NewString()}}}, nil
 }

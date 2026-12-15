@@ -74,11 +74,18 @@ type WorkflowComponent struct {
 
 // ExecutionInfo contains the information needed to execute a task.
 type ExecutionInfo struct {
+	// TraceID is persisted in Task.Attributes and in Temporal execution inputs.
+	TraceID    string `json:"trace_id,omitempty"`
 	TaskID     uuid.UUID
 	Components []WorkflowComponent
+	// TargetResolution preserves the admission result through workflow retries.
+	TargetResolution *taskcommon.TargetResolution
 
-	// RuleDefinition is the resolved operation rule, determined at task
-	// creation time and carried through to the workflow unchanged.
+	// AdditionalSteps run after the main rule with their own targets and options.
+	AdditionalSteps []ExecutionStep `json:",omitempty"`
+
+	// RuleDefinition is the resolved operation rule, determined before
+	// dispatch and carried through to the workflow unchanged.
 	RuleDefinition *operationrules.RuleDefinition
 
 	// OperationType identifies which workflow to dispatch to. The executor
@@ -96,6 +103,16 @@ type ExecutionInfo struct {
 type ExecutionRequest struct {
 	Info  ExecutionInfo
 	Async bool
+}
+
+// ExecutionStatus records an engine outcome or Flow's missing-execution recovery
+// decision. It does not verify hardware effects.
+type ExecutionStatus struct {
+	Status taskcommon.TaskStatus
+	// FinishedAt is the engine close time, or the observation time when a missing
+	// execution is failed by Flow recovery. Message distinguishes that case.
+	FinishedAt *time.Time
+	Message    string
 }
 
 // ExecutionResponse holds the result of a task execution submission.
@@ -129,7 +146,7 @@ func (r *ExecutionRequest) Validate() error {
 		return fmt.Errorf("components list is empty")
 	}
 
-	return nil
+	return r.Info.ValidateAdditionalSteps()
 }
 
 // IsValid reports whether the ExecutionResponse contains a non-empty execution ID.
@@ -156,7 +173,15 @@ type TaskStatusUpdate struct {
 	QueueExpiresAt *time.Time
 	// Report, when non-empty, replaces the stored report document. An
 	// empty value leaves the stored report untouched.
-	Report json.RawMessage
+	// Omit an absent report from Temporal payloads: decoding JSON null into
+	// RawMessage produces non-empty bytes, which would clear the stored report.
+	Report json.RawMessage `json:",omitempty"`
+	// OnlyIfPendingUnscheduled makes the update a no-op if cancellation or
+	// scheduling has already taken ownership of the task.
+	OnlyIfPendingUnscheduled bool `json:",omitempty"`
+	// RetryBatchDispatch releases this caller's claimed batch work when
+	// validation deferred execution before any external submission.
+	RetryBatchDispatch bool `json:",omitempty"`
 }
 
 // TaskReportUpdate replaces the stored report with the supplied snapshot
@@ -169,8 +194,8 @@ type TaskReportUpdate struct {
 
 // TaskStatusUpdater is implemented by any store that can persist task status changes.
 type TaskStatusUpdater interface {
-	// UpdateTaskStatus persists the status change described by arg.
-	UpdateTaskStatus(ctx context.Context, arg *TaskStatusUpdate) error
+	// UpdateTaskStatus persists the change and reports whether a row changed.
+	UpdateTaskStatus(ctx context.Context, arg *TaskStatusUpdate) (bool, error)
 }
 
 // TaskReportUpdater persists in-flight report snapshots (best-effort).

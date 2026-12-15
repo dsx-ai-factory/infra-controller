@@ -23,7 +23,7 @@ use ::rpc::protos::mlx_device::{
     PublishMlxDeviceReportResponse, PublishMlxObservationReportRequest,
     PublishMlxObservationReportResponse,
 };
-use carbide_instrument::emit;
+use carbide_instrument::Instrumentation;
 use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_uuid::machine::MachineId;
 use libmlx::device::discovery;
@@ -47,10 +47,8 @@ use libmlx::runner::applier::MlxConfigApplier;
 use libmlx::runner::result_types::{ComparisonResult, SyncResult};
 use libmlx::runner::runner::MlxConfigRunner;
 use rpc::protos::mlx_device as mlx_device_pb;
-use scout::CarbideClientResult;
 
 use crate::cfg::Options;
-use crate::client;
 use crate::metrics::{
     ScoutMlxConfigOperationFailed, ScoutMlxConfigRegistryLookupFailed,
     ScoutMlxDeviceOperationFailed, ScoutMlxFirmwareReceiptFailed, ScoutMlxOperationFailed,
@@ -58,6 +56,7 @@ use crate::metrics::{
     ScoutMlxRegistryLookupFailed, ScoutMlxRequestRejected,
 };
 use crate::mlx_access::{DirectMlxAccess, DirectMlxAccessError};
+use crate::{CarbideClientResult, client};
 
 #[cfg(all(test, target_os = "linux"))]
 mod firmware_update_tests;
@@ -68,6 +67,7 @@ mod firmware_update_tests;
 /// fixed message instead.
 async fn create_device_report_request(
     machine_id: MachineId,
+    budget: discovery::RunningVersionBudget,
 ) -> Result<Option<PublishMlxDeviceReportRequest>, String> {
     let config = SupervisorConfig::from_env()
         .map_err(|_| "firmware supervisor configuration is invalid".to_string())?;
@@ -75,40 +75,47 @@ async fn create_device_report_request(
         // Core compares collection time with its post-activation boundary. Keep
         // it before the query so an in-flight inventory cannot appear fresh.
         let mut report = MlxDeviceReport::new();
-        report.devices = discovery::discover_pci_devices_bounded().await?;
+        report.devices = discovery::discover_pci_devices_with_budget(budget).await?;
         Ok(report)
     })
     .await
 }
 
-/// Retry the startup inventory until Core accepts it. A firmware claim can
-/// outlive Scout, so deferring the first query must not discard the publication.
+/// Retry inventory from startup or a missing firmware receipt while firmware
+/// owns the hardware. A confirmed empty scan finishes locally; a complete
+/// populated scan finishes when Core accepts it. Partial rows can update S-VPC
+/// while complete inventory stays pending.
 pub(super) async fn publish_device_report_if_pending(
     config: &Options,
     machine_id: MachineId,
     pending: &mut bool,
+    instrumentation: &Instrumentation,
 ) {
     publish_pending_device_report(
         pending,
-        create_device_report_request(machine_id),
+        create_device_report_request(machine_id, discovery::RunningVersionBudget::Startup),
         |request| async {
             publish_mlx_device_report(config, request)
                 .await
                 .map_err(|error| format!("{error:?}"))
         },
+        instrumentation,
     )
     .await;
 }
 
-/// `publish_requested_device_report` answers Core's `MlxDeviceInfoReport`
-/// action with the same whole-host inventory Scout publishes at startup.
+/// Answer Core's inventory request, including for a host with no NICs.
+/// The requested scan gives the running-version readers more time than startup.
 pub(super) async fn publish_requested_device_report(
     config: &Options,
     machine_id: MachineId,
+    startup_pending: &mut bool,
 ) -> CarbideClientResult<()> {
-    publish_requested_report(create_device_report_request(machine_id), |request| {
-        publish_mlx_device_report(config, request)
-    })
+    publish_requested_report(
+        startup_pending,
+        create_device_report_request(machine_id, discovery::RunningVersionBudget::Requested),
+        |request| publish_mlx_device_report(config, request),
+    )
     .await
 }
 
@@ -116,6 +123,7 @@ pub(super) async fn publish_requested_device_report(
 /// run again on a later poll. Query and publication failures return errors,
 /// which the action's result records.
 async fn publish_requested_report<PublishFuture>(
+    startup_pending: &mut bool,
     query: impl std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
     publish: impl FnOnce(PublishMlxDeviceReportRequest) -> PublishFuture,
 ) -> CarbideClientResult<()>
@@ -125,20 +133,27 @@ where
 {
     let Some(request) = query
         .await
-        .map_err(scout::CarbideClientError::GenericError)?
+        .map_err(crate::CarbideClientError::GenericError)?
     else {
         return Ok(());
     };
+    let is_partial = request.is_partial;
     publish(request).await?;
+    // Only a complete collection finishes startup. Core can acknowledge partial
+    // per-card data or already have a newer complete report.
+    if !is_partial {
+        *startup_pending = false;
+    }
     Ok(())
 }
 
 /// Keep the publication pending on both hardware deferral and transport errors.
-/// Once published, neither the query nor the publisher is polled again.
+/// After a complete report is acknowledged, neither the query nor publisher runs again.
 async fn publish_pending_device_report<PublishFuture>(
     pending: &mut bool,
     query: impl std::future::Future<Output = Result<Option<PublishMlxDeviceReportRequest>, String>>,
     publish: impl FnOnce(PublishMlxDeviceReportRequest) -> PublishFuture,
+    instrumentation: &Instrumentation,
 ) where
     PublishFuture: std::future::Future<Output = Result<PublishMlxDeviceReportResponse, String>>,
 {
@@ -149,16 +164,30 @@ async fn publish_pending_device_report<PublishFuture>(
         Ok(Some(request)) => request,
         Ok(None) => return,
         Err(error) => {
-            emit(ScoutMlxOperationFailed::DeviceReportCreate { error });
+            instrumentation.emit(ScoutMlxOperationFailed::DeviceReportCreate { error });
             return;
         }
     };
+    // Empty inventory is only useful during firmware collection or missing-target
+    // recovery. An empty startup scan has nothing to announce.
+    if !request.is_partial
+        && request
+            .report
+            .as_ref()
+            .is_some_and(|report| report.devices.is_empty())
+    {
+        *pending = false;
+        return;
+    }
+    let is_partial = request.is_partial;
     match publish(request).await {
         Ok(response) => {
-            *pending = false;
+            if !is_partial {
+                *pending = false;
+            }
             tracing::info!(?response, "received PublishMlxDeviceReportResponse");
         }
-        Err(error) => emit(ScoutMlxOperationFailed::DeviceReportPublish { error }),
+        Err(error) => instrumentation.emit(ScoutMlxOperationFailed::DeviceReportPublish { error }),
     }
 }
 
@@ -187,6 +216,7 @@ async fn create_device_report_request_with_query(
         Err(error) => return Err(error.to_string()),
     };
     tracing::info!("creating PublishMlxDeviceReportRequest");
+    let collection_started_at = chrono::Utc::now();
     let result = query.await;
     if let Err(error) = &result {
         access.observe_error(error);
@@ -198,11 +228,26 @@ async fn create_device_report_request_with_query(
             Ok(_) => error.to_string(),
         });
     }
-    let mut report = result.map_err(|error| error.to_string())?;
+    let (mut report, is_partial) = match result {
+        Ok(report) => (report, false),
+        Err(discovery::DeviceDiscoveryError::IncompleteInventory { devices, reason }) => {
+            tracing::warn!(%reason, "publishing partial NIC inventory for per-card updates only");
+            (
+                MlxDeviceReport {
+                    timestamp: collection_started_at,
+                    devices,
+                    ..Default::default()
+                },
+                true,
+            )
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     report.machine_id = Some(machine_id);
     let report_pb: MlxDeviceReportPb = report.into();
     Ok(Some(PublishMlxDeviceReportRequest {
         report: Some(report_pb),
+        is_partial,
     }))
 }
 
@@ -212,7 +257,8 @@ async fn create_device_report_request_with_query(
 // which leverages this data for ensuring devices are synced with the correct mlxconfig
 // settings, and have been (or will be instructed to) updated to the correct firmware version.
 //
-// When called from scout on a host, a report will contain *all* Mellanox devices on the host.
+// Scout reports all discovered host devices and marks an incomplete collection
+// with is_partial so it can still refresh per-card S-VPC data.
 // When called from the agent on a DPU, a report will contain *only* the DPU its being called from.
 async fn publish_mlx_device_report(
     config: &Options,
@@ -418,6 +464,7 @@ fn mask_secret_values<'a>(text: &str, secrets: impl Iterator<Item = &'a str>) ->
 pub(super) fn handle_profile_sync(
     request: mlx_device_pb::MlxDeviceProfileSyncRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceProfileSyncResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -426,7 +473,7 @@ pub(super) fn handle_profile_sync(
     );
 
     let Some(serializable_profile_pb) = request.serializable_profile else {
-        emit(ScoutMlxRequestRejected::ProfileSync {});
+        instrumentation.emit(ScoutMlxRequestRejected::ProfileSync {});
         return mlx_device_pb::MlxDeviceProfileSyncResponse {
             reply: Some(
                 mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
@@ -442,7 +489,7 @@ pub(super) fn handle_profile_sync(
     let serializable_profile: SerializableProfile = match serializable_profile_pb.try_into() {
         Ok(profile) => profile,
         Err(e) => {
-            emit(ScoutMlxOperationFailed::ProfileSyncDecode {
+            instrumentation.emit(ScoutMlxOperationFailed::ProfileSyncDecode {
                 error: e.to_string(),
             });
             return mlx_device_pb::MlxDeviceProfileSyncResponse {
@@ -475,7 +522,7 @@ pub(super) fn handle_profile_sync(
                     ),
                 },
                 Err(e) => {
-                    emit(ScoutMlxOperationFailed::ProfileSyncSerialize {
+                    instrumentation.emit(ScoutMlxOperationFailed::ProfileSyncSerialize {
                         error: e.to_string(),
                     });
                     mlx_device_pb::MlxDeviceProfileSyncResponse {
@@ -494,7 +541,7 @@ pub(super) fn handle_profile_sync(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxProfileOperationFailed::Sync {
+            instrumentation.emit(ScoutMlxProfileOperationFailed::Sync {
                 device_id: request.device_id.clone(),
                 profile_name: request.profile_name.clone(),
                 error: e.to_string(),
@@ -516,6 +563,7 @@ pub(super) fn handle_profile_sync(
 pub(super) fn handle_profile_compare(
     request: mlx_device_pb::MlxDeviceProfileCompareRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceProfileCompareResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -524,7 +572,7 @@ pub(super) fn handle_profile_compare(
     );
 
     let Some(serializable_profile_pb) = request.serializable_profile else {
-        emit(ScoutMlxRequestRejected::ProfileCompare {});
+        instrumentation.emit(ScoutMlxRequestRejected::ProfileCompare {});
         return mlx_device_pb::MlxDeviceProfileCompareResponse {
             reply: Some(
                 mlx_device_pb::mlx_device_profile_compare_response::Reply::Error(
@@ -540,7 +588,7 @@ pub(super) fn handle_profile_compare(
     let serializable_profile: SerializableProfile = match serializable_profile_pb.try_into() {
         Ok(profile) => profile,
         Err(e) => {
-            emit(ScoutMlxOperationFailed::ProfileCompareDecode {
+            instrumentation.emit(ScoutMlxOperationFailed::ProfileCompareDecode {
                 error: e.to_string(),
             });
             return mlx_device_pb::MlxDeviceProfileCompareResponse {
@@ -573,7 +621,7 @@ pub(super) fn handle_profile_compare(
                     ),
                 },
                 Err(e) => {
-                    emit(ScoutMlxOperationFailed::ProfileCompareSerialize {
+                    instrumentation.emit(ScoutMlxOperationFailed::ProfileCompareSerialize {
                         error: e.to_string(),
                     });
                     mlx_device_pb::MlxDeviceProfileCompareResponse {
@@ -592,7 +640,7 @@ pub(super) fn handle_profile_compare(
         }
         Err(e) => {
             access.observe_error(e.as_ref());
-            emit(ScoutMlxProfileOperationFailed::Compare {
+            instrumentation.emit(ScoutMlxProfileOperationFailed::Compare {
                 device_id: request.device_id.clone(),
                 profile_name: request.profile_name.clone(),
                 error: e.to_string(),
@@ -615,6 +663,7 @@ pub(super) fn handle_profile_compare(
 pub(super) fn handle_lockdown_lock(
     request: mlx_device_pb::MlxDeviceLockdownLockRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceLockdownResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -625,7 +674,7 @@ pub(super) fn handle_lockdown_lock(
         Ok(m) => m,
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxOperationFailed::LockdownLockInitialize {
+            instrumentation.emit(ScoutMlxOperationFailed::LockdownLockInitialize {
                 error: e.to_string(),
             });
             return mlx_device_pb::MlxDeviceLockdownResponse {
@@ -655,7 +704,7 @@ pub(super) fn handle_lockdown_lock(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxDeviceOperationFailed::LockdownLockExecute {
+            instrumentation.emit(ScoutMlxDeviceOperationFailed::LockdownLockExecute {
                 device_id: request.device_id.clone(),
                 error: e.to_string(),
             });
@@ -675,6 +724,7 @@ pub(super) fn handle_lockdown_lock(
 pub(super) fn handle_lockdown_unlock(
     request: mlx_device_pb::MlxDeviceLockdownUnlockRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceLockdownResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -685,7 +735,7 @@ pub(super) fn handle_lockdown_unlock(
         Ok(m) => m,
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxOperationFailed::LockdownUnlockInitialize {
+            instrumentation.emit(ScoutMlxOperationFailed::LockdownUnlockInitialize {
                 error: e.to_string(),
             });
             return mlx_device_pb::MlxDeviceLockdownResponse {
@@ -715,7 +765,7 @@ pub(super) fn handle_lockdown_unlock(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxDeviceOperationFailed::LockdownUnlockExecute {
+            instrumentation.emit(ScoutMlxDeviceOperationFailed::LockdownUnlockExecute {
                 device_id: request.device_id.clone(),
                 error: e.to_string(),
             });
@@ -735,6 +785,7 @@ pub(super) fn handle_lockdown_unlock(
 pub(super) fn handle_lockdown_status(
     request: mlx_device_pb::MlxDeviceLockdownStatusRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceLockdownResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -745,7 +796,7 @@ pub(super) fn handle_lockdown_status(
         Ok(m) => m,
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxOperationFailed::LockdownStatusInitialize {
+            instrumentation.emit(ScoutMlxOperationFailed::LockdownStatusInitialize {
                 error: e.to_string(),
             });
             return mlx_device_pb::MlxDeviceLockdownResponse {
@@ -775,7 +826,7 @@ pub(super) fn handle_lockdown_status(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxDeviceOperationFailed::LockdownStatusExecute {
+            instrumentation.emit(ScoutMlxDeviceOperationFailed::LockdownStatusExecute {
                 device_id: request.device_id.clone(),
                 error: e.to_string(),
             });
@@ -794,6 +845,7 @@ pub(super) fn handle_lockdown_status(
 pub(super) fn handle_info_device(
     request: mlx_device_pb::MlxDeviceInfoDeviceRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceInfoDeviceResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -816,7 +868,7 @@ pub(super) fn handle_info_device(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxDeviceOperationFailed::DeviceInfoDiscover {
+            instrumentation.emit(ScoutMlxDeviceOperationFailed::DeviceInfoDiscover {
                 device_id: request.device_id.clone(),
                 error: e.to_string(),
             });
@@ -837,6 +889,7 @@ pub(super) fn handle_info_device(
 pub(super) fn handle_info_report(
     request: mlx_device_pb::MlxDeviceInfoReportRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceInfoReportResponse {
     tracing::info!("[scout_stream::mlx_device] device report requested");
 
@@ -844,7 +897,7 @@ pub(super) fn handle_info_report(
         match libmlx::device::filters::DeviceFilterSet::try_from(filter_set_pb) {
             Ok(filters) => MlxDeviceReport::new().with_filter_set(filters),
             Err(e) => {
-                emit(ScoutMlxOperationFailed::InfoReportDecode {
+                instrumentation.emit(ScoutMlxOperationFailed::InfoReportDecode {
                     error: e.to_string(),
                 });
                 return mlx_device_pb::MlxDeviceInfoReportResponse {
@@ -879,7 +932,7 @@ pub(super) fn handle_info_report(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxOperationFailed::InfoReportExecute {
+            instrumentation.emit(ScoutMlxOperationFailed::InfoReportExecute {
                 error: e.to_string(),
             });
             mlx_device_pb::MlxDeviceInfoReportResponse {
@@ -915,6 +968,7 @@ pub(super) fn handle_registry_list(
 // handle_registry_show returns a specific registry as JSON.
 pub(super) fn handle_registry_show(
     request: mlx_device_pb::MlxDeviceRegistryShowRequest,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceRegistryShowResponse {
     tracing::info!(
         registry_name = %request.registry_name,
@@ -937,7 +991,7 @@ pub(super) fn handle_registry_show(
             }
         }
         None => {
-            emit(ScoutMlxRegistryLookupFailed::registry_show_lookup(
+            instrumentation.emit(ScoutMlxRegistryLookupFailed::registry_show_lookup(
                 request.registry_name.clone(),
             ));
             mlx_device_pb::MlxDeviceRegistryShowResponse {
@@ -959,6 +1013,7 @@ pub(super) fn handle_registry_show(
 pub(super) fn handle_config_query(
     request: mlx_device_pb::MlxDeviceConfigQueryRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceConfigQueryResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -970,7 +1025,7 @@ pub(super) fn handle_config_query(
     let registry = match registries::get(&request.registry_name) {
         Some(r) => r.clone(),
         None => {
-            emit(ScoutMlxConfigRegistryLookupFailed::Query {
+            instrumentation.emit(ScoutMlxConfigRegistryLookupFailed::Query {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
             });
@@ -1017,7 +1072,7 @@ pub(super) fn handle_config_query(
                     ),
                 },
                 Err(e) => {
-                    emit(ScoutMlxConfigOperationFailed::QuerySerialize {
+                    instrumentation.emit(ScoutMlxConfigOperationFailed::QuerySerialize {
                         device_id: request.device_id.clone(),
                         registry_name: request.registry_name.clone(),
                         error: e.to_string(),
@@ -1041,7 +1096,7 @@ pub(super) fn handle_config_query(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxConfigOperationFailed::QueryExecute {
+            instrumentation.emit(ScoutMlxConfigOperationFailed::QueryExecute {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
                 error: e.to_string(),
@@ -1067,6 +1122,7 @@ pub(super) fn handle_config_query(
 pub(super) fn handle_config_set(
     request: mlx_device_pb::MlxDeviceConfigSetRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceConfigSetResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -1078,7 +1134,7 @@ pub(super) fn handle_config_set(
     let registry = match registries::get(&request.registry_name) {
         Some(r) => r.clone(),
         None => {
-            emit(ScoutMlxConfigRegistryLookupFailed::Set {
+            instrumentation.emit(ScoutMlxConfigRegistryLookupFailed::Set {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
             });
@@ -1126,7 +1182,7 @@ pub(super) fn handle_config_set(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxConfigOperationFailed::SetExecute {
+            instrumentation.emit(ScoutMlxConfigOperationFailed::SetExecute {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
                 error: e.to_string(),
@@ -1151,6 +1207,7 @@ pub(super) fn handle_config_set(
 pub(super) fn handle_config_sync(
     request: mlx_device_pb::MlxDeviceConfigSyncRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceConfigSyncResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -1162,7 +1219,7 @@ pub(super) fn handle_config_sync(
     let registry = match registries::get(&request.registry_name) {
         Some(r) => r.clone(),
         None => {
-            emit(ScoutMlxConfigRegistryLookupFailed::Sync {
+            instrumentation.emit(ScoutMlxConfigRegistryLookupFailed::Sync {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
             });
@@ -1210,7 +1267,7 @@ pub(super) fn handle_config_sync(
                     ),
                 },
                 Err(e) => {
-                    emit(ScoutMlxConfigOperationFailed::SyncSerialize {
+                    instrumentation.emit(ScoutMlxConfigOperationFailed::SyncSerialize {
                         device_id: request.device_id.clone(),
                         registry_name: request.registry_name.clone(),
                         error: e.to_string(),
@@ -1234,7 +1291,7 @@ pub(super) fn handle_config_sync(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxConfigOperationFailed::SyncExecute {
+            instrumentation.emit(ScoutMlxConfigOperationFailed::SyncExecute {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
                 error: e.to_string(),
@@ -1261,6 +1318,7 @@ pub(super) fn handle_config_sync(
 pub(super) fn handle_config_compare(
     request: mlx_device_pb::MlxDeviceConfigCompareRequest,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> mlx_device_pb::MlxDeviceConfigCompareResponse {
     tracing::info!(
         device_id = %request.device_id,
@@ -1272,7 +1330,7 @@ pub(super) fn handle_config_compare(
     let registry = match registries::get(&request.registry_name) {
         Some(r) => r.clone(),
         None => {
-            emit(ScoutMlxConfigRegistryLookupFailed::Compare {
+            instrumentation.emit(ScoutMlxConfigRegistryLookupFailed::Compare {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
             });
@@ -1320,7 +1378,7 @@ pub(super) fn handle_config_compare(
                     ),
                 },
                 Err(e) => {
-                    emit(ScoutMlxConfigOperationFailed::CompareSerialize {
+                    instrumentation.emit(ScoutMlxConfigOperationFailed::CompareSerialize {
                         device_id: request.device_id.clone(),
                         registry_name: request.registry_name.clone(),
                         error: e.to_string(),
@@ -1344,7 +1402,7 @@ pub(super) fn handle_config_compare(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxConfigOperationFailed::CompareExecute {
+            instrumentation.emit(ScoutMlxConfigOperationFailed::CompareExecute {
                 device_id: request.device_id.clone(),
                 registry_name: request.registry_name.clone(),
                 error: e.to_string(),
@@ -1426,6 +1484,7 @@ fn firmware_update_result(
                     FirmwareSupervisorClientError::Transport(_) => ("connection", None),
                     FirmwareSupervisorClientError::Deadline => ("deadline", None),
                     FirmwareSupervisorClientError::InvalidResponse(_) => ("response", None),
+                    FirmwareSupervisorClientError::NotAdmitted { .. } => ("response", None),
                 },
                 SupervisorLaunchError::InvalidConfiguration(_) => ("configuration", None),
                 SupervisorLaunchError::Environment(_) => ("environment", None),
@@ -1456,6 +1515,12 @@ fn firmware_update_result(
                 ) => (
                     Code::Unavailable,
                     "firmware supervisor protocol version does not match the client",
+                ),
+                SupervisorLaunchError::Client(FirmwareSupervisorClientError::NotAdmitted {
+                    ..
+                }) => (
+                    Code::Unavailable,
+                    "firmware supervisor rejected this submission before admission",
                 ),
                 SupervisorLaunchError::Client(FirmwareSupervisorClientError::Rpc(status)) => {
                     match status.code() {
@@ -1729,6 +1794,7 @@ pub(super) async fn apply_firmware(
     operation_id: &str,
     profile: Option<&FirmwareFlasherProfile>,
     config: &SupervisorConfig,
+    instrumentation: &Instrumentation,
 ) -> Result<Option<mlx_device_pb::FirmwareOperation>, String> {
     if operation_id.is_empty() {
         return Err("firmware operation ID is required; no work was submitted".to_string());
@@ -1766,7 +1832,7 @@ pub(super) async fn apply_firmware(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .observe(device, &operation);
     if new_failure {
-        emit(ScoutMlxFirmwareReceiptFailed::observed(device, &operation));
+        instrumentation.emit(ScoutMlxFirmwareReceiptFailed::observed(device, &operation));
     }
     Ok(Some(operation.into()))
 }
@@ -1846,12 +1912,13 @@ pub(super) fn apply_profile(
     device: &str,
     profile: Option<SerializableProfile>,
     access: &mut DirectMlxAccess,
+    instrumentation: &Instrumentation,
 ) -> (Option<String>, Option<bool>) {
     // Always reset to factory defaults first.
     let applier = MlxConfigApplier::new(device);
     if let Err(e) = applier.reset_config() {
         access.observe_error(&e);
-        emit(ScoutMlxProfileResetFailed::execute(
+        instrumentation.emit(ScoutMlxProfileResetFailed::execute(
             device.to_string(),
             e.to_string(),
         ));
@@ -1878,7 +1945,7 @@ pub(super) fn apply_profile(
         }
         Err(e) => {
             access.observe_error(&e);
-            emit(ScoutMlxProfileApplyFailed::execute(
+            instrumentation.emit(ScoutMlxProfileApplyFailed::execute(
                 device.to_string(),
                 name.clone(),
                 e.to_string(),
@@ -1909,6 +1976,7 @@ fn load_and_compare_profile(
 
 #[cfg(test)]
 mod tests {
+
     use carbide_instrument::testing::{MetricsCapture, capture_logs, capture_logs_async};
     use carbide_test_support::{Check, check_values};
     use libmlx::firmware::config::{FirmwareSpec, FlashOptions, FlashSpec};
@@ -1995,10 +2063,12 @@ mod tests {
                 report: Default::default(),
                 diagnostic: Some("firmware tool exited unsuccessfully".to_string()),
             };
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             let logs = capture_logs(|| {
                 if observations.observe(device, &operation) {
-                    emit(ScoutMlxFirmwareReceiptFailed::observed(device, &operation));
+                    metrics
+                        .instrumentation()
+                        .emit(ScoutMlxFirmwareReceiptFailed::observed(device, &operation));
                 }
             });
             assert_eq!(
@@ -2125,7 +2195,10 @@ mod tests {
             [("operation", operation), ("failure_stage", failure_stage)]
         }
 
-        fn invoke(self) -> mlx_device_pb::MlxDeviceStreamError {
+        fn invoke(
+            self,
+            instrumentation: &carbide_instrument::Instrumentation,
+        ) -> mlx_device_pb::MlxDeviceStreamError {
             let directory = firmware_state_directory();
             let config = SupervisorConfig {
                 state_directory: directory.path().to_path_buf(),
@@ -2141,6 +2214,7 @@ mod tests {
                             serializable_profile: None,
                         },
                         &mut access,
+                        instrumentation,
                     );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_profile_compare_response::Reply::Error(
@@ -2157,6 +2231,7 @@ mod tests {
                             serializable_profile: None,
                         },
                         &mut access,
+                        instrumentation,
                     );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_profile_sync_response::Reply::Error(
@@ -2166,10 +2241,12 @@ mod tests {
                     }
                 }
                 Self::MissingRegistry => {
-                    let response =
-                        handle_registry_show(mlx_device_pb::MlxDeviceRegistryShowRequest {
+                    let response = handle_registry_show(
+                        mlx_device_pb::MlxDeviceRegistryShowRequest {
                             registry_name: REGISTRY.to_string(),
-                        });
+                        },
+                        instrumentation,
+                    );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_registry_show_response::Reply::Error(
                             error,
@@ -2185,6 +2262,7 @@ mod tests {
                             variables: Vec::new(),
                         },
                         &mut access,
+                        instrumentation,
                     );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_config_query_response::Reply::Error(
@@ -2201,6 +2279,7 @@ mod tests {
                             assignments: Vec::new(),
                         },
                         &mut access,
+                        instrumentation,
                     );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_config_compare_response::Reply::Error(
@@ -2217,6 +2296,7 @@ mod tests {
                             assignments: Vec::new(),
                         },
                         &mut access,
+                        instrumentation,
                     );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_config_set_response::Reply::Error(
@@ -2233,6 +2313,7 @@ mod tests {
                             assignments: Vec::new(),
                         },
                         &mut access,
+                        instrumentation,
                     );
                     match response.reply {
                         Some(mlx_device_pb::mlx_device_config_sync_response::Reply::Error(
@@ -2373,12 +2454,12 @@ mod tests {
                 },
             ],
             |fixture| {
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let mut response = mlx_device_pb::MlxDeviceStreamError {
                     status: 0,
                     message: String::new(),
                 };
-                let logs = capture_logs(|| response = fixture.invoke());
+                let logs = capture_logs(|| response = fixture.invoke(metrics.instrumentation()));
                 let events = logs
                     .iter()
                     .filter_map(|log| {
@@ -2461,9 +2542,15 @@ mod tests {
     /// device access; legacy wire commands are rejected during conversion.
     #[tokio::test]
     async fn firmware_without_operation_id_does_not_dispatch() {
-        let error = apply_firmware("not-a-device", "", None, &SupervisorConfig::default())
-            .await
-            .expect_err("missing operation identity must reject");
+        let error = apply_firmware(
+            "not-a-device",
+            "",
+            None,
+            &SupervisorConfig::default(),
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .await
+        .expect_err("missing operation identity must reject");
         assert_eq!(
             error,
             "firmware operation ID is required; no work was submitted"
@@ -2547,6 +2634,7 @@ mod tests {
                     published = Some(request);
                     std::future::ready(Ok(PublishMlxObservationReportResponse::default()))
                 },
+                &carbide_instrument::Instrumentation::noop(),
             )
             .await;
             let report = published
@@ -2618,6 +2706,7 @@ mod tests {
             ) -> Result<Response<SubmitFirmwareOperationResponse>, Status> {
                 let request = request.into_inner();
                 if self.site_cache {
+                    assert!(!request.report_rejection_details);
                     assert_eq!(
                         request.expected_supervisor_instance_id.as_deref(),
                         Some("cache-instance")
@@ -2919,23 +3008,30 @@ mod tests {
                 ..Default::default()
             };
             let mut published = None;
-            let ((), logs) = capture_logs_async(crate::collect_and_publish_mlx_observations(
-                &machine_id,
-                vec![fac::MlxDeviceAction {
-                    pci_name: DEVICE_ID.to_string(),
-                    command: Some(fac::mlx_device_action::Command::UpdateFirmware(
-                        task.clone(),
-                    )),
-                }],
-                Ok(&config),
-                case.core_options.as_ref(),
-                |_| panic!("generic dispatch must not discover hardware"),
-                |request| {
-                    published = Some(request);
-                    std::future::ready(Ok(PublishMlxObservationReportResponse::default()))
-                },
-            ))
-            .await;
+            let (refresh_inventory, logs) =
+                capture_logs_async(crate::collect_and_publish_mlx_observations(
+                    &machine_id,
+                    vec![fac::MlxDeviceAction {
+                        pci_name: DEVICE_ID.to_string(),
+                        command: Some(fac::mlx_device_action::Command::UpdateFirmware(
+                            task.clone(),
+                        )),
+                    }],
+                    Ok(&config),
+                    case.core_options.as_ref(),
+                    |_| panic!("generic dispatch must not discover hardware"),
+                    |request| {
+                        published = Some(request);
+                        std::future::ready(Ok(PublishMlxObservationReportResponse::default()))
+                    },
+                    &carbide_instrument::Instrumentation::noop(),
+                ))
+                .await;
+            assert!(
+                !refresh_inventory,
+                "{}: request errors do not request inventory",
+                case.name
+            );
 
             assert_eq!(
                 submissions.load(Ordering::SeqCst),
@@ -3109,7 +3205,7 @@ mod tests {
                     ),
                 ])
             };
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             crate::collect_and_publish_mlx_observations(
                 &machine_id,
                 commands(),
@@ -3117,6 +3213,7 @@ mod tests {
                 None,
                 |_| panic!("deferred automatic commands must not even discover the card"),
                 |_| async { panic!("deferred automatic commands must not publish a report") },
+                metrics.instrumentation(),
             )
             .await;
             assert_eq!(
@@ -3135,12 +3232,19 @@ mod tests {
             // Stop there in this fixture; no test path invokes real vendor tools.
             std::fs::remove_file(claim).unwrap();
             let mut queries = 0;
-            crate::collect_mlx_observations(&machine_id, commands(), &config, None, |_| {
-                queries += 1;
-                Err(discovery::DeviceDiscoveryError::InvalidReport(
-                    "fixture ends before mutation".into(),
-                ))
-            })
+            crate::collect_mlx_observations(
+                &machine_id,
+                commands(),
+                &config,
+                None,
+                |_| {
+                    queries += 1;
+                    Err(discovery::DeviceDiscoveryError::InvalidReport(
+                        "fixture ends before mutation".into(),
+                    ))
+                },
+                metrics.instrumentation(),
+            )
             .await;
             assert_eq!(queries, 3, "{scenario}");
             let inventory = create_device_report_request_with_query(machine_id, &config, async {
@@ -3177,6 +3281,7 @@ mod tests {
             &config,
             None,
             |_| panic!("Noop must not discover hardware"),
+            &carbide_instrument::Instrumentation::noop(),
         )
         .await;
 
@@ -3197,8 +3302,12 @@ mod tests {
         ]);
         let mut queries = 0;
 
-        let report =
-            crate::collect_mlx_observations(&machine_id, commands, &config, None, |device| {
+        let report = crate::collect_mlx_observations(
+            &machine_id,
+            commands,
+            &config,
+            None,
+            |device| {
                 assert_eq!(device, next_device);
                 queries += 1;
                 assert!(config.state_directory.join("mutation.json").is_file());
@@ -3206,8 +3315,10 @@ mod tests {
                 Err(discovery::DeviceDiscoveryError::InvalidReport(
                     "fixture ends before mutation".into(),
                 ))
-            })
-            .await;
+            },
+            &carbide_instrument::Instrumentation::noop(),
+        )
+        .await;
 
         assert_eq!(queries, 1);
         assert!(report.observations.is_empty());
@@ -3248,15 +3359,22 @@ mod tests {
             ),
         ]);
         let mut queries = 0;
-        let report = crate::collect_mlx_observations(&machine_id, commands, &config, None, |_| {
-            queries += 1;
-            Err(discovery::DeviceDiscoveryError::DirectQuery(
-                MlxRunnerError::ProcessUnsettled {
-                    command: "mlxfwmanager".to_string(),
-                    source: std::io::Error::other("fixture lost query completion"),
-                },
-            ))
-        })
+        let report = crate::collect_mlx_observations(
+            &machine_id,
+            commands,
+            &config,
+            None,
+            |_| {
+                queries += 1;
+                Err(discovery::DeviceDiscoveryError::DirectQuery(
+                    MlxRunnerError::ProcessUnsettled {
+                        command: "mlxfwmanager".to_string(),
+                        source: std::io::Error::other("fixture lost query completion"),
+                    },
+                ))
+            },
+            &carbide_instrument::Instrumentation::noop(),
+        )
         .await;
         assert_eq!(
             queries, 1,
@@ -3266,45 +3384,61 @@ mod tests {
         assert!(has_unresolved_firmware_claim(&config).unwrap());
     }
 
-    /// Unknown completion during MST alias resolution must survive the inventory
-    /// wrapper, keeping later queries out until the operator reconciles it.
+    /// A stuck inventory tool retains the hardware claim even after its error is
+    /// converted for the report. Later Scout polls must defer to that claim.
     #[tokio::test]
     async fn startup_inventory_uncertainty_keeps_host_exclusion() {
         use libmlx::firmware::error::{AttemptError, AttemptFailure};
 
-        let directory = firmware_state_directory();
-        let config = SupervisorConfig {
-            state_directory: directory.path().to_path_buf(),
-            ..Default::default()
-        };
-        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
-            .parse()
+        type InventoryError =
+            fn(discovery::DeviceQueryAttemptError) -> discovery::DeviceDiscoveryError;
+        let readers: [(&str, InventoryError); 2] = [
+            // A lost mst status result leaves that process unresolved after MFT exits.
+            (
+                "mst status",
+                discovery::DeviceDiscoveryError::MstQueryAttempt,
+            ),
+            // A driver read can remain blocked across its timeout during a reset.
+            (
+                "cat fw_ver",
+                discovery::DeviceDiscoveryError::RunningVersionAttempt,
+            ),
+        ];
+        for (command, error_kind) in readers {
+            let directory = firmware_state_directory();
+            let config = SupervisorConfig {
+                state_directory: directory.path().to_path_buf(),
+                ..Default::default()
+            };
+            let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+                .parse()
+                .unwrap();
+            let error = create_device_report_request_with_query(machine_id, &config, async {
+                Err(error_kind(
+                    AttemptError::Started {
+                        command: command.into(),
+                        status: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        reason: AttemptFailure::Io(std::io::Error::other("lost process status")),
+                        cleanup_errors: Vec::new(),
+                    }
+                    .into(),
+                ))
+            })
+            .await
+            .expect_err("unknown inventory process must not produce a report");
+            assert!(error.contains("process completion is unknown"));
+            assert!(error.contains(command), "{error}");
+            assert!(error.contains("lost process status"), "{error}");
+            assert!(has_unresolved_firmware_claim(&config).unwrap());
+            let next = create_device_report_request_with_query(machine_id, &config, async {
+                panic!("retained inventory ownership must prevent another query")
+            })
+            .await
             .unwrap();
-        let error = create_device_report_request_with_query(machine_id, &config, async {
-            Err(discovery::DeviceDiscoveryError::MstQueryAttempt(
-                AttemptError::Started {
-                    command: "mst status".into(),
-                    status: None,
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                    reason: AttemptFailure::Io(std::io::Error::other("lost process status")),
-                    cleanup_errors: Vec::new(),
-                }
-                .into(),
-            ))
-        })
-        .await
-        .expect_err("unknown inventory process must not produce a report");
-        assert!(error.contains("process completion is unknown"));
-        assert!(error.contains("mst status"), "{error}");
-        assert!(error.contains("lost process status"), "{error}");
-        assert!(has_unresolved_firmware_claim(&config).unwrap());
-        let next = create_device_report_request_with_query(machine_id, &config, async {
-            panic!("retained inventory ownership must prevent another query")
-        })
-        .await
-        .unwrap();
-        assert!(next.is_none());
+            assert!(next.is_none());
+        }
     }
 
     /// Startup inventory remains pending through query and publish failures.
@@ -3313,7 +3447,7 @@ mod tests {
     async fn startup_device_report_retries_until_published() {
         use std::os::unix::fs::OpenOptionsExt;
 
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let directory = firmware_state_directory();
         let claim = directory.path().join("mutation.json");
         std::fs::OpenOptions::new()
@@ -3339,6 +3473,7 @@ mod tests {
                 panic!("inventory must defer while firmware owns hardware")
             }),
             |_| async { panic!("a deferred inventory must not be published") },
+            metrics.instrumentation(),
         )
         .await;
         assert!(pending);
@@ -3354,6 +3489,7 @@ mod tests {
                 ))
             }),
             |_| async { panic!("a failed inventory query must not publish a report") },
+            metrics.instrumentation(),
         )
         .await;
         assert!(pending);
@@ -3396,6 +3532,7 @@ mod tests {
             let mut expected_inventory = inventory.clone();
             expected_inventory.machine_id = Some(machine_id);
             expected_requests.push(PublishMlxDeviceReportRequest {
+                is_partial: false,
                 report: Some(expected_inventory.into()),
             });
             publish_pending_device_report(
@@ -3408,6 +3545,7 @@ mod tests {
                     requests.push(request);
                     std::future::ready(publish_result)
                 },
+                metrics.instrumentation(),
             )
             .await;
             assert_eq!(pending, expected_pending);
@@ -3421,10 +3559,136 @@ mod tests {
             &mut pending,
             async { panic!("an already published inventory must not be queried again") },
             |_| async { panic!("an already published inventory must not be republished") },
+            metrics.instrumentation(),
         )
         .await;
         assert!(!pending);
         assert_eq!(requests.len(), 2);
+    }
+
+    /// Partial rows remain publishable for per-card consumers, but only a later
+    /// complete report can finish inventory publication.
+    #[tokio::test]
+    async fn partial_inventory_remains_pending_until_a_complete_report_is_published() {
+        let metrics = MetricsCapture::owned();
+        let directory = firmware_state_directory();
+        let config = SupervisorConfig {
+            state_directory: directory.path().to_path_buf(),
+            ..Default::default()
+        };
+        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+            .parse()
+            .unwrap();
+        let mut inventory = MlxDeviceReport::new();
+        inventory.devices = discovery::parse_mlxfwmanager_xml(
+            r#"<Devices><Device pciName="0000:03:00.0" type="BlueField3" partNumber="part-a" psid="PSID-A"><Versions><FW current="32.43.1014"/></Versions><MACs Base_Mac="020000000001"/></Device></Devices>"#,
+        )
+        .unwrap();
+
+        // The two entrypoints each own their pending-state update.
+        for (scenario, requested) in [("startup", false), ("requested", true)] {
+            let mut pending = true;
+            for is_partial in [true, false] {
+                inventory.timestamp = chrono::Utc::now();
+                let before_query = chrono::Utc::now();
+                let mut query_started_at = None;
+                let request = create_device_report_request_with_query(machine_id, &config, async {
+                    query_started_at = Some(chrono::Utc::now());
+                    if is_partial {
+                        Err(discovery::DeviceDiscoveryError::IncompleteInventory {
+                            devices: inventory.devices.clone(),
+                            reason: "another Mellanox function was not reported".into(),
+                        })
+                    } else {
+                        Ok(inventory.clone())
+                    }
+                })
+                .await
+                .expect("settled inventory rows remain publishable")
+                .expect("the fixture has no earlier hardware owner");
+                assert_eq!(request.is_partial, is_partial, "{scenario}");
+                let report = MlxDeviceReport::try_from(request.report.clone().unwrap())
+                    .expect("the request must retain a valid report");
+                assert_eq!(report.machine_id, Some(machine_id), "{scenario}");
+                assert_eq!(report.devices, inventory.devices, "{scenario}");
+                if is_partial {
+                    // Error conversion must keep the pre-query collection time.
+                    assert!(before_query <= report.timestamp, "{scenario}");
+                    assert!(report.timestamp <= query_started_at.unwrap(), "{scenario}");
+                } else {
+                    assert_eq!(report.timestamp, inventory.timestamp, "{scenario}");
+                }
+                assert!(!has_unresolved_firmware_claim(&config).unwrap());
+
+                let expected = request.clone();
+                let mut published = None;
+                if requested {
+                    publish_requested_report(
+                        &mut pending,
+                        std::future::ready(Ok(Some(request))),
+                        |request| {
+                            published = Some(request);
+                            std::future::ready(Ok(PublishMlxDeviceReportResponse::default()))
+                        },
+                    )
+                    .await
+                    .expect("Core acknowledges the inventory");
+                } else {
+                    publish_pending_device_report(
+                        &mut pending,
+                        std::future::ready(Ok(Some(request))),
+                        |request| {
+                            published = Some(request);
+                            std::future::ready(Ok(PublishMlxDeviceReportResponse::default()))
+                        },
+                        metrics.instrumentation(),
+                    )
+                    .await;
+                }
+                assert_eq!(published, Some(expected), "{scenario}");
+                assert_eq!(pending, is_partial, "{scenario}");
+            }
+        }
+    }
+
+    /// A host with no Mellanox hardware completes startup inventory without an
+    /// unsolicited empty report. Core can still request that inventory later.
+    #[tokio::test]
+    async fn startup_inventory_with_no_cards_skips_publication() {
+        let mut pending = true;
+        let mut report = MlxDeviceReport::new();
+        report.machine_id = Some(
+            "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+                .parse()
+                .unwrap(),
+        );
+        let request = PublishMlxDeviceReportRequest {
+            is_partial: false,
+            report: Some(report.into()),
+        };
+        publish_pending_device_report(
+            &mut pending,
+            std::future::ready(Ok(Some(request.clone()))),
+            |_| async { panic!("empty startup inventory must not be published") },
+            MetricsCapture::owned().instrumentation(),
+        )
+        .await;
+        assert!(!pending);
+
+        // Finishing startup must not suppress an explicit request from Core.
+        let mut published = None;
+        publish_requested_report(
+            &mut pending,
+            std::future::ready(Ok(Some(request.clone()))),
+            |request| {
+                published = Some(request);
+                std::future::ready(Ok(PublishMlxDeviceReportResponse::default()))
+            },
+        )
+        .await
+        .expect("a requested inventory must still publish after startup finishes");
+        assert_eq!(published, Some(request));
+        assert!(!pending);
     }
 
     /// A requested inventory publishes when the query yields a report. Busy
@@ -3441,7 +3705,12 @@ mod tests {
         }
 
         let request = PublishMlxDeviceReportRequest {
-            report: Some(MlxDeviceReportPb::default()),
+            is_partial: false,
+            report: Some(MlxDeviceReportPb {
+                hostname: "scout-inventory-fixture".into(),
+                timestamp: Some(std::time::SystemTime::UNIX_EPOCH.into()),
+                ..Default::default()
+            }),
         };
         for case in [
             RequestedCase {
@@ -3452,7 +3721,7 @@ mod tests {
                 expect: Ok(()),
             },
             RequestedCase {
-                scenario: "a fresh report is published",
+                scenario: "a requested empty inventory is published",
                 query: Ok(Some(request.clone())),
                 publish_fails: false,
                 publishes: true,
@@ -3466,29 +3735,52 @@ mod tests {
                 expect: Err("fixture inventory query failed"),
             },
             RequestedCase {
-                scenario: "a failed publication is an action error",
+                scenario: "a rejected publication is an action error",
                 query: Ok(Some(request.clone())),
                 publish_fails: true,
                 publishes: true,
-                expect: Err("fixture publication failed"),
+                expect: Err("fixture publication rejected"),
             },
         ] {
             let mut published = None;
 
-            let result = publish_requested_report(std::future::ready(case.query), |request| {
-                published = Some(request);
-                std::future::ready(if case.publish_fails {
-                    Err(scout::CarbideClientError::GenericError(
-                        "fixture publication failed".to_string(),
-                    ))
-                } else {
-                    Ok(PublishMlxDeviceReportResponse::default())
-                })
-            })
+            let mut startup_pending = true;
+            let result = publish_requested_report(
+                &mut startup_pending,
+                std::future::ready(case.query),
+                |request| {
+                    published = Some(request);
+                    std::future::ready(if case.publish_fails {
+                        Err(tonic::Status::invalid_argument("fixture publication rejected").into())
+                    } else {
+                        Ok(PublishMlxDeviceReportResponse::default())
+                    })
+                },
+            )
             .await;
 
+            assert_eq!(
+                startup_pending,
+                !(case.publishes && case.expect.is_ok()),
+                "{}",
+                case.scenario
+            );
+            if case.publishes && result.is_ok() {
+                // The next service poll must not collect or publish startup inventory again.
+                publish_pending_device_report(
+                    &mut startup_pending,
+                    async { panic!("requested inventory already cleared startup") },
+                    |_| async { panic!("requested inventory already published") },
+                    MetricsCapture::owned().instrumentation(),
+                )
+                .await;
+            }
             let result = result.map_err(|error| match error {
-                scout::CarbideClientError::GenericError(message) => message,
+                crate::CarbideClientError::GenericError(message) if !case.publish_fails => message,
+                crate::CarbideClientError::TonicStatusError(status) if case.publish_fails => {
+                    assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                    status.message().to_string()
+                }
                 other => panic!("{}: unexpected error {other:?}", case.scenario),
             });
             assert_eq!(
@@ -3503,6 +3795,23 @@ mod tests {
                 "{}",
                 case.scenario
             );
+            if case.publish_fails {
+                // A predecessor Core can reject an empty report. That rejection
+                // must leave inventory pending so a later poll can publish it.
+                let mut retried = None;
+                publish_requested_report(
+                    &mut startup_pending,
+                    std::future::ready(Ok(Some(request.clone()))),
+                    |request| {
+                        retried = Some(request);
+                        std::future::ready(Ok(PublishMlxDeviceReportResponse::default()))
+                    },
+                )
+                .await
+                .expect("a later Core acknowledgement must finish the requested report");
+                assert_eq!(retried, Some(request.clone()));
+                assert!(!startup_pending);
+            }
         }
     }
 
@@ -3523,7 +3832,7 @@ mod tests {
             GetFirmwareOperationRequest, GetFirmwareOperationResponse, GetSupervisorStatusRequest,
             GetSupervisorStatusResponse, ObserveFirmwareOperationResponse,
             ObserveFirmwareUpdateRequest, SubmitFirmwareOperationRequest,
-            SubmitFirmwareOperationResponse,
+            SubmitFirmwareOperationResponse, submit_firmware_operation_response,
         };
         use tokio_stream::wrappers::UnixListenerStream;
         use tokio_util::sync::CancellationToken;
@@ -3554,7 +3863,9 @@ mod tests {
                 }
                 self.admission.clone().map(|operation| {
                     Response::new(SubmitFirmwareOperationResponse {
-                        operation: Some(operation),
+                        result: Some(submit_firmware_operation_response::Result::Operation(
+                            operation,
+                        )),
                     })
                 })
             }
@@ -3814,7 +4125,7 @@ mod tests {
             let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
                 .parse()
                 .unwrap();
-            let metrics = MetricsCapture::start();
+            let metrics = MetricsCapture::owned();
             let mut published = Vec::new();
             let mut logs = Vec::new();
             for poll in 0..if recovering { 3 } else { 1 } {
@@ -3824,7 +4135,7 @@ mod tests {
                     Some(changed_profile.clone())
                 };
                 let published_before = published.len();
-                let ((), poll_logs) =
+                let (refresh_inventory, poll_logs) =
                     capture_logs_async(crate::collect_and_publish_mlx_observations(
                         &machine_id,
                         legacy_device_actions(vec![
@@ -3861,15 +4172,21 @@ mod tests {
                             {
                                 Ok(PublishMlxObservationReportResponse::default())
                             } else {
-                                Err(scout::CarbideClientError::GenericError(
+                                Err(crate::CarbideClientError::GenericError(
                                     "fixture Core rejected an empty observation report".into(),
                                 ))
                             };
                             published.push(request);
                             std::future::ready(response)
                         },
+                        metrics.instrumentation(),
                     ))
                     .await;
+                assert!(
+                    !refresh_inventory,
+                    "{}: legacy receipts do not request inventory",
+                    case.name
+                );
                 logs.extend(poll_logs);
                 let expect_receipt =
                     matches!(case.expected, Expected::Receipt) || (recovering && poll > 0);
@@ -3992,7 +4309,6 @@ mod tests {
                     case.name,
                 );
             }
-            drop(metrics);
             stop.cancel();
             tokio::time::timeout(std::time::Duration::from_secs(5), server)
                 .await
@@ -4005,6 +4321,7 @@ mod tests {
                 assert_eq!(
                     *submitted,
                     [SubmitFirmwareOperationRequest {
+                        report_rejection_details: false,
                         operation_id,
                         profile: case.profile.map(Into::into),
                         observer_exit_behavior: 0,

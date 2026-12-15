@@ -97,6 +97,7 @@ impl FieldFilter {
 
 #[derive(Debug)]
 pub struct NvueClient {
+    instrumentation: carbide_instrument::Instrumentation,
     server_address: NvueServerAddress,
     client: Client,
 }
@@ -108,15 +109,23 @@ impl NvueClient {
     const APPLY_CONFIG_REVISION_TIMEOUT: Duration = Duration::from_secs(60);
     const APPLY_CONFIG_REVISION_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-    pub fn new(server_address: NvueServerAddress) -> Result<Self, NvueClientError> {
+    /// Creates a client whose RED metrics use the supplied destination.
+    pub fn new(
+        server_address: NvueServerAddress,
+        instrumentation: carbide_instrument::Instrumentation,
+    ) -> Result<Self, NvueClientError> {
         build_client(&server_address).map(|client| Self {
+            instrumentation,
             server_address,
             client,
         })
     }
 
-    pub fn new_https_from_env() -> Result<Self, NvueClientError> {
-        NvueServerAddress::https_from_env().and_then(Self::new)
+    /// Creates an HTTPS client from the environment with an explicit RED destination.
+    pub fn new_https_from_env(
+        instrumentation: carbide_instrument::Instrumentation,
+    ) -> Result<Self, NvueClientError> {
+        NvueServerAddress::https_from_env().and_then(|address| Self::new(address, instrumentation))
     }
 
     // Construct a URL string using the internal server address and the
@@ -165,7 +174,7 @@ impl NvueClient {
             .body()
             .and_then(|b| b.as_bytes())
             .map(|b| String::from_utf8_lossy(b).into_owned());
-        red::instrumented("nvue", operation, async move {
+        red::instrumented(&self.instrumentation, "nvue", operation, async move {
             self.client
                 .execute(request)
                 .await
@@ -502,10 +511,42 @@ impl NvueClient {
         let builder = self.request(Method::GET, &path)?;
         let request = builder.build()?;
         let response = self.execute("bridge_mac_table", request).await?;
-        let resonse_body: BTreeMap<String, _> = response.json().await?;
-        let response = resonse_body.into_values().collect();
-        Ok(response)
+        let response_body: BTreeMap<String, JsonValue> = response.json().await?;
+        Ok(decode_mac_table_entries(response_body))
     }
+}
+
+/// Decodes NVUE MAC-table entries one at a time, so that a single entry with an
+/// unexpected shape does not make the whole table (and the caller's status
+/// report) fail.
+fn decode_mac_table_entries(
+    response_body: BTreeMap<String, JsonValue>,
+) -> Vec<crate::types::MacTableEntry> {
+    let mut skipped = 0usize;
+    let mut example = None;
+    let entries: Vec<_> = response_body
+        .into_iter()
+        .filter_map(|(entry_id, value)| {
+            match serde_json::from_value::<crate::types::MacTableEntry>(value) {
+                Ok(entry) => Some(entry),
+                Err(error) => {
+                    skipped += 1;
+                    example.get_or_insert((entry_id, error));
+                    None
+                }
+            }
+        })
+        .collect();
+    // The agent reads the table on every loop: log once per read, with one example.
+    if let Some((entry_id, error)) = example {
+        tracing::warn!(
+            skipped,
+            example_entry_id = %entry_id,
+            example_error = %error,
+            "skipped undecodable NVUE MAC-table entries"
+        );
+    }
+    entries
 }
 
 fn append_filter_query_pairs(request: &mut reqwest::Request, filter: &FieldFilter) {
@@ -706,7 +747,11 @@ mod tests {
             })
         });
         let server = MockNvueServer::start(handler).expect("mock server should start");
-        let client = NvueClient::new(server.server_address()).expect("client should be created");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
 
         let neighbors = client
             .get_bgp_neighbors_filtered("default", FieldFilter::new().include("/*/state"))
@@ -753,7 +798,11 @@ mod tests {
         let handler = ConfigRevisionHandler::default().with_override(respond_pending_once);
 
         let server = MockNvueServer::start(handler).expect("mock server should start");
-        let client = NvueClient::new(server.server_address()).expect("client should be created");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
         let revision_id = client
             .create_config_revision()
             .await
@@ -803,7 +852,11 @@ mod tests {
         let handler = ConfigRevisionHandler::default().with_override(pending_revisions);
 
         let server = MockNvueServer::start(handler).expect("mock server should start");
-        let client = NvueClient::new(server.server_address()).expect("client should be created");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
         let revision_id = client
             .create_config_revision()
             .await
@@ -872,7 +925,11 @@ mod tests {
     async fn apply_config_revision_waits_for_rollback_and_preserves_error() {
         let handler = ConfigRevisionRollbackHandler::new(serde_json::json!({}), 1, 1);
         let server = MockNvueServer::start(handler).expect("mock server should start");
-        let client = NvueClient::new(server.server_address()).expect("client should be created");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
         let revision_id = client
             .create_config_revision()
             .await
@@ -930,7 +987,11 @@ mod tests {
             ConfigRevisionRollbackHandler::new(serde_json::json!({}), 35, 35)
                 .with_response_checkpoints();
         let server = MockNvueServer::start(handler).expect("mock server should start");
-        let client = NvueClient::new(server.server_address()).expect("client should be created");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
         let revision_id = client
             .create_config_revision()
             .await
@@ -984,7 +1045,11 @@ mod tests {
             serde_json::to_value(&config).expect("test configuration should serialize");
         let handler = Arc::new(ConfigRevisionHandler::default());
         let server = MockNvueServer::start(Arc::clone(&handler)).expect("mock server should start");
-        let client = NvueClient::new(server.server_address()).expect("client should be created");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
 
         let first_revision_id = client
             .push_config(&config)
@@ -1014,6 +1079,85 @@ mod tests {
                 "GET /nvue_v1/?diff=applied&rev=2&filled=false",
             ]
         );
+        server
+            .finish()
+            .await
+            .expect("mock server should finish cleanly");
+    }
+
+    #[tokio::test]
+    async fn bridge_mac_table_accepts_entries_without_entry_type() {
+        let handler = handler_fn(|request| {
+            request
+                .matches(Method::GET, "/nvue_v1/bridge/domain/br_default/mac-table")
+                .then(|| {
+                    MockResponse::json(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "1": {
+                                "age": 28,
+                                "bridge-domain": "br_default",
+                                "interface": "pf0hpf_if",
+                                "last-update": 58,
+                                "mac": "66:d0:c4:dc:8f:b9",
+                                "vlan": 111
+                            },
+                            "2": {
+                                "age": 261046,
+                                "bridge-domain": "br_default",
+                                "entry-type": "extern_learn",
+                                "interface": "vxlan48",
+                                "last-update": 261046,
+                                "mac": "be:f0:af:75:af:d7",
+                                "vlan": 4043
+                            },
+                            "3": {
+                                "interface": "pf0hpf_if"
+                            },
+                            "4": {
+                                "mac": "02:00:00:00:00:04"
+                            }
+                        }),
+                    )
+                })
+        });
+        let server = MockNvueServer::start(handler).expect("mock server should start");
+        let client = NvueClient::new(
+            server.server_address(),
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("client should be created");
+
+        let (entries, logs) =
+            carbide_instrument::testing::capture_logs_async(client.bridge_mac_table("br_default"))
+                .await;
+        let entries = entries.expect("MAC table request should succeed");
+
+        // Entries "3" (no `mac`) and "4" (no `interface`) are skipped; the other
+        // two decode. The read logs one warning for both, not one per entry.
+        assert_eq!(entries.len(), 2);
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| log.level == tracing::Level::WARN)
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "expected one warning per read: {warnings:?}"
+        );
+        assert_eq!(warnings[0].field("skipped"), Some("2"));
+        assert_eq!(warnings[0].field("example_entry_id"), Some("3"));
+        let learned = entries
+            .iter()
+            .find(|entry| entry.mac == "66:d0:c4:dc:8f:b9")
+            .expect("locally learned entry should decode");
+        assert_eq!(learned.entry_type, None);
+        assert_eq!(learned.vlan, Some(111));
+        let remote = entries
+            .iter()
+            .find(|entry| entry.mac == "be:f0:af:75:af:d7")
+            .expect("EVPN entry should decode");
+        assert_eq!(remote.entry_type.as_deref(), Some("extern_learn"));
         server
             .finish()
             .await

@@ -16,7 +16,6 @@
  */
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::{Json, Path, State};
@@ -27,92 +26,7 @@ use serde_json::json;
 
 use crate::bmc_state::BmcState;
 use crate::json::{JsonExt, JsonPatch};
-use crate::{ActionError, Callbacks, http, redfish};
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeviceConfig {
-    pub id: Cow<'static, str>,
-    pub name: Cow<'static, str>,
-    pub media_types: Vec<Cow<'static, str>>,
-}
-
-/// Contents of a virtual-media drive, independent of its Redfish JSON representation.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub enum VirtualMediaContents {
-    /// Empty drive after ejecting its media.
-    #[default]
-    Empty,
-    /// Inserted media and its write policy.
-    Inserted {
-        /// Local path or URI of the media image.
-        image: String,
-        /// Whether the backend must expose the media read-only.
-        write_protected: bool,
-    },
-}
-
-/// One serialized virtual-media operation awaiting backend application.
-///
-/// The operation retains its drive lock when transferred to a backend actor, even
-/// if the requesting HTTP future is cancelled. Call [`Self::commit`] after applying
-/// it successfully, before replying. Dropping it without committing preserves the
-/// previous Redfish state and releases the lock.
-#[derive(Debug)]
-pub struct VirtualMediaUpdate {
-    /// ComputerSystem containing the drive.
-    pub system_id: String,
-    /// Configured virtual-media device identifier.
-    pub device_id: String,
-    /// Requested drive contents.
-    pub contents: VirtualMediaContents,
-    device: Arc<DeviceState>,
-    _operation: tokio::sync::OwnedMutexGuard<()>,
-}
-
-impl VirtualMediaUpdate {
-    /// Publishes successfully applied contents to Redfish and releases the drive lock.
-    pub fn commit(self) {
-        *self.device.media.lock().expect("mutex poisoned") = self.contents;
-    }
-}
-
-#[derive(Debug)]
-struct DeviceState {
-    config: DeviceConfig,
-    media: Mutex<VirtualMediaContents>,
-    operation: Arc<tokio::sync::Mutex<()>>,
-}
-
-pub(crate) struct VirtualMediaState {
-    devices: Vec<Arc<DeviceState>>,
-}
-
-impl VirtualMediaState {
-    pub(super) fn new(devices: Vec<DeviceConfig>) -> Self {
-        Self {
-            devices: devices
-                .into_iter()
-                .map(|config| {
-                    Arc::new(DeviceState {
-                        config,
-                        media: Mutex::new(VirtualMediaContents::Empty),
-                        operation: Arc::new(tokio::sync::Mutex::new(())),
-                    })
-                })
-                .collect(),
-        }
-    }
-
-    pub(crate) fn device_ids(&self) -> impl Iterator<Item = &str> {
-        self.devices.iter().map(|device| device.config.id.as_ref())
-    }
-
-    fn find_device(&self, device_id: &str) -> Option<&Arc<DeviceState>> {
-        self.devices
-            .iter()
-            .find(|device| device.config.id == device_id)
-    }
-}
+use crate::{ActionError, Callbacks, VirtualMediaContents, VirtualMediaDrive, http, redfish};
 
 pub(super) fn collection(system_id: &str) -> redfish::Collection<'static> {
     redfish::Collection {
@@ -179,9 +93,8 @@ async fn get_collection<C: Callbacks>(
         return http::not_found();
     };
     let members = virtual_media
-        .devices
-        .iter()
-        .map(|device| resource(&system_id, &device.config.id).entity_ref())
+        .device_ids()
+        .map(|id| resource(&system_id, id).entity_ref())
         .collect::<Vec<_>>();
     collection(&system_id)
         .with_members(&members)
@@ -192,15 +105,10 @@ async fn get_device<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path((system_id, device_id)): Path<(String, String)>,
 ) -> Response {
-    let Some(device) = state
-        .system_state
-        .find(&system_id)
-        .and_then(|system| system.virtual_media())
-        .and_then(|virtual_media| virtual_media.find_device(&device_id))
-    else {
+    let Some(drive) = state.virtual_media_drive(&system_id, &device_id) else {
         return http::not_found();
     };
-    device.to_json(&system_id).into_ok_response()
+    device_json(&system_id, &drive).into_ok_response()
 }
 
 async fn insert_media<C: Callbacks>(
@@ -208,12 +116,7 @@ async fn insert_media<C: Callbacks>(
     Path((system_id, device_id)): Path<(String, String)>,
     Json(request): Json<serde_json::Value>,
 ) -> Response {
-    let Some(device) = state
-        .system_state
-        .find(&system_id)
-        .and_then(|system| system.virtual_media())
-        .and_then(|virtual_media| virtual_media.find_device(&device_id))
-    else {
+    let Some(drive) = state.virtual_media_drive(&system_id, &device_id) else {
         return http::not_found();
     };
     let Some(image) = request.get("Image").and_then(serde_json::Value::as_str) else {
@@ -234,101 +137,80 @@ async fn insert_media<C: Callbacks>(
         None => true,
         Some(_) => return http::bad_request("WriteProtected must be a boolean"),
     };
-    device
-        .update(
-            &state,
-            system_id,
-            VirtualMediaContents::Inserted {
-                image: image.to_string(),
-                write_protected,
-            },
-        )
-        .await
+    update_media(
+        &state,
+        &drive,
+        system_id,
+        VirtualMediaContents::Inserted {
+            image: image.to_string(),
+            write_protected,
+        },
+    )
+    .await
 }
 
 async fn eject_media<C: Callbacks>(
     State(state): State<BmcState<C>>,
     Path((system_id, device_id)): Path<(String, String)>,
 ) -> Response {
-    let Some(device) = state
-        .system_state
-        .find(&system_id)
-        .and_then(|system| system.virtual_media())
-        .and_then(|virtual_media| virtual_media.find_device(&device_id))
-    else {
+    let Some(drive) = state.virtual_media_drive(&system_id, &device_id) else {
         return http::not_found();
     };
-    device
-        .update(&state, system_id, VirtualMediaContents::Empty)
-        .await
+    update_media(&state, &drive, system_id, VirtualMediaContents::Empty).await
 }
 
-impl DeviceState {
-    async fn update<C: Callbacks>(
-        self: &Arc<Self>,
-        state: &BmcState<C>,
-        system_id: String,
-        contents: VirtualMediaContents,
-    ) -> Response {
-        let Some(callbacks) = &state.callbacks else {
-            return http::redfish_error(
+async fn update_media<C: Callbacks>(
+    state: &BmcState<C>,
+    drive: &VirtualMediaDrive,
+    system_id: String,
+    contents: VirtualMediaContents,
+) -> Response {
+    let Some(callbacks) = &state.callbacks else {
+        return http::redfish_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "virtual media has no backend",
+        );
+    };
+    let update = drive.begin_update(system_id, contents).await;
+    match callbacks.set_virtual_media(update).await {
+        Ok(()) => http::ok_no_content(),
+        Err(ActionError::BadRequest(error)) => http::bad_request(&error.to_string()),
+        Err(ActionError::Internal(error)) => {
+            tracing::warn!(device_id = %drive.device_id(), error = ?error, "virtual media update failed");
+            http::redfish_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "virtual media has no backend",
-            );
-        };
-        let update = VirtualMediaUpdate {
-            system_id,
-            device_id: self.config.id.to_string(),
-            contents,
-            device: self.clone(),
-            _operation: self.operation.clone().lock_owned().await,
-        };
-        match callbacks.set_virtual_media(update).await {
-            Ok(()) => http::ok_no_content(),
-            Err(ActionError::BadRequest(error)) => http::bad_request(&error.to_string()),
-            Err(ActionError::Internal(error)) => {
-                tracing::warn!(device_id = %self.config.id, error = ?error, "virtual media update failed");
-                http::redfish_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "virtual media update failed",
-                )
-            }
+                "virtual media update failed",
+            )
         }
     }
+}
 
-    fn state_json(&self) -> serde_json::Value {
-        let media = self.media.lock().expect("mutex poisoned");
-        let (image, inserted, write_protected) = match &*media {
-            VirtualMediaContents::Empty => (None, false, true),
-            VirtualMediaContents::Inserted {
-                image,
-                write_protected,
-            } => (Some(image), true, *write_protected),
-        };
-        json!({
-            "Id": self.config.id,
-            "Image": image,
-            "Inserted": inserted,
-            "WriteProtected": write_protected,
-        })
-    }
-
-    fn to_json(&self, system_id: &str) -> serde_json::Value {
-        let resource = resource(system_id, &self.config.id);
-        resource.json_patch().patch(self.state_json()).patch(json!({
-            "Name": self.config.name,
-            "MediaTypes": self.config.media_types,
-            "ConnectedVia": "URI",
-            "Actions": {
-                "#VirtualMedia.InsertMedia": {
-                    "target": insert_media_target(system_id, &self.config.id),
-                },
-                "#VirtualMedia.EjectMedia": {
-                    "target": eject_media_target(system_id, &self.config.id),
-                },
+fn device_json(system_id: &str, drive: &VirtualMediaDrive) -> serde_json::Value {
+    let config = drive.config();
+    let id = drive.device_id();
+    let (image, inserted, write_protected) = match drive.contents() {
+        VirtualMediaContents::Empty => (None, false, true),
+        VirtualMediaContents::Inserted {
+            image,
+            write_protected,
+        } => (Some(image), true, write_protected),
+    };
+    resource(system_id, id).json_patch().patch(json!({
+        "Image": image,
+        "Inserted": inserted,
+        "WriteProtected": write_protected,
+        "Name": config.name,
+        "MediaTypes": config.media_types,
+        "ConnectedVia": "URI",
+        "Actions": {
+            "#VirtualMedia.InsertMedia": {
+                "target": insert_media_target(system_id, id),
             },
-        }))
-    }
+            "#VirtualMedia.EjectMedia": {
+                "target": eject_media_target(system_id, id),
+            },
+        },
+    }))
 }
 
 #[cfg(test)]
@@ -345,7 +227,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{TestBmcConfig, TestCallbacks, create_test_bmc, host_info};
-    use crate::{HardwareType, MachineRouterOptions};
+    use crate::{HardwareType, MachineRouterOptions, VirtualMediaDeviceConfig, VirtualMediaUpdate};
 
     struct ControlledMediaCallbacks {
         requests:
@@ -378,7 +260,7 @@ mod tests {
             "test-host".to_owned(),
             false,
             MachineRouterOptions {
-                virtual_media_devices: Some(vec![DeviceConfig {
+                virtual_media_devices: Some(vec![VirtualMediaDeviceConfig {
                     id: "Cd".into(),
                     name: "Virtual CD".into(),
                     media_types: vec!["CD".into()],
@@ -443,6 +325,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn library_drive_lock_excludes_insert_and_eject() {
+        let (requests, mut operations) = mpsc::unbounded_channel();
+        let (router, state) = crate::machine_router(
+            &host_info(HardwareType::DellPowerEdgeR750),
+            Arc::new(ControlledMediaCallbacks { requests }),
+            "test-host".to_owned(),
+            false,
+            MachineRouterOptions {
+                virtual_media_devices: Some(vec![VirtualMediaDeviceConfig {
+                    id: "Cd".into(),
+                    name: "Virtual CD".into(),
+                    media_types: vec!["CD".into()],
+                }]),
+                ..Default::default()
+            },
+        );
+        let system = "System.Embedded.1";
+        assert!(state.virtual_media_drive(system, "Missing").is_none());
+        assert!(state.virtual_media_drive("Missing", "Cd").is_none());
+        let drive = state.virtual_media_drive(system, "Cd").unwrap();
+        assert_eq!(drive.device_id(), "Cd");
+        let insert = format!(
+            "/redfish/v1/Systems/{system}/VirtualMedia/Cd/Actions/VirtualMedia.InsertMedia"
+        );
+
+        // While the library holds the lock, an insert waits before reaching the backend.
+        let guard = drive.lock().await;
+        assert_eq!(guard.contents(), VirtualMediaContents::Empty);
+        let mut inserting = Box::pin(request(
+            &router,
+            Method::POST,
+            &insert,
+            Some(json!({"Image": "boot.iso"})),
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(inserting.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert!(
+            operations.try_recv().is_err(),
+            "the insert waits for the lock"
+        );
+        drop(guard);
+
+        // While the backend applies the insert, the lock is unavailable.
+        let (update, reply) = tokio::select! {
+            result = &mut inserting => panic!("insert finished before its backend reply: {result:?}"),
+            operation = operations.recv() => operation.unwrap(),
+        };
+        assert!(
+            drive.try_lock().is_none(),
+            "an insert in progress holds the lock"
+        );
+        update.commit();
+        reply.send(Ok(())).unwrap();
+        assert_eq!(inserting.await.0, StatusCode::NO_CONTENT);
+        assert_eq!(
+            drive
+                .try_lock()
+                .expect("no operation in progress")
+                .contents(),
+            VirtualMediaContents::Inserted {
+                image: "boot.iso".into(),
+                write_protected: true,
+            }
+        );
+    }
+
     fn test_router() -> (Router, Arc<TestCallbacks>) {
         test_router_for(HardwareType::DellPowerEdgeR750)
     }
@@ -460,12 +412,12 @@ mod tests {
                 bmc_reset_duration: None,
                 firmware_upgrade_duration: None,
                 virtual_media_devices: Some(vec![
-                    DeviceConfig {
+                    VirtualMediaDeviceConfig {
                         id: "Cd".into(),
                         name: "Operating System Virtual CD".into(),
                         media_types: vec!["CD".into(), "DVD".into()],
                     },
-                    DeviceConfig {
+                    VirtualMediaDeviceConfig {
                         id: "ConfigCd".into(),
                         name: "Configuration Virtual CD".into(),
                         media_types: vec!["CD".into(), "DVD".into()],

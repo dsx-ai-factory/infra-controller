@@ -18,9 +18,11 @@
 use std::str::FromStr;
 
 use ::rpc::forge as rpc;
-use db::DatabaseError;
+use carbide_uuid::machine::{MachineId, MachineType};
+use db::db_read::DbReader;
 use mac_address::MacAddress;
 use model::machine::LoadSnapshotOptions;
+use model::site_explorer::EndpointType;
 use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
@@ -33,14 +35,11 @@ pub(crate) async fn get_power_options(
     log_request_data(&request);
     let req = request.into_inner();
 
-    let mut txn = api.txn_begin().await?;
     let power_options = if req.machine_id.is_empty() {
-        db::power_options::get_all(&mut txn).await
+        db::power_options::get_all(api.pg_pool()).await
     } else {
-        db::power_options::get_by_ids(&req.machine_id, &mut txn).await
+        db::power_options::get_by_ids(&req.machine_id, api.pg_pool()).await
     }?;
-
-    txn.commit().await?;
 
     Ok(Response::new(rpc::PowerOptionResponse {
         response: power_options
@@ -86,7 +85,7 @@ pub(crate) async fn update_power_option(
             },
         )
         .await?
-        .ok_or(CarbideError::NotFoundError {
+        .ok_or_else(|| CarbideError::NotFoundError {
             kind: "machine",
             id: machine_id.to_string(),
         })?;
@@ -133,81 +132,69 @@ pub(crate) async fn update_power_option(
     }))
 }
 
-/// Determines machine ingestion state in relation to the power on gate
-/// NotDiscovered - the machine has not been discovered.
-/// WaitingForIngestion - the machine is stuck at the gate, will not be powered on yet.
-/// IngestionMachineCreated - the machine is past the gate and has been ingested.
-/// IngestionMachineNotCreated - the machine is past the gate, but the entry
-/// in the DB hasn't been created yet.
-#[allow(txn_without_commit)]
+/// Reports ingestion state from the BMC owner and the endpoint's pause flag.
 pub(crate) async fn determine_machine_ingestion_state(
     api: &Api,
     request: &rpc::BmcEndpointRequest,
 ) -> Result<tonic::Response<rpc::MachineIngestionStateResponse>, tonic::Status> {
-    // 1. Has it been ingested at all?
-    //.   Look up machine interface by mac address, then find explored endpoint by ip
-    //.   No explored endpoint -> NotDisovered
-    // 2. If yes, do we have an entry in the explored_managed_hosts?
-    //.   Yes -> Has the machine been created?
-    //           Yes -> IngestionMachineCreated
-    //           No -> IngestionMachineNotCreated
-    //.   Nope -> WaitingForIngestion
-
-    let mac_address = MacAddress::from_str(&request.mac_address.clone().ok_or(
-        CarbideError::InvalidArgument("no MAC address suplied".to_string()),
-    )?)
+    let mac_address = MacAddress::from_str(
+        request
+            .mac_address
+            .as_deref()
+            .ok_or_else(|| CarbideError::InvalidArgument("no MAC address suplied".to_string()))?,
+    )
     .map_err(CarbideError::MacAddressParseError)?;
 
-    let mut txn = api.database_connection.begin().await.map_err(|e| {
-        CarbideError::from(DatabaseError::new(
-            "begin determine_machine_ingestion_state",
-            e,
-        ))
-    })?;
-
-    let explored_endpoint = match find_explored_endpoint(&mut txn, &mac_address).await? {
-        FindExploredEndpoint::Found(explored_endpoint) => *explored_endpoint,
-        FindExploredEndpoint::NotFound => {
-            return Ok(tonic::Response::new(rpc::MachineIngestionStateResponse {
-                machine_ingestion_state: rpc::MachineIngestionState::NotDiscovered.into(),
-            }));
-        }
-        FindExploredEndpoint::MoreThanOneEndpoint => {
-            return Err(CarbideError::Internal {
-                message: format!(
-                    "More than one explored enpoint found for MAC {}",
-                    mac_address
-                ),
+    let is_host = |id: MachineId| {
+        matches!(
+            id.machine_type(),
+            MachineType::Host | MachineType::PredictedHost
+        )
+    };
+    let machine_id =
+        db::machine_topology::find_machine_id_by_bmc_mac::<MachineId>(api.pg_pool(), mac_address)
+            .await
+            .map_err(CarbideError::from)?;
+    let state = if machine_id.is_some_and(is_host) {
+        rpc::MachineIngestionState::IngestionMachineCreated
+    } else {
+        match find_explored_endpoint(api.pg_pool(), &mac_address).await? {
+            FindExploredEndpoint::Found(endpoint) => {
+                // The Redfish inventory can match an alternate MAC for the BMC.
+                let owner = db::machine_topology::find_machine_id_by_bmc_ip(
+                    api.pg_pool(),
+                    endpoint.address,
+                )
+                .await
+                .map_err(CarbideError::from)?;
+                if owner.is_some_and(is_host) {
+                    rpc::MachineIngestionState::IngestionMachineCreated
+                } else if owner.is_some()
+                    || endpoint.report.endpoint_type != EndpointType::Bmc
+                    || endpoint.report.is_dpu()
+                    || endpoint.report.is_switch()
+                    || endpoint.report.is_power_shelf()
+                {
+                    rpc::MachineIngestionState::NotDiscovered
+                } else if endpoint.pause_ingestion_and_poweron {
+                    rpc::MachineIngestionState::WaitingForIngestion
+                } else {
+                    rpc::MachineIngestionState::IngestionMachineNotCreated
+                }
             }
-            .into());
+            FindExploredEndpoint::NotFound => rpc::MachineIngestionState::NotDiscovered,
+            FindExploredEndpoint::MoreThanOneEndpoint => {
+                return Err(CarbideError::Internal {
+                    message: format!("more than one explored endpoint found for MAC {mac_address}"),
+                }
+                .into());
+            }
         }
     };
 
-    // now check if we have an entry in explored_managed_hosts
-    let explored_managed_hosts =
-        db::explored_managed_host::find_by_ips(txn.as_mut(), vec![explored_endpoint.address])
-            .await?;
-
-    if !explored_managed_hosts.is_empty() {
-        let machine_created = db::machine::find_id_by_bmc_ip(&mut txn, &explored_endpoint.address)
-            .await
-            .map_err(|e| CarbideError::internal(e.to_string()))?
-            .is_some();
-        if machine_created {
-            Ok(tonic::Response::new(rpc::MachineIngestionStateResponse {
-                machine_ingestion_state: rpc::MachineIngestionState::IngestionMachineCreated.into(),
-            }))
-        } else {
-            Ok(tonic::Response::new(rpc::MachineIngestionStateResponse {
-                machine_ingestion_state: rpc::MachineIngestionState::IngestionMachineNotCreated
-                    .into(),
-            }))
-        }
-    } else {
-        Ok(tonic::Response::new(rpc::MachineIngestionStateResponse {
-            machine_ingestion_state: rpc::MachineIngestionState::WaitingForIngestion.into(),
-        }))
-    }
+    Ok(Response::new(rpc::MachineIngestionStateResponse {
+        machine_ingestion_state: state.into(),
+    }))
 }
 
 pub(crate) async fn allow_ingestion_and_power_on(
@@ -215,9 +202,12 @@ pub(crate) async fn allow_ingestion_and_power_on(
     request: &rpc::BmcEndpointRequest,
 ) -> Result<tonic::Response<()>, tonic::Status> {
     // flip a flag in explored_endpoints and allow a power on
-    let mac_address = MacAddress::from_str(&request.mac_address.clone().ok_or(
-        CarbideError::InvalidArgument("no MAC address suplied".to_string()),
-    )?)
+    let mac_address = MacAddress::from_str(
+        request
+            .mac_address
+            .as_deref()
+            .ok_or_else(|| CarbideError::InvalidArgument("no MAC address suplied".to_string()))?,
+    )
     .map_err(CarbideError::MacAddressParseError)?;
 
     let mut txn = api.txn_begin().await?;
@@ -262,10 +252,10 @@ enum FindExploredEndpoint {
 }
 
 async fn find_explored_endpoint(
-    txn: &mut sqlx::PgConnection,
+    db: impl DbReader<'_>,
     mac_address: &MacAddress,
 ) -> Result<FindExploredEndpoint, CarbideError> {
-    let explored_endpoints = db::explored_endpoints::find_by_mac_address(txn, *mac_address).await?;
+    let explored_endpoints = db::explored_endpoints::find_by_mac_address(db, *mac_address).await?;
 
     let explored_endpoint = match explored_endpoints.len() {
         0 => return Ok(FindExploredEndpoint::NotFound),

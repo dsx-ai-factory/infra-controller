@@ -6,13 +6,13 @@
 package dps
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -52,6 +52,7 @@ type PolicyProvider interface {
 type ResourceGroupProvisioner interface {
 	ValidateAllocation(ctx context.Context, machineIDs []string, powerProfile string) error
 	CreateResourceGroup(ctx context.Context, resourceGroup string, externalID int64) error
+	EnsureResourceGroup(ctx context.Context, resourceGroup string, externalID int64) (bool, error)
 	DeleteResourceGroup(ctx context.Context, resourceGroup string) error
 	AddMachine(ctx context.Context, resourceGroup, machineID, powerProfile string) error
 	AddMachines(ctx context.Context, resourceGroup string, machineIDs []string, powerProfile string) error
@@ -84,7 +85,7 @@ func (c tokenCredentials) GetRequestMetadata(context.Context, ...string) (map[st
 		return nil, fmt.Errorf("read DPS token: %w", err)
 	}
 
-	trimmedToken := strings.TrimSpace(string(token))
+	trimmedToken := string(bytes.TrimSpace(token))
 	if trimmedToken == "" {
 		return nil, fmt.Errorf("DPS token file is empty")
 	}

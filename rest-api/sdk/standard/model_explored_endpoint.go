@@ -25,8 +25,8 @@ var _ MappedNullable = &ExploredEndpoint{}
 // ExploredEndpoint An endpoint discovered and tracked by Site Explorer.
 type ExploredEndpoint struct {
 	// BMC IP address used as the explored endpoint ID.
-	Address string                     `json:"address"`
-	Report  *EndpointExplorationReport `json:"report,omitempty"`
+	Address string                            `json:"address"`
+	Report  NullableEndpointExplorationReport `json:"report"`
 	// Version of the exploration report; increases when the report is updated.
 	ReportVersion string `json:"reportVersion"`
 	// Whether the endpoint will be explored in the next Site Explorer run.
@@ -51,9 +51,10 @@ type _ExploredEndpoint ExploredEndpoint
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredEndpoint(address string, reportVersion string, explorationRequested bool, preingestionState string, lastRedfishBmcReset string, lastIpmitoolBmcReset string, lastRedfishReboot string, lastRedfishPowercycle string, pauseRemediation bool) *ExploredEndpoint {
+func NewExploredEndpoint(address string, report NullableEndpointExplorationReport, reportVersion string, explorationRequested bool, preingestionState string, lastRedfishBmcReset string, lastIpmitoolBmcReset string, lastRedfishReboot string, lastRedfishPowercycle string, pauseRemediation bool) *ExploredEndpoint {
 	this := ExploredEndpoint{}
 	this.Address = address
+	this.Report = report
 	this.ReportVersion = reportVersion
 	this.ExplorationRequested = explorationRequested
 	this.PreingestionState = preingestionState
@@ -97,36 +98,30 @@ func (o *ExploredEndpoint) SetAddress(v string) {
 	o.Address = v
 }
 
-// GetReport returns the Report field value if set, zero value otherwise.
+// GetReport returns the Report field value
+// If the value is explicit nil, the zero value for EndpointExplorationReport will be returned
 func (o *ExploredEndpoint) GetReport() EndpointExplorationReport {
-	if o == nil || IsNil(o.Report) {
+	if o == nil || o.Report.Get() == nil {
 		var ret EndpointExplorationReport
 		return ret
 	}
-	return *o.Report
+
+	return *o.Report.Get()
 }
 
-// GetReportOk returns a tuple with the Report field value if set, nil otherwise
+// GetReportOk returns a tuple with the Report field value
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredEndpoint) GetReportOk() (*EndpointExplorationReport, bool) {
-	if o == nil || IsNil(o.Report) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Report, true
+	return o.Report.Get(), o.Report.IsSet()
 }
 
-// HasReport returns a boolean if a field has been set.
-func (o *ExploredEndpoint) HasReport() bool {
-	if o != nil && !IsNil(o.Report) {
-		return true
-	}
-
-	return false
-}
-
-// SetReport gets a reference to the given EndpointExplorationReport and assigns it to the Report field.
+// SetReport sets field value
 func (o *ExploredEndpoint) SetReport(v EndpointExplorationReport) {
-	o.Report = &v
+	o.Report.Set(&v)
 }
 
 // GetReportVersion returns the ReportVersion field value
@@ -332,9 +327,7 @@ func (o ExploredEndpoint) MarshalJSON() ([]byte, error) {
 func (o ExploredEndpoint) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["address"] = o.Address
-	if !IsNil(o.Report) {
-		toSerialize["report"] = o.Report
-	}
+	toSerialize["report"] = o.Report.Get()
 	toSerialize["reportVersion"] = o.ReportVersion
 	toSerialize["explorationRequested"] = o.ExplorationRequested
 	toSerialize["preingestionState"] = o.PreingestionState
@@ -347,9 +340,21 @@ func (o ExploredEndpoint) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExploredEndpoint) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varExploredEndpoint := _ExploredEndpoint{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredEndpoint)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredEndpoint(varExploredEndpoint)
+
+	return err
+}
+
+func (o *ExploredEndpoint) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"address",
 		"reportVersion",
@@ -363,11 +368,12 @@ func (o *ExploredEndpoint) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredEndpoint")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -375,19 +381,18 @@ func (o *ExploredEndpoint) UnmarshalJSON(data []byte) (err error) {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
 	}
+	if _, exists := allProperties["report"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "report")
+	}
 
 	varExploredEndpoint := _ExploredEndpoint{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varExploredEndpoint)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredEndpoint)
 	if err != nil {
 		return err
 	}
 
 	*o = ExploredEndpoint(varExploredEndpoint)
-
-	return err
+	return nil
 }
 
 type NullableExploredEndpoint struct {

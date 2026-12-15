@@ -126,7 +126,7 @@ impl K8sConfigRepository for RebootAnnotationMock {
     ) -> Result<Option<BTreeMap<String, Vec<u8>>>, DpfError> {
         Ok(None)
     }
-    async fn apply_secret(
+    async fn create_secret_if_absent(
         &self,
         _: &str,
         _: &str,
@@ -168,6 +168,7 @@ async fn test_reboot_annotation_set_check_clear() {
     let node_info = DpuNodeInfo {
         node_id: "host-001".to_string(),
         host_bmc_ip: "192.168.1.1".parse().unwrap(),
+        host_machine_id: "host-machine-001".to_string(),
         device_ids: vec!["dpu-001".to_string()],
         deployment_type: DpuDeploymentType::Bf3,
     };

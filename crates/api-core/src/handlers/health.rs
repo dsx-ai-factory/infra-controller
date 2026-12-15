@@ -31,23 +31,18 @@ pub(crate) async fn list_machine_health_reports(
     api: &Api,
     machine_id: Request<MachineId>,
 ) -> Result<Response<rpc::ListHealthReportResponse>, Status> {
-    let mut txn = api.txn_begin().await?;
-
     let machine_id: MachineId = convert_and_log_machine_id(Some(&machine_id.into_inner()))?;
 
-    let machine = db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default())
+    let machine = db::machine::find_one(api.pg_pool(), &machine_id, MachineSearchConfig::default())
         .await?
         .ok_or_else(|| CarbideError::NotFoundError {
             kind: "machine",
             id: machine_id.to_string(),
         })?;
 
-    txn.commit().await?;
-
     Ok(Response::new(rpc::ListHealthReportResponse {
         health_report_entries: machine
             .health_reports
-            .clone()
             .into_iter()
             .map(|o| HealthReportEntry {
                 report: Some(o.0.into()),
@@ -57,7 +52,7 @@ pub(crate) async fn list_machine_health_reports(
     }))
 }
 
-async fn remove_by_source(
+pub(crate) async fn remove_by_source(
     txn: &mut PgConnection,
     machine_id: MachineId,
     source: String,
@@ -167,15 +162,17 @@ pub(crate) async fn remove_machine_health_report(
 
 /// Shared implementation of the `Find<Type>HealthHistories` RPCs. Each per-type
 /// handler unwraps its request and forwards the object IDs, the target history
-/// table, and the optional inclusive time range; the map returned by
-/// [`db::health_history::find_by_object_ids`] is keyed by the object-id string,
-/// which is what the shared `HealthHistories` response expects.
+/// table, the optional inclusive time range, and the request's page size and
+/// token. A positive page size limits the reply and, on continuation, the token
+/// carries the last record ID from the preceding page.
 pub(crate) async fn find_health_histories<Id, Ts>(
     api: &Api,
     ids: Vec<Id>,
     table_id: db::health_history::HealthHistoryTableId,
     start_time: Option<Ts>,
     end_time: Option<Ts>,
+    page_size: u32,
+    page_token: &str,
 ) -> Result<Response<rpc::HealthHistories>, Status>
 where
     Id: std::fmt::Display,
@@ -203,14 +200,46 @@ where
         .transpose()
         .map_err(|_| CarbideError::InvalidArgument("invalid end_time timestamp".to_string()))?;
 
-    let mut txn = api.txn_begin().await?;
+    let before_id = if page_token.is_empty() {
+        None
+    } else {
+        let id = page_token
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                CarbideError::InvalidArgument("invalid health history page token".into())
+            })?;
+        if page_size == 0 {
+            return Err(CarbideError::InvalidArgument(
+                "page_token requires a positive page_size".into(),
+            )
+            .into());
+        }
+        Some(id)
+    };
+    let page = std::num::NonZeroU32::new(page_size.min(api.runtime_config.max_find_by_ids))
+        .map(|size| db::health_history::HistoryPageRequest { size, before_id });
 
-    let results =
-        db::health_history::find_by_object_ids(&mut txn, table_id, &ids, start_time, end_time)
-            .await?;
-
-    let mut response = rpc::HealthHistories::default();
-    for (object_id, records) in results {
+    let results = db::health_history::find_page_by_object_ids(
+        api.pg_pool(),
+        table_id,
+        &ids,
+        start_time,
+        end_time,
+        page,
+    )
+    .await?;
+    let mut response = rpc::HealthHistories {
+        next_page_token: page.map(|_| {
+            results
+                .next_before_id
+                .map(|id| id.to_string())
+                .unwrap_or_default()
+        }),
+        ..Default::default()
+    };
+    for (object_id, records) in results.histories {
         response.histories.insert(
             object_id,
             ::rpc::forge::HealthHistoryRecords {
@@ -218,8 +247,6 @@ where
             },
         );
     }
-
-    txn.commit().await?;
 
     Ok(Response::new(response))
 }

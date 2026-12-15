@@ -239,7 +239,9 @@ the request and reply for the following registered endpoints:
   `/api/v0/cloud-init/scout/meta-data`.
 - `/api/v0/cloud-init/dpu/user-data` where the deployment uses that consumer.
 
-`/api/v0/cloud-init/tenant/vendor-data` is static and performs no client lookup.
+`/api/v0/cloud-init/tenant/vendor-data`, `/api/v0/cloud-init/scout/vendor-data`,
+and `/api/v0/cloud-init/scout/network-config` are static and perform no client
+lookup.
 
 The qualification must use two isolated FNN VPCs with the same overlay address
 and correlate each request across every listed hop and endpoint. Use a unique

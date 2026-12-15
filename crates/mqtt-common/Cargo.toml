@@ -33,8 +33,10 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+metrics-endpoint = { path = "../metrics-endpoint" }
 carbide-instrument = { path = "../instrument", features = ["test-support"] }
 carbide-test-support = { path = "../test-support" }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

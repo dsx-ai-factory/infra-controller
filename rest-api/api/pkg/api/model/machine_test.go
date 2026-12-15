@@ -152,8 +152,10 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 							Revision: "2CV1L028",
 						},
 						{
-							Model:    "DELLBOSS_VD",
-							Revision: "MV.R00-0",
+							Model:      "DELLBOSS_VD",
+							Revision:   "MV.R00-0",
+							Serial:     "BLOCK-SERIAL-1",
+							DeviceType: "disk",
 						},
 					},
 					DmiData: &corev1.DmiData{
@@ -171,6 +173,9 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 						{
 							Model:       "Dell Ent NVMe CM6 RI 1.92TB",
 							FirmwareRev: "2.1.3",
+							Serial:      "NVME-SERIAL-1",
+							SizeMb:      cutil.GetPtr(uint32(1831420)),
+							PciPath:     cutil.GetPtr("/devices/pci0000:40/0000:40:01.1/0000:41:00.0"),
 						},
 						{
 							Model:       "Dell Ent NVMe CM6 RI 1.92TB",
@@ -317,17 +322,12 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 					},
 				},
 			},
-			BmcInfo: &corev1.BmcInfo{
+			BmcInfo: &corev1.BmcInfo{ //nolint:staticcheck // Exercise compatibility with Core responses before the BMC split.
 				Ip:  cutil.GetPtr("10.100.1.1"),
 				Mac: cutil.GetPtr("00-B0-D0-63-C2-26"),
 			},
 		},
 	}
-
-	// Convert Machine Health info data into health report interface
-	var machineHealth map[string]interface{}
-	machineHealthJSON, _ := json.Marshal(machineInfo1.Machine.GetStatus().GetHealth())
-	_ = json.Unmarshal(machineHealthJSON, &machineHealth)
 
 	dbm := &cdbm.Machine{
 		ID:                       mID,
@@ -341,7 +341,7 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 		ProductName:              cutil.GetPtr("someProductName"),
 		SerialNumber:             cutil.GetPtr(uuid.NewString()),
 		Metadata:                 &cdbm.SiteControllerMachine{Machine: machineInfo1.Machine},
-		Health:                   machineHealth,
+		Health:                   &cdbm.SiteControllerMachineHealth{HealthReport: machineInfo1.Machine.GetStatus().GetHealth()},
 		DefaultMacAddress:        cutil.GetPtr("00:00:00:00:00:00"),
 		Hostname:                 cutil.GetPtr("test.com"),
 		IsInMaintenance:          true,
@@ -487,6 +487,17 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 			assert.Equal(t, *apimi.Metadata.GPUs[0].PciBusId, machineInfo1.Machine.GetStatus().GetDiscoveryInfo().Gpus[0].PciBusId)
 		}
 
+		// Three NVMe devices, then the DELLBOSS block device; the first NVMe disk carries every field.
+		require.Len(t, apimi.Metadata.Disks, 4)
+		assert.Equal(t, APIMachineDisk{
+			Type:    "nvme",
+			Model:   "Dell Ent NVMe CM6 RI 1.92TB",
+			Serial:  "NVME-SERIAL-1",
+			SizeMb:  cutil.GetPtr(uint32(1831420)),
+			PciPath: cutil.GetPtr("/devices/pci0000:40/0000:40:01.1/0000:41:00.0"),
+		}, apimi.Metadata.Disks[0])
+		assert.Equal(t, APIMachineDisk{Type: "disk", Model: "DELLBOSS_VD", Serial: "BLOCK-SERIAL-1"}, apimi.Metadata.Disks[3])
+
 		if apimi.Metadata.NetworkInterfaces != nil {
 			assert.Equal(t, len(apimi.Metadata.NetworkInterfaces), len(machineInfo1.Machine.GetStatus().GetDiscoveryInfo().NetworkInterfaces))
 		}
@@ -574,7 +585,7 @@ func TestMachine_NewAPIMachine(t *testing.T) {
 
 		var fields map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(payload, &fields))
-		for _, field := range []string{"gpus", "networkInterfaces", "infinibandInterfaces"} {
+		for _, field := range []string{"gpus", "disks", "networkInterfaces", "infinibandInterfaces"} {
 			value, found := fields[field]
 			require.True(t, found, "%s must be present", field)
 			assert.JSONEq(t, `[]`, string(value))
@@ -638,19 +649,49 @@ func TestAPIBMCInfo_FromProto(t *testing.T) {
 	}
 }
 
+func TestAPIMachineGPUInfo_FromProto(t *testing.T) {
+	cases := []struct {
+		name    string
+		sku     *string
+		wantSku string
+	}{
+		{name: "renders the SKU as reported by the host BMC", sku: cutil.GetPtr("0x6C070000"), wantSku: `"0x6C070000"`},
+		{name: "renders null when the SKU is not known", wantSku: `null`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gpu := APIMachineGPUInfo{}
+			gpu.FromProto(&corev1.Gpu{Name: "NVIDIA GB300", Sku: tc.sku})
+
+			response, err := json.Marshal(gpu)
+			require.NoError(t, err)
+
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(response, &fields))
+			sku, found := fields["sku"]
+			require.True(t, found)
+			assert.JSONEq(t, tc.wantSku, string(sku))
+		})
+	}
+}
+
 func TestAPIMachineMetadata_FromProto(t *testing.T) {
 	cases := []struct {
 		name               string
 		machine            *corev1.Machine
 		wantLifecycleState *APIMachineLifecycleState
+		wantGPUSkus        []string
 		wantJSON           string
 	}{
 		{
-			name: "missing machine clears metadata",
+			name:        "missing machine clears metadata",
+			wantGPUSkus: []string{},
 			wantJSON: `{
 				"dmiData": null,
 				"bmcInfo": null,
 				"gpus": [],
+				"gpuSkus": [],
+				"disks": [],
 				"networkInterfaces": [],
 				"infinibandInterfaces": [],
 				"lifecycleState": null,
@@ -661,10 +702,37 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 			name:               "missing BMC data remains null",
 			machine:            &corev1.Machine{},
 			wantLifecycleState: &APIMachineLifecycleState{},
+			wantGPUSkus:        []string{},
 			wantJSON: `{
 				"dmiData": null,
 				"bmcInfo": null,
 				"gpus": [],
+				"gpuSkus": [],
+				"disks": [],
+				"networkInterfaces": [],
+				"infinibandInterfaces": [],
+				"lifecycleState": {
+					"value": "",
+					"isAboveSLA": false,
+					"updated": null,
+					"slaSeconds": 0
+				},
+				"lldpNeighbors": []
+			}`,
+		},
+		{
+			name: "GPU SKUs come from the Core status",
+			machine: &corev1.Machine{
+				Status: &corev1.MachineStatus{GpuSkus: []string{"0x6C070000", "0x6D070000"}},
+			},
+			wantLifecycleState: &APIMachineLifecycleState{},
+			wantGPUSkus:        []string{"0x6C070000", "0x6D070000"},
+			wantJSON: `{
+				"dmiData": null,
+				"bmcInfo": null,
+				"gpus": [],
+				"gpuSkus": ["0x6C070000", "0x6D070000"],
+				"disks": [],
 				"networkInterfaces": [],
 				"infinibandInterfaces": [],
 				"lifecycleState": {
@@ -683,6 +751,7 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 				DMIData:              &APIDMIData{},
 				BMCInfo:              &APIBMCInfo{},
 				GPUs:                 []APIMachineGPUInfo{{}},
+				GPUSkus:              []string{"stale"},
 				NetworkInterfaces:    []APIMachineNetworkInterface{{}},
 				InfiniBandInterfaces: []APIMachineInfiniBandInterface{{}},
 				LifecycleState:       &APIMachineLifecycleState{},
@@ -695,6 +764,7 @@ func TestAPIMachineMetadata_FromProto(t *testing.T) {
 			assert.Nil(t, metadata.BMCInfo)
 			assert.NotNil(t, metadata.GPUs)
 			assert.Empty(t, metadata.GPUs)
+			assert.Equal(t, tc.wantGPUSkus, metadata.GPUSkus)
 			assert.NotNil(t, metadata.NetworkInterfaces)
 			assert.Empty(t, metadata.NetworkInterfaces)
 			assert.NotNil(t, metadata.InfiniBandInterfaces)
@@ -846,6 +916,77 @@ func TestMachine_NewAPIMachineScoutVersion(t *testing.T) {
 				assert.Nil(t, value)
 			} else {
 				assert.Equal(t, *tt.want, value)
+			}
+		})
+	}
+}
+
+// TestMachine_DeviceIdJSON proves the wire contract of deviceId on GPU, network
+// and InfiniBand metadata entries along the Machine GET path: stored metadata is
+// decoded with the same codec as the DB column, rendered with includeMetadata,
+// and each deviceId is always present, as null when the Site did not report it.
+func TestMachine_DeviceIdJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		stored  string
+		wantGPU string
+		wantNIC string
+		wantIB  string
+	}{
+		{
+			name: "renders the reported device ids",
+			stored: `{"status": {"discoveryInfo": {
+				"gpus": [{"name": "NVIDIA H100 PCIe", "pciDeviceId": "0x2331"}],
+				"networkInterfaces": [{"macAddress": "02:00:00:00:01:b0", "pciProperties": {"deviceId": "0xa2dc"}}],
+				"infinibandInterfaces": [{"guid": "1070fd0300bd43ac", "pciProperties": {"deviceId": "0x101b"}}]
+			}}}`,
+			wantGPU: `"0x2331"`,
+			wantNIC: `"0xa2dc"`,
+			wantIB:  `"0x101b"`,
+		},
+		{
+			name: "renders null when not reported",
+			stored: `{"status": {"discoveryInfo": {
+				"gpus": [{"name": "NVIDIA H100 PCIe"}],
+				"networkInterfaces": [{"macAddress": "02:00:00:00:01:b0", "pciProperties": {}}],
+				"infinibandInterfaces": [{"guid": "1070fd0300bd43ac", "pciProperties": {}}]
+			}}}`,
+			wantGPU: `null`,
+			wantNIC: `null`,
+			wantIB:  `null`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := &cdbm.SiteControllerMachine{}
+			require.NoError(t, stored.UnmarshalJSON([]byte(tc.stored)))
+
+			apim := NewAPIMachine(&cdbm.Machine{Metadata: stored}, nil, nil, nil, nil, true, true)
+			encoded, err := json.Marshal(apim)
+			require.NoError(t, err)
+
+			var response struct {
+				Metadata struct {
+					GPUs                 []map[string]json.RawMessage `json:"gpus"`
+					NetworkInterfaces    []map[string]json.RawMessage `json:"networkInterfaces"`
+					InfiniBandInterfaces []map[string]json.RawMessage `json:"infinibandInterfaces"`
+				} `json:"metadata"`
+			}
+			require.NoError(t, json.Unmarshal(encoded, &response))
+
+			for section, tt := range map[string]struct {
+				entries []map[string]json.RawMessage
+				want    string
+			}{
+				"gpus":                 {response.Metadata.GPUs, tc.wantGPU},
+				"networkInterfaces":    {response.Metadata.NetworkInterfaces, tc.wantNIC},
+				"infinibandInterfaces": {response.Metadata.InfiniBandInterfaces, tc.wantIB},
+			} {
+				require.Len(t, tt.entries, 1, section)
+				deviceId, found := tt.entries[0]["deviceId"]
+				require.True(t, found, "%s must render deviceId", section)
+				assert.JSONEq(t, tt.want, string(deviceId), section)
 			}
 		})
 	}

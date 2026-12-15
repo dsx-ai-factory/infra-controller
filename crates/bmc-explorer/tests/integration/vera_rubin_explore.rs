@@ -14,7 +14,9 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+use bmc_explorer::hw::HwType;
 use bmc_explorer::nv_generate_exploration_report;
+use bmc_explorer::test_support::detect_hw_type;
 use bmc_mock::test_support;
 use model::site_explorer::EndpointType;
 use tokio::test;
@@ -28,6 +30,13 @@ use crate::common;
 async fn explore_nvidia_dgx_vr_and_generate_machine_id() {
     let h = test_support::nvidia_dgx_vr_host_bmc().await;
     let config = common::explorer_config();
+
+    assert_eq!(
+        detect_hw_type(h.service_root.clone(), &config)
+            .await
+            .unwrap(),
+        Some(HwType::VeraRubin),
+    );
 
     let mut report = nv_generate_exploration_report(h.service_root.clone(), &config)
         .await
@@ -177,6 +186,47 @@ async fn additional_systems_do_not_fetch_linked_inventory() {
             .iter()
             .all(|rule| rule.remaining == Some(1))
     );
+}
+
+/// A host listed before an HGX baseboard that also links a BIOS, as when the
+/// HMC aggregates one onto it, stays the primary system.
+#[test]
+async fn host_listed_before_baseboard_with_bios_stays_primary() {
+    use bmc_mock::injection::{Action, Rule, Selector};
+    use serde_json::json;
+    let h = test_support::nvidia_dgx_vr_host_bmc().await;
+    h.state.injection.put(vec![
+        Rule {
+            id: "host-listed-first".into(),
+            selector: Selector::OdataId("/redfish/v1/Systems".into()),
+            action: Action::JsonMerge(json!({"Members": [
+                {"@odata.id": "/redfish/v1/Systems/System_0"},
+                {"@odata.id": "/redfish/v1/Systems/HGX_Baseboard_0"}
+            ]})),
+            remaining: None,
+        },
+        Rule {
+            id: "baseboard-bios-link".into(),
+            selector: Selector::OdataId("/redfish/v1/Systems/HGX_Baseboard_0".into()),
+            action: Action::JsonMerge(json!({
+                "Bios": {"@odata.id": "/redfish/v1/Systems/System_0/Bios"}
+            })),
+            remaining: None,
+        },
+    ]);
+    let service_root = h.service_root.as_ref().clone().restrict_expand().into();
+    let report = nv_generate_exploration_report(service_root, &common::explorer_config())
+        .await
+        .unwrap();
+    assert_eq!(
+        report
+            .systems
+            .iter()
+            .map(|system| system.id.as_str())
+            .collect::<Vec<_>>(),
+        ["System_0", "HGX_Baseboard_0"]
+    );
+    assert_ne!(report.systems[0].boot_order, None);
 }
 
 #[test]

@@ -87,7 +87,7 @@ fn classify(error: &ClientApiError) -> Disposition {
 
 /// Delay nico-api asked for on an admission rejection, clamped to the
 /// advertised admission backoff range.
-fn pushback_delay(error: &ClientApiError) -> Option<Duration> {
+pub(crate) fn pushback_delay(error: &ClientApiError) -> Option<Duration> {
     let ClientApiError::InvocationError(status) = error else {
         return None;
     };
@@ -175,6 +175,8 @@ pub struct RackGroupIntent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberIntent {
+    /// Rack-unit (U) position of this simulated member.
+    pub position: u32,
     pub r#type: String,
     pub manufacturer: String,
     pub id: String,
@@ -267,12 +269,17 @@ impl RackIntent {
             .racks
             .into_iter()
             .flat_map(|rack| rack.members)
-            .map(|member| MemberIntent {
-                r#type: member.r#type,
-                manufacturer: member.manufacturer,
-                id: member.id,
+            .map(|member| {
+                Ok(MemberIntent {
+                    position: member
+                        .position
+                        .ok_or_else(|| eyre::eyre!("simulated member is missing position"))?,
+                    r#type: member.r#type,
+                    manufacturer: member.manufacturer,
+                    id: member.id,
+                })
             })
-            .collect();
+            .collect::<eyre::Result<Vec<_>>>()?;
         Ok(Self {
             rack_id: rack.rack_id.to_string(),
             rack_profile_id: rack.rack_profile_id.to_string(),
@@ -301,6 +308,7 @@ impl RackIntent {
             .members
             .iter()
             .map(|member| ExpectedRackGroupMember {
+                position: Some(member.position),
                 r#type: member.r#type.clone(),
                 manufacturer: member.manufacturer.clone(),
                 id: member.id.clone(),
@@ -352,7 +360,9 @@ impl DeviceRecord {
                 shelf_serial_number: self.serial.clone(),
                 rack_id,
             },
-            DeviceKind::Dpu => eyre::bail!("DPU {} has no expected record", self.bmc_mac),
+            DeviceKind::Dpu => {
+                eyre::bail!("DPU {} has no expected record", self.bmc_mac);
+            }
         })
     }
 }
@@ -1241,6 +1251,12 @@ mod tests {
     async fn registration_uses_existing_group() {
         let rack = rack_registration();
         let own_group = rack.expected_rack_group().unwrap();
+        let indexes: Vec<_> = own_group.racks[0]
+            .members
+            .iter()
+            .map(|member| member.position)
+            .collect();
+        assert_eq!(indexes, [Some(11), Some(19), Some(1)]);
         let mut site_group = own_group.clone();
         site_group.rack_group_id = Some(RackGroupId::new("site-group"));
         let rack_record = |group| ExpectedRecord::Rack {

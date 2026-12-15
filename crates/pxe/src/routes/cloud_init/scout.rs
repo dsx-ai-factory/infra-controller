@@ -31,7 +31,6 @@ use axum::Router;
 use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::routing::get;
-use carbide_instrument::emit;
 use serde::Serialize;
 
 use crate::STATIC_URL_PREFIX;
@@ -218,7 +217,7 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
     let snippet_urls = match scan_snippet_dir(&state.static_dir) {
         SnippetScan::Found(names) => {
             let base_url = snippet_base_url(&machine, &state);
-            emit(PxeBootOutcome {
+            state.instrumentation.emit(PxeBootOutcome {
                 endpoint: ENDPOINT,
                 reason: OutcomeReason::Ok,
             });
@@ -228,14 +227,14 @@ async fn user_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
                 .collect()
         }
         SnippetScan::NotConfigured => {
-            emit(PxeBootOutcome {
+            state.instrumentation.emit(PxeBootOutcome {
                 endpoint: ENDPOINT,
                 reason: OutcomeReason::InstructionsEmpty,
             });
             Vec::new()
         }
         SnippetScan::Unreadable(error) => {
-            emit(PxeSnippetDirectoryUnreadable {
+            state.instrumentation.emit(PxeSnippetDirectoryUnreadable {
                 endpoint: ENDPOINT,
                 reason: OutcomeReason::SnippetDirectoryUnreadable,
                 error,
@@ -277,7 +276,7 @@ async fn meta_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
         },
     };
 
-    emit(PxeBootOutcome {
+    state.instrumentation.emit(PxeBootOutcome {
         endpoint: ENDPOINT,
         reason: OutcomeReason::Ok,
     });
@@ -293,8 +292,8 @@ async fn meta_data(machine: Machine, state: State<AppState>) -> impl IntoRespons
 }
 
 /// Builds the route table for the Scout discovery datasource served under
-/// `path_prefix`: `user-data` and `meta-data`. `vendor-data` is absent because
-/// NoCloud treats it as optional and this path has nothing to put in it.
+/// `path_prefix`. Return empty optional documents to avoid NoCloud retries
+/// on missing `vendor-data` and `network-config` endpoints.
 pub(crate) fn get_router(path_prefix: &str) -> Router<AppState> {
     Router::new()
         .route(
@@ -304,6 +303,14 @@ pub(crate) fn get_router(path_prefix: &str) -> Router<AppState> {
         .route(
             format!("{}/{}", path_prefix, "meta-data").as_str(),
             get(meta_data),
+        )
+        .route(
+            format!("{}/{}", path_prefix, "vendor-data").as_str(),
+            get(|| async {}),
+        )
+        .route(
+            format!("{}/{}", path_prefix, "network-config").as_str(),
+            get(|| async {}),
         )
 }
 
@@ -452,7 +459,7 @@ mod tests {
     #[test]
     fn snippet_base_url_prefers_the_machines_override() {
         let mut state = test_app_state();
-        state.runtime_config.static_pxe_url = "http://nginx-cache.forge".to_string();
+        state.runtime_config.static_pxe_url = Some("http://nginx-cache.forge".to_string());
 
         let mut machine = machine_with_interface(None);
         assert_eq!(
@@ -467,9 +474,10 @@ mod tests {
     /// An unconfigured site is a served, counted outcome rather than an error.
     #[tokio::test]
     async fn user_data_without_snippets_counts_instructions_empty() {
-        let metrics = MetricsCapture::start();
+        let state = test_app_state();
+        let metrics = MetricsCapture::for_registry(&state.otel_metrics.registry);
 
-        let _ = user_data(machine_with_interface(None), State(test_app_state())).await;
+        let _ = user_data(machine_with_interface(None), State(state.clone())).await;
 
         assert_eq!(
             metrics.counter_delta(
@@ -488,14 +496,15 @@ mod tests {
         let interface_id = "91609f10-c91d-470d-a260-6293ea0c1234";
         let host_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg";
         for (metadata_id, expected_id) in [(None, interface_id), (Some(host_id), host_id)] {
-            let metrics = MetricsCapture::start();
+            let state = test_app_state_with_templates();
+            let metrics = MetricsCapture::for_registry(&state.otel_metrics.registry);
             let mut machine = machine_with_interface(Some(interface_id));
             machine.instructions.metadata =
                 metadata_id.map(|instance_id| forge::CloudInitMetaData {
                     instance_id: instance_id.to_string(),
                     ..Default::default()
                 });
-            let response = meta_data(machine, State(test_app_state_with_templates()))
+            let response = meta_data(machine, State(state.clone()))
                 .await
                 .into_response();
 
@@ -564,10 +573,6 @@ mod tests {
     /// test proving the scan and the template are wired together.
     #[tokio::test]
     async fn user_data_serves_an_include_list_of_the_configured_snippets() {
-        // Takes the lock that keeps other tests' exact counter deltas meaningful,
-        // since driving a handler emits into the shared registry.
-        let _metrics = MetricsCapture::start();
-
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(SNIPPET_SUBDIR);
         std::fs::create_dir_all(&dir).unwrap();
@@ -579,43 +584,50 @@ mod tests {
         let mut state = test_app_state_with_templates();
         state.static_dir = root.path().to_str().unwrap().to_string();
 
-        let response = user_data(machine_with_interface(None), State(state))
-            .await
-            .into_response();
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let body = String::from_utf8(body.to_vec()).unwrap();
+        for (pxe_url_override, expected_base) in [
+            (None, "http://carbide-pxe.forge"),
+            (
+                Some("http://boot.example:8080/"),
+                "http://boot.example:8080",
+            ),
+        ] {
+            let mut machine = machine_with_interface(None);
+            machine.instructions.pxe_url_override = pxe_url_override.map(str::to_owned);
 
-        assert!(
-            body.starts_with("#include\n"),
-            "a configured site must get an #include document, got:\n{body}"
-        );
+            let response = user_data(machine, State(state.clone()))
+                .await
+                .into_response();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
 
-        let first =
-            format!("http://carbide-pxe.forge{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/10-first.yaml");
-        let second =
-            format!("http://carbide-pxe.forge{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/20-second.yaml");
-        assert!(body.contains(&first), "missing {first} in:\n{body}");
-        assert!(body.contains(&second), "missing {second} in:\n{body}");
-        assert!(
-            body.find(&first).unwrap() < body.find(&second).unwrap(),
-            "snippets must be listed in filename order, got:\n{body}"
-        );
+            assert!(
+                body.starts_with("#include\n"),
+                "a configured site must get an #include document, got:\n{body}"
+            );
 
-        // Operator documentation ships with the list, not only the no-op form.
-        assert!(body.contains("DO NOT REBOOT FROM A SNIPPET."));
-        assert!(body.contains("NO SECRETS."));
+            let first =
+                format!("{expected_base}{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/10-first.yaml");
+            let second =
+                format!("{expected_base}{STATIC_URL_PREFIX}/{SNIPPET_SUBDIR}/20-second.yaml");
+            assert!(body.contains(&first), "missing {first} in:\n{body}");
+            assert!(body.contains(&second), "missing {second} in:\n{body}");
+            assert!(
+                body.find(&first).unwrap() < body.find(&second).unwrap(),
+                "snippets must be listed in filename order, got:\n{body}"
+            );
+
+            // Operator documentation ships with the list, not only the no-op form.
+            assert!(body.contains("DO NOT REBOOT FROM A SNIPPET."));
+            assert!(body.contains("NO SECRETS."));
+        }
     }
 
     /// A discovery host is told its own name, so console and log lines can be
     /// attributed to a machine rather than to another host called `scout`.
     #[tokio::test]
     async fn meta_data_serves_the_interface_hostname_as_local_hostname() {
-        // Takes the lock that keeps other tests' exact counter deltas meaningful,
-        // since driving a handler emits into the shared registry.
-        let _metrics = MetricsCapture::start();
-
         let response = meta_data(
             machine_with_hostname("node-17"),
             State(test_app_state_with_templates()),
@@ -637,10 +649,6 @@ mod tests {
     /// empty one, leaving cloud-init to derive a hostname itself.
     #[tokio::test]
     async fn meta_data_omits_local_hostname_when_the_interface_has_none() {
-        // Takes the lock that keeps other tests' exact counter deltas meaningful,
-        // since driving a handler emits into the shared registry.
-        let _metrics = MetricsCapture::start();
-
         let response = meta_data(
             machine_with_interface(None),
             State(test_app_state_with_templates()),

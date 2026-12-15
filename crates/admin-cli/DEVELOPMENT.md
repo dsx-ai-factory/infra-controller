@@ -19,7 +19,7 @@ Each command group lives in its own module directory under `src/`. Within
 that directory, each leaf command (show, list, delete, etc.) gets its own
 subdirectory with a consistent three-file structure:
 
-```
+```text
 src/
 └── my_command/
     ├── mod.rs          # Cmd enum with #[derive(Dispatch)].
@@ -251,6 +251,12 @@ impl Run for Args {
     }
 }
 ```
+
+When `ctx.config.extended` changes a command's output, add
+`#[command(defer = crate::cfg::cli_options::show_extended)]` to its command variant.
+When `ctx.config.sort_by` changes its output, add
+`#[command(defer = crate::cfg::cli_options::show_sort_by)]` to the variant.
+Both flags parse before, between, or after subcommands, including where help omits them.
 
 ## Creating a New Subcommand
 

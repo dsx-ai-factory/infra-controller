@@ -11,8 +11,7 @@ through NICo
 
 ```text
 nico-admin-cli backend rms get-job-status <--job-id>
-[--include-child-job-states] [--extended] [--sort-by]
-[-h|--help]
+[--include-child-job-states] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -36,27 +35,9 @@ RMS job identifier to inspect
 
 Include child job records; omitted returns only the requested job
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

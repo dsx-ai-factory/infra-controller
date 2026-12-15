@@ -202,7 +202,7 @@ issuers:
         audiences: ["tenant-client-a", "tenant-client-b"]
 ```
 
-For `automation-org`, the token must contain `automation-client-a`. For `tenant-org`, either `tenant-client-a` or `tenant-client-b` is sufficient. The service-account mapping requires disconnected mode.
+For `automation-org`, the token must contain `automation-client-a`. For `tenant-org`, either `tenant-client-a` or `tenant-client-b` is sufficient. In disconnected mode, this is the only service-account mapping allowed.
 
 When issuer-level and mapping audiences are both configured, they are independent gates:
 
@@ -404,6 +404,7 @@ keycloak:
   clientID: nico-cloud
   clientSecretPath: /var/secrets/keycloak/client-secret
   serviceAccount: true
+  serviceAccountOrgs: [ncx]
 ```
 
 Key fields:
@@ -414,7 +415,10 @@ Key fields:
 - `realm` is the Keycloak realm.
 - `clientID` is the OAuth client ID.
 - `clientSecretPath` is the file path where the client secret is mounted.
-- `serviceAccount` enables service account features.
+- `serviceAccount` enables service account features. When set to `true`, a `client_credentials` token that holds both `PROVIDER_ADMIN` and `TENANT_ADMIN` in an org listed in `serviceAccountOrgs` is accepted as a service account for that org. When set to `false`, no token is treated as a service account. Defaults to `false`.
+- `serviceAccountOrgs` lists the only orgs whose clients can be service accounts, compared in lowercase. A client holding both roles in an org that isn't listed is not a service account. It is required when `serviceAccount` is `true`, otherwise the API fails to start. In disconnected mode it must list exactly one org, since a disconnected deployment has a single Site that only one org can claim.
+
+Any client in the realm can use `client_credentials` tokens. Like a user token, each one needs a role in the requested org, and its roles decide what it can do. Only the service account described above is set up as its org's own Provider and Tenant.
 
 Create the client secret in Kubernetes before enabling Keycloak:
 
@@ -426,6 +430,21 @@ kubectl create secret generic keycloak-client-secret \
 ```
 
 For Helm deployments, set `secrets.keycloakClientSecret` if the secret name differs from `keycloak-client-secret`. For Kustomize deployments, ensure the REST API Deployment mounts the secret at the path configured by `keycloak.clientSecretPath`.
+
+#### Browser Login Flow
+
+The REST API runs the authorization code flow with PKCE on behalf of a backend-for-frontend (BFF). The BFF owns the browser session, the REST API does not keep any login state.
+
+1. The BFF calls `POST /auth/login` with `email` and `redirectUri`. The response carries `authURL`, `state` and `codeVerifier`.
+2. The BFF stores `state` and `codeVerifier` in the session of the browser that started the login, then redirects the browser to `authURL`. `codeVerifier` must stay on the server side and must never be placed in a URL or sent to the browser.
+3. Keycloak redirects the browser back to `redirectUri` with `code` and `state`. The BFF compares that `state` with the one in the browser's session, and removes both stored values so they can't be used twice.
+4. The BFF calls `POST /auth/callback` with `code`, `redirectUri`, `state` and `codeVerifier`.
+
+The REST API signs `state` over `redirectUri` and the S256 challenge of `codeVerifier`, and it is valid for `15m`. The callback returns `400` when `state` was not issued by the REST API, has expired, was issued for a different `redirectUri`, or does not match `codeVerifier`, and it does so before the code is sent to Keycloak. A callback from a browser session that did not start the login has no matching `codeVerifier`, so a code and `state` from someone else's login are rejected. `401` means Keycloak refused the code.
+
+Set the Keycloak client's `pkce.code.challenge.method` attribute to `S256` (Proof Key for Code Exchange Code Challenge Method in the admin console), so Keycloak also refuses an authorization request without a challenge. The realm imports in `helm-prereqs/keycloak/` and `rest-api/deploy/kustomize/base/keycloak/` set it. An existing realm is not re-imported, so set it on the client by hand. Every application that uses this client's authorization code flow must then send a challenge.
+
+A BFF that generates its own `state`, or does not send `codeVerifier`, gets `400` on every callback. Deploy a BFF that follows the steps above together with this REST API version. Logins that are in flight during the upgrade fail and have to be started again.
 
 If Keycloak is exposed through an ingress, only expose the public endpoints required for authentication and key discovery:
 
@@ -443,7 +462,7 @@ Use these rules when reviewing a configuration before rollout:
 - The same issuer URL can only appear once.
 - Static `orgName` values must be unique across all issuers.
 - Static mappings require `orgDisplayName`.
-- Service account mappings are limited to one total in disconnected mode, or one per issuer URL in connected mode.
+- In disconnected mode, only one service account mapping is allowed across all issuers.
 - Dynamic organization mappings are limited to one across all issuers.
 - Dynamic organizations cannot claim statically configured organization names.
 - Roles must be `TENANT_ADMIN`, `PROVIDER_ADMIN`, or both.

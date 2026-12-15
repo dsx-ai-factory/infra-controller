@@ -40,7 +40,7 @@ type VpcCreateRequest struct {
 	RoutingProfile NullableString `json:"routingProfile,omitempty"`
 	// Routing-profile properties to overlay on the resolved named profile. Only supported for FNN VPCs and requires `TargetedInstanceCreation` to be effective for the Tenant at the VPC's Site. `routingProfile` may be omitted when the Site and Tenant configuration select a named profile.
 	RoutingProfileOverrides NullableVpcRoutingProfileOverrides `json:"routingProfileOverrides,omitempty"`
-	// Power resource group to associate with the VPC. A non-empty value requires the Site's `dpsPowerManagement` capability to be `true`.
+	// Power resource group to associate with the VPC. A non-empty value requires the Site's `dpsPowerManagement` capability to be `true` and REST DPS power provisioning to be enabled.
 	PowerResourceGroup NullableString `json:"powerResourceGroup,omitempty"`
 	// ID of the Network Security Group to attach to the VPC
 	NetworkSecurityGroupId NullableString `json:"networkSecurityGroupId,omitempty"`
@@ -614,28 +614,6 @@ func (o VpcCreateRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"siteId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varVpcCreateRequest := _VpcCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -648,6 +626,37 @@ func (o *VpcCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = VpcCreateRequest(varVpcCreateRequest)
 
 	return err
+}
+
+func (o *VpcCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"siteId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varVpcCreateRequest := _VpcCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcCreateRequest(varVpcCreateRequest)
+	return nil
 }
 
 type NullableVpcCreateRequest struct {

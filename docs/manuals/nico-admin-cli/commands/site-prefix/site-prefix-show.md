@@ -12,8 +12,7 @@ nico-admin-cli-site-prefix-show - List SitePrefixes or show one by ID
 nico-admin-cli site-prefix show [--tenant-organization-id]
 [--authority] [--routing-scope] [--lifecycle-state]
 [--prefix] [--contains] [--contained-by]
-[--extended] [--sort-by] [-h|--help]
-[SITE_PREFIX_ID]
+[-h|--help] [SITE_PREFIX_ID]
 ```
 
 ## DESCRIPTION
@@ -70,27 +69,9 @@ Return SitePrefixes that contain this prefix
 
 Return SitePrefixes contained by this prefix
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 [*SITE_PREFIX_ID*]
 

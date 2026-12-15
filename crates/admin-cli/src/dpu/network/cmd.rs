@@ -15,14 +15,15 @@
  * limitations under the License.
  */
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use ::rpc::admin_cli::OutputFormat;
 use ::rpc::forge::{AddressFamily, FlatInterfaceConfig, ManagedHostNetworkConfigResponse};
 use carbide_uuid::machine::{DpuMachineId, MachineId};
-use prettytable::{Table, format, row};
+use prettytable::{Cell, Row, Table, format, row};
 
 use crate::async_write;
-use crate::errors::CarbideCliResult;
+use crate::errors::{CarbideCliError, CarbideCliResult};
 use crate::machine::network::Args as NetworkCommand;
 use crate::rpc::ApiClient;
 
@@ -50,8 +51,6 @@ fn deny_prefix(config: &ManagedHostNetworkConfigResponse) -> String {
     deny_prefixes.join("\n")
 }
 
-// This diagnostic view preserves the compatibility fields exposed to older agents.
-#[allow(deprecated)]
 async fn show_dpu_network_config(
     api_client: &ApiClient,
     output_file: &mut Box<dyn tokio::io::AsyncWrite + Unpin>,
@@ -59,6 +58,16 @@ async fn show_dpu_network_config(
     output_format: OutputFormat,
 ) -> CarbideCliResult<()> {
     let config = api_client.0.get_managed_host_network_config(dpu_id).await?;
+    render_dpu_network_config(&config, output_file, output_format).await
+}
+
+// This diagnostic view preserves the compatibility fields exposed to older agents.
+#[allow(deprecated)]
+async fn render_dpu_network_config(
+    config: &ManagedHostNetworkConfigResponse,
+    output_file: &mut Box<dyn tokio::io::AsyncWrite + Unpin>,
+    output_format: OutputFormat,
+) -> CarbideCliResult<()> {
     match output_format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string(&config)?);
@@ -90,6 +99,7 @@ async fn show_dpu_network_config(
             ]);
             table.add_row(row!["Config Version", config.managed_host_config_version]);
             table.add_row(row!["Use Admin Network", config.use_admin_network]);
+            table.add_row(row!["PXE Service URL", config.nico_pxe_service_url()]);
             table.add_row(row![
                 "Instance Config Version",
                 config.instance_network_config_version
@@ -112,7 +122,7 @@ async fn show_dpu_network_config(
             table.add_row(row!["VPC VNI", config.vpc_vni()]);
             table.add_row(row!["Internet L3 VNI", config.internet_l3_vni()]);
             table.add_row(row!["Route Servers", config.route_servers.join(", ")]);
-            table.add_row(row!["Deny Prefixes", deny_prefix(&config)]);
+            table.add_row(row!["Deny Prefixes", deny_prefix(config)]);
             table.add_row(row!["Network Pinger", config.dpu_network_pinger_type()]);
             table.add_row(row!["Host Interface ID", config.host_interface_id()]);
             table.add_row(row![
@@ -171,20 +181,22 @@ async fn show_dpu_network_config(
                 table.add_row(row!["Prefix", tintf.prefix()]);
                 table.add_row(row!["Is L2 Segment", tintf.is_l2_segment]);
                 table.add_row(row!["FQDN", tintf.fqdn]);
-                table.add_row(row!["VPC Prefixes", tintf.vpc_prefixes.join(", ")]);
-                table.add_row(row![
-                    "VPC Peer Prefixes",
-                    tintf.vpc_peer_prefixes.join(", ")
-                ]);
-                table.add_row(row![
-                    "VPC Peer VNIs",
-                    tintf
-                        .vpc_peer_vnis
-                        .iter()
-                        .map(|vni| vni.to_string())
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                ]);
+                table.add_row(Row::new(vec![
+                    Cell::new("VPC Prefixes"),
+                    Cell::new(&tintf.vpc_prefixes.join(", ")),
+                ]));
+                table.add_row(Row::new(vec![
+                    Cell::new("VPC Peer Prefixes"),
+                    Cell::new(&tintf.vpc_peer_prefixes.join(", ")),
+                ]));
+                let mut vnis = String::new();
+                for (index, vni) in tintf.vpc_peer_vnis.iter().enumerate() {
+                    if index != 0 {
+                        vnis.push_str(", ");
+                    }
+                    write!(vnis, "{vni}")?;
+                }
+                table.add_row(Row::new(vec![Cell::new("VPC Peer VNIs"), Cell::new(&vnis)]));
                 table.add_row(row!["VPC VNI", tintf.vpc_vni]);
                 table.add_row(row!["SVI IP", tintf.svi_ip()]);
                 table.add_row(row!["Tenant VRF Loopback", tintf.tenant_vrf_loopback_ip()]);
@@ -194,8 +206,8 @@ async fn show_dpu_network_config(
                 async_write!(output_file, "{}", table)?;
             }
         }
-        _ => {
-            todo!()
+        OutputFormat::Csv => {
+            return Err(CarbideCliError::NotImplemented(output_format.to_string()));
         }
     }
 
@@ -309,9 +321,12 @@ pub(crate) async fn show_dpu_status(
                         probe_alerts.push('\n');
                     }
                     if let Some(target) = &alert.target {
-                        probe_alerts += &format!("{} [Target: {}]", alert.id, target)
+                        probe_alerts.push_str(alert.id.as_str());
+                        probe_alerts.push_str(" [Target: ");
+                        probe_alerts.push_str(target);
+                        probe_alerts.push(']');
                     } else {
-                        probe_alerts += &alert.id.to_string();
+                        probe_alerts += alert.id.as_str();
                     }
                 }
             }
@@ -322,13 +337,38 @@ pub(crate) async fn show_dpu_status(
                     .unwrap_or_default(),
                 st.network_config_version.unwrap_or_default(),
                 health
-                    .map(|health| health.alerts.is_empty().to_string())
-                    .unwrap_or_else(|| "unknown".to_string()),
+                    .map(|health| if health.alerts.is_empty() {
+                        "true"
+                    } else {
+                        "false"
+                    })
+                    .unwrap_or("unknown"),
                 probe_alerts,
-                st.dpu_agent_version.unwrap_or("".to_string())
+                st.dpu_agent_version.unwrap_or_default()
             ]);
         }
         async_write!(output_file, "{}", table)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn render_dpu_network_config_rejects_csv_output_format() {
+        let mut output: Box<dyn tokio::io::AsyncWrite + Unpin> = Box::new(tokio::io::sink());
+        let err = render_dpu_network_config(
+            &ManagedHostNetworkConfigResponse::default(),
+            &mut output,
+            OutputFormat::Csv,
+        )
+        .await
+        .expect_err("CSV output format should return an error instead of panicking");
+        assert!(
+            matches!(err, CarbideCliError::NotImplemented(ref fmt) if fmt == "CSV output format"),
+            "unexpected error: {err:?}"
+        );
+    }
 }

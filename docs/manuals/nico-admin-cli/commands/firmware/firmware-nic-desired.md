@@ -15,7 +15,7 @@ nico-admin-cli firmware nic desired [OPTIONS] <HOST>
 
 ## DESCRIPTION
 
-Read desired NIC firmware for a host using Cores stored Scout
+Read desired NIC firmware for a host using Core's stored Scout
 observation. This command does not contact Scout, fetch artifacts,
 change selections, flash firmware, or change readiness. Reported
 identities and timestamps do not prove physical-card identity,
@@ -38,7 +38,7 @@ malformed or unsupported Core response fails the entire read without a
 partial report. Warnings identify saved card selectors absent from the
 observation, including when no observation exists. Without an
 observation, the report has no targets and does not check an allocation
-profiles existence.
+profile's existence.
 
 Use --format ascii-table (default), csv, json, or yaml and --output PATH
 before the firmware subcommand. JSON/YAML contains observed_at, targets
@@ -56,7 +56,7 @@ JSON/YAML. Missing table values are blank.
 
 Output defaults to stdout. --output requires a path that does not exist;
 the file is created before the operation, even if the operation later
-fails. --sort-by and --extended have no effect.
+fails.
 
 ## OPTIONS
 
@@ -66,27 +66,9 @@ Optional case-sensitive profile ID for a machine-wide allocation
 preview; nonempty without surrounding whitespace or controls; omission
 uses saved selections
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<HOST>`
 

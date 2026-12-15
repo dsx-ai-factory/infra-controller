@@ -22,9 +22,10 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::DatabaseError;
+use crate::db_read::DbReader;
 
 pub async fn list(
-    txn: &mut PgConnection,
+    conn: impl DbReader<'_>,
     tenant_organization_id: Option<TenantOrganizationId>,
 ) -> Result<Vec<OsImage>, DatabaseError> {
     if let Some(tenant_organization_id) = tenant_organization_id {
@@ -34,8 +35,8 @@ pub async fn list(
             OsImage::db_aliased_table(),
         );
         sqlx::query_as(sqlx::AssertSqlSafe(query))
-            .bind(tenant_organization_id.to_string())
-            .fetch_all(txn)
+            .bind(tenant_organization_id)
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::new("os_images All", e))
     } else {
@@ -45,13 +46,13 @@ pub async fn list(
             OsImage::db_aliased_table(),
         );
         sqlx::query_as(sqlx::AssertSqlSafe(query))
-            .fetch_all(txn)
+            .fetch_all(conn)
             .await
             .map_err(|e| DatabaseError::new("os_images All", e))
     }
 }
 
-pub async fn get(txn: &mut PgConnection, os_image_id: Uuid) -> Result<OsImage, DatabaseError> {
+pub async fn get(conn: impl DbReader<'_>, os_image_id: Uuid) -> Result<OsImage, DatabaseError> {
     let query = format!(
         "SELECT {} FROM {} WHERE l.id = $1",
         OsImage::db_aliased_columns(),
@@ -59,7 +60,7 @@ pub async fn get(txn: &mut PgConnection, os_image_id: Uuid) -> Result<OsImage, D
     );
     sqlx::query_as(sqlx::AssertSqlSafe(query))
         .bind(os_image_id)
-        .fetch_one(txn)
+        .fetch_one(conn)
         .await
         .map_err(|e| DatabaseError::new("os_images All", e))
 }
@@ -150,7 +151,7 @@ async fn persist(
             .bind(&value.attributes.description)
             .bind(&value.attributes.source_url)
             .bind(&value.attributes.digest)
-            .bind(value.attributes.tenant_organization_id.to_string())
+            .bind(&value.attributes.tenant_organization_id)
             .bind(&value.attributes.auth_type)
             .bind(&value.attributes.auth_token)
             .bind(&value.attributes.rootfs_id)
@@ -176,6 +177,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     const EXPAND_BOOT_DISK_MIGRATION: &str =
         include_str!("../migrations/20260828202227_expand_os_image_boot_disk.sql");
@@ -190,7 +192,7 @@ mod tests {
 
         // Keep the API connection and its prepared statements while another
         // connection applies the schema change, just as a migration would.
-        let mut migration = pool.begin().await?;
+        let mut migration = pool.txn_begin().await?;
         sqlx::raw_sql(
             "SET LOCAL lock_timeout = '5s';
              ALTER TABLE os_images ADD COLUMN test_added_column text;",
@@ -206,7 +208,7 @@ mod tests {
     async fn exercise_os_image_queries(
         connection: &mut PgConnection,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = connection.begin().await?;
+        let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
         let mut expected = OsImage {
             attributes: OsImageAttributes {
                 id: Uuid::new_v4(),
@@ -269,6 +271,54 @@ mod tests {
         // Roll back the fixture so both passes decode an inserted row.
         // The connection retains its prepared statements after the rollback.
         txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn name_length_migration_preserves_existing_image(
+        pool: PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        sqlx::query("ALTER TABLE os_images ALTER COLUMN name TYPE VARCHAR(64)")
+            .execute(&pool)
+            .await?;
+        let id = Uuid::new_v4();
+        let original_name = "a".repeat(64);
+        sqlx::query(
+            "INSERT INTO os_images (id, name, source_url, digest, organization_id, capacity)
+             VALUES ($1, $2, 'https://example.invalid/image', 'sha256:test', 'test-organization', 0)",
+        )
+        .bind(id)
+        .bind(&original_name)
+        .execute(&pool)
+        .await?;
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261211180954_os_image_name_length.sql"
+        ))
+        .execute(&pool)
+        .await?;
+
+        let mut txn = pool.txn_begin().await?;
+        let image = get(&mut txn, id).await?;
+        assert_eq!(image.attributes.name.as_ref(), Some(&original_name));
+        let long_name = "b".repeat(256);
+        let mut attrs = image.attributes.clone();
+        attrs.name = Some(long_name.clone());
+        update(&image, &mut txn, attrs).await?;
+        txn.commit().await?;
+
+        let error = sqlx::query("UPDATE os_images SET name = $1 WHERE id = $2")
+            .bind("c".repeat(257))
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22001")
+        );
+        let mut txn = pool.txn_begin().await?;
+        assert_eq!(get(&mut txn, id).await?.attributes.name, Some(long_name));
         Ok(())
     }
 

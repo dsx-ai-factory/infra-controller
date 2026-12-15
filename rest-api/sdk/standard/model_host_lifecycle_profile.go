@@ -24,6 +24,8 @@ var _ MappedNullable = &HostLifecycleProfile{}
 type HostLifecycleProfile struct {
 	// When true, the server is not locked down during host lifecycle management. When omitted, the existing value is preserved.
 	DisableLockdown NullableBool `json:"disableLockdown,omitempty"`
+	// When true, records the offline-boot designation and validates management address declarations; configure HBN persistence separately. The host BMC and any declared `DpuBmc` or `DpuOs` must use `Fixed`, `Retained`, or `Preserved` allocation. Both DPU declarations are required unless this machine explicitly sets `dpuPolicy` to `Ignore`; inheriting a Site-level `Ignore` does not waive them. A `Preserved` DPU management declaration must include a MAC address. DHCP-based addresses must be learned before an offline boot; selecting the policy does not convert an active `Dynamic` lease. False removes the designation. Omission or null preserves it on PATCH; create and full replacement default to no designation.
+	RetainHbnConfigOnBoot NullableBool `json:"retainHbnConfigOnBoot,omitempty"`
 }
 
 // NewHostLifecycleProfile instantiates a new HostLifecycleProfile object
@@ -86,6 +88,49 @@ func (o *HostLifecycleProfile) UnsetDisableLockdown() {
 	o.DisableLockdown.Unset()
 }
 
+// GetRetainHbnConfigOnBoot returns the RetainHbnConfigOnBoot field value if set, zero value otherwise (both if not set or set to explicit null).
+func (o *HostLifecycleProfile) GetRetainHbnConfigOnBoot() bool {
+	if o == nil || IsNil(o.RetainHbnConfigOnBoot.Get()) {
+		var ret bool
+		return ret
+	}
+	return *o.RetainHbnConfigOnBoot.Get()
+}
+
+// GetRetainHbnConfigOnBootOk returns a tuple with the RetainHbnConfigOnBoot field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *HostLifecycleProfile) GetRetainHbnConfigOnBootOk() (*bool, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.RetainHbnConfigOnBoot.Get(), o.RetainHbnConfigOnBoot.IsSet()
+}
+
+// HasRetainHbnConfigOnBoot returns a boolean if a field has been set.
+func (o *HostLifecycleProfile) HasRetainHbnConfigOnBoot() bool {
+	if o != nil && o.RetainHbnConfigOnBoot.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetRetainHbnConfigOnBoot gets a reference to the given NullableBool and assigns it to the RetainHbnConfigOnBoot field.
+func (o *HostLifecycleProfile) SetRetainHbnConfigOnBoot(v bool) {
+	o.RetainHbnConfigOnBoot.Set(&v)
+}
+
+// SetRetainHbnConfigOnBootNil sets the value for RetainHbnConfigOnBoot to be an explicit nil
+func (o *HostLifecycleProfile) SetRetainHbnConfigOnBootNil() {
+	o.RetainHbnConfigOnBoot.Set(nil)
+}
+
+// UnsetRetainHbnConfigOnBoot ensures that no value is present for RetainHbnConfigOnBoot, not even an explicit nil
+func (o *HostLifecycleProfile) UnsetRetainHbnConfigOnBoot() {
+	o.RetainHbnConfigOnBoot.Unset()
+}
+
 func (o HostLifecycleProfile) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -98,6 +143,9 @@ func (o HostLifecycleProfile) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	if o.DisableLockdown.IsSet() {
 		toSerialize["disableLockdown"] = o.DisableLockdown.Get()
+	}
+	if o.RetainHbnConfigOnBoot.IsSet() {
+		toSerialize["retainHbnConfigOnBoot"] = o.RetainHbnConfigOnBoot.Get()
 	}
 	return toSerialize, nil
 }

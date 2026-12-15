@@ -120,6 +120,8 @@ tests:
 
   - it: rejects moving Site Manager while the API keeps the default endpoint
     set:
+      nico-rest-cert-manager.authorization.allowedIdentities:
+        - spiffe://nico.local/nico-rest-sm/sa/nico-rest-site-manager
       nico-rest-site-manager.namespaceOverride: nico-rest-sm
     asserts:
       - failedTemplate:
@@ -127,6 +129,8 @@ tests:
 
   - it: rejects renaming the Site Manager Service while the API keeps the default endpoint
     set:
+      nico-rest-cert-manager.authorization.allowedIdentities:
+        - spiffe://nico.local/nico-rest/sa/site-manager
       nico-rest-site-manager.nameOverride: site-manager
     asserts:
       - failedTemplate:
@@ -134,6 +138,8 @@ tests:
 
   - it: checks the workflow endpoint when the API doesn't call Site Manager
     set:
+      nico-rest-cert-manager.authorization.allowedIdentities:
+        - spiffe://nico.local/nico-rest-sm/sa/nico-rest-site-manager
       nico-rest-site-manager.namespaceOverride: nico-rest-sm
       nico-rest-api.config.siteManager.enabled: false
     asserts:
@@ -142,9 +148,172 @@ tests:
 
   - it: accepts a moved Site Manager once both callers point at it
     set:
+      nico-rest-cert-manager.authorization.allowedIdentities:
+        - spiffe://nico.local/nico-rest-sm/sa/nico-rest-site-manager
       nico-rest-site-manager.namespaceOverride: nico-rest-sm
       nico-rest-api.config.siteManager.svcEndpoint: https://nico-rest-site-manager.nico-rest-sm:8100/v1/site
       nico-rest-workflow.config.siteManager.svcEndpoint: https://nico-rest-site-manager.nico-rest-sm:8100/v1/site
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects a Site Manager URI missing from the allowlist
+    set:
+      nico-rest-site-manager.clientCertificate.spiffeID: spiffe://custom.test/site-manager
+    asserts:
+      - failedTemplate:
+          errorPattern: 'Site Manager client SPIFFE ID.*missing from.*allowedIdentities'
+
+  - it: accepts a deliberately configured identity on both sides
+    set:
+      nico-rest-site-manager.clientCertificate.spiffeID: spiffe://custom.test/site-manager
+      nico-rest-cert-manager.authorization.allowedIdentities:
+        - spiffe://custom.test/site-manager
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects relocating Site Manager without adjusting its allowed identity
+    set:
+      nico-rest-site-manager.namespaceOverride: registration
+    asserts:
+      - failedTemplate:
+          errorPattern: 'spiffe://nico.local/registration/sa/nico-rest-site-manager.*missing'
+
+  - it: validates an explicit allowlist against the client URI in a custom trust domain
+    set:
+      global.spiffe.trustDomain: example.test
+      nico-rest-cert-manager.authorization.allowedIdentities:
+        - spiffe://example.test/nico-rest/sa/nico-rest-site-manager
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: validates an explicit client URI against the allowlist in a custom trust domain
+    set:
+      global.spiffe.trustDomain: example.test
+      nico-rest-site-manager.clientCertificate.spiffeID: spiffe://example.test/nico-rest/sa/nico-rest-site-manager
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # Site Manager authorizes the Site routes by the caller's SPIFFE URI, and
+  # each side derives that URI on its own. Only checked once a mode acts on it.
+  - it: accepts the derived caller identities in enforce mode
+    set:
+      nico-rest-site-manager.authorization.mode: ENFORCE
+      nico-rest-site-manager.authorization.clientCaSecretName: site-caller-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: rejects a caller whose SPIFFE ID the Site Manager allowlist omits
+    set:
+      nico-rest-site-manager.authorization.mode: ENFORCE
+      nico-rest-site-manager.authorization.clientCaSecretName: site-caller-ca
+      nico-rest-api.clientCertificate.spiffeID: spiffe://nico.local/elsewhere/sa/nico-rest-api
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nico-rest-api presents the SPIFFE identity "spiffe://nico.local/elsewhere/sa/nico-rest-api".*ENFORCE would reject'
+
+  - it: rejects a caller the explicit allowlist leaves out, in audit mode too
+    set:
+      nico-rest-site-manager.authorization.mode: AUDIT
+      nico-rest-site-manager.authorization.clientCaSecretName: site-caller-ca
+      nico-rest-site-manager.authorization.allowedIdentities:
+        - spiffe://nico.local/nico-rest/sa/nico-rest-api
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nico-rest-workflow presents the SPIFFE identity.*AUDIT would reject'
+
+  # Disabled subcharts contribute no templates, so their identity helper is
+  # undefined and the check has to skip them rather than fail to render.
+  - it: skips a caller that is disabled
+    set:
+      nico-rest-api.enabled: false
+      nico-rest-site-manager.authorization.mode: ENFORCE
+      nico-rest-site-manager.authorization.clientCaSecretName: site-caller-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: skips a caller that does not call Site Manager
+    set:
+      nico-rest-api.config.siteManager.enabled: false
+      nico-rest-api.clientCertificate.spiffeID: spiffe://nico.local/elsewhere/sa/nico-rest-api
+      nico-rest-site-manager.authorization.mode: ENFORCE
+      nico-rest-site-manager.authorization.clientCaSecretName: site-caller-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # DISABLED serves the Site routes to anyone, so a mismatched identity changes
+  # nothing and must not block an upgrade.
+  - it: skips the allowlist check while authorization is disabled
+    set:
+      nico-rest-site-manager.authorization.mode: DISABLED
+      nico-rest-api.clientCertificate.spiffeID: spiffe://nico.local/elsewhere/sa/nico-rest-api
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # The default mode does not, which is the point of defaulting to it.
+  - it: catches a mismatched identity by default
+    set:
+      nico-rest-api.clientCertificate.spiffeID: spiffe://nico.local/elsewhere/sa/nico-rest-api
+    asserts:
+      - failedTemplate:
+          errorPattern: Site Manager in ENFORCE would reject its calls
+
+  # An identity that is never issued cannot be allowlisted, and the derived URI
+  # the allowlist check compares is the one this caller would present if it had
+  # a certificate, not one it does. So the allowlist check passes and every
+  # call still fails.
+  - it: rejects a caller that is issued no client certificate at all
+    set:
+      nico-rest-api.clientCertificate.enabled: false
+      nico-rest-site-manager.authorization.mode: ENFORCE
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nico-rest-api\.clientCertificate\.enabled is false.*mode is ENFORCE.*rejected with 401'
+
+  # AUDIT serves the call, so the damage is a silent one: the rollout looks
+  # healthy until the mode is turned up.
+  - it: reports the audit outcome for a caller with no client certificate
+    set:
+      nico-rest-workflow.clientCertificate.enabled: false
+      nico-rest-site-manager.authorization.mode: AUDIT
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nico-rest-workflow\.clientCertificate\.enabled is false.*mode is AUDIT.*served but logged as a 401 rejection'
+
+  # With both wrong, the missing certificate is the one to report: the spiffeID
+  # only names the URI the chart would have requested, so an operator told to
+  # fix the allowlist would be chasing an identity that is never presented.
+  - it: reports the missing certificate ahead of the allowlist it would fail
+    set:
+      nico-rest-api.clientCertificate.enabled: false
+      nico-rest-api.clientCertificate.spiffeID: spiffe://nico.local/elsewhere/sa/nico-rest-api
+      nico-rest-site-manager.authorization.mode: ENFORCE
+    asserts:
+      - failedTemplate:
+          errorPattern: 'nico-rest-api\.clientCertificate\.enabled is false'
+
+  # DISABLED authorizes nobody by identity, so a caller without one is fine.
+  - it: accepts a caller with no client certificate while authorization is disabled
+    set:
+      nico-rest-api.clientCertificate.enabled: false
+      nico-rest-site-manager.authorization.mode: DISABLED
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  # Nor does a caller that makes no Site Manager calls need an identity for them.
+  - it: accepts a caller with no client certificate that calls no Site Manager
+    set:
+      nico-rest-api.clientCertificate.enabled: false
+      nico-rest-api.config.siteManager.enabled: false
+      nico-rest-site-manager.authorization.mode: ENFORCE
     asserts:
       - hasDocuments:
           count: 0

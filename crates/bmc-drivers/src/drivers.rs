@@ -17,12 +17,13 @@ use std::str::FromStr;
 
 use bmc_platform::{
     Accounts, Attestation, Bios, BmcControl, BootOrder, Capability, Console, Dpu, Firmware,
-    Lockdown, Power, SecureBoot, Storage, SuperNic,
+    FixedBiosSettings, Lockdown, PlatformError, PlatformIdentity, Power, SecureBoot, Storage,
+    SuperNic,
 };
 use nv_redfish::core::{ActionError, Bmc};
 use thiserror::Error;
 
-use crate::selection::{CapabilitySelection, DriverMap, Rules};
+use crate::selection::{CapabilitySelection, DriverMap, ResolvedSelection, Rules, SelectionError};
 use crate::{
     accounts, attestation, bios, bmc_control, boot_order, console, dpu, firmware, lockdown, power,
     secure_boot, storage, super_nic,
@@ -193,7 +194,9 @@ drivers! {
         HpeIloPower = "hpe-ilo-power" => power::hpe::ilo::IloPower,
         LenovoXccPower = "lenovo-xcc-power" => power::lenovo::xcc::XccPower,
         LiteOnPowerShelfPower = "liteon-power-shelf-power" => power::liteon::power_shelf::LiteOnPowerShelfPower,
+        NvidiaBlueFieldPower = "nvidia-bluefield-power" => power::nvidia::bluefield::BlueFieldPower,
         NvidiaBlueField4Power = "nvidia-bluefield4-power" => power::nvidia::bluefield4::BlueField4Power,
+        NvidiaGbx00Power = "nvidia-gbx00-power" => power::nvidia::openbmc::Gbx00Power,
         NvidiaGh200Power = "nvidia-gh200-power" => power::nvidia::openbmc::Gh200Power,
         NvidiaOpenBmcPower = "nvidia-openbmc-power" => power::nvidia::openbmc::OpenBmcPower,
         SupermicroSmcPower = "supermicro-smc-power" => power::supermicro::smc::SmcPower,
@@ -218,6 +221,7 @@ drivers! {
         NvidiaBlueField4Bios = "nvidia-bluefield4-bios" => bios::nvidia::bluefield4::BlueField4Bios,
         NvidiaGbx00Bios = "nvidia-gbx00-bios" => bios::nvidia::gbx00::Gbx00Bios,
         NvidiaGh200Bios = "nvidia-gh200-bios" => bios::nvidia::gh200::Gh200Bios,
+        NvidiaLpxBios = "nvidia-lpx-bios" => bios::nvidia::lpx::LpxBios,
         NvidiaSwitchBios = "nvidia-switch-bios" => bios::nvidia::switch::SwitchBios,
         NvidiaVeraRubinBios = "nvidia-vera-rubin-bios" => bios::nvidia::vera_rubin::VeraRubinBios,
         NvidiaVikingBios = "nvidia-viking-bios" => bios::nvidia::viking::VikingBios,
@@ -234,6 +238,7 @@ drivers! {
         NvidiaBlueFieldBootOrder = "nvidia-bluefield-boot-order" => boot_order::nvidia::bluefield::BlueFieldBootOrder,
         NvidiaGbx00BootOrder = "nvidia-gbx00-boot-order" => boot_order::nvidia::gbx00::Gbx00BootOrder,
         NvidiaGh200BootOrder = "nvidia-gh200-boot-order" => boot_order::nvidia::gh200::Gh200BootOrder,
+        NvidiaLpxBootOrder = "nvidia-lpx-boot-order" => boot_order::nvidia::lpx::LpxBootOrder,
         NvidiaSwitchBootOrder = "nvidia-switch-boot-order" => boot_order::nvidia::switch::SwitchBootOrder,
         NvidiaVeraRubinBootOrder = "nvidia-vera-rubin-boot-order" => boot_order::nvidia::vera_rubin::VeraRubinBootOrder,
         NvidiaVikingBootOrder = "nvidia-viking-boot-order" => boot_order::nvidia::viking::VikingBootOrder,
@@ -268,7 +273,9 @@ drivers! {
     Firmware as firmware, with_firmware: Firmware = firmware::standard::StandardFirmware {
         AmiMegaRacFirmware = "ami-megarac-firmware" => firmware::ami::megarac::MegaRacFirmware,
         DellIdracFirmware = "dell-idrac-firmware" => firmware::dell::idrac::IdracFirmware,
+        LenovoGb300Firmware = "lenovo-gb300-firmware" => firmware::lenovo::gb300::Gb300Firmware,
         LenovoXccFirmware = "lenovo-xcc-firmware" => firmware::lenovo::xcc::XccFirmware,
+        NvidiaBlueFieldFirmware = "nvidia-bluefield-firmware" => firmware::nvidia::bluefield::BlueFieldFirmware,
         NvidiaOpenBmcFirmware = "nvidia-openbmc-firmware" => firmware::nvidia::openbmc::OpenBmcFirmware,
         NvidiaVikingFirmware = "nvidia-viking-firmware" => firmware::nvidia::viking::VikingFirmware,
         SupermicroSmcFirmware = "supermicro-smc-firmware" => firmware::supermicro::smc::SmcFirmware,
@@ -299,6 +306,49 @@ drivers! {
     }
     SuperNic as super_nic, with_super_nic: SuperNic {
         NvidiaVeraRubinSuperNic = "nvidia-vera-rubin-super-nic" => super_nic::nvidia::vera_rubin::VeraRubinSuperNic,
+    }
+}
+
+impl<B: Bmc + 'static> SelectedDrivers<B> {
+    /// The union of the BIOS attributes the BIOS, lockdown, console, boot
+    /// order and power drivers write themselves, which a profile never sets.
+    /// An unsupported capability adds nothing; one whose driver cannot be
+    /// resolved is an error.
+    ///
+    /// Every capability whose driver writes BIOS attributes must be listed
+    /// here: nothing else keeps a profile from overriding them.
+    pub fn reserved_bios_attributes(&self) -> Result<FixedBiosSettings, UnresolvedCapabilities> {
+        let parts = [
+            self.bios
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
+            self.lockdown
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
+            self.console
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
+            self.boot_order
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
+            self.power
+                .as_ref()
+                .map(|driver| driver.reserved_bios_attributes()),
+        ];
+        let mut fixed = FixedBiosSettings::default();
+        let mut unresolved = Vec::new();
+        for part in parts {
+            match part {
+                Ok(part) => fixed.extend(part),
+                Err(CatalogError::Unsupported { .. }) => {}
+                Err(error) => unresolved.push(error.clone()),
+            }
+        }
+        if unresolved.is_empty() {
+            Ok(fixed)
+        } else {
+            Err(UnresolvedCapabilities(unresolved))
+        }
     }
 }
 
@@ -411,6 +461,28 @@ impl Drivers {
                 .try_for_each(|(capability, selection)| Self::check(*capability, selection))
         })
     }
+
+    /// The selection `rules` make for `identity` over [`Self::default_map`],
+    /// checked against the compiled catalogue.
+    pub fn select(
+        rules: &Rules,
+        identity: &PlatformIdentity,
+    ) -> Result<ResolvedSelection, SelectError> {
+        let selection = rules.resolve(identity, &Self::default_map())?;
+        Self::validate_map(&selection.drivers)?;
+        Ok(selection)
+    }
+}
+
+/// Failure to select drivers for an identity.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+pub enum SelectError {
+    /// Matching rules tie for a capability.
+    #[error(transparent)]
+    Rules(#[from] SelectionError),
+    /// The selected map names a driver this binary cannot serve.
+    #[error(transparent)]
+    Catalog(#[from] CatalogError),
 }
 
 /// Failure to resolve a selection against the compiled catalogue.
@@ -434,6 +506,40 @@ pub enum CatalogError {
         capability: Capability,
         id: PluginId,
     },
+}
+
+impl CatalogError {
+    /// The capability left without a driver.
+    pub fn capability(&self) -> Capability {
+        match self {
+            Self::Unsupported { capability }
+            | Self::StandardNotImplemented { capability }
+            | Self::WrongCapability { capability, .. }
+            | Self::UnknownPlugin { capability, .. } => *capability,
+        }
+    }
+}
+
+/// The capabilities whose driver cannot be resolved, so the BIOS attributes
+/// their drivers write are unknown.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[error("{}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+pub struct UnresolvedCapabilities(pub Vec<CatalogError>);
+
+impl UnresolvedCapabilities {
+    /// The capabilities without a resolved driver.
+    pub fn capabilities(&self) -> impl Iterator<Item = Capability> + '_ {
+        self.0.iter().map(CatalogError::capability)
+    }
+}
+
+/// Every variant leaves the capability without a driver on this BMC. Startup
+/// validation rejects rules naming the wrong or an unknown driver, and the
+/// runtime logs the specific cause when it binds.
+impl From<CatalogError> for PlatformError {
+    fn from(_: CatalogError) -> Self {
+        Self::Unsupported
+    }
 }
 
 #[cfg(test)]
@@ -492,5 +598,125 @@ mod tests {
             Some(CatalogError::UnknownPlugin { .. })
         ));
         assert!("Bad Id".parse::<Driver>().is_err());
+    }
+
+    #[test]
+    fn reserved_bios_attributes_unite_every_capability_writing_bios_attributes() {
+        let select = |driver| CapabilitySelection::Driver(driver);
+        let drivers = SelectedDrivers::<TestBmc>::resolve(
+            &DriverMap::filled(CapabilitySelection::Unsupported)
+                .with(Capability::Bios, select(Driver::DellIdracBios))
+                .with(Capability::Lockdown, select(Driver::DellIdracLockdown))
+                .with(Capability::Console, select(Driver::DellIdracConsole))
+                .with(Capability::BootOrder, select(Driver::DellIdracBootOrder))
+                .with(Capability::Power, select(Driver::DellIdracPower)),
+        );
+        let fixed = drivers
+            .reserved_bios_attributes()
+            .expect("every driver resolves");
+        let bios = drivers.bios().expect("BIOS").reserved_bios_attributes();
+        let console = drivers
+            .console()
+            .expect("console")
+            .reserved_bios_attributes();
+        for (capability, part) in [
+            ("BIOS", &bios),
+            (
+                "lockdown",
+                &drivers
+                    .lockdown()
+                    .expect("lockdown")
+                    .reserved_bios_attributes(),
+            ),
+            ("console", &console),
+            (
+                "boot order",
+                &drivers
+                    .boot_order()
+                    .expect("boot order")
+                    .reserved_bios_attributes(),
+            ),
+            (
+                "power",
+                &drivers.power().expect("power").reserved_bios_attributes(),
+            ),
+        ] {
+            assert!(!part.is_empty(), "{capability}");
+            assert!(
+                part.patterns
+                    .iter()
+                    .all(|pattern| fixed.patterns.contains(pattern)),
+                "{capability}: {part:?} not in {fixed:?}"
+            );
+        }
+        assert!(
+            console
+                .patterns
+                .iter()
+                .all(|pattern| bios.patterns.contains(pattern)),
+            "BIOS setup stages the console's serial attributes"
+        );
+        for name in [
+            "InBandManageabilityInterface",
+            "SerialComm",
+            "SetBootOrderEn",
+            "HttpDev1Uri",
+            "PowerCycleRequest",
+        ] {
+            assert!(fixed.covers(name), "{name}");
+        }
+        assert!(!fixed.covers("Racadm.1.Enable"));
+    }
+
+    #[test]
+    fn reserved_bios_attributes_skip_unsupported_capabilities() {
+        assert_eq!(
+            SelectedDrivers::<TestBmc>::unsupported().reserved_bios_attributes(),
+            Ok(FixedBiosSettings::default())
+        );
+        let lockdown_only = SelectedDrivers::<TestBmc>::resolve(
+            &DriverMap::filled(CapabilitySelection::Unsupported).with(
+                Capability::Lockdown,
+                CapabilitySelection::Driver(Driver::DellIdracLockdown),
+            ),
+        );
+        assert_eq!(
+            lockdown_only.reserved_bios_attributes(),
+            Ok(lockdown_only
+                .lockdown()
+                .expect("lockdown")
+                .reserved_bios_attributes())
+        );
+    }
+
+    #[test]
+    fn reserved_bios_attributes_name_every_unresolved_capability() {
+        let plugin =
+            |id: &str| CapabilitySelection::Driver(Driver::Plugin(id.parse().expect("id")));
+        let drivers = SelectedDrivers::<TestBmc>::resolve(
+            &DriverMap::filled(CapabilitySelection::Unsupported)
+                .with(
+                    Capability::Bios,
+                    CapabilitySelection::Driver(Driver::DellIdracPower),
+                )
+                .with(
+                    Capability::Lockdown,
+                    CapabilitySelection::Driver(Driver::DellIdracLockdown),
+                )
+                .with(Capability::Console, plugin("site-console"))
+                .with(Capability::Power, plugin("site-power")),
+        );
+        let unresolved = drivers
+            .reserved_bios_attributes()
+            .expect_err("BIOS, console and power are unresolved");
+        assert_eq!(
+            unresolved.capabilities().collect::<Vec<_>>(),
+            [Capability::Bios, Capability::Console, Capability::Power]
+        );
+        assert_eq!(
+            unresolved.to_string(),
+            "dell-idrac-power is not a bios driver; unknown console driver site-console; \
+             unknown power driver site-power"
+        );
     }
 }

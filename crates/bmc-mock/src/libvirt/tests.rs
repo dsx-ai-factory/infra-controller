@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::io::Write;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -26,6 +28,7 @@ fn unstarted() -> (TestDomain, LibvirtActor) {
             uri: "test:///default".into(),
             domain: "test-domain".into(),
             virtual_media_targets: Default::default(),
+            restart_loads_persistent_definition: false,
         },
         stop.drop_guard(),
     );
@@ -237,6 +240,7 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
                 uri: format!("test://{}", path.display()),
                 domain: "test-domain".into(),
                 virtual_media_targets: Default::default(),
+                restart_loads_persistent_definition: false,
             },
             stop.clone().drop_guard(),
         );
@@ -284,4 +288,438 @@ async fn hpe_integrated_event_log_records_only_successful_backend_commands() {
         stop.cancel();
         tasks.shutdown().await;
     }
+}
+
+/// A started backend driven by the checked-in virsh stub. Each reset exits with
+/// `exit_code` as soon as it starts.
+struct StubDomain {
+    directory: tempfile::TempDir,
+    router: Router,
+    state: Arc<BmcState<LibvirtCallbacks>>,
+    callbacks: Arc<LibvirtCallbacks>,
+    stop: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
+impl StubDomain {
+    async fn start(restart_loads_persistent_definition: bool, exit_code: i32) -> Self {
+        Self::start_with(
+            restart_loads_persistent_definition,
+            exit_code,
+            |callbacks, _| callbacks,
+        )
+        .await
+    }
+
+    async fn start_with(
+        restart_loads_persistent_definition: bool,
+        exit_code: i32,
+        configure: impl FnOnce(LibvirtCallbacks, &std::path::Path) -> LibvirtCallbacks,
+    ) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("exit-code"), exit_code.to_string()).unwrap();
+        std::fs::write(directory.path().join("release"), "").unwrap();
+        let stop = CancellationToken::new();
+        let (actor, callbacks) = LibvirtActor::new(
+            Config {
+                state_file: None,
+                virsh_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("src/libvirt/testdata/fake-virsh"),
+                uri: format!("test://{}", directory.path().display()),
+                domain: "test-domain".into(),
+                virtual_media_targets: Default::default(),
+                restart_loads_persistent_definition,
+            },
+            stop.clone().drop_guard(),
+        );
+        let callbacks = Arc::new(configure(callbacks, directory.path()));
+        let (router, state) = crate::machine_router(
+            &host_info(HardwareType::GenericAmi),
+            callbacks.clone(),
+            "test".into(),
+            false,
+            MachineRouterOptions::default(),
+        );
+        let state = Arc::new(state);
+        let mut tasks = JoinSet::new();
+        actor.run(&state, &mut tasks, stop.clone()).await.unwrap();
+        Self {
+            directory,
+            router,
+            state,
+            callbacks,
+            stop,
+            tasks,
+        }
+    }
+
+    fn log(&self) -> Vec<String> {
+        std::fs::read_to_string(self.directory.path().join("log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn stop(mut self) {
+        self.stop.cancel();
+        self.tasks.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn libvirt_session_runs_its_requests_before_queued_backend_work() {
+    let domain = StubDomain::start(false, 0).await;
+    let system = domain.state.system_state.primary_system_odata_id().unwrap();
+    let mut session = domain.callbacks.session().await.unwrap();
+    let output = session.virsh(["domstate", "test-domain"]).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "running");
+    assert_eq!(session.power_state().await.unwrap(), Some(PowerState::On));
+
+    // A Redfish reset is accepted, then waits for the session to end.
+    let (status, _) = domain
+        .request(
+            "POST",
+            &format!("{system}/Actions/ComputerSystem.Reset"),
+            r#"{"ResetType":"ForceRestart"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    session.virsh(["domstate", "test-domain"]).await.unwrap();
+    assert!(
+        !domain.log().iter().any(|line| line == "reset test-domain"),
+        "queued backend work does not run during a session"
+    );
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !domain.log().iter().any(|line| line == "reset test-domain") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the queued reset runs after the session ends");
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn libvirt_session_reports_power_command_and_virsh_failures() {
+    let domain = StubDomain::start(false, 1).await;
+    let mut session = domain.callbacks.session().await.unwrap();
+    assert!(matches!(
+        session
+            .power(ResourceResetType::ForceRestart, SessionBootOrder::Apply)
+            .await,
+        Err(ActionError::Internal(_))
+    ));
+    assert!(matches!(
+        session.virsh(["reset", "test-domain"]).await,
+        Err(ActionError::Internal(_))
+    ));
+    drop(session);
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn restart_consumes_a_one_time_override_only_when_it_loads_the_saved_definition() {
+    for restart_loads_persistent_definition in [false, true] {
+        let domain = StubDomain::start(restart_loads_persistent_definition, 0).await;
+        let system = domain.state.system_state.primary_system_odata_id().unwrap();
+        let (status, _) = domain
+            .request(
+                "PATCH",
+                &system,
+                r#"{"Boot":{"BootSourceOverrideEnabled":"Once","BootSourceOverrideTarget":"Pxe"}}"#,
+            )
+            .await;
+        assert!(status.is_success(), "{status}");
+        let mut session = domain.callbacks.session().await.unwrap();
+        let before = domain.log().len();
+        session
+            .power(ResourceResetType::ForceRestart, SessionBootOrder::Apply)
+            .await
+            .unwrap();
+        drop(session);
+        let restart = domain.log()[before..].to_vec();
+        let reset = restart
+            .iter()
+            .position(|line| line == "reset test-domain")
+            .expect("the restart ran");
+        assert_eq!(
+            restart[..reset]
+                .iter()
+                .any(|line| line.starts_with("define")),
+            restart_loads_persistent_definition,
+            "the override is applied before the restart only when the restart loads it: {restart:?}"
+        );
+        let (_, body) = domain.request("GET", &system, "").await;
+        assert_eq!(
+            body["Boot"]["BootSourceOverrideEnabled"],
+            if restart_loads_persistent_definition {
+                "Disabled"
+            } else {
+                "Once"
+            },
+            "a warm restart keeps the override for the next cold start"
+        );
+        domain.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn session_power_can_keep_the_boot_configuration_it_prepared() {
+    let domain = StubDomain::start(true, 0).await;
+    let system = domain.state.system_state.primary_system_odata_id().unwrap();
+    let (status, _) = domain
+        .request(
+            "PATCH",
+            &system,
+            r#"{"Boot":{"BootSourceOverrideEnabled":"Once","BootSourceOverrideTarget":"Pxe"}}"#,
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    let mut session = domain.callbacks.session().await.unwrap();
+    let before = domain.log().len();
+    session
+        .power(ResourceResetType::ForceRestart, SessionBootOrder::Keep)
+        .await
+        .unwrap();
+    drop(session);
+    let restart = domain.log()[before..].to_vec();
+    assert!(
+        restart.iter().any(|line| line == "reset test-domain"),
+        "{restart:?}"
+    );
+    assert!(
+        !restart.iter().any(|line| line.starts_with("define")),
+        "the session's boot configuration is not replaced: {restart:?}"
+    );
+    let (_, body) = domain.request("GET", &system, "").await;
+    assert_eq!(
+        body["Boot"]["BootSourceOverrideEnabled"], "Once",
+        "a boot that did not use the BMC's boot configuration leaves its one-time override pending"
+    );
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_is_rejected_without_a_tray_power_cycle() {
+    let domain = StubDomain::start(false, 0).await;
+    assert!(matches!(
+        domain
+            .callbacks
+            .device_effect(DeviceEffect::AuxPowerCycle)
+            .await,
+        Err(ActionError::BadRequest(_))
+    ));
+    assert!(
+        !domain
+            .log()
+            .iter()
+            .any(|line| line == "destroy test-domain"),
+        "a rejected AC power cycle leaves the domain alone"
+    );
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_forces_the_domain_off_before_the_tray_power_cycle() {
+    // What the virsh log held each time the tray power cycle ran.
+    let cycles = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = cycles.clone();
+    let domain = StubDomain::start_with(false, 0, move |callbacks, directory| {
+        let log = directory.join("log");
+        callbacks.with_tray_power_cycle(move || {
+            let seen = seen.clone();
+            let log = log.clone();
+            async move {
+                let log = std::fs::read_to_string(log).unwrap_or_default();
+                seen.lock().unwrap().push(log);
+                Ok(())
+            }
+        })
+    })
+    .await;
+    domain
+        .callbacks
+        .device_effect(DeviceEffect::AuxPowerCycle)
+        .await
+        .unwrap();
+    // The stub domain always reports `running`, so the backend forces it off.
+    assert_eq!(
+        domain
+            .log()
+            .iter()
+            .filter(|line| *line == "destroy test-domain")
+            .count(),
+        1
+    );
+    {
+        let cycles = cycles.lock().unwrap();
+        assert_eq!(cycles.len(), 1);
+        assert!(
+            cycles[0].lines().any(|line| line == "destroy test-domain"),
+            "the domain is forced off before the rest of the tray"
+        );
+    }
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_holds_power_commands_until_the_tray_power_cycle_returns() {
+    // The tray's cycle writes this line to the virsh log when it returns, so the
+    // order of that and the queued reset is read from one file.
+    const TRAY_POWER_CYCLE_RETURNED: &str = "tray power cycle returned";
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (cycle_entered, cycle_release) = (entered.clone(), release.clone());
+    let domain = StubDomain::start_with(false, 0, move |callbacks, directory| {
+        let log = directory.join("log");
+        callbacks.with_tray_power_cycle(move || {
+            let (entered, release) = (cycle_entered.clone(), cycle_release.clone());
+            let log = log.clone();
+            async move {
+                entered.notify_one();
+                release.notified().await;
+                let mut log = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(log)
+                    .map_err(|error| ActionError::Internal(error.into()))?;
+                writeln!(log, "{TRAY_POWER_CYCLE_RETURNED}")
+                    .map_err(|error| ActionError::Internal(error.into()))
+            }
+        })
+    })
+    .await;
+    let system = domain.state.system_state.primary_system_odata_id().unwrap();
+    let mut cycle = Box::pin(domain.callbacks.device_effect(DeviceEffect::AuxPowerCycle));
+    tokio::select! {
+        () = entered.notified() => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
+
+    // A Redfish reset sent during the cycle is accepted, then waits for it.
+    let (status, _) = domain
+        .request(
+            "POST",
+            &format!("{system}/Actions/ComputerSystem.Reset"),
+            r#"{"ResetType":"ForceRestart"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // A reset the backend were free to run would reach the log about now. This
+    // wait only gives such a reset the time to show up: with the session held
+    // nothing happens during it, so it cannot fail a correct ordering.
+    let early_reset = async {
+        while !domain.log().iter().any(|line| line == "reset test-domain") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        () = early_reset => panic!("a power command ran during the tray power cycle"),
+        () = tokio::time::sleep(Duration::from_millis(250)) => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
+
+    release.notify_one();
+    cycle.await.unwrap();
+    // The backend takes its work in order, so a session opened now starts only
+    // after the queued reset has run to its end.
+    drop(domain.callbacks.session().await.unwrap());
+    let log = domain.log();
+    let returned = log
+        .iter()
+        .position(|line| line == TRAY_POWER_CYCLE_RETURNED)
+        .expect("the tray power cycle returned");
+    let reset = log
+        .iter()
+        .position(|line| line == "reset test-domain")
+        .expect("the queued reset ran after the cycle");
+    assert!(
+        returned < reset,
+        "the queued reset runs only after the tray power cycle returns: {log:?}"
+    );
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_gives_up_on_a_stalled_tray_power_cycle() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let cycle_entered = entered.clone();
+    let domain = StubDomain::start_with(false, 0, move |callbacks, _| {
+        callbacks.with_tray_power_cycle(move || {
+            let entered = cycle_entered.clone();
+            async move {
+                entered.notify_one();
+                std::future::pending().await
+            }
+        })
+    })
+    .await;
+    let mut cycle = Box::pin(domain.callbacks.device_effect(DeviceEffect::AuxPowerCycle));
+    // Reach the tray's cycle on the real clock: the forced power-off runs virsh,
+    // and advancing Tokio time must not race that process or its deadline.
+    tokio::select! {
+        () = entered.notified() => {}
+        result = &mut cycle => panic!("the cycle finished before the tray's did: {result:?}"),
+    }
+    // The deadline started on the real clock, some time before the pause, so
+    // only "past the whole timeout" is a point this test can name exactly.
+    tokio::time::pause();
+    tokio::time::advance(TRAY_POWER_CYCLE_TIMEOUT + Duration::from_secs(1)).await;
+    let result = cycle.await;
+    tokio::time::resume();
+    assert!(
+        matches!(result, Err(ActionError::Internal(_))),
+        "{result:?}"
+    );
+    domain.stop().await;
+}
+
+#[tokio::test]
+async fn aux_power_cycle_reports_a_failed_tray_power_cycle() {
+    let domain = StubDomain::start_with(false, 0, |callbacks, _| {
+        callbacks.with_tray_power_cycle(|| async {
+            Err(ActionError::Internal(eyre::eyre!(
+                "DPU power is unreachable"
+            )))
+        })
+    })
+    .await;
+    assert!(matches!(
+        domain
+            .callbacks
+            .device_effect(DeviceEffect::AuxPowerCycle)
+            .await,
+        Err(ActionError::Internal(_))
+    ));
+    domain.stop().await;
 }

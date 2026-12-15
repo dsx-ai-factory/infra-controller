@@ -950,6 +950,20 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 				tenantUser,
 				cdbm.VpcStatusReady,
 			)
+			nvllp, err := cdbm.NewNVLinkLogicalPartitionDAO(dbSession).Create(ctx, nil, cdbm.NVLinkLogicalPartitionCreateInput{
+				Name:      "test-nvllp",
+				TenantOrg: tenantOrg,
+				SiteID:    site.ID,
+				TenantID:  tenant.ID,
+				Status:    cdbm.NVLinkLogicalPartitionStatusReady,
+				CreatedBy: tenantUser.ID,
+			})
+			require.NoError(t, err)
+			vpc, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
+				VpcID:                    vpc.ID,
+				NVLinkLogicalPartitionID: &nvllp.ID,
+			})
+			require.NoError(t, err)
 
 			var expectedNetworkSecurityGroupID *string
 			if tt.databaseHasReplacement {
@@ -962,7 +976,6 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 					cdbm.NetworkSecurityGroupStatusReady,
 					tenantUser,
 				)
-				var err error
 				vpc, err = cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
 					VpcID:                  vpc.ID,
 					NetworkSecurityGroupID: cutil.GetPtr(replacementNetworkSecurityGroup.ID),
@@ -972,7 +985,8 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 			}
 
 			staleControllerVpc := &corev1.Vpc{
-				Id: &corev1.VpcId{Value: vpc.ID.String()},
+				Id:      &corev1.VpcId{Value: vpc.ID.String()},
+				Version: "V1-T1",
 				Config: &corev1.VpcConfig{
 					NetworkSecurityGroupId: cutil.GetPtr(staleNetworkSecurityGroup.ID),
 				},
@@ -996,10 +1010,14 @@ func TestManageVpc_UpdateVpcMetadata(t *testing.T) {
 			}).Return(workflowRun, nil).Once()
 
 			manager := ManageVpc{dbSession: dbSession}
-			err := manager.UpdateVpcMetadata(ctx, site.ID, temporalClient, vpc.ID, staleControllerVpc)
+			err = manager.UpdateVpcMetadata(ctx, site.ID, temporalClient, vpc.ID, staleControllerVpc)
 			require.NoError(t, err)
 			require.NotNil(t, capturedRequest)
+			require.NotNil(t, capturedRequest.IfVersionMatch)
+			assert.Equal(t, "V1-T1", *capturedRequest.IfVersionMatch)
 			assert.Equal(t, expectedNetworkSecurityGroupID, capturedRequest.NetworkSecurityGroupId)
+			require.NotNil(t, capturedRequest.DefaultNvlinkLogicalPartitionId)
+			assert.Equal(t, nvllp.ID.String(), capturedRequest.DefaultNvlinkLogicalPartitionId.Value)
 			temporalClient.AssertExpectations(t)
 			workflowRun.AssertExpectations(t)
 		})
@@ -1033,15 +1051,27 @@ func TestManageVpc_UpdateVpcsInDB_AutoCreatesAndRestores(t *testing.T) {
 	activeVni := uint32(202)
 	resolvedRouteTargetVni := uint32(4_001)
 	routingProfile := "INTERNAL"
+	powerResourceGroup := "recovered-power-group"
+	nvllp, err := cdbm.NewNVLinkLogicalPartitionDAO(dbSession).Create(ctx, nil, cdbm.NVLinkLogicalPartitionCreateInput{
+		Name:      "site-vpc-nvllp",
+		TenantOrg: tenantOrg,
+		SiteID:    site.ID,
+		TenantID:  tenant.ID,
+		Status:    cdbm.NVLinkLogicalPartitionStatusReady,
+		CreatedBy: tenantUser.ID,
+	})
+	require.NoError(t, err)
 
 	// Exercise symbolic desired state and concrete effective state; remaining fields provide recoverable inventory.
 	controllerVpc := &corev1.Vpc{
 		Id: &corev1.VpcId{Value: controllerVpcID.String()},
 		Config: &corev1.VpcConfig{
-			TenantOrganizationId:      tenantOrg,
-			NetworkVirtualizationType: &networkVirtualizationType,
-			SlaacEnabled:              cutil.GetPtr(true),
-			RoutingProfileType:        &routingProfile,
+			TenantOrganizationId:            tenantOrg,
+			NetworkVirtualizationType:       &networkVirtualizationType,
+			SlaacEnabled:                    cutil.GetPtr(true),
+			RoutingProfileType:              &routingProfile,
+			PowerResourceGroup:              &powerResourceGroup,
+			DefaultNvlinkLogicalPartitionId: &corev1.NVLinkLogicalPartitionId{Value: nvllp.ID.String()},
 			RoutingProfileOverrides: &corev1.VpcRoutingProfileOverrides{
 				RouteTargetImports: &corev1.RouteTargets{
 					Values: []*corev1.RouteTarget{{Asn: 64_512, VniSelf: true}},
@@ -1121,6 +1151,10 @@ func TestManageVpc_UpdateVpcsInDB_AutoCreatesAndRestores(t *testing.T) {
 		assert.True(t, createdVpc.SlaacEnabled)
 		require.NotNil(t, createdVpc.RoutingProfile)
 		assert.Equal(t, "INTERNAL", *createdVpc.RoutingProfile)
+		require.NotNil(t, createdVpc.PowerResourceGroup)
+		assert.Equal(t, powerResourceGroup, *createdVpc.PowerResourceGroup)
+		require.NotNil(t, createdVpc.NVLinkLogicalPartitionID)
+		assert.Equal(t, nvllp.ID, *createdVpc.NVLinkLogicalPartitionID)
 		require.NotNil(t, createdVpc.Vni)
 		assert.Equal(t, 101, *createdVpc.Vni)
 		require.NotNil(t, createdVpc.ActiveVni)
@@ -1356,6 +1390,7 @@ func TestManageVpc_CreateOrUpdateVpcFromSite_SkipsIncompleteOwnership(t *testing
 	providerUser := testVPCBuildUser(t, dbSession, uuid.NewString(), providerOrg, []string{"FORGE_PROVIDER_ADMIN"})
 	provider := testVPCSiteBuildInfrastructureProvider(t, dbSession, "test-provider", providerOrg, providerUser)
 	site := testVPCBuildSite(t, dbSession, provider, "test-site", providerUser)
+	otherSite := testVPCBuildSite(t, dbSession, provider, "test-other-site", providerUser)
 	manager := ManageVpc{dbSession: dbSession}
 
 	authorizedTenantOrg := "test-authorized-tenant"
@@ -1372,6 +1407,16 @@ func TestManageVpc_CreateOrUpdateVpcFromSite_SkipsIncompleteOwnership(t *testing
 		nil,
 		site,
 		otherTenant,
+		cdbm.NVLinkLogicalPartitionStatusReady,
+		false,
+	)
+	otherSiteNVLink := util.TestBuildNVLinkLogicalPartition(
+		t,
+		dbSession,
+		"test-other-site-nvlink",
+		nil,
+		otherSite,
+		authorizedTenant,
 		cdbm.NVLinkLogicalPartitionStatusReady,
 		false,
 	)
@@ -1434,6 +1479,19 @@ func TestManageVpc_CreateOrUpdateVpcFromSite_SkipsIncompleteOwnership(t *testing
 					},
 				},
 				Metadata: &corev1.Metadata{Name: "cross-tenant-nvlink-vpc"},
+			},
+		},
+		{
+			name: "NVLink Logical Partition from another Site is rejected",
+			controllerVpc: &corev1.Vpc{
+				Id: &corev1.VpcId{Value: uuid.NewString()},
+				Config: &corev1.VpcConfig{
+					TenantOrganizationId: authorizedTenantOrg,
+					DefaultNvlinkLogicalPartitionId: &corev1.NVLinkLogicalPartitionId{
+						Value: otherSiteNVLink.ID.String(),
+					},
+				},
+				Metadata: &corev1.Metadata{Name: "cross-site-nvlink-vpc"},
 			},
 		},
 		{

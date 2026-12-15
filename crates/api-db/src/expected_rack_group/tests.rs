@@ -7,16 +7,15 @@ use carbide_uuid::rack::RackId;
 use model::expected_rack_group::ExpectedRackGroupMember;
 
 use super::*;
+use crate::TransactionVending as _;
 
 #[crate::sqlx_test]
 async fn expected_rack_group_migration_requires_empty_table(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use sqlx::Acquire;
-
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     // Reconstruct the predecessor schema before tables depending on rack groups existed.
-    sqlx::raw_sql("DROP TABLE expected_nvlink_domain_members; DROP TABLE expected_nvlink_domains;")
+    sqlx::raw_sql("DROP TABLE nvlink_domain_members; DROP TABLE nvlink_domains;")
         .execute(&mut *txn)
         .await?;
     sqlx::query("DROP TABLE expected_rack_groups")
@@ -41,7 +40,7 @@ async fn expected_rack_group_migration_requires_empty_table(
         sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, rack_ids, members) VALUES ('legacy', 'topology', $1, $2)")
             .bind(&rack_ids).bind(&members).execute(&mut *txn).await?;
         // Match the migration runner's transaction boundary.
-        let mut attempt = txn.begin().await?;
+        let mut attempt = crate::Transaction::begin_inner(&mut txn).await?;
         let error = sqlx::raw_sql(migration)
             .execute(&mut *attempt)
             .await
@@ -78,7 +77,7 @@ async fn expected_rack_group_migration_requires_empty_table(
     ))
     .execute(&mut *txn)
     .await?;
-    let mut old_writer = txn.begin().await?;
+    let mut old_writer = crate::Transaction::begin_inner(&mut txn).await?;
     let error = sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, rack_ids, members) VALUES ('old-writer', 'topology', '[]', '[]')")
         .execute(&mut *old_writer).await.unwrap_err();
     let error = error.as_database_error().unwrap();
@@ -119,16 +118,16 @@ async fn expected_rack_group_concurrent_replacements(
 
     // Exercise an empty table (no row to lock), then an existing snapshot.
     for populated in [false, true] {
-        let mut first = pool.begin().await?;
+        let mut first = pool.txn_begin().await?;
         clear(&mut first).await?;
         if populated {
             create(&mut first, &group("old")).await?;
         }
         first.commit().await?;
 
-        let mut first = pool.begin().await?;
+        let mut first = pool.txn_begin().await?;
         clear(&mut first).await?;
-        let mut second = pool.begin().await?;
+        let mut second = pool.txn_begin().await?;
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *second)
             .await?;
@@ -164,7 +163,7 @@ async fn expected_rack_group_concurrent_replacements(
         create(&mut first, &group("first")).await?;
         first.commit().await?;
         tokio::time::timeout(Duration::from_secs(5), writer).await??;
-        let mut reader = pool.begin().await?;
+        let mut reader = pool.txn_begin().await?;
         assert_eq!(find_all(&mut reader).await?, vec![group("second")]);
         reader.rollback().await?;
     }
@@ -182,6 +181,7 @@ fn group(id: &str) -> ExpectedRackGroup {
             ExpectedRackGroupRack {
                 rack_id: RackId::new("rack-02"),
                 members: vec![ExpectedRackGroupMember {
+                    position: Some(0),
                     device_type: model::rack_type::RackCapabilityType::Compute,
                     manufacturer: "NVIDIA".to_string(),
                     id: "device-01".to_string(),
@@ -203,11 +203,50 @@ fn group(id: &str) -> ExpectedRackGroup {
 }
 
 #[crate::sqlx_test]
+async fn members_can_be_replaced_without_positions(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = pool.txn_begin().await?;
+    let mut legacy = group("legacy");
+    legacy.racks[0].members[0].position = None;
+    create(&mut txn, &legacy).await?;
+    // Main's stored cartridge number is not a rack U position.
+    sqlx::query("UPDATE expected_rack_groups SET racks=jsonb_set(racks, '{0,members,0}', ((racks #> '{0,members,0}') - 'position') || '{\"cartridge_index\":7}'::jsonb) WHERE rack_group_id=$1")
+        .bind(&legacy.rack_group_id)
+        .execute(&mut *txn)
+        .await?;
+    assert_eq!(
+        find_by_rack_group_id(&mut txn, &legacy.rack_group_id).await?,
+        Some(legacy.clone())
+    );
+    legacy.metadata.name = "renamed".into();
+    update(&mut txn, &legacy).await?;
+    let mut replacement = legacy.clone();
+    replacement.racks[0].members[0].id = "replacement".into();
+    update(&mut txn, &replacement).await?;
+    assert_eq!(
+        find_by_rack_group_id(&mut txn, &replacement.rack_group_id).await?,
+        Some(replacement.clone())
+    );
+    replacement.racks[0].members[0].position = Some(0);
+    update(&mut txn, &replacement).await?;
+    txn.commit().await?;
+    let mut txn = pool.txn_begin().await?;
+    assert_eq!(
+        find_by_rack_group_id(&mut txn, &replacement.rack_group_id).await?,
+        Some(replacement)
+    );
+    txn.rollback().await?;
+    Ok(())
+}
+
+#[crate::sqlx_test]
 async fn expected_rack_group_persistence(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let mut expected = group("group-b");
+    expected.racks[0].members[0].position = Some(0);
     create(&mut txn, &expected).await?;
     assert_eq!(
         find_by_rack_group_id(&mut txn, &expected.rack_group_id).await?,
@@ -218,7 +257,9 @@ async fn expected_rack_group_persistence(
         vec![expected.clone()]
     );
     // Declaration is independent of device discovery and rack ingestion.
-    create(&mut txn, &group("group-a")).await?;
+    let mut other = group("group-a");
+    other.racks.clear();
+    create(&mut txn, &other).await?;
     assert_eq!(
         find_ids(&mut txn).await?,
         vec![RackGroupId::new("group-a"), RackGroupId::new("group-b")]
@@ -252,10 +293,10 @@ async fn expected_rack_group_persistence(
     );
     txn.commit().await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     delete(&mut txn, &expected.rack_group_id).await?;
     txn.rollback().await?;
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     assert!(
         find_by_rack_group_id(&mut txn, &expected.rack_group_id)
             .await?
@@ -271,5 +312,37 @@ async fn expected_rack_group_persistence(
         delete(&mut txn, &expected.rack_group_id).await,
         Err(DatabaseError::NotFoundError { .. })
     ));
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn concurrent_rack_group_claims_have_one_owner(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    async fn claim(pool: &sqlx::PgPool, id: &str) -> DatabaseResult<()> {
+        let mut txn = pool.txn_begin().await?;
+        create(&mut txn, &group(id)).await?;
+        txn.commit().await?;
+        Ok(())
+    }
+
+    let results = tokio::join!(claim(&pool, "first"), claim(&pool, "second"));
+    let (owner, loser, error) = match results {
+        (Ok(()), Err(error)) => ("first", "second", error),
+        (Err(error), Ok(())) => ("second", "first", error),
+        other => panic!("expected exactly one owner: {other:?}"),
+    };
+    let message = format!("rack rack-01 already belongs to expected rack group {owner}");
+    assert!(matches!(error, DatabaseError::InvalidArgument(reason) if reason == message));
+    let mut txn = pool.txn_begin().await?;
+    let mut empty = group(loser);
+    empty.racks.clear();
+    create(&mut txn, &empty).await?;
+    let error = update(&mut txn, &group(loser)).await.unwrap_err();
+    assert!(matches!(error, DatabaseError::InvalidArgument(reason) if reason == message));
+    assert_eq!(
+        find_by_rack_group_id(&mut txn, &empty.rack_group_id).await?,
+        Some(empty)
+    );
     Ok(())
 }

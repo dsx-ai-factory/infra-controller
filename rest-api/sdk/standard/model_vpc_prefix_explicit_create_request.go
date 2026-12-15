@@ -24,9 +24,11 @@ var _ MappedNullable = &VpcPrefixExplicitCreateRequest{}
 
 // VpcPrefixExplicitCreateRequest struct for VpcPrefixExplicitCreateRequest
 type VpcPrefixExplicitCreateRequest struct {
-	Name      string `json:"name"`
-	VpcId     string `json:"vpcId"`
-	IpBlockId string `json:"ipBlockId"`
+	Name string `json:"name"`
+	// Label keys must not be empty or whitespace-only. Keys and values may contain at most 255 characters and must not contain the Unicode NUL character (U+0000). Empty values are allowed.
+	Labels    map[string]string `json:"labels,omitempty"`
+	VpcId     string            `json:"vpcId"`
+	IpBlockId string            `json:"ipBlockId"`
 	// Exact network-aligned IPv4 or IPv6 CIDR to reserve. Accepted IPv6 text is canonicalized before persistence and response. IPv4 accepts `/8` through `/31`. IPv6 accepts `/8` through `/63` when the FNN VPC has `slaacEnabled=true`, or `/8` through `/126` otherwise.
 	Prefix string `json:"prefix"`
 }
@@ -76,6 +78,38 @@ func (o *VpcPrefixExplicitCreateRequest) GetNameOk() (*string, bool) {
 // SetName sets field value
 func (o *VpcPrefixExplicitCreateRequest) SetName(v string) {
 	o.Name = v
+}
+
+// GetLabels returns the Labels field value if set, zero value otherwise.
+func (o *VpcPrefixExplicitCreateRequest) GetLabels() map[string]string {
+	if o == nil || IsNil(o.Labels) {
+		var ret map[string]string
+		return ret
+	}
+	return o.Labels
+}
+
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
+// and a boolean to check if the value has been set.
+func (o *VpcPrefixExplicitCreateRequest) GetLabelsOk() (map[string]string, bool) {
+	if o == nil || IsNil(o.Labels) {
+		return map[string]string{}, false
+	}
+	return o.Labels, true
+}
+
+// HasLabels returns a boolean if a field has been set.
+func (o *VpcPrefixExplicitCreateRequest) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
+func (o *VpcPrefixExplicitCreateRequest) SetLabels(v map[string]string) {
+	o.Labels = v
 }
 
 // GetVpcId returns the VpcId field value
@@ -161,6 +195,9 @@ func (o VpcPrefixExplicitCreateRequest) MarshalJSON() ([]byte, error) {
 func (o VpcPrefixExplicitCreateRequest) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["name"] = o.Name
+	if !IsNil(o.Labels) {
+		toSerialize["labels"] = o.Labels
+	}
 	toSerialize["vpcId"] = o.VpcId
 	toSerialize["ipBlockId"] = o.IpBlockId
 	toSerialize["prefix"] = o.Prefix
@@ -168,30 +205,6 @@ func (o VpcPrefixExplicitCreateRequest) ToMap() (map[string]interface{}, error) 
 }
 
 func (o *VpcPrefixExplicitCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"name",
-		"vpcId",
-		"ipBlockId",
-		"prefix",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varVpcPrefixExplicitCreateRequest := _VpcPrefixExplicitCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -204,6 +217,39 @@ func (o *VpcPrefixExplicitCreateRequest) UnmarshalJSON(data []byte) (err error) 
 	*o = VpcPrefixExplicitCreateRequest(varVpcPrefixExplicitCreateRequest)
 
 	return err
+}
+
+func (o *VpcPrefixExplicitCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"name",
+		"vpcId",
+		"ipBlockId",
+		"prefix",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcPrefixExplicitCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varVpcPrefixExplicitCreateRequest := _VpcPrefixExplicitCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPrefixExplicitCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcPrefixExplicitCreateRequest(varVpcPrefixExplicitCreateRequest)
+	return nil
 }
 
 type NullableVpcPrefixExplicitCreateRequest struct {

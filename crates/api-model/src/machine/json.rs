@@ -26,6 +26,7 @@ use itertools::Itertools;
 use mac_address::MacAddress;
 use serde::{Deserialize, Serialize};
 
+use crate::attestation::spdm::AttestationStandingWaiver;
 use crate::bmc_info::BmcInfo;
 use crate::controller_outcome::PersistentStateHandlerOutcome;
 use crate::hardware_info::{MachineInventory, MachineNvLinkInfo};
@@ -61,6 +62,9 @@ use crate::state_history::StateHistoryRecord;
 /// convert it into a Machine.
 #[derive(Serialize, Deserialize)]
 pub struct MachineSnapshotPgJson {
+    /// Absent on older snapshots and NULL before any tracked hardware command.
+    #[serde(default)]
+    pub hardware_dispatch: Option<crate::hardware_dispatch::HardwareDispatch>,
     pub id: MachineId,
     pub rack_id: Option<RackId>,
     pub created: DateTime<Utc>,
@@ -91,9 +95,14 @@ pub struct MachineSnapshotPgJson {
     pub reprovisioning_requested: Option<ReprovisionRequest>,
     pub host_reprovisioning_requested: Option<HostReprovisionRequest>,
     pub reset_requested: Option<ResetRequest>,
+    /// Preserves force-delete intent and its Admin acknowledgement choice when loading snapshots.
+    #[serde(default)]
+    pub force_delete_requires_admin_ack: Option<bool>,
     pub machine_maintenance_requested: Option<MachineMaintenanceRequest>,
     #[serde(default)]
     pub spx_multiplane: Option<MachineSpxMultiplane>,
+    #[serde(default)]
+    pub maintenance_action_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub decommission_requested: bool,
     #[serde(default)]
@@ -161,6 +170,34 @@ pub struct MachineSnapshotPgJson {
     pub slot_number: Option<i32>,
     #[serde(default)]
     pub tray_index: Option<i32>,
+    #[serde(default)]
+    pub attestation_standing_waiver_set_by: Option<String>,
+    #[serde(default)]
+    pub attestation_standing_waiver_set_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub attestation_standing_waiver_reason: Option<String>,
+}
+
+fn decode_attestation_standing_waiver(
+    set_by: Option<String>,
+    set_at: Option<DateTime<Utc>>,
+    reason: Option<String>,
+) -> sqlx::Result<Option<AttestationStandingWaiver>> {
+    match (set_by, set_at, reason) {
+        (None, None, None) => Ok(None),
+        (Some(set_by), Some(set_at), Some(reason)) => Ok(Some(AttestationStandingWaiver {
+            set_by,
+            set_at,
+            reason,
+        })),
+        _ => Err(sqlx::Error::ColumnDecode {
+            index: "attestation_standing_waiver_(set_by,set_at,reason)".to_string(),
+            source: Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "attestation standing waiver columns must all be set or all be null",
+            )),
+        }),
+    }
 }
 
 fn desired_boot_interface_decode_error(message: impl Into<String>) -> sqlx::Error {
@@ -270,7 +307,10 @@ fn decode_boot_interface_status_observation(
 
 impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
     type Error = sqlx::Error;
-    fn try_from(value: MachineSnapshotPgJson) -> Result<Self, Self::Error> {
+    fn try_from(mut value: MachineSnapshotPgJson) -> Result<Self, Self::Error> {
+        if let Some(pending) = value.machine_maintenance_requested.as_mut() {
+            pending.action_id = value.maintenance_action_id;
+        }
         let hardware_info = value
             .topology
             .into_iter()
@@ -301,6 +341,11 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
             value.boot_interface_verified_version,
             value.boot_interface_observed_at,
             value.boot_interface_observation_assumed,
+        )?;
+        let attestation_standing_waiver = decode_attestation_standing_waiver(
+            value.attestation_standing_waiver_set_by,
+            value.attestation_standing_waiver_set_at,
+            value.attestation_standing_waiver_reason,
         )?;
 
         let version: ConfigVersion =
@@ -367,8 +412,10 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
                 boot_interface_selection,
                 maintenance_reference,
                 maintenance_start_time,
+                attestation_standing_waiver,
             },
             status: MachineStatus {
+                hardware_dispatch: value.hardware_dispatch,
                 interfaces: value.interfaces,
                 boot_interface_status_observation,
                 hardware_info,
@@ -399,6 +446,7 @@ impl TryFrom<MachineSnapshotPgJson> for AnyMachine {
             reprovision_requested: value.reprovisioning_requested,
             host_reprovision_requested: value.host_reprovisioning_requested,
             reset_requested: value.reset_requested,
+            force_delete_requires_admin_ack: value.force_delete_requires_admin_ack,
             dpu_agent_upgrade_requested: value.dpu_agent_upgrade_requested,
             controller_state_outcome: value.controller_state_outcome,
             bios_password_set_time: value.bios_password_set_time,

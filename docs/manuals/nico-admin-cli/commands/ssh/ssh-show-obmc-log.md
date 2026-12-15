@@ -4,43 +4,24 @@
 
 ## NAME
 
-nico-admin-cli-ssh-show-obmc-log - Show the DPUs BMCs OBMC log
+nico-admin-cli-ssh-show-obmc-log - Show the DPU's BMC's OBMC log
 
 ## SYNOPSIS
 
 ```text
-nico-admin-cli ssh show-obmc-log [--extended]
-[--sort-by] [-h|--help] <BMC_IP_ADDRESS>
-<BMC_USERNAME> <BMC_PASSWORD>
+nico-admin-cli ssh show-obmc-log [-h|--help]
+<BMC_IP_ADDRESS> <BMC_USERNAME> <BMC_PASSWORD>
 ```
 
 ## DESCRIPTION
 
-Show the DPUs BMCs OBMC log
+Show the DPU's BMC's OBMC log
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<BMC_IP_ADDRESS>`
 

@@ -22,7 +22,7 @@ import (
 // checks if the ExpectedMachineList type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &ExpectedMachineList{}
 
-// ExpectedMachineList Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+// ExpectedMachineList Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`; omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
 type ExpectedMachineList struct {
 	// ID of the Site whose Expected Machines should be replaced
 	SiteId string `json:"siteId"`
@@ -115,28 +115,6 @@ func (o ExpectedMachineList) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *ExpectedMachineList) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"expectedMachines",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varExpectedMachineList := _ExpectedMachineList{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -149,6 +127,37 @@ func (o *ExpectedMachineList) UnmarshalJSON(data []byte) (err error) {
 	*o = ExpectedMachineList(varExpectedMachineList)
 
 	return err
+}
+
+func (o *ExpectedMachineList) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"expectedMachines",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExpectedMachineList")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varExpectedMachineList := _ExpectedMachineList{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExpectedMachineList)
+	if err != nil {
+		return err
+	}
+
+	*o = ExpectedMachineList(varExpectedMachineList)
+	return nil
 }
 
 type NullableExpectedMachineList struct {

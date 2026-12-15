@@ -12,12 +12,23 @@ if not cluster_context.startswith('kind-'):
 repo_root = os.path.realpath(os.path.join(os.path.dirname(__file__), '../../..'))
 tilt_dir = os.path.join(repo_root, 'dev/deployment/tilt')
 core_charts = os.path.join(repo_root, 'helm/charts')
+common_chart = os.path.join(core_charts, 'nico-helm-common')
 rest_charts = os.path.join(repo_root, 'helm/rest')
 rest_api_dir = os.path.join(repo_root, 'rest-api')
 dpf_crd_dir = os.path.join(repo_root, 'crates/dpf/crds')
 rest_api_docker_local = os.path.join(rest_api_dir, 'docker/local')
 values_file = os.path.join(tilt_dir, 'values.yaml')
 kea_version = str(read_file(os.path.join(repo_root, 'dev/docker/kea.version'))).strip()
+docker_platform = str(local(['docker', 'info', '--format', '{{.OSType}}/{{.Architecture}}'], quiet=True)).strip()
+native_platforms = {
+    'linux/amd64': ('linux/amd64', 'x86_64'),
+    'linux/x86_64': ('linux/amd64', 'x86_64'),
+    'linux/arm64': ('linux/arm64', 'aarch64'),
+    'linux/aarch64': ('linux/arm64', 'aarch64'),
+}
+if docker_platform not in native_platforms:
+    fail('Local development requires a Linux AMD64 or ARM64 Docker daemon; got %s' % docker_platform)
+build_platform, compiler_arch = native_platforms[docker_platform]
 
 all_values = read_yaml(values_file)
 tilt_values = all_values['tilt']
@@ -163,7 +174,8 @@ def helm_chart(
         links=[],
         manual=False,
         wait=True,
-        timeout='5m'):
+        timeout='5m',
+        dependency_charts=[]):
     flags = ['--create-namespace'] + helm_json_flags(values)
     if wait:
         flags.extend(['--wait', '--wait-for-jobs', '--timeout=%s' % timeout])
@@ -172,7 +184,8 @@ def helm_chart(
         chart=chart,
         release_name=name,
         namespace=namespace,
-        deps=[chart, values_file],
+        deps=[chart, values_file] + dependency_charts,
+        build_dependencies=bool(dependency_charts),
         resource_deps=resource_deps,
         image_deps=image_deps,
         image_keys=image_keys,
@@ -222,6 +235,7 @@ def rest_image(name, dockerfile, only):
         'localhost/%s' % name,
         rest_api_dir,
         dockerfile=os.path.join(rest_api_docker_local, dockerfile),
+        platform=build_platform,
         only=only + [
             'go.mod',
             'go.sum',
@@ -417,8 +431,8 @@ k8s_resource(
 
 observability_values = tilt_values['observability']
 
-# Mirrors the chart's observability/dashboards/*.json glob, plus the two
-# dashboards that only exist outside the chart.
+# Mirrors the chart's observability/dashboards/*.json glob, plus dashboards
+# that only exist outside the chart.
 grafana_dashboard_paths = [
     'helm/observability/dashboards/nico-api-performance.json',
     'helm/observability/dashboards/nico-bmc-performance.json',
@@ -427,6 +441,7 @@ grafana_dashboard_paths = [
     'helm/observability/dashboards/nico-overview.json',
     'helm/observability/dashboards/nico-site-detail.json',
     'dev/deployment/tilt/dashboards/nico-site-explorer.json',
+    'dev/deployment/tilt/dashboards/tempo-overview.json',
     'helm-prereqs/observability/dashboards/nico-core-health.json',
 ]
 grafana_dashboard_data = {}
@@ -486,7 +501,7 @@ prerequisite(
     version='3.2.1',
     values=observability_values['tempo'],
     repo='repo-grafana-community',
-    resource_deps=['nico-observability-namespace'],
+    resource_deps=['nico-observability-namespace', 'prometheus'],
     labels=['observability'],
 )
 prerequisite(
@@ -944,18 +959,21 @@ local_resource(
 
 docker_build(
     'nico-tilt-runtime-base',
-    tilt_dir,
-    dockerfile=os.path.join(tilt_dir, 'Dockerfile.runtime-base'),
-    only=['Dockerfile.runtime-base'],
+    repo_root,
+    dockerfile=os.path.join(repo_root, 'dev/docker/Dockerfile.dev-runtime'),
+    only=['dev/docker/Dockerfile.dev-runtime'],
+    platform=build_platform,
 )
 docker_build(
     'build-container-localdev',
-    os.path.join(repo_root, 'dev/docker'),
+    repo_root,
     dockerfile=os.path.join(
         repo_root,
-        'dev/docker/Dockerfile.build-container-x86_64',
+        'dev/docker/Dockerfile.build-container-%s' % compiler_arch,
     ),
+    only=['dev/docker'],
     build_args={'KEA_VERSION': kea_version},
+    platform=build_platform,
 )
 # A target packages only the service being refreshed. Cargo caches are shared.
 core_images = [
@@ -973,9 +991,14 @@ for image, target in core_images:
     docker_build(
         image,
         repo_root,
-        dockerfile=os.path.join(tilt_dir, 'Dockerfile.core'),
+        dockerfile=os.path.join(repo_root, 'dev/docker/Dockerfile.dev-services'),
         target=target,
-        build_args={'KEA_VERSION': kea_version},
+        build_args={
+            'KEA_VERSION': kea_version,
+            'CONTAINER_BUILD': 'build-container-localdev',
+            'CONTAINER_RUNTIME': 'nico-tilt-runtime-base',
+        },
+        platform=build_platform,
     )
 docker_build(
     'mat-k8s-controller',
@@ -985,6 +1008,7 @@ docker_build(
         'Dockerfile.mat-k8s-controller',
     ),
     only=['dev/k8s/machine-a-tron-controller'],
+    platform=build_platform,
 )
 
 # Dev-only stand-in for the DPF operator: walks the DPU custom resources
@@ -997,6 +1021,7 @@ if enable_dpf:
         'dpf-sim-controller',
         dpf_sim_dir,
         dockerfile=os.path.join(dpf_sim_dir, 'Dockerfile'),
+        platform=build_platform,
     )
     k8s_yaml(os.path.join(dpf_sim_dir, 'config/rbac/role.yaml'))
     k8s_yaml(os.path.join(dpf_sim_dir, 'config/manager/manager.yaml'))
@@ -1079,12 +1104,21 @@ rest_image(
 core_global = all_values['global']
 nico_api_values = component_values(core_global, all_values['nico-api'])
 nico_api_dependencies = ['nico-local-config', 'nico-postgres', 'vault']
+bmc_proxy_values = component_values(core_global, all_values['nico-bmc-proxy'])
 
 if enable_observability:
     nico_api_values['tracing'] = {'enabled': True}
     api_env = nico_api_values.setdefault('env', {})
     if not api_env.get('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'):
         api_env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'] = 'http://tempo.%s.svc.cluster.local:4317' % observability_namespace
+    bmc_proxy_values['configFiles']['nicoBmcProxyConfig'] += (
+        '\n[tracing]\nenabled = true\notlp_endpoint = %s\n' %
+        encode_json(api_env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']).strip()
+    )
+    # Tilt runs the Kea hook, not the standalone DHCP server, DNS, or PXE.
+    # Keep either explicit DHCP endpoint override ahead of the profile default.
+    if not nico_dhcp_values.get('otlpEndpoint') and not nico_dhcp_values.get('env', {}).get('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT'):
+        nico_dhcp_values['otlpEndpoint'] = api_env['OTEL_EXPORTER_OTLP_TRACES_ENDPOINT']
     nico_api_dependencies.append('tempo')
 
 if enable_dsx_exchange:
@@ -1106,17 +1140,19 @@ if enable_dsx_exchange:
     nico_api_values['dsxExchangeEventBusConfig'] = tilt_values['dsxExchange']['nicoApiConfig']
     nico_api_dependencies.append('dsx-exchange')
 
+# Keep API startup aligned with the Tilt profile when the API defaults to DPF.
+nico_api_values['siteConfig']['nicoApiSiteConfig'] += '\n[dpf]\nenabled = %s\n' % encode_json(enable_dpf)
 if enable_dpf:
     # The DPF SDK authenticates with the pod's ServiceAccount token, which the
     # Tilt values otherwise leave unmounted.
     nico_api_values['automountServiceAccountToken'] = True
     nico_api_values['dpf'] = {'rbacCreate': True}
-    nico_api_values['siteConfig']['nicoApiSiteConfig'] += '\n[dpf]\nenabled = true\n'
     nico_api_dependencies.extend(['nico-dpf-namespace', 'dpf-crds-ready'])
 
 helm_chart(
     name='nico-api',
     chart=os.path.join(core_charts, 'nico-api'),
+    dependency_charts=[common_chart],
     namespace=core_namespace,
     values=nico_api_values,
     resource_deps=nico_api_dependencies,
@@ -1130,7 +1166,7 @@ helm_chart(
     name='nico-bmc-proxy',
     chart=os.path.join(core_charts, 'nico-bmc-proxy'),
     namespace=core_namespace,
-    values=component_values(core_global, all_values['nico-bmc-proxy']),
+    values=bmc_proxy_values,
     resource_deps=['nico-api'],
     image_deps=['nico-bmc-proxy'],
     image_keys=[('image.repository', 'image.tag')],
@@ -1264,6 +1300,7 @@ ssh_console_values['serviceMonitor'] = {'enabled': enable_observability}
 helm_chart(
     name='nico-ssh-console-rs',
     chart=os.path.join(core_charts, 'nico-ssh-console-rs'),
+    dependency_charts=[common_chart],
     namespace=core_namespace,
     values=ssh_console_values,
     resource_deps=[

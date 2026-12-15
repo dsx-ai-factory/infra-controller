@@ -10,7 +10,7 @@ workflow.
 
 ## Requirements
 
-- Docker
+- Docker connected to a Linux AMD64 or ARM64 daemon, with BuildKit available
 - Tilt
 - Helm 3 or Helm 4, plus Python 3 for Tilt's `helm_resource` extension
 - `kubectl` connected to a kind cluster
@@ -199,6 +199,48 @@ Prometheus stores metrics on a 2 GiB persistent volume and retains them for 24
 hours. Its UI at `http://localhost:19090` also shows discovered endpoints under
 **Status > Targets**.
 
+## Tempo monitoring
+
+Open [**Grafana → NICo → Tempo / Overview**](http://localhost:13000/d/nico-tempo-overview)
+for scrape health, ingestion rates, discarded spans by reason, live traces and
+limit utilization, CPU/memory, backend block bytes, completion queues, query
+latency, and metrics-generator/remote-write health. The dashboard is provisioned
+by Tilt and refreshes every 30 seconds. Namespace and instance selectors scope
+it to the Tempo scrape targets. Query panels populate when search/trace APIs are
+used; absent failure counters show zero only while scraping is healthy. Backend
+block bytes include compacted blocks awaiting deletion and exclude WAL and
+filesystem overhead, so they are not PVC utilization.
+
+Grafana's [official Tempo mixin](https://github.com/grafana/tempo/tree/v3.1.1/operations/tempo-mixin-compiled/dashboards)
+assumes distributed component jobs and cluster labels. The checked-in overview
+uses this single-binary deployment's `job="tempo"` labels and direct metrics,
+without additional recording rules.
+
+The observability profile installs Tempo's ServiceMonitor, scraping `/metrics`
+every 30 seconds. Prometheus evaluates `TempoDown` after two minutes of failed
+or missing scrapes, `TempoDiscardingSpans` after two minutes of a positive five-minute discard
+rate (grouped by reason), and `TempoLiveTraceLimitPressure` after five minutes
+above 80% of the configured positive live-trace limit. These rules appear in the
+Prometheus **Alerts** UI; Alertmanager is disabled in this local profile, so they
+do not send notifications. Live-trace pressure compares each instance's busiest
+tenant with the default limit; per-tenant limit overrides require adapting the rule.
+
+Useful Prometheus queries:
+
+```promql
+up{job="tempo"}
+sum by (reason) (rate(tempo_discarded_spans_total[5m]))
+rate(tempo_distributor_spans_received_total[5m])
+rate(tempo_distributor_bytes_received_total[5m])
+tempo_live_store_live_traces
+process_resident_memory_bytes{job="tempo"}
+```
+
+Tempo's generated span metrics and service graphs count sampled traffic. Use
+application metrics for total request counts and failure rates. Head sampling
+reduces source export volume but can omit errors; this profile does not deploy
+a tail-sampling collector.
+
 ## Dashboards
 
 Tilt provisions the checked-in **NICo Core Health**, **NICo / Site Overview**,
@@ -262,21 +304,37 @@ mock on port 443.
 
 ## Image builds
 
-Tilt owns its service Dockerfiles and build-context ignore files in this directory.
-The shared compiler-container Dockerfile remains under `dev/docker`, where CI and
-other development workflows also use it. Their existing service Dockerfiles
-remain independent of Tilt.
+Tilt and `make images-dev` share the Core service recipes and build-context
+ignore files in `dev/docker/Dockerfile.dev-services` and
+`dev/docker/Dockerfile.dev-runtime`. The compiler-container Dockerfiles in
+`dev/docker` are also shared with other build workflows. Tilt retains the
+MAT controller recipe in this directory and uses the REST service Dockerfiles
+under `rest-api`.
+
+Both workflows select the native Linux AMD64 or ARM64 architecture from the
+active Docker daemon. Other daemon platforms fail before builds start. The Docker
+daemon and the kind cluster must use the same architecture.
+
+For a standalone image build, use `make images-dev` from the repository root.
+See [building one local development service](../../../docs/manuals/building_nico_containers.md#build-one-local-development-service)
+for target selection, image names, prerequisites and the isolated DHCP image
+runtime check. It builds into the selected Docker daemon without publishing
+images or deploying Kubernetes resources.
 
 All Tilt runtime images derive from one digest-pinned Debian Bookworm slim base
 with CA certificates. Service images install their additional runtime packages;
-the compiler toolchains remain in build stages. DHCP uses the Kea version in
-`dev/docker/kea.version`, matching the compiler container.
+the compiler toolchains remain in build stages. DHCP includes both Kea DHCPv4
+and DHCPv6 servers, using the version in `dev/docker/kea.version` to match the
+compiler container. Its hook library is installed at
+`/usr/lib/kea/hooks/libdhcp.so` on both architectures. Tilt values select that
+path for DHCPv4; the DHCPv6 chart already uses it directly.
 
-`Dockerfile.core` has separate targets for API, BMC proxy, DHCP,
-machine-a-tron, SSH console, and the MAT protocol gateway. Each target builds
-and packages its own binary (or DHCP hook library), sharing locked Cargo
-dependency and target caches. Tilt's Rust build stages use `line-tables-only`
-debug information for development and release profiles, retaining source-line
+`Dockerfile.dev-services` has separate targets for API, BMC proxy, DHCP,
+machine-a-tron, SSH console, the MAT protocol gateway and PostgreSQL exporter.
+Each target builds and packages its own binary (or DHCP hook library), sharing
+locked Cargo dependency and target caches separated by architecture. The Rust
+build stages use `line-tables-only` debug information for development and release
+profiles, retaining source-line
 backtraces without full debugger type and variable information. The API image
 contains a copy of nico-admin-cli for convenience.
 

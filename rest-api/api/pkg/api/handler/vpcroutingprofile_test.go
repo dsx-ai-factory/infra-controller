@@ -307,6 +307,39 @@ func TestUpdateVPCRoutingProfileHandler_Handle(t *testing.T) {
 }
 
 func TestReleaseVPCInactiveVniHandler_Handle(t *testing.T) {
+	t.Run("lost release reply preserves original retry and pending inspection", func(t *testing.T) {
+		f := newVPCRoutingProfileHandlerFixture(t)
+		body := `{"ifVersionMatch":"V8-T1761856992374053","expectedInactiveVni":10100}`
+		f.expectProxy(t, corev1.Forge_ReleaseVpcInactiveVni_FullMethodName, nil,
+			tp.NewTimeoutError(temporalEnums.TIMEOUT_TYPE_START_TO_CLOSE, nil), nil)
+		first := f.request(t, context.Background(), http.MethodPost, body)
+		assert.Equal(t, http.StatusGatewayTimeout, first.Code)
+		assert.Contains(t, first.Body.String(), "may have committed")
+
+		f.expectProxy(t, corev1.Forge_ReleaseVpcInactiveVni_FullMethodName, nil,
+			tp.NewNonRetryableApplicationError("original version is stale", swe.ErrTypeNICoFailedPrecondition, nil), nil)
+		retry := f.request(t, context.Background(), http.MethodPost, body)
+		assert.Equal(t, http.StatusPreconditionFailed, retry.Code)
+		assert.Contains(t, retry.Body.String(), "this rejection does not establish whether it completed")
+		assert.Contains(t, retry.Body.String(), "inspect VPC routing state")
+		require.Len(t, f.proxiedReqs, 2)
+		assert.JSONEq(t, string(f.proxiedReqs[0].RequestJSON), string(f.proxiedReqs[1].RequestJSON))
+
+		state := f.routingState()
+		state.Version = "V9-T1761856992374054"
+		state.ActiveVni = 51000
+		state.RetainedAllocation = &corev1.VpcRetainedVniAllocation{PoolName: "vpc-vni", Vni: 10100}
+		f.expectProxy(t, corev1.Forge_GetVpcRoutingState_FullMethodName, state, nil, nil)
+		pending := f.request(t, context.Background(), http.MethodGet, "")
+		assert.Equal(t, http.StatusOK, pending.Code)
+		assert.Contains(t, pending.Body.String(), `"retainedAllocation":{"poolName":"vpc-vni","vni":10100}`)
+		state.RetainedAllocation = nil
+		f.expectProxy(t, corev1.Forge_GetVpcRoutingState_FullMethodName, state, nil, nil)
+		confirmed := f.request(t, context.Background(), http.MethodGet, "")
+		assert.Equal(t, http.StatusOK, confirmed.Code)
+		assert.Contains(t, confirmed.Body.String(), `"retainedAllocation":null`)
+		require.Len(t, f.proxiedReqs, 4)
+	})
 	t.Run("forwards observed version and exact allocation without reading again", func(t *testing.T) {
 		f := newVPCRoutingProfileHandlerFixture(t)
 		authorizationDeadline := f.captureAuthorizationDeadline(t)

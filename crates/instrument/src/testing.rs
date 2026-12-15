@@ -20,8 +20,8 @@
 //! guarantee is itself testable.
 //!
 //! ```
+//! use carbide_instrument::Event;
 //! use carbide_instrument::testing::{MetricsCapture, capture_logs};
-//! use carbide_instrument::{Event, emit};
 //!
 //! #[derive(Event)]
 //! #[event(event_name = "doc_demo", metric_name = "carbide_doc_demo_total", component = "demo",
@@ -29,8 +29,8 @@
 //!         describe = "Number of demo events fired")]
 //! struct Demo {}
 //!
-//! let metrics = MetricsCapture::start();
-//! let logs = capture_logs(|| emit(Demo {}));
+//! let metrics = MetricsCapture::owned();
+//! let logs = capture_logs(|| metrics.instrumentation().emit(Demo {}));
 //!
 //! assert_eq!(logs.len(), 1);
 //! assert_eq!(logs[0].level, tracing::Level::WARN);
@@ -40,7 +40,7 @@
 
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing::instrument::WithSubscriber;
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -92,15 +92,9 @@ impl CapturedLog {
 /// events at every level. Internal diagnostics whose target starts with
 /// `opentelemetry` are excluded.
 pub fn capture_logs(f: impl FnOnce()) -> Vec<CapturedLog> {
-    keep_callsites_enabled();
-    let captured = Arc::new(Mutex::new(Vec::new()));
-    let layer = CaptureLayer {
-        captured: captured.clone(),
-    };
-    let subscriber = tracing_subscriber::registry().with(layer);
+    let (subscriber, logs) = log_subscriber();
     tracing::subscriber::with_default(subscriber, f);
-    let logs = captured.lock().unwrap_or_else(|p| p.into_inner());
-    logs.clone()
+    logs()
 }
 
 /// Polls `future` under a capturing subscriber and returns its output together
@@ -115,15 +109,42 @@ pub async fn capture_logs_async<F>(future: F) -> (F::Output, Vec<CapturedLog>)
 where
     F: Future,
 {
+    let (subscriber, logs) = log_subscriber();
+    let output = future.with_subscriber(subscriber).await;
+    (output, logs())
+}
+
+/// Installs an event-only subscriber on the current thread and returns its guard
+/// and a reader. On a single-threaded test runtime this includes spawned work
+/// polled on that thread. Join it and drop the guard before reading.
+///
+/// Captures event fields at every level except internal `opentelemetry`
+/// diagnostics. Blocking workers have their own default dispatcher, so this
+/// capture does not register spans.
+pub fn capture_logs_on_current_thread() -> (
+    tracing::subscriber::DefaultGuard,
+    impl FnOnce() -> Vec<CapturedLog>,
+) {
+    let (subscriber, logs) = log_subscriber();
+    let subscriber = subscriber.with(tracing_subscriber::filter::filter_fn(|meta| {
+        meta.is_event()
+    }));
+    (tracing::subscriber::set_default(subscriber), logs)
+}
+
+fn log_subscriber() -> (
+    impl tracing::Subscriber + Send + Sync,
+    impl FnOnce() -> Vec<CapturedLog>,
+) {
     keep_callsites_enabled();
     let captured = Arc::new(Mutex::new(Vec::new()));
     let layer = CaptureLayer {
         captured: captured.clone(),
     };
     let subscriber = tracing_subscriber::registry().with(layer);
-    let output = future.with_subscriber(subscriber).await;
-    let logs = captured.lock().unwrap_or_else(|p| p.into_inner());
-    (output, logs.clone())
+    (subscriber, move || {
+        std::mem::take(&mut *captured.lock().unwrap_or_else(|p| p.into_inner()))
+    })
 }
 
 /// Keeps tracing's process-wide callsite cache interested at every level.
@@ -133,8 +154,8 @@ where
 /// dispatches can rebuild the global callsite cache while another capture is
 /// active and briefly disable records that its subscriber accepts.
 ///
-/// Call this before constructing a custom capturing dispatch. [`capture_logs`]
-/// and [`capture_logs_async`] do so automatically. The retained dispatch does
+/// Call this before constructing a custom capturing dispatch. [`capture_logs`],
+/// [`capture_logs_async`], and [`capture_logs_on_current_thread`] do so automatically. The retained dispatch does
 /// not replace the current or global default subscriber.
 pub fn keep_callsites_enabled() {
     static DISPATCH: OnceLock<tracing::Dispatch> = OnceLock::new();
@@ -226,7 +247,7 @@ impl tracing::field::Visit for CaptureVisitor {
 
 /// A histogram sum delta with approximate equality for floating-point drift.
 ///
-/// [`MetricsCapture::histogram_sum_delta`] subtracts two cumulative `f64`
+/// [`RegistryMetricsCapture::histogram_sum_delta`] subtracts two cumulative `f64`
 /// snapshots. A fractional observation recorded before the capture can make
 /// that subtraction differ from the expected delta by a few low-order bits.
 /// Values compare equal when their absolute difference is less than `1e-9`.
@@ -242,44 +263,87 @@ impl PartialEq for ApproxHistogramSum {
     }
 }
 
-/// A serialized window onto the process-global test meter.
-///
-/// The first capture installs a Prometheus-backed meter provider as the
-/// global OpenTelemetry meter (instruments are cached per event type, so
-/// tests share one provider for the whole process); the mutex serializes
-/// metric-asserting tests, and deltas are measured against the snapshot taken
-/// at [`MetricsCapture::start`].
-pub struct MetricsCapture {
-    _serialized: MutexGuard<'static, ()>,
-    baseline: Snapshot,
-}
+/// Creates metric captures backed by an owned or caller-supplied registry.
+pub struct MetricsCapture;
 
 impl MetricsCapture {
-    /// Locks the test-metrics window and snapshots current values.
-    pub fn start() -> Self {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        let guard = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
-        let registry = test_registry();
-        Self {
-            _serialized: guard,
-            baseline: snapshot(registry),
+    /// Creates an isolated metric destination and snapshots its empty registry.
+    /// The returned capture retains the provider and does not install it globally.
+    pub fn owned() -> OwnedMetricsCapture {
+        let registry = prometheus::Registry::new();
+        let exporter = opentelemetry_prometheus::exporter()
+            .with_registry(registry.clone())
+            .without_scope_info()
+            .without_target_info()
+            .build()
+            .expect("test exporter should build");
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_reader(exporter)
+            .build();
+        OwnedMetricsCapture {
+            instrumentation: crate::Instrumentation::from_meter_provider(&provider),
+            capture: Self::for_registry(&registry),
+            _provider: provider,
         }
     }
 
+    /// Snapshots the supplied registry. Keep its provider alive through the capture.
+    /// Other recording tasks using this registry legitimately contribute to it;
+    /// finish or synchronize their work before asserting exact values.
+    pub fn for_registry(registry: &prometheus::Registry) -> RegistryMetricsCapture {
+        RegistryMetricsCapture {
+            registry: registry.clone(),
+            baseline: snapshot(registry),
+        }
+    }
+}
+
+/// An isolated metric capture that owns its instrumentation and meter provider.
+/// Keep it alive until all tasks recording into its destination have finished.
+pub struct OwnedMetricsCapture {
+    instrumentation: crate::Instrumentation,
+    capture: RegistryMetricsCapture,
+    _provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+}
+
+impl OwnedMetricsCapture {
+    /// The destination whose observations this capture reads.
+    pub fn instrumentation(&self) -> &crate::Instrumentation {
+        &self.instrumentation
+    }
+}
+
+impl std::ops::Deref for OwnedMetricsCapture {
+    type Target = RegistryMetricsCapture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.capture
+    }
+}
+
+/// A snapshot window over one supplied registry, created with
+/// [`MetricsCapture::for_registry`]. Can be
+/// moved into spawned work. The caller retains the registry's meter provider.
+pub struct RegistryMetricsCapture {
+    registry: prometheus::Registry,
+    baseline: Snapshot,
+}
+
+impl RegistryMetricsCapture {
     /// How much the named counter (with exactly these label pairs) moved
-    /// since [`MetricsCapture::start`]. Zero if it never appeared.
+    /// since capture creation. Zero if it never appeared.
     pub fn counter_delta(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
-        let now = snapshot(test_registry());
+        let now = snapshot(&self.registry);
         now.value(name, labels) - self.baseline.value(name, labels)
     }
 
     /// How many observations the named histogram (with exactly these label
-    /// pairs) recorded since [`MetricsCapture::start`].
+    /// pairs) recorded since capture creation.
     pub fn histogram_count_delta(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
         self.counter_delta(&format!("{name}#count"), labels) as u64
     }
 
-    /// The named histogram's sum delta since [`MetricsCapture::start`], wrapped
+    /// The named histogram's sum delta since capture creation, wrapped
     /// so values with an absolute difference below `1e-9` compare equal.
     pub fn histogram_sum_delta(&self, name: &str, labels: &[(&str, &str)]) -> ApproxHistogramSum {
         ApproxHistogramSum(self.counter_delta(&format!("{name}#sum"), labels))
@@ -287,9 +351,9 @@ impl MetricsCapture {
 
     /// The named gauge's current value (with exactly these label pairs). A
     /// gauge holds a level rather than accumulating, so this reads the value
-    /// as it stands rather than the movement since [`MetricsCapture::start`].
+    /// as it stands rather than the movement since capture creation.
     pub fn gauge_value(&self, name: &str, labels: &[(&str, &str)]) -> f64 {
-        snapshot(test_registry()).value(name, labels)
+        snapshot(&self.registry).value(name, labels)
     }
 
     /// The current registry contents in Prometheus text exposition format --
@@ -298,7 +362,7 @@ impl MetricsCapture {
         use prometheus::Encoder as _;
         let mut buffer = Vec::new();
         prometheus::TextEncoder::new()
-            .encode(&test_registry().gather(), &mut buffer)
+            .encode(&self.registry.gather(), &mut buffer)
             .expect("encode test registry");
         String::from_utf8(buffer).expect("prometheus text is utf-8")
     }
@@ -359,34 +423,4 @@ fn snapshot(registry: &prometheus::Registry) -> Snapshot {
         }
     }
     Snapshot(values)
-}
-
-/// Installs the test meter at test-binary load, before any test (and so any
-/// `emit()`) runs. Instruments are cached per event type on first emit, so a
-/// test that emits without a `MetricsCapture` must still find the real
-/// provider installed -- otherwise that event type would bind to the no-op
-/// global meter and later counter assertions would sit at zero.
-#[ctor::ctor(unsafe)]
-fn install_test_meter_eagerly() {
-    let _ = test_registry();
-}
-
-/// The process-global test registry, installing the global meter provider on
-/// first use.
-fn test_registry() -> &'static prometheus::Registry {
-    static REGISTRY: OnceLock<prometheus::Registry> = OnceLock::new();
-    REGISTRY.get_or_init(|| {
-        let registry = prometheus::Registry::new();
-        let exporter = opentelemetry_prometheus::exporter()
-            .with_registry(registry.clone())
-            .without_scope_info()
-            .without_target_info()
-            .build()
-            .expect("test meter provider");
-        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
-            .with_reader(exporter)
-            .build();
-        opentelemetry::global::set_meter_provider(provider);
-        registry
-    })
 }

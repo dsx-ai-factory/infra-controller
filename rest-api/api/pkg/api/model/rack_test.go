@@ -34,6 +34,7 @@ func TestAPIRackJSONContract(t *testing.T) {
 		"serialNumber":"",
 		"description":"Core rack description",
 		"operationStatus":"Unknown",
+		"operationStatusDetails":null,
 		"nvLinkDomainIds":[],
 		"location":{"region":"","datacenter":"DC1","room":"","position":""},
 		"taskStats":{"pendingTaskCount":0,"activeTaskCount":0},
@@ -306,6 +307,7 @@ func TestNewAPIRack(t *testing.T) {
 					assert.Equal(t, wantComp.OperationStatus, gotComp.OperationStatus)
 					assert.Equal(t, wantComp.LeakStatus, gotComp.LeakStatus)
 					assert.Equal(t, wantComp.LeakHandlingStatus, gotComp.LeakHandlingStatus)
+					assert.NotNil(t, gotComp.BMCs)
 				}
 			} else {
 				assert.Nil(t, got.Components)

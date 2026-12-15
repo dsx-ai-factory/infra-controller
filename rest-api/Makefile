@@ -30,6 +30,8 @@ REST_IMAGES := nico-rest-api nico-rest-workflow nico-rest-site-manager \
 	nico-rest-site-agent nico-rest-db nico-rest-cert-manager nico-flow \
 	nico-psm nico-nsm nico-mcp
 
+TEST_PACKAGES ?= ./...
+
 # PostgreSQL container configuration
 POSTGRES_CONTAINER_NAME := project-test
 POSTGRES_PORT := 30432
@@ -52,7 +54,8 @@ HELM_SET_KEYCLOAK := --set nico-rest-api.config.keycloak.enabled=true \
 	--set nico-rest-api.config.keycloak.externalBaseURL=http://localhost:8082 \
 	--set nico-rest-api.config.keycloak.realm=nico-dev \
 	--set nico-rest-api.config.keycloak.clientID=nico-api \
-	--set nico-rest-api.config.keycloak.serviceAccount=true
+	--set nico-rest-api.config.keycloak.serviceAccount=true \
+	--set nico-rest-api.config.keycloak.serviceAccountOrgs={test-org}
 
 # Point the DB-connecting sub-charts at the standalone `postgres.postgres`
 # StatefulSet that kind-reset-infra deploys (deploy/kustomize/base/postgres/).
@@ -273,6 +276,10 @@ test-nvswitch-manager:
 test-sdk-simple:
 	go test ./sdk/simple -count=1
 
+.PHONY: test-sdk-standard
+test-sdk-standard:
+	cd sdk/standard && go test -p 1 $(TEST_PACKAGES) -count=1
+
 test-mcp:
 	cd mcp && go test -p 1 ./... -count=1
 
@@ -418,7 +425,10 @@ LOCAL_DOCKERFILE_DIR := docker/local
 # LOCAL_CORE_HOST must be reachable from inside the kind cluster nodes. On Docker
 # Desktop and colima, host.docker.internal resolves to both IPv6 and IPv4. Go's
 # dialer may prefer IPv6, which is unreachable from Kind pods, so the recipe
-# resolves it to IPv4 before patching the ConfigMap.
+# resolves it to IPv4 before patching the ConfigMap. Docker Engine on Linux does
+# not provide host.docker.internal; when it does not resolve, the recipe uses the
+# kind node's IPv4 Docker network gateway, which reaches nico-api on the host if
+# nico-api listens on all interfaces and the host firewall allows the traffic.
 LOCAL_CORE ?=
 LOCAL_CORE_HOST ?= host.docker.internal
 LOCAL_CORE_PORT ?= 1079
@@ -740,10 +750,18 @@ helm-deploy:
 # Deploy site-agent: install chart first (will CrashLoop), then bootstrap, then stabilize
 helm-deploy-site-agent:
 	@echo "Installing site-agent chart (will CrashLoop until bootstrapped)..."
+	@# One if/else rather than two filters: LOCAL_CORE defaults to empty, and
+	@# filter-out yields nothing for it, so a second filter-out would take
+	@# neither branch and leave the agent on the chart's production Core
+	@# address. Every other LOCAL_CORE test here is a shell != "true".
+	@# No Flow server is deployed in kind, and readiness counts an enabled
+	@# Flow as a dependency, so leaving the chart default on holds the agent
+	@# at 503 forever. The Kustomize flow gets this for free by never setting
+	@# the variable, which the binary reads as disabled.
 	helm upgrade --install nico-rest-site-agent $(SITE_AGENT_CHART)/ \
 		--namespace nico-rest $(HELM_SET) \
-		$(if $(filter true,$(LOCAL_CORE)),--set certificate.enabled=false) \
-		$(if $(filter-out true,$(LOCAL_CORE)),--set envConfig.CORE_GRPC_ADDRESS=nico-rest-mock-core:11079 --set envConfig.CORE_GRPC_SEC_OPT=0) \
+		--set envConfig.FLOW_GRPC_ENABLED=false \
+		$(if $(filter true,$(LOCAL_CORE)),--set certificate.enabled=false,--set envConfig.CORE_GRPC_ADDRESS=nico-rest-mock-core:11079 --set envConfig.CORE_GRPC_SEC_OPT=0) \
 		--timeout 1m || true
 	@echo "Running site bootstrap (setup-local.sh site-agent)..."
 	@# With LOCAL_CORE=true the Site Agent cannot be Ready until
@@ -811,12 +829,20 @@ configure-local-core-site-agent:
 		--from-file=tls.key="$(LOCAL_CORE_CERTS_DIR)/client.key" \
 		--dry-run=client -o yaml | kubectl apply -f -
 	@CORE_HOST="$(LOCAL_CORE_HOST)" ; \
-	IPV4=$$(docker exec $$(docker ps -qf name=$(KIND_CLUSTER_NAME)-control-plane) \
+	NODE=$$(docker ps -qf name=$(KIND_CLUSTER_NAME)-control-plane) ; \
+	IPV4=$$(docker exec $$NODE \
 		getent ahosts "$$CORE_HOST" 2>/dev/null \
 		| awk '/STREAM/{print $$1}' | grep -v ':' | head -1) ; \
 	if [ -n "$$IPV4" ]; then \
 		echo "Resolved $$CORE_HOST -> $$IPV4 (using IPv4 to avoid Go IPv6-first dialer issue)" ; \
 		CORE_HOST="$$IPV4" ; \
+	elif [ "$$CORE_HOST" = "host.docker.internal" ]; then \
+		GATEWAY=$$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}} {{end}}' $$NODE 2>/dev/null \
+			| tr ' ' '\n' | grep -m1 -E '^[0-9]+(\.[0-9]+){3}$$') ; \
+		if [ -n "$$GATEWAY" ]; then \
+			echo "host.docker.internal does not resolve in the kind node; using its Docker network gateway $$GATEWAY" ; \
+			CORE_HOST="$$GATEWAY" ; \
+		fi ; \
 	fi ; \
 	case "$$CORE_HOST" in \
 		\[*\]) ;; \

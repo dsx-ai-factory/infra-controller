@@ -27,6 +27,7 @@ import (
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	ctemporal "github.com/NVIDIA/infra-controller/rest-api/common/pkg/temporal"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 
 	"github.com/NVIDIA/infra-controller/rest-api/workflow/internal/config"
 
@@ -61,6 +62,9 @@ import (
 	sxpActivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/spectrumxpartition"
 	ibpWorkflow "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/workflow/infinibandpartition"
 	sxpWorkflow "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/workflow/spectrumxpartition"
+
+	dhcpOptionSetActivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/dhcpoptionset"
+	dhcpOptionSetWorkflow "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/workflow/dhcpoptionset"
 
 	expectedMachineActivity "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/activity/expectedmachine"
 	expectedMachineWorkflow "github.com/NVIDIA/infra-controller/rest-api/workflow/pkg/workflow/expectedmachine"
@@ -206,6 +210,21 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("failed to get Temporal config: %w", err)
 	}
 
+	// Both workers run this binary, but only the cloud one calls Site Manager,
+	// so only it is given an identity to present. Configured here rather than
+	// at startup because which worker this is only becomes known once the
+	// Temporal namespace is read.
+	if tcfg.Namespace == cwfn.CloudNamespace && cfg.GetSiteManagerEndpoint() != "" {
+		// Site Manager authorizes its callers by the SPIFFE identity in their
+		// client certificate, so the identity is configured before anything
+		// calls it.
+		releaseSiteManager, serr := csm.ConfigureClient(cfg.GetSiteManagerClientOptions())
+		if serr != nil {
+			return fmt.Errorf("failed to configure the Site Manager client: %w", serr)
+		}
+		defer releaseSiteManager()
+	}
+
 	// Shared options carry the payload converter every binary agrees on and,
 	// when transport tracing is configured, the OpenTelemetry interceptor.
 	// The SDK applies a client interceptor that also implements the worker
@@ -224,9 +243,10 @@ func run(ctx context.Context) error {
 	defer tc.Close()
 
 	w := tsdkWorker.New(tc, tcfg.Queue, tsdkWorker.Options{
-		WorkflowPanicPolicy:              tsdkWorker.FailWorkflow,
-		MaxConcurrentActivityTaskPollers: cfg.GetMaxConcurrentActivityPollers(),
-		MaxConcurrentWorkflowTaskPollers: 10,
+		WorkflowPanicPolicy:                tsdkWorker.FailWorkflow,
+		MaxConcurrentActivityExecutionSize: cfg.GetMaxConcurrentActivityExecutionSize(),
+		MaxConcurrentActivityTaskPollers:   cfg.GetMaxConcurrentActivityPollers(),
+		MaxConcurrentWorkflowTaskPollers:   10,
 	})
 
 	siteClientPool := sc.NewClientPool(tcfg)
@@ -294,6 +314,9 @@ func run(ctx context.Context) error {
 		w.RegisterWorkflow(ibpWorkflow.UpdateInfiniBandPartitionInventory)
 		w.RegisterWorkflow(sxpWorkflow.UpdateSpectrumXPartitionInventory)
 
+		// DhcpOptionSet workflows
+		w.RegisterWorkflow(dhcpOptionSetWorkflow.UpdateDhcpOptionSetInventory)
+
 		// Tenant workflow
 		w.RegisterWorkflow(tenantWorkflow.UpdateTenantInventory)
 
@@ -356,9 +379,7 @@ func run(ctx context.Context) error {
 		reg.MustRegister(collectors.NewGoCollector())
 
 		// Register core metrics
-		cm := cwm.NewCoreMetrics(reg, mconfig.Namespace)
-		// TODO: Set version here when available
-		cm.Info.With(prometheus.Labels{"version": "unknown", "namespace": tcfg.Namespace}).Set(1)
+		cwm.NewCoreMetrics(reg, mconfig.Namespace, tcfg.Namespace)
 
 		// Published by the Site health monitor cron, which runs on the Cloud queue.
 		siteHealthMetrics = cwm.NewSiteHealthMetrics(reg, mconfig.Namespace)
@@ -411,6 +432,9 @@ func run(ctx context.Context) error {
 
 	sxpManager := sxpActivity.NewManageSpectrumXPartition(dbSession, siteClientPool)
 	w.RegisterActivity(&sxpManager)
+
+	dhcpOptionSetManager := dhcpOptionSetActivity.NewManageDhcpOptionSet(dbSession)
+	w.RegisterActivity(&dhcpOptionSetManager)
 
 	tenantManager := tenantActivity.NewManageTenant(dbSession, siteClientPool)
 	w.RegisterActivity(&tenantManager)

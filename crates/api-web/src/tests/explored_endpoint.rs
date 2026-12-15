@@ -16,9 +16,13 @@
  */
 
 use axum::body::Body;
+use carbide_test_harness::test_support::fixture_config::{
+    FixtureDefault as _, ManagedHostConfigExt as _,
+};
 use http_body_util::BodyExt;
 use hyper::http::StatusCode;
-use model::site_explorer::SiteExplorerLastRun;
+use model::site_explorer::{EndpointExplorationReport, SiteExplorerLastRun};
+use model::test_support::{DpuConfig, ManagedHostConfig};
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
     AgentUpgradePolicy, CredentialCreationRequest, CredentialType as RpcCredentialType,
@@ -92,7 +96,7 @@ async fn configure_default(env: &TestEnv, credential_type: RpcCredentialType) {
 async fn test_endpoint_detail_matches_ip_addresses(pool: sqlx::PgPool) {
     let env = TestEnv::new(pool).await;
     let app = make_test_app(&env.test_harness);
-    let mut txn = env.api().database_connection.begin().await.unwrap();
+    let mut txn = env.api().txn_begin().await.unwrap();
     for address in ["192.0.2.10", "2001:db8::abcd"] {
         db::explored_endpoints::insert(
             address.parse().unwrap(),
@@ -132,11 +136,57 @@ async fn test_endpoint_detail_matches_ip_addresses(pool: sqlx::PgPool) {
         } else {
             let body = std::str::from_utf8(&body).unwrap();
             assert!(
-                body.contains(&format!("<h1>Endpoint {expected_address}</h1>")),
+                body.contains(&format!("<code id=\"entity-id\">{expected_address}</code>")),
                 "GET {uri}"
             );
         }
     }
+}
+
+#[crate::sqlx_test]
+async fn secondary_dpu_without_primary_appears_only_in_paired(pool: sqlx::PgPool) {
+    let env = TestEnv::new(pool).await;
+    let app = make_test_app(&env.test_harness);
+
+    let primary = DpuConfig::default();
+    let secondary = DpuConfig::default();
+    let host_report = ManagedHostConfig::default()
+        .with_dpus(vec![primary, secondary.clone()])
+        .into();
+    let secondary_report = secondary.into();
+    let unpaired_report = EndpointExplorationReport::default();
+    let mut txn = env.api().txn_begin().await.unwrap();
+    // Record exploration only. Neither the host nor the DPU is ingested.
+    for (address, report) in [
+        ("192.0.2.10", &host_report),
+        ("192.0.2.11", &secondary_report),
+        ("192.0.2.12", &unpaired_report),
+    ] {
+        db::explored_endpoints::insert(address.parse().unwrap(), report, false, &mut txn)
+            .await
+            .unwrap();
+    }
+    txn.commit().await.unwrap();
+
+    let report = env
+        .api()
+        .get_site_exploration_report(tonic::Request::new(
+            rpc::forge::GetSiteExplorationRequest {},
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(report.managed_hosts.len(), 1);
+    let host = &report.managed_hosts[0];
+    assert!(host.dpu_bmc_ip.is_empty());
+    assert_eq!(host.dpus.len(), 1);
+    assert_eq!(host.dpus[0].bmc_ip, "192.0.2.11");
+
+    let paired = get_page(&app, "/admin/explored-endpoint/paired").await;
+    assert!(paired.contains("192.0.2.11"));
+    let unpaired = get_page(&app, "/admin/explored-endpoint/unpaired").await;
+    assert!(!unpaired.contains("192.0.2.11"));
+    assert!(unpaired.contains("192.0.2.12"));
 }
 
 #[crate::sqlx_test]
@@ -156,7 +206,7 @@ async fn test_site_explorer_run_status_banner(pool: sqlx::PgPool) {
         last_successful_finished_at: Some(finished_at),
         last_failed_finished_at: Some(finished_at),
     };
-    let mut txn = env.api().database_connection.begin().await.unwrap();
+    let mut txn = env.api().txn_begin().await.unwrap();
     db::site_explorer_run_status::upsert(&mut txn, &last_run)
         .await
         .unwrap();

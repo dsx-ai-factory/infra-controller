@@ -4,6 +4,7 @@
  */
 
 use carbide_uuid::rack::{RackGroupId, RackId, RackProfileId};
+use db::TransactionVending as _;
 use model::rack_type::RackProfile;
 use rpc::forge;
 use rpc::forge::forge_server::Forge;
@@ -24,7 +25,7 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
     let env = create_test_env_with_overrides(
         pool.clone(),
         TestEnvOverrides {
-            config: Some(config),
+            config: Some(Box::new(config)),
             ..Default::default()
         },
     )
@@ -44,11 +45,13 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
             rack_id: Some(rack_id),
             members: vec![
                 forge::ExpectedRackGroupMember {
+                    position: Some(0),
                     r#type: "Compute".into(),
                     manufacturer: "WiWynn".into(),
                     id: "compute-01".into(),
                 },
                 forge::ExpectedRackGroupMember {
+                    position: Some(0),
                     r#type: "Switch".into(),
                     manufacturer: "NVIDIA".into(),
                     id: "switch-01".into(),
@@ -126,12 +129,17 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
         .add_expected_rack(Request::new(request.clone()))
         .await
         .unwrap();
-    let mut duplicate = group.clone();
-    duplicate.rack_group_id = Some(RackGroupId::new("group-02"));
-    env.api
-        .add_expected_rack_group(Request::new(duplicate))
+    // Reproduce ambiguous inventory persisted before cross-group ownership checks.
+    sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) SELECT 'group-02', topology, racks FROM expected_rack_groups WHERE rack_group_id='group-01'")
+        .execute(&pool)
         .await
         .unwrap();
+    let duplicate = env
+        .api
+        .add_expected_rack_group(Request::new(group.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::AlreadyExists);
     let err = env
         .api
         .replace_all_expected_racks(Request::new(forge::ExpectedRackList {
@@ -179,7 +187,7 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
     assert_eq!(stored.metadata.unwrap().name, "updated");
 
     let legacy_id = RackId::new("legacy-rack");
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     db::expected_rack::create(
         &mut txn,
         &model::expected_rack::ExpectedRack {

@@ -186,6 +186,8 @@ func TestLoginHandler_Handle_EmailAuth(t *testing.T) {
 				assert.Contains(t, resp.AuthURL, "john.doe%40testorg.com")
 				assert.Equal(t, "testorg-idp", resp.IDP)
 				assert.Equal(t, "test-realm", resp.RealmName)
+				assert.NotEmpty(t, resp.State)
+				assert.Contains(t, resp.AuthURL, "state=")
 			},
 			wantErr: false,
 		},
@@ -264,14 +266,14 @@ func TestLoginHandler_Handle_ClientCredentials(t *testing.T) {
 	mockServer := caa.CreateMockKeycloakServer(mockServerConfig)
 	defer mockServer.Close()
 
-	// Create real KeycloakAuthService with mock server
+	// Create real KeycloakAuthService with mock server and service accounts disabled, which must
+	// not block client credentials.
 	keycloakConfig := &config.KeycloakConfig{
-		BaseURL:               mockServer.URL,
-		ExternalBaseURL:       mockServer.URL,
-		ClientID:              "test-client",
-		ClientSecret:          "test-secret",
-		Realm:                 "nico",
-		ServiceAccountEnabled: true,
+		BaseURL:         mockServer.URL,
+		ExternalBaseURL: mockServer.URL,
+		ClientID:        "test-client",
+		ClientSecret:    "test-secret",
+		Realm:           "nico",
 	}
 
 	keycloakAuth := caa.NewKeycloakAuthService(keycloakConfig)
@@ -285,7 +287,7 @@ func TestLoginHandler_Handle_ClientCredentials(t *testing.T) {
 		wantErr        bool
 	}{
 		{
-			name: "successful client credentials authentication",
+			name: "successful client credentials authentication with service accounts disabled",
 			requestBody: cam.APILoginRequest{
 				ClientID:     stringPtr("test-client"),
 				ClientSecret: stringPtr("test-secret"),
@@ -337,86 +339,6 @@ func TestLoginHandler_Handle_ClientCredentials(t *testing.T) {
 				err = json.Unmarshal(rec.Body.Bytes(), &response)
 				require.NoError(t, err)
 				tt.validateResp(t, &response)
-			}
-		})
-	}
-}
-
-func TestLoginHandler_Handle_ClientCredentials_ServiceAccountsDisabled(t *testing.T) {
-	// Create mock Keycloak server
-	mockServerConfig := caa.MockKeycloakServerConfig{
-		Responses: caa.GetDefaultMockResponses(),
-		ValidCredentials: map[string]string{
-			"admin": "admin-password",
-		},
-		ValidTokens: map[string]bool{
-			"valid-access-token":   true,
-			"service-access-token": true,
-		},
-		ValidCodes: map[string]bool{
-			"valid-auth-code": true,
-		},
-	}
-
-	mockServer := caa.CreateMockKeycloakServer(mockServerConfig)
-	defer mockServer.Close()
-
-	// Create real KeycloakAuthService with service accounts disabled
-	keycloakConfig := &config.KeycloakConfig{
-		BaseURL:               mockServer.URL,
-		ExternalBaseURL:       mockServer.URL,
-		ClientID:              "test-client",
-		ClientSecret:          "test-secret",
-		Realm:                 "nico",
-		ServiceAccountEnabled: false, // Service accounts disabled
-	}
-
-	keycloakAuth := caa.NewKeycloakAuthService(keycloakConfig)
-	handler := NewLoginHandler(keycloakAuth)
-
-	tests := []struct {
-		name           string
-		requestBody    cam.APILoginRequest
-		expectedStatus int
-		expectedMsg    string
-		wantErr        bool
-	}{
-		{
-			name: "client credentials request when service accounts disabled",
-			requestBody: cam.APILoginRequest{
-				ClientID:     stringPtr("test-client"),
-				ClientSecret: stringPtr("test-secret"),
-			},
-			expectedStatus: http.StatusUnauthorized,
-			expectedMsg:    "Service accounts are not enabled",
-			wantErr:        false, // Handler returns HTTP error, not Go error
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create request
-			reqBody, err := json.Marshal(tt.requestBody)
-			require.NoError(t, err)
-
-			req := httptest.NewRequest(http.MethodPost, "/login", bytes.NewReader(reqBody))
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			c := echo.New().NewContext(req, rec)
-
-			// Execute handler
-			err = handler.Handle(c)
-
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				assert.NoError(t, err)
-			}
-			assert.Equal(t, tt.expectedStatus, rec.Code)
-
-			// Check error message contains expected text
-			if tt.expectedMsg != "" {
-				assert.Contains(t, rec.Body.String(), tt.expectedMsg)
 			}
 		})
 	}
@@ -675,6 +597,15 @@ func TestCallbackHandler_Handle(t *testing.T) {
 	keycloakAuth := caa.NewKeycloakAuthService(keycloakConfig)
 	handler := NewCallbackHandler(keycloakAuth)
 
+	authResponse, err := keycloakAuth.InitiateAuthFlow(context.Background(), "john.doe@testorg.com", "http://localhost:3000/callback")
+	require.NoError(t, err)
+	validState := authResponse.State
+	validVerifier := authResponse.CodeVerifier
+
+	// A second login stands in for an attacker's own login on the same client.
+	otherLogin, err := keycloakAuth.InitiateAuthFlow(context.Background(), "john.doe@testorg.com", "http://localhost:3000/callback")
+	require.NoError(t, err)
+
 	tests := []struct {
 		name           string
 		requestBody    cam.APICallbackRequest
@@ -685,9 +616,10 @@ func TestCallbackHandler_Handle(t *testing.T) {
 		{
 			name: "successful callback handling",
 			requestBody: cam.APICallbackRequest{
-				Code:        "valid-auth-code",
-				RedirectURI: "http://localhost:3000/callback",
-				State:       "state-123",
+				Code:         "valid-auth-code",
+				RedirectURI:  "http://localhost:3000/callback",
+				State:        validState,
+				CodeVerifier: validVerifier,
 			},
 			expectedStatus: http.StatusOK,
 			validateResp: func(t *testing.T, resp *cam.APITokenResponse) {
@@ -701,13 +633,51 @@ func TestCallbackHandler_Handle(t *testing.T) {
 		{
 			name: "invalid authorization code",
 			requestBody: cam.APICallbackRequest{
-				Code:        "invalid-code",
-				RedirectURI: "http://localhost:3000/callback",
-				State:       "state-123",
+				Code:         "invalid-code",
+				RedirectURI:  "http://localhost:3000/callback",
+				State:        validState,
+				CodeVerifier: validVerifier,
 			},
 			expectedStatus: http.StatusUnauthorized,
 			validateResp:   nil,
 			wantErr:        false, // Handler returns HTTP error, not Go error
+		},
+		{
+			name: "invalid oauth state",
+			requestBody: cam.APICallbackRequest{
+				Code:         "valid-auth-code",
+				RedirectURI:  "http://localhost:3000/callback",
+				State:        "invalid-state",
+				CodeVerifier: validVerifier,
+			},
+			expectedStatus: http.StatusBadRequest,
+			validateResp:   nil,
+			wantErr:        false,
+		},
+		{
+			// Login CSRF: another login's code and state, planted in a callback
+			// from the session that holds this login's verifier.
+			name: "state from another login",
+			requestBody: cam.APICallbackRequest{
+				Code:         "valid-auth-code",
+				RedirectURI:  "http://localhost:3000/callback",
+				State:        otherLogin.State,
+				CodeVerifier: validVerifier,
+			},
+			expectedStatus: http.StatusBadRequest,
+			validateResp:   nil,
+			wantErr:        false,
+		},
+		{
+			name: "missing code verifier",
+			requestBody: cam.APICallbackRequest{
+				Code:        "valid-auth-code",
+				RedirectURI: "http://localhost:3000/callback",
+				State:       validState,
+			},
+			expectedStatus: http.StatusBadRequest,
+			validateResp:   nil,
+			wantErr:        false,
 		},
 	}
 

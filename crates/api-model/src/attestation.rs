@@ -52,12 +52,13 @@ pub struct TpmCaCert {
 
 /// Model for SPDM attestation via Redfish
 pub mod spdm {
+    use std::borrow::Cow;
     use std::fmt::Display;
     use std::str::FromStr;
 
     use config_version::ConfigVersion;
     use itertools::Itertools;
-    use nras::{NrasError, NrasVerifierClient, ProcessedAttestationOutcome, RawAttestationOutcome};
+    use nras::{EarClaims, NrasError, NrasVerifierClient, VerifierResponseJwt};
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
     use sqlx::Row;
@@ -96,16 +97,42 @@ pub mod spdm {
         pub evidence_target: Option<String>,
         // Collected Evidence.
         pub evidence: Option<Evidence>,
+        /// Whether this job owns the device's shared evidence collection endpoint.
+        /// Ownership lasts until evidence is saved, the BMC task is known to have stopped,
+        /// or the configured best-effort cancellation timeout expires.
+        pub evidence_collection_locked: bool,
+        // job id
+        pub job_id: uuid::Uuid,
         // timestamps
         pub started_at: DateTime<Utc>,
-        pub cancelled_at: Option<DateTime<Utc>>,
+        /// Time of the latest operator cancellation request, including after completion.
+        pub cancellation_requested_at: Option<DateTime<Utc>>,
+        /// Outcome requested by the operator; later requests may replace either target.
+        pub cancellation_target: Option<SpdmCancellationTarget>,
+        /// First cancellation request while unfinished; later requests cannot extend cleanup.
+        pub cancellation_cleanup_started_at: Option<DateTime<Utc>>,
         pub completed_at: Option<DateTime<Utc>>,
     }
 
     impl SpdmDeviceAttestation {
-        pub fn nonce_hex(&self) -> String {
-            hex::encode(Sha256::digest(self.nonce.as_bytes()))
+        pub fn nonce_bytes(&self) -> [u8; 32] {
+            Sha256::digest(self.nonce.as_bytes()).into()
         }
+
+        pub fn nonce_hex(&self) -> String {
+            hex::encode(self.nonce_bytes())
+        }
+    }
+
+    /// Operator-selected outcome after evidence collection cleanup.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type)]
+    #[serde(rename_all = "snake_case")]
+    #[sqlx(type_name = "text", rename_all = "snake_case")]
+    pub enum SpdmCancellationTarget {
+        /// Accept the attestation requirement by operator waiver.
+        Waive,
+        /// Reject the attestation requirement by operator request.
+        Fail,
     }
 
     /// Major state, associated with Machine.
@@ -113,34 +140,247 @@ pub mod spdm {
     pub enum SpdmAttestationState {
         FetchMetadata,
         FetchCertificate,
-        TriggerEvidenceCollection { retry_count: i32 },
-        PollEvidenceCollection { task_id: String, retry_count: i32 },
+        TriggerEvidenceCollection {
+            retry_count: i32,
+            /// Redfish retry count, defaulting to zero for persisted states without this field.
+            #[serde(default)]
+            redfish_retry_count: i32,
+            last_redfish_failure_tstamp: Option<DateTime<Utc>>,
+        },
+        PollEvidenceCollection {
+            task_id: String,
+            retry_count: i32,
+        },
+        /// Reconcile a BMC task after a cancellation attempt or a missing-task response.
+        WaitForTaskCancellation {
+            /// BMC task whose evidence collection claim remains held during cleanup.
+            task_id: String,
+            /// Number of collection retries already performed, excluding cancellation polling.
+            retry_count: i32,
+            /// Start of the cleanup timeout, including any earlier waiver or failure request.
+            /// Preserved across repeated operator requests and controller restarts.
+            cleanup_started_at: DateTime<Utc>,
+        },
         NrasVerification,
         ApplyAppraisalPolicy,
         Passed,
-        Failed(String),
-        Cancelled,
+        Failed(SpdmFailure),
+        /// Accepted by waiver. The legacy database spelling keeps older readers compatible.
+        #[serde(rename = "Cancelled", alias = "Waived")]
+        Waived,
+    }
+
+    /// An admin's waiver of a machine's attestation failures, until it is cleared.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct AttestationStandingWaiver {
+        pub set_by: String,
+        pub set_at: DateTime<Utc>,
+        pub reason: String,
+    }
+
+    impl AttestationStandingWaiver {
+        /// The text a failure alert adds to name this waiver.
+        pub fn alert_suffix(&self) -> String {
+            format!(
+                ". Waived by {} at {}: {}",
+                self.set_by,
+                self.set_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                self.reason
+            )
+        }
+    }
+
+    /// Fixed list, so a consumer can handle every value.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum SpdmFailureCategory {
+        /// The BMC or device gave nothing usable to attest.
+        Attester,
+        /// The verifier could not be reached, or refused the request.
+        Verifier,
+        /// The verifier rejected the evidence, or it does not match the request.
+        Evidence,
+        /// NICo cannot trust the verifier's answer.
+        AttestationResult,
+        /// An operator failed the job.
+        Operator,
+        /// No reason is known; only the text. For example, a failure stored before
+        /// failures were typed, or with a reason this build does not know.
+        Unknown,
+    }
+
+    /// Each reason belongs to exactly one category. The list can grow.
+    /// Stored by name in the `failure_reason` column.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Serialize,
+        Deserialize,
+        strum_macros::EnumString,
+        strum_macros::IntoStaticStr,
+    )]
+    pub enum SpdmFailureReason {
+        CertificateLinkMissing,
+        EvidenceLinkMissing,
+        FirmwareVersionUnavailable,
+        EvidenceCollectionFailed,
+        RedfishRetriesExhausted,
+        VerifierRetriesExhausted,
+        VerifierRequestRejected,
+        VerifierRejectedEvidence,
+        NonceMismatch,
+        ResultSignatureInvalid,
+        ResultExpired,
+        ResultIssuerMismatch,
+        ResultMalformed,
+        FailedByOperator,
+    }
+
+    impl SpdmFailureReason {
+        pub fn category(self) -> SpdmFailureCategory {
+            match self {
+                Self::CertificateLinkMissing
+                | Self::EvidenceLinkMissing
+                | Self::FirmwareVersionUnavailable
+                | Self::EvidenceCollectionFailed
+                | Self::RedfishRetriesExhausted => SpdmFailureCategory::Attester,
+                Self::VerifierRetriesExhausted | Self::VerifierRequestRejected => {
+                    SpdmFailureCategory::Verifier
+                }
+                Self::VerifierRejectedEvidence | Self::NonceMismatch => {
+                    SpdmFailureCategory::Evidence
+                }
+                Self::ResultSignatureInvalid
+                | Self::ResultExpired
+                | Self::ResultIssuerMismatch
+                | Self::ResultMalformed => SpdmFailureCategory::AttestationResult,
+                Self::FailedByOperator => SpdmFailureCategory::Operator,
+            }
+        }
+    }
+
+    /// Why an attester failed: a typed reason for software, and text for people.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct SpdmFailure {
+        /// Absent when no reason is known; see [`SpdmFailureCategory::Unknown`].
+        pub reason: Option<SpdmFailureReason>,
+        pub text: String,
+    }
+
+    impl SpdmFailure {
+        pub fn new(reason: SpdmFailureReason, text: impl Into<String>) -> Self {
+            Self {
+                reason: Some(reason),
+                text: text.into(),
+            }
+        }
+
+        /// A failure with text only and no known reason.
+        pub fn unknown(text: impl Into<String>) -> Self {
+            Self {
+                reason: None,
+                text: text.into(),
+            }
+        }
+
+        pub fn category(&self) -> SpdmFailureCategory {
+            self.reason
+                .map_or(SpdmFailureCategory::Unknown, SpdmFailureReason::category)
+        }
+
+        /// The `SpdmAttestationFailed` alert message for this failure in `job_id`.
+        pub fn alert_message(&self, job_id: uuid::Uuid) -> String {
+            let category = self.category();
+            match self.reason {
+                Some(reason) => format!(
+                    "{} (job {job_id}, category {category:?}, reason {reason:?})",
+                    self.text
+                ),
+                None => format!("{} (job {job_id}, category {category:?})", self.text),
+            }
+        }
+    }
+
+    // `GetAttestation` reports the state through `Debug`, so a failure keeps
+    // printing as `Failed("text")`.
+    impl std::fmt::Debug for SpdmFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(&self.text, f)
+        }
+    }
+
+    // The state JSON keeps only the text, so older readers still parse it. The
+    // reason is stored in the `failure_reason` column; see `stored_state`.
+    impl Serialize for SpdmFailure {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            serializer.serialize_str(&self.text)
+        }
+    }
+
+    impl<'de> Deserialize<'de> for SpdmFailure {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            String::deserialize(deserializer).map(Self::unknown)
+        }
+    }
+
+    /// Reads `state` and attaches the reason from `failure_reason`. A reason
+    /// this build does not know reads as none, so the row still loads.
+    fn stored_state(row: &PgRow) -> Result<SpdmAttestationState, sqlx::Error> {
+        let sqlx::types::Json(mut state) = row.try_get("state")?;
+        let reason: Option<String> = row.try_get("failure_reason")?;
+        if let (SpdmAttestationState::Failed(failure), Some(reason)) = (&mut state, reason) {
+            failure.reason = reason.parse().ok();
+            if failure.reason.is_none() {
+                tracing::warn!(
+                    failure_reason = %reason,
+                    "Unrecognized SPDM failure reason; reading it as unknown"
+                );
+            }
+        }
+        Ok(state)
+    }
+
+    impl SpdmAttestationState {
+        /// Whether attestation has settled, so no later iteration changes the
+        /// result. These are the states the newest-finished read counts as
+        /// finished, so entering one changes what a machine's health report says.
+        pub fn is_terminal(&self) -> bool {
+            matches!(self, Self::Passed | Self::Failed(_) | Self::Waived)
+        }
+
+        /// The value for the `failure_reason` column.
+        pub fn failure_reason(&self) -> Option<SpdmFailureReason> {
+            match self {
+                Self::Failed(failure) => failure.reason,
+                _ => None,
+            }
+        }
     }
 
     impl<'r> sqlx::FromRow<'r, PgRow> for SpdmAttestationState {
         fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-            let controller_state: sqlx::types::Json<SpdmAttestationState> = row.try_get("state")?;
-            Ok(controller_state.0)
+            stored_state(row)
         }
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SpdmAttestationStatus {
         InProgress,
-        Cancelled,
+        /// At least one device was waived, with no unfinished or failed devices.
+        Waived,
         Passed,
         Failed,
+        /// Only in attestation messages: the machine is not attested, or not fully.
+        NotAttested,
+        /// Only in attestation messages: SPDM is disabled for the site.
+        SpdmDisabled,
     }
 
     #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
     pub enum SpdmHandlerError {
-        #[error("unable to complete measurement trigger: {0}")]
-        TriggerMeasurementFail(String),
         #[error("nras error: {0}")]
         NrasError(#[from] nras::NrasError),
         #[error("missing values: {field} - {machine_id}/{device_id}")]
@@ -155,15 +395,6 @@ pub mod spdm {
             machine_id: MachineId,
             device_id: String,
         },
-        #[error("verification failed: {0}")]
-        VerificationFailed(String),
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub enum AttestationStatus {
-        Success,
-        NotSupported,
-        Failure { cause: SpdmHandlerError },
     }
 
     #[derive(Debug)]
@@ -186,41 +417,38 @@ pub mod spdm {
         }
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, FromRow)]
-    pub struct SpdmObjectId_ {
-        pub machine_id: MachineId,
-        pub device_id: String,
-    }
-
     #[derive(thiserror::Error, Debug, Clone)]
     pub enum SpdmObjectIdParseError {
-        #[error("the object ID must have 2 parts but not as should be {0:?}")]
+        #[error("the object ID must have 3 parts but not as should be {0:?}")]
         WrongFormat(String),
         #[error("the machine ID parsing failed: {0}")]
         MachineIdParsingFailed(#[from] carbide_uuid::machine::MachineIdParseError),
+        #[error("the job ID parsing failed: {0}")]
+        JobIdParsingFailed(#[from] uuid::Error),
     }
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, FromRow)]
-    pub struct SpdmObjectId(pub MachineId, pub String);
+    pub struct SpdmObjectId(pub MachineId, pub String, pub uuid::Uuid);
 
     impl FromStr for SpdmObjectId {
         type Err = SpdmObjectIdParseError;
         fn from_str(s: &str) -> Result<Self, Self::Err> {
             let values = s.split(',').collect_vec();
-            if values.len() != 2 {
+            if values.len() != 3 {
                 return Err(SpdmObjectIdParseError::WrongFormat(s.to_string()));
             }
 
             Ok(Self(
                 values[0].parse().map_err(SpdmObjectIdParseError::from)?,
                 values[1].to_string(),
+                uuid::Uuid::parse_str(values[2])?,
             ))
         }
     }
 
     impl Display for SpdmObjectId {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{},{}", self.0, self.1.clone())
+            write!(f, "{},{},{}", self.0, self.1, self.2)
         }
     }
 
@@ -258,7 +486,6 @@ pub mod spdm {
 
     impl<'r> sqlx::FromRow<'r, PgRow> for SpdmDeviceAttestation {
         fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-            let controller_state: sqlx::types::Json<SpdmAttestationState> = row.try_get("state")?;
             let bmc_info: sqlx::types::Json<BmcInfo> = row.try_get("bmc_info")?;
 
             let ca_certificate: Option<sqlx::types::Json<CaCertificate>> =
@@ -271,7 +498,7 @@ pub mod spdm {
 
             Ok(SpdmDeviceAttestation {
                 machine_id: row.try_get("machine_id")?,
-                state: controller_state.0,
+                state: stored_state(row)?,
                 state_version: row.try_get("state_version")?,
                 state_outcome: controller_state_outcome.map(|x| x.0),
                 device_id: row.try_get("device_id")?,
@@ -282,8 +509,12 @@ pub mod spdm {
                 evidence_target: row.try_get("evidence_target")?,
                 ca_certificate: ca_certificate.map(|x| x.0),
                 evidence: evidence.map(|x| x.0),
+                evidence_collection_locked: row.try_get("evidence_collection_locked")?,
+                job_id: row.try_get("job_id")?,
                 started_at: row.try_get("started_at")?,
-                cancelled_at: row.try_get("cancelled_at")?,
+                cancellation_requested_at: row.try_get("cancellation_requested_at")?,
+                cancellation_target: row.try_get("cancellation_target")?,
+                cancellation_cleanup_started_at: row.try_get("cancellation_cleanup_started_at")?,
                 completed_at: row.try_get("completed_at")?,
             })
         }
@@ -293,36 +524,61 @@ pub mod spdm {
     pub struct SpdmDeviceAttestationDetails {
         pub machine_id: MachineId,
         pub device_id: String,
+        pub job_id: uuid::Uuid,
+        /// Stored attestation result; later operator overrides do not rewrite it.
         pub state: SpdmAttestationState,
         // timestamps
         pub started_at: DateTime<Utc>,
-        pub cancelled_at: Option<DateTime<Utc>>,
+        /// Time of the latest operator cancellation request.
+        pub cancellation_requested_at: Option<DateTime<Utc>>,
+        /// Operator override of terminal results; unfinished devices still require cleanup.
+        pub cancellation_target: Option<SpdmCancellationTarget>,
         pub completed_at: Option<DateTime<Utc>>,
     }
 
     impl SpdmDeviceAttestationDetails {
-        pub fn get_failure_cause(&self) -> Option<String> {
-            if let SpdmAttestationState::Failed(msg) = &self.state {
-                Some(format!(
-                    "Device: {}, failed reason: {}",
-                    self.device_id, msg
-                ))
-            } else {
-                None
+        /// Why the device effectively failed, or `None` when it did not. An
+        /// operator override outranks the stored result, so this is not the
+        /// same question as whether [`Self::state`] is
+        /// [`SpdmAttestationState::Failed`].
+        pub fn failure(&self) -> Option<Cow<'_, SpdmFailure>> {
+            // A waiver suppresses the failure; an operator failure must not hide its original cause.
+            match (&self.state, self.cancellation_target) {
+                (_, Some(SpdmCancellationTarget::Waive)) => None,
+                (SpdmAttestationState::Failed(failure), _) => Some(Cow::Borrowed(failure)),
+                (
+                    SpdmAttestationState::Passed | SpdmAttestationState::Waived,
+                    Some(SpdmCancellationTarget::Fail),
+                ) => Some(Cow::Owned(SpdmFailure::new(
+                    SpdmFailureReason::FailedByOperator,
+                    "Failed by operator",
+                ))),
+                _ => None,
             }
+        }
+
+        /// Describes an effective terminal failure, preserving its stored reason unless waived.
+        /// An operator failure supplies a reason only when the stored state has not failed.
+        pub fn get_failure_cause(&self) -> Option<String> {
+            self.failure().map(|failure| {
+                format!(
+                    "Device: {}, failed reason: {}",
+                    self.device_id, failure.text
+                )
+            })
         }
     }
 
     impl<'r> sqlx::FromRow<'r, PgRow> for SpdmDeviceAttestationDetails {
         fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
-            let controller_state: sqlx::types::Json<SpdmAttestationState> = row.try_get("state")?;
-
             Ok(SpdmDeviceAttestationDetails {
                 machine_id: row.try_get("machine_id")?,
-                state: controller_state.0,
+                state: stored_state(row)?,
                 device_id: row.try_get("device_id")?,
+                job_id: row.try_get("job_id")?,
                 started_at: row.try_get("started_at")?,
-                cancelled_at: row.try_get("cancelled_at")?,
+                cancellation_requested_at: row.try_get("cancellation_requested_at")?,
+                cancellation_target: row.try_get("cancellation_target")?,
                 completed_at: row.try_get("completed_at")?,
             })
         }
@@ -331,30 +587,47 @@ pub mod spdm {
     #[async_trait::async_trait]
     pub trait Verifier: std::fmt::Debug + Send + Sync + 'static {
         fn client(&self, nras_config: nras::Config) -> Box<dyn nras::VerifierClient>;
+        /// Validates the signed response and returns its appraisal claims, including negative verdicts.
         async fn parse_attestation_outcome(
             &self,
             nras_config: &nras::Config,
-            state: &RawAttestationOutcome,
-        ) -> Result<ProcessedAttestationOutcome, NrasError>;
+            state: &VerifierResponseJwt,
+        ) -> Result<EarClaims, NrasError>;
     }
 
-    #[derive(Debug, Default)]
-    pub struct VerifierImpl {}
+    #[derive(Debug)]
+    pub struct VerifierImpl {
+        instrumentation: carbide_instrument::Instrumentation,
+    }
+
+    impl VerifierImpl {
+        /// Creates an NRAS verifier using the supplied RED metric destination.
+        pub fn new(instrumentation: carbide_instrument::Instrumentation) -> Self {
+            Self { instrumentation }
+        }
+    }
 
     #[async_trait::async_trait]
     impl Verifier for VerifierImpl {
         fn client(&self, nras_config: nras::Config) -> Box<dyn nras::VerifierClient> {
-            Box::new(NrasVerifierClient::new_with_config(&nras_config))
+            Box::new(NrasVerifierClient::new_with_config(
+                &nras_config,
+                self.instrumentation.clone(),
+            ))
         }
         async fn parse_attestation_outcome(
             &self,
             nras_config: &nras::Config,
-            state: &RawAttestationOutcome,
-        ) -> Result<ProcessedAttestationOutcome, NrasError> {
-            // now create a KeyStore to validate those tokens
-            let nras_keystore = nras::NrasKeyStore::new_with_config(nras_config).await?;
-            let parser = nras::Parser::new_with_config(nras_config);
-            parser.parse_attestation_outcome(state, &nras_keystore)
+            state: &VerifierResponseJwt,
+        ) -> Result<EarClaims, NrasError> {
+            // Fetch the signing keys before validating the single EAR token.
+            let nras_keystore =
+                nras::NrasKeyStore::new_with_config(nras_config, &self.instrumentation).await?;
+            state.validate_and_parse(
+                &nras_keystore,
+                nras_config.validate_jwt_expiry,
+                nras_config.nras_issuer.as_deref(),
+            )
         }
     }
 }
@@ -440,7 +713,8 @@ pub mod profile {
     }
 
     /// Which requirement went unsatisfied, so a caller can say which.
-    #[derive(Clone, Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
     pub enum UnsatisfiedRequirement {
         /// These patterns matched no eligible attester. A caller holding the
         /// attesters that failed eligibility can name the ones a pattern
@@ -494,9 +768,10 @@ pub mod profile {
         /// Applies the selection to the attesters a BMC reported that already
         /// passed eligibility, in the order it reported them.
         ///
-        /// A selection is a requirement rather than a filter, so an allowlist
-        /// pattern matching nothing fails the whole selection while a denylist
-        /// pattern matching nothing excludes nothing.
+        /// An allowlist with unmatched patterns still selects the attesters that
+        /// matched. It returns `PartiallySatisfied` if any matched, or
+        /// `PolicyMatchedNothing` if none did. A denylist pattern matching
+        /// nothing excludes nothing.
         pub fn evaluate(&self, eligible: &[&str]) -> SelectionOutcome {
             match self.mode {
                 AttesterSelectionMode::None => SelectionOutcome::AttestationDisabled,
@@ -1024,21 +1299,76 @@ mod test {
 
     use super::*;
     use crate::attestation::spdm::{
-        DeviceType, SpdmAttestationState, SpdmDeviceAttestationDetails, SpdmObjectId,
+        DeviceType, SpdmAttestationState, SpdmDeviceAttestationDetails, SpdmFailure,
+        SpdmFailureReason, SpdmObjectId,
     };
 
     // A valid serialized MachineId, reused across rows.
     const VALID_MACHINE_ID: &str = "fm100htv4fu8fpktl0e0qrg4dl58g2bc2g7naq0l6c15ruc22po1i5rfsq0";
+    const JOB_ID: uuid::Uuid = uuid::uuid!("d2697720-9e96-4f9a-8183-e7f7feb98327");
+    const JOB_ID_STR: &str = "d2697720-9e96-4f9a-8183-e7f7feb98327";
 
     fn machine_id() -> MachineId {
         VALID_MACHINE_ID.parse().expect("valid machine id")
     }
 
     #[test]
-    fn spdm_object_id_round_trips() {
-        let spdm_object_id = SpdmObjectId(machine_id(), "Device-1".to_string());
+    fn spdm_evidence_collection_deserializes_legacy_states() {
+        // Persisted states must retain support for missing retry fields and legacy waiver names.
+        scenarios!(run = |json| serde_json::from_str::<SpdmAttestationState>(json).map_err(drop);
+            "legacy trigger state" {
+                r#"{"TriggerEvidenceCollection":{"retry_count":2}}"# => Yields(SpdmAttestationState::TriggerEvidenceCollection {
+                    retry_count: 2,
+                    redfish_retry_count: 0,
+                    last_redfish_failure_tstamp: None,
+                }),
+            }
+            "legacy poll state" {
+                r#"{"PollEvidenceCollection":{"task_id":"t1","retry_count":2}}"# => Yields(SpdmAttestationState::PollEvidenceCollection {
+                    task_id: "t1".to_string(),
+                    retry_count: 2,
+                }),
+            }
+            "legacy waiver spelling" {
+                r#""Cancelled""# => Yields(SpdmAttestationState::Waived),
+            }
+            "explicit waiver spelling" {
+                r#""Waived""# => Yields(SpdmAttestationState::Waived),
+            }
+        );
+        // Database writes retain the spelling understood by older running API instances.
+        assert_eq!(
+            serde_json::to_string(&SpdmAttestationState::Waived).unwrap(),
+            r#""Cancelled""#
+        );
+    }
 
-        let expected_str = format!("{VALID_MACHINE_ID},Device-1");
+    #[test]
+    fn spdm_failure_stored_shape() {
+        let typed = SpdmAttestationState::Failed(SpdmFailure::new(
+            SpdmFailureReason::NonceMismatch,
+            "nonce mismatch",
+        ));
+        // The reason lives in its own column, so the state JSON keeps the shape older readers parse.
+        assert_eq!(
+            serde_json::to_string(&typed).unwrap(),
+            r#"{"Failed":"nonce mismatch"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<SpdmAttestationState>(r#"{"Failed":"bad GPU_0"}"#).unwrap(),
+            SpdmAttestationState::Failed(SpdmFailure::unknown("bad GPU_0"))
+        );
+        assert_eq!(
+            typed.failure_reason(),
+            Some(SpdmFailureReason::NonceMismatch)
+        );
+    }
+
+    #[test]
+    fn spdm_object_id_round_trips() {
+        let spdm_object_id = SpdmObjectId(machine_id(), "Device-1".to_string(), JOB_ID);
+
+        let expected_str = format!("{VALID_MACHINE_ID},Device-1,{JOB_ID_STR}");
         assert_eq!(expected_str, spdm_object_id.to_string());
 
         let parsed_object_id: SpdmObjectId = spdm_object_id.to_string().parse().unwrap();
@@ -1050,19 +1380,19 @@ mod test {
         value_scenarios!(
             run = |id| id.to_string();
             "simple device id" {
-                SpdmObjectId(machine_id(), "Device-1".to_string()) => format!("{VALID_MACHINE_ID},Device-1"),
+                SpdmObjectId(machine_id(), "Device-1".to_string(), JOB_ID) => format!("{VALID_MACHINE_ID},Device-1,{JOB_ID_STR}"),
             }
 
             "empty device id" {
-                SpdmObjectId(machine_id(), String::new()) => format!("{VALID_MACHINE_ID},"),
+                SpdmObjectId(machine_id(), String::new(), JOB_ID) => format!("{VALID_MACHINE_ID},,{JOB_ID_STR}"),
             }
 
             "device id with internal comma" {
-                SpdmObjectId(machine_id(), "a,b".to_string()) => format!("{VALID_MACHINE_ID},a,b"),
+                SpdmObjectId(machine_id(), "a,b".to_string(), JOB_ID) => format!("{VALID_MACHINE_ID},a,b,{JOB_ID_STR}"),
             }
 
             "device id with spaces" {
-                SpdmObjectId(machine_id(), "HGX IRoT GPU 0".to_string()) => format!("{VALID_MACHINE_ID},HGX IRoT GPU 0"),
+                SpdmObjectId(machine_id(), "HGX IRoT GPU 0".to_string(), JOB_ID) => format!("{VALID_MACHINE_ID},HGX IRoT GPU 0,{JOB_ID_STR}"),
             }
         );
     }
@@ -1073,14 +1403,14 @@ mod test {
         check_cases(
             [
                 Case {
-                    scenario: "valid two parts",
-                    input: format!("{VALID_MACHINE_ID},Device-1"),
-                    expect: Yields(SpdmObjectId(machine_id(), "Device-1".to_string())),
+                    scenario: "valid three parts",
+                    input: format!("{VALID_MACHINE_ID},Device-1,{JOB_ID_STR}"),
+                    expect: Yields(SpdmObjectId(machine_id(), "Device-1".to_string(), JOB_ID)),
                 },
                 Case {
                     scenario: "valid with empty device id",
-                    input: format!("{VALID_MACHINE_ID},"),
-                    expect: Yields(SpdmObjectId(machine_id(), String::new())),
+                    input: format!("{VALID_MACHINE_ID},,{JOB_ID_STR}"),
+                    expect: Yields(SpdmObjectId(machine_id(), String::new(), JOB_ID)),
                 },
                 Case {
                     scenario: "no comma is wrong format",
@@ -1093,19 +1423,29 @@ mod test {
                     expect: Fails,
                 },
                 Case {
-                    scenario: "three parts is wrong format",
-                    input: format!("{VALID_MACHINE_ID},Device-1,extra"),
+                    scenario: "two parts is wrong format",
+                    input: format!("{VALID_MACHINE_ID},Device-1"),
                     expect: Fails,
                 },
                 Case {
-                    scenario: "only a comma is wrong format",
-                    input: ",".to_string(),
-                    // two parts ("" and ""), but the first fails to parse as MachineId
+                    scenario: "four parts is wrong format",
+                    input: format!("{VALID_MACHINE_ID},Device-1,{JOB_ID_STR},extra"),
+                    expect: Fails,
+                },
+                Case {
+                    scenario: "only commas is wrong format",
+                    input: ",,".to_string(),
+                    // Three parts, but the first fails to parse as MachineId.
                     expect: Fails,
                 },
                 Case {
                     scenario: "bad machine id",
-                    input: "not-a-machine-id,Device-1".to_string(),
+                    input: format!("not-a-machine-id,Device-1,{JOB_ID_STR}"),
+                    expect: Fails,
+                },
+                Case {
+                    scenario: "bad job id",
+                    input: format!("{VALID_MACHINE_ID},Device-1,not-a-job-id"),
                     expect: Fails,
                 },
             ],
@@ -1171,11 +1511,45 @@ mod test {
         SpdmDeviceAttestationDetails {
             machine_id: machine_id(),
             device_id: "GPU_0".to_string(),
+            job_id: uuid::Uuid::nil(),
             state,
             started_at: now,
-            cancelled_at: None,
+            cancellation_requested_at: None,
+            cancellation_target: None,
             completed_at: None,
         }
+    }
+
+    #[test]
+    fn failure_alert_message() {
+        value_scenarios!(
+            run = |failure| failure.alert_message(JOB_ID);
+            "typed failure names its category and reason" {
+                SpdmFailure::new(SpdmFailureReason::NonceMismatch, "nonce mismatch")
+                    => format!("nonce mismatch (job {JOB_ID_STR}, category Evidence, reason NonceMismatch)"),
+            }
+            "text-only failure has no reason" {
+                SpdmFailure::unknown("bad GPU_0") => format!("bad GPU_0 (job {JOB_ID_STR}, category Unknown)"),
+            }
+        );
+    }
+
+    #[test]
+    fn operator_failure_is_typed() {
+        let nonce = SpdmFailure::new(SpdmFailureReason::NonceMismatch, "nonce mismatch");
+        let operator = SpdmFailure::new(SpdmFailureReason::FailedByOperator, "Failed by operator");
+        value_scenarios!(
+            run = |details| details.failure().map(std::borrow::Cow::into_owned);
+            "operator failure of a pass" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Passed) } => Some(operator.clone()),
+            }
+            "operator failure of a waiver" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Waived) } => Some(operator),
+            }
+            "operator failure keeps an earlier failure's reason" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Failed(nonce.clone())) } => Some(nonce),
+            }
+        );
     }
 
     #[test]
@@ -1183,21 +1557,37 @@ mod test {
         value_scenarios!(
             run = |details| details.get_failure_cause();
             "failed state yields a cause naming device and reason" {
-                details_with_state(SpdmAttestationState::Failed(
-                    "signature mismatch".to_string(),
-                )) => Some("Device: GPU_0, failed reason: signature mismatch".to_string()),
+                details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "signature mismatch"))) => Some("Device: GPU_0, failed reason: signature mismatch".to_string()),
             }
 
             "failed with empty reason" {
-                details_with_state(SpdmAttestationState::Failed(String::new())) => Some("Device: GPU_0, failed reason: ".to_string()),
+                details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown(String::new()))) => Some("Device: GPU_0, failed reason: ".to_string()),
             }
 
+            "operator failure preserves the original failure reason" {
+                SpdmDeviceAttestationDetails {
+                    cancellation_target: Some(spdm::SpdmCancellationTarget::Fail),
+                    ..details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown("signature mismatch")))
+                } => Some("Device: GPU_0, failed reason: signature mismatch".to_string()),
+            }
+
+            "operator failure supplies a cause for a terminal pass" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::Passed) }
+                    => Some("Device: GPU_0, failed reason: Failed by operator".to_string()),
+            }
+            "operator waiver suppresses a historical verification failure" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Waive), ..details_with_state(SpdmAttestationState::Failed(SpdmFailure::unknown("historical"))) } => None,
+            }
+            "pending operator failure has no terminal cause yet" {
+                SpdmDeviceAttestationDetails { cancellation_target: Some(spdm::SpdmCancellationTarget::Fail), ..details_with_state(SpdmAttestationState::FetchMetadata) } => None,
+            }
             "passed state has no cause" {
                 details_with_state(SpdmAttestationState::Passed) => None,
             }
 
-            "cancelled state has no cause" {
-                details_with_state(SpdmAttestationState::Cancelled) => None,
+            "waived state has no cause" {
+                details_with_state(SpdmAttestationState::Waived) => None,
             }
 
             "fetch metadata state has no cause" {
@@ -1211,6 +1601,8 @@ mod test {
             "trigger evidence collection state has no cause" {
                 details_with_state(SpdmAttestationState::TriggerEvidenceCollection {
                     retry_count: 0,
+                    redfish_retry_count: 0,
+                    last_redfish_failure_tstamp: None,
                 }) => None,
             }
 

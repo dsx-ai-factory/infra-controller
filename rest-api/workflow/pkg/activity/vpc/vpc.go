@@ -474,7 +474,7 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 
 	vpcID, err := uuid.Parse(controllerVpc.GetId().GetValue())
 	if err != nil {
-		logger.Warn().Msg(fmt.Sprintf("unable to create VPC found on Site: failed to parse VPC Controller ID, not a valid UUID %s", controllerVpc.GetId().GetValue()))
+		logger.Warn().Msgf("unable to create VPC found on Site: failed to parse VPC Controller ID, not a valid UUID %s", controllerVpc.GetId().GetValue())
 		return nil
 	}
 
@@ -509,7 +509,7 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 				return existingVpc, nil
 			}
 			if existingVpc.Org != reportedVpc.Org {
-				logger.Warn().Msg(fmt.Sprintf("unable to create VPC found on Site: tenant organization differs in REST cache and Site record %s", reportedVpc.Org))
+				logger.Warn().Msgf("unable to create VPC found on Site: tenant organization differs in REST cache and Site record %s", reportedVpc.Org)
 				return nil, nil
 			}
 			// Deleted records when the delete happened, so a delete newer than the interval can
@@ -553,8 +553,8 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 			if nsgErr != nil {
 				return nil, fmt.Errorf("unable to create VPC found on Site: failed to retrieve Network Security Group by ID: %s, DB error: %w", *nsgID, nsgErr)
 			}
-			if nsg.TenantID != tenant.ID {
-				logger.Warn().Msgf("unable to create VPC found on Site: Network Security Group differs in REST cache and Site record for Tenant %s", *nsgID)
+			if nsg.TenantID != tenant.ID || nsg.SiteID != site.ID {
+				logger.Warn().Msgf("unable to create VPC found on Site: Network Security Group differs in REST cache and Site record for Tenant/Site %s", *nsgID)
 				return nil, nil
 			}
 		}
@@ -568,8 +568,8 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 			if nvLinkErr != nil {
 				return nil, fmt.Errorf("unable to create VPC found on Site: failed to retrieve NVLink Logical Partition by ID: %s, DB error: %w", *nvllpID, nvLinkErr)
 			}
-			if nvllp.TenantID != tenant.ID {
-				logger.Warn().Msgf("unable to create VPC found on Site: NVLink Logical Partition differs in REST cache and Site record for Tenant %s", *nvllpID)
+			if nvllp.TenantID != tenant.ID || nvllp.SiteID != site.ID {
+				logger.Warn().Msgf("unable to create VPC found on Site: NVLink Logical Partition differs in REST cache and Site record for Tenant/Site %s", *nvllpID)
 				return nil, nil
 			}
 		}
@@ -600,6 +600,7 @@ func (mv ManageVpc) createOrUpdateVpcFromSite(
 			NetworkVirtualizationType:              reportedVpc.NetworkVirtualizationType,
 			SlaacEnabled:                           reportedVpc.SlaacEnabled,
 			RoutingProfile:                         reportedVpc.RoutingProfile,
+			PowerResourceGroup:                     reportedVpc.PowerResourceGroup,
 			RoutingProfileOverrides:                reportedVpc.RoutingProfileOverrides,
 			EffectiveRoutingProfile:                reportedVpc.EffectiveRoutingProfile,
 			ControllerVpcID:                        &vpcID,
@@ -683,11 +684,19 @@ func (mv ManageVpc) UpdateVpcMetadata(ctx context.Context, siteID uuid.UUID, tc 
 		TaskQueue: queue.SiteTaskQueue,
 	}
 
-	// Carry the persisted NSG association while syncing metadata because Core
-	// treats an omitted NetworkSecurityGroupId as detachment.
+	var ifVersionMatch *string
+	controllerVersion := controllerVpc.GetVersion()
+	if controllerVersion != "" {
+		ifVersionMatch = &controllerVersion
+	}
+
+	// Carry the persisted NSG and default NVLink Logical Partition associations
+	// while syncing metadata because Core treats omitted fields as detachment.
 	updateVpcRequest := &corev1.VpcUpdateRequest{
-		Id:                     &corev1.VpcId{Value: vpc.ID.String()},
-		NetworkSecurityGroupId: vpc.NetworkSecurityGroupID,
+		Id:                              &corev1.VpcId{Value: vpc.ID.String()},
+		IfVersionMatch:                  ifVersionMatch,
+		NetworkSecurityGroupId:          vpc.NetworkSecurityGroupID,
+		DefaultNvlinkLogicalPartitionId: vpc.ToProto().GetConfig().GetDefaultNvlinkLogicalPartitionId(),
 		Metadata: &corev1.Metadata{
 			Name:        vpc.Name,
 			Description: description,

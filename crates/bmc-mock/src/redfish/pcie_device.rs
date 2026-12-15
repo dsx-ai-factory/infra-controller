@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 
 use super::schema::pcie_device::PcieDevice;
-use crate::{hw, redfish};
+use crate::redfish;
 
 const PCIE_DEVICE_TYPE: &str = redfish::schema::pcie_device::PcieDevice::ODATA_TYPE;
 
@@ -48,18 +48,6 @@ pub(crate) fn builder(resource: &redfish::Resource) -> PcieDevice {
         resource.id.as_ref(),
         resource.name.as_ref(),
     )
-}
-
-pub(crate) fn builder_from_nic(resource: &redfish::Resource, nic: &hw::nic::Nic) -> PcieDevice {
-    PcieDevice {
-        serial_number: nic.serial_number.as_ref().map(|v| Some(v.to_string())),
-        description: nic.description.as_ref().map(|v| Some(v.to_string())),
-        manufacturer: nic.manufacturer.as_ref().map(|v| Some(v.to_string())),
-        model: nic.model.as_ref().map(|v| Some(v.to_string())),
-        part_number: nic.part_number.as_ref().map(|v| Some(v.to_string())),
-        firmware_version: nic.firmware_version.as_ref().map(|v| Some(v.to_string())),
-        ..builder(resource)
-    }
 }
 
 pub(crate) struct PCIeDevice {

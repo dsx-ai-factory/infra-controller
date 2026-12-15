@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"go.opentelemetry.io/otel/attribute"
+	"go.temporal.io/api/serviceerror"
 	tclient "go.temporal.io/sdk/client"
 	tp "go.temporal.io/sdk/temporal"
 
@@ -162,10 +163,11 @@ func (cdesh CreateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	sdDAO := cdbm.NewStatusDetailDAO(cdesh.dbSession)
 
 	// Outer-scope values populated inside the transaction closure that are
-	// needed for the post-commit best-effort update and the response.
+	// needed for the post-commit version update, status detail, and response.
 	var dpuExtensionService *cdbm.DpuExtensionService
 	var statusDetails []cdbm.StatusDetail
-	var controllerDpuExtensionService *corev1.DpuExtensionService
+	var acceptedStatusDetail *cdbm.StatusDetailCreateInput
+	var versionUpdate cdbm.DpuExtensionServiceUpdateInput
 
 	// timeoutResp lets the closure signal a post-rollback handler — the
 	// TerminateWorkflow call has to run after the closure returns so that
@@ -183,15 +185,16 @@ func (cdesh CreateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 			ctx,
 			tx,
 			cdbm.DpuExtensionServiceCreateInput{
-				Name:           apiRequest.Name,
-				Description:    apiRequest.Description,
-				ServiceType:    apiRequest.ServiceType,
-				DeploymentType: deploymentType,
-				DpuTarget:      apiRequest.DpuTarget,
-				SiteID:         site.ID,
-				TenantID:       tenant.ID,
-				Status:         cdbm.DpuExtensionServiceStatusPending,
-				CreatedBy:      dbUser.ID,
+				Name:                 apiRequest.Name,
+				Description:          apiRequest.Description,
+				ServiceType:          apiRequest.ServiceType,
+				DeploymentType:       deploymentType,
+				DpuTarget:            apiRequest.DpuTarget,
+				ServiceVpcInterfaces: apiRequest.ServiceVpcInterfaces.ToDBModel(),
+				SiteID:               site.ID,
+				TenantID:             tenant.ID,
+				Status:               cdbm.DpuExtensionServiceStatusPending,
+				CreatedBy:            dbUser.ID,
 			},
 		)
 		if derr != nil {
@@ -246,14 +249,16 @@ func (cdesh CreateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		logger.Info().Str("Workflow ID", wid).Msg("executing CreateDpuExtensionService workflow on Site in sync mode")
 
 		// Execute sync workflow on Site
+		var controllerDpuExtensionService *corev1.DpuExtensionService
 		wferr = we.Get(wfCtx, &controllerDpuExtensionService)
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
 			if errors.As(wferr, &timeoutErr) || wferr == context.DeadlineExceeded || wfCtx.Err() != nil {
 				logger.Error().Err(wferr).Msg("timed out executing DPU Extension Service creation workflow on Site")
 				timeoutCause := wferr
+				runID := we.GetRunID()
 				timeoutResp = func() error {
-					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "DpuExtensionService", "CreateDpuExtensionService")
+					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "DpuExtensionService", "CreateDpuExtensionService", runID)
 				}
 				return cutil.NewAPIError(http.StatusInternalServerError, "DPU Extension Service create workflow timed out", nil)
 			}
@@ -272,6 +277,40 @@ func (cdesh CreateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(http.StatusInternalServerError, "Core returned an unexpected DPU Extension Service deployment type", nil)
 		}
 
+		// Prepare a best-effort version and interface update that cannot replace a row changed after this commit.
+		if controllerDpuExtensionService.LatestVersionInfo != nil {
+			// Preserve an explicit empty list when Core reports no interfaces.
+			var serviceVpcInterfaces cdbm.ServiceVpcInterfaceRequirements
+			serviceVpcInterfaces.FromProto(controllerDpuExtensionService.ServiceVpcInterfaces)
+			versionUpdate = cdbm.DpuExtensionServiceUpdateInput{
+				DpuExtensionServiceID: dpuExtensionService.ID,
+				ExpectedUpdated:       &dpuExtensionService.Updated,
+				Version:               &controllerDpuExtensionService.LatestVersionInfo.Version,
+				VersionInfo:           &cdbm.DpuExtensionServiceVersionInfo{},
+				ActiveVersions:        controllerDpuExtensionService.ActiveVersions,
+				ServiceVpcInterfaces:  &serviceVpcInterfaces,
+			}
+			versionUpdate.VersionInfo.FromProto(controllerDpuExtensionService.LatestVersionInfo, dpuExtensionService.Created)
+			status := cdbm.DpuExtensionServiceStatusReady
+			statusMessage := "DPU Extension Service is ready for deployment"
+
+			// Core reconciles a DPF Helm chart asynchronously, so its lifecycle state owns
+			// the status and the service stays Pending until Core reports a usable state.
+			if dpuExtensionService.ServiceType == cdbm.DpuExtensionServiceServiceTypeDpfHelmChart {
+				status = cdbm.DpuExtensionServiceStatusPending
+				statusMessage = "Core accepted DPU Extension Service, pending DPF reconciliation"
+
+				updatedStatus, cerr := cdbm.DpuExtensionServiceStatusFromLifecycleStatus(controllerDpuExtensionService.LifecycleStatus)
+				if cerr != nil {
+					logger.Error().Err(cerr).Msg("error deriving DPU Extension Service status from Core lifecycle status")
+				} else {
+					status = updatedStatus
+					statusMessage = fmt.Sprintf("Core reports DPU Extension Service in %s status", status)
+				}
+			}
+			versionUpdate.Status = &status
+			acceptedStatusDetail = &cdbm.StatusDetailCreateInput{EntityID: dpuExtensionService.ID.String(), Status: status, Message: &statusMessage}
+		}
 		return nil
 	})
 	// Surface real tx-helper errors first so they aren't masked by the
@@ -290,55 +329,34 @@ func (cdesh CreateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		return common.HandleTxError(c, logger, err, "Failed to create DPU Extension Service, DB transaction error")
 	}
 
-	// Best effort to update the DPU Extension Service version and versionInfo from received response
-	updatedDpuExtensionService := dpuExtensionService
-
-	if controllerDpuExtensionService != nil && controllerDpuExtensionService.LatestVersionInfo != nil {
-		version := controllerDpuExtensionService.LatestVersionInfo.Version
-		activeVersions := controllerDpuExtensionService.ActiveVersions
-		versionInfo := &cdbm.DpuExtensionServiceVersionInfo{}
-		versionInfo.FromProto(controllerDpuExtensionService.LatestVersionInfo, dpuExtensionService.Created)
-		status := cdbm.DpuExtensionServiceStatusReady
-		statusMessage := "DPU Extension Service is ready for deployment"
-
-		// Core reconciles a DPF Helm chart asynchronously, so its lifecycle state owns
-		// the status and the service stays Pending until Core reports a usable state.
-		if dpuExtensionService.ServiceType == cdbm.DpuExtensionServiceServiceTypeDpfHelmChart {
-			status = cdbm.DpuExtensionServiceStatusPending
-			statusMessage = "Core accepted DPU Extension Service, pending DPF reconciliation"
-
-			updatedStatus, cerr := cdbm.DpuExtensionServiceStatusFromLifecycleStatus(controllerDpuExtensionService.LifecycleStatus)
-			if cerr != nil {
-				logger.Error().Err(cerr).Msg("error deriving DPU Extension Service status from Core lifecycle status")
-			} else {
-				status = updatedStatus
-				statusMessage = fmt.Sprintf("Core reports DPU Extension Service in %s status", status)
+	// Best effort to update version fields and interfaces; inventory repairs failures and a changed row supersedes this reply.
+	if versionUpdate.VersionInfo != nil {
+		refreshedService, uerr := desDAO.Update(ctx, nil, versionUpdate)
+		if uerr != nil {
+			if !errors.Is(uerr, cdb.ErrDoesNotExist) {
+				logger.Error().Err(uerr).Msg("error updating DPU Extension Service version fields; inventory will reconcile")
 			}
-		}
-		updatedDpuExtensionService, err = desDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
-			DpuExtensionServiceID: dpuExtensionService.ID,
-			Version:               &version,
-			VersionInfo:           versionInfo,
-			ActiveVersions:        activeVersions,
-			Status:                &status,
-		})
-		if err != nil {
-			logger.Error().Err(err).Msg("error updating DPU Extension Service record in DB")
-			// Don't fail the request, the service will get updated on next inventory sync
+			// Keep the committed registration and omit history for a status that was not saved.
+			acceptedStatusDetail = nil
 		} else {
-			statusDetail, serr := sdDAO.Create(ctx, nil, cdbm.StatusDetailCreateInput{EntityID: dpuExtensionService.ID.String(), Status: status, Message: &statusMessage})
-			if serr != nil {
-				logger.Error().Err(serr).Msg("error creating Status Detail DB entry")
-			} else if statusDetail == nil {
-				logger.Error().Msg("Status detail not returned from Create call")
-			} else {
-				statusDetails = append(statusDetails, *statusDetail)
-			}
+			dpuExtensionService = refreshedService
+		}
+	}
+
+	// Append status history after commit so a history failure does not undo the accepted registration.
+	if acceptedStatusDetail != nil {
+		statusDetail, serr := sdDAO.Create(ctx, nil, *acceptedStatusDetail)
+		if serr != nil {
+			logger.Error().Err(serr).Msg("error creating Status Detail DB entry")
+		} else if statusDetail == nil {
+			logger.Error().Msg("Status detail not returned from Create call")
+		} else {
+			statusDetails = append(statusDetails, *statusDetail)
 		}
 	}
 
 	// Create response
-	apiDpuExtensionService := model.NewAPIDpuExtensionService(updatedDpuExtensionService, statusDetails)
+	apiDpuExtensionService := model.NewAPIDpuExtensionService(dpuExtensionService, statusDetails)
 
 	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusCreated, apiDpuExtensionService)
@@ -373,7 +391,7 @@ func NewGetAllDpuExtensionServiceHandler(dbSession *cdb.Session, tc tclient.Clie
 // @Param siteId query string false "Filter by Site ID"
 // @Param status query string false "Filter by Status"
 // @Param query query string false "Search query for name, description and status"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Tenant'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
@@ -445,7 +463,7 @@ func (gadesh GetAllDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	if statusQuery != "" {
 		_, ok := cdbm.DpuExtensionServiceStatusMap[statusQuery]
 		if !ok {
-			logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", statusQuery))
+			logger.Warn().Msgf("invalid value in status query: %v", statusQuery)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 		}
 		filterInput.Statuses = []string{statusQuery}
@@ -569,7 +587,7 @@ func NewGetDpuExtensionServiceHandler(dbSession *cdb.Session, tc tclient.Client,
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param dpuExtensionServiceId path string true "ID of DPU Extension Service"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'Site', 'Tenant'" collectionFormat(multi)
 // @Success 200 {object} model.APIDpuExtensionService
 // @Router /v2/org/{org}/nico/dpu-extension-service/{dpuExtensionServiceId} [get]
 func (gdesh GetDpuExtensionServiceHandler) Handle(c echo.Context) error {
@@ -625,7 +643,7 @@ func (gdesh GetDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	dpuExtensionService, err := desDAO.GetByID(ctx, nil, dpuExtensionServiceID, qIncludeRelations)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving DPU Extension Service from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service, DB error", nil)
@@ -744,7 +762,7 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	dpuExtensionService, err := desDAO.GetByID(ctx, nil, dpuExtensionServiceID, []string{cdbm.SiteRelationName})
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving DPU Extension Service from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service, DB error", nil)
@@ -754,6 +772,13 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	if dpuExtensionService.TenantID != tenant.ID {
 		logger.Warn().Msg("DPU Extension Service does not belong to current Tenant")
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "DPU Extension Service does not belong to current Tenant", nil)
+	}
+
+	// Reject unsupported service networks using the stored immutable service configuration.
+	if len(apiRequest.ServiceVpcInterfaces) > 0 &&
+		(dpuExtensionService.ServiceType != cdbm.DpuExtensionServiceServiceTypeDpfHelmChart ||
+			dpuExtensionService.DeploymentType != cdbm.DpuExtensionServiceDeploymentTypeDemandDriven) {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Service VPC interfaces are supported only for DemandDriven DpfHelmChart services", nil)
 	}
 
 	// Core rejects either option for a DPF Helm chart, so fail before dispatch.
@@ -806,10 +831,9 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		}
 	}
 
-	// Outer-scope values populated inside the transaction closure that are
-	// needed for the post-commit best-effort update and the response.
+	// Keep the committed DPU Extension Service if the post-commit version update fails.
 	var updatedDpuExtensionService *cdbm.DpuExtensionService
-	var controllerDpuExtensionService *corev1.DpuExtensionService
+	var versionUpdate cdbm.DpuExtensionServiceUpdateInput
 
 	// timeoutResp lets the closure signal a post-rollback handler — the
 	// TerminateWorkflow call has to run after the closure returns so that
@@ -818,6 +842,16 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	var timeoutResp func() error
 
 	err = cdb.WithTx(ctx, udesh.dbSession, func(tx *cdb.Tx) error {
+		// Serialize PATCHes until commit even when name and description are omitted.
+		derr := tx.TryAcquireAdvisoryLock(ctx, cdb.GetAdvisoryLockIDFromString("dpu-extension-service:"+dpuExtensionService.ID.String()), nil)
+		if derr != nil {
+			if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
+				return cutil.NewAPIError(http.StatusConflict, "Another request is changing this DPU Extension Service, retry the request", nil)
+			}
+			logger.Error().Err(derr).Msg("failed to acquire advisory lock on DPU Extension Service")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update DPU Extension Service, could not acquire DB lock", nil)
+		}
+
 		// Update DPU Extension Service in DB
 		var updateInput cdbm.DpuExtensionServiceUpdateInput
 		updateInput.DpuExtensionServiceID = dpuExtensionService.ID
@@ -830,6 +864,12 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 			updateInput.Description = apiRequest.Description
 		}
 
+		// Omission preserves the stored interfaces; an explicit empty list removes them.
+		if apiRequest.ServiceVpcInterfaces != nil {
+			interfaces := apiRequest.ServiceVpcInterfaces.ToDBModel()
+			updateInput.ServiceVpcInterfaces = &interfaces
+		}
+
 		udes, derr := desDAO.Update(ctx, tx, updateInput)
 		if derr != nil {
 			logger.Error().Err(derr).Msg("failed to update DPU Extension Service record in DB")
@@ -839,13 +879,20 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 
 		// Trigger workflow to update DPU Extension Service
 		updateDpuExtensionServiceRequest := apiRequest.ToProto(updatedDpuExtensionService.ID.String())
+		// Fill known requirements while preserving NULL as omission so an unknown network cannot become a clear.
+		if updateDpuExtensionServiceRequest.ServiceVpcInterfaces == nil && updatedDpuExtensionService.ServiceVpcInterfaces != nil {
+			updateDpuExtensionServiceRequest.ServiceVpcInterfaces = &corev1.ServiceVpcInterfaceRequirements{
+				Interfaces: updatedDpuExtensionService.ServiceVpcInterfaces.ToProto(),
+			}
+		}
 
 		logger.Info().Msg("triggering DPU Extension Service update workflow on Site")
 
 		workflowOptions := tclient.StartWorkflowOptions{
-			ID:                       "dpu-extension-service-update-" + updatedDpuExtensionService.ID.String(),
-			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
-			TaskQueue:                queue.SiteTaskQueue,
+			ID:                                       "dpu-extension-service-update-" + updatedDpuExtensionService.ID.String(),
+			WorkflowExecutionTimeout:                 cutil.WorkflowExecutionTimeout,
+			TaskQueue:                                queue.SiteTaskQueue,
+			WorkflowExecutionErrorWhenAlreadyStarted: true,
 		}
 
 		// Get the temporal client for the site we are working with
@@ -863,6 +910,11 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "UpdateDpuExtensionService", updateDpuExtensionServiceRequest)
 		if wferr != nil {
 			logger.Error().Err(wferr).Msg("failed to schedule UpdateDpuExtensionService workflow on Site")
+			// A prior caller may have rolled back while its workflow is still running.
+			var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+			if errors.As(wferr, &alreadyStarted) {
+				return cutil.NewAPIError(http.StatusConflict, "Another request is changing this DPU Extension Service, retry the request", nil)
+			}
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to schedule DPU Extension Service update workflow", nil)
 		}
 
@@ -871,14 +923,16 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		logger.Info().Str("Workflow ID", wid).Msg("executing UpdateDpuExtensionService workflow on Site in sync mode")
 
 		// Execute sync workflow on Site
+		var controllerDpuExtensionService *corev1.DpuExtensionService
 		wferr = we.Get(wfCtx, &controllerDpuExtensionService)
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
 			if errors.As(wferr, &timeoutErr) || wferr == context.DeadlineExceeded || wfCtx.Err() != nil {
 				logger.Error().Err(wferr).Msg("timed out executing DPU Extension Service update workflow on Site")
 				timeoutCause := wferr
+				runID := we.GetRunID()
 				timeoutResp = func() error {
-					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "DpuExtensionService", "UpdateDpuExtensionService")
+					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "DpuExtensionService", "UpdateDpuExtensionService", runID)
 				}
 				return cutil.NewAPIError(http.StatusInternalServerError, "DPU Extension Service update workflow timed out", nil)
 			}
@@ -888,6 +942,38 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute DPU Extension Service update workflow on Site: %s", uwerr), nil)
 		}
 
+		if controllerDpuExtensionService == nil {
+			return cutil.NewAPIError(http.StatusInternalServerError, "Core returned no DPU Extension Service", nil)
+		}
+		// Prepare a best-effort version and interface update that cannot replace a row changed after this commit.
+		if controllerDpuExtensionService.LatestVersionInfo != nil {
+			// Preserve an explicit empty list when Core reports no interfaces.
+			var serviceVpcInterfaces cdbm.ServiceVpcInterfaceRequirements
+			serviceVpcInterfaces.FromProto(controllerDpuExtensionService.ServiceVpcInterfaces)
+			versionUpdate = cdbm.DpuExtensionServiceUpdateInput{
+				DpuExtensionServiceID: updatedDpuExtensionService.ID,
+				ExpectedUpdated:       &updatedDpuExtensionService.Updated,
+				Version:               &controllerDpuExtensionService.LatestVersionInfo.Version,
+				VersionInfo:           &cdbm.DpuExtensionServiceVersionInfo{},
+				ActiveVersions:        controllerDpuExtensionService.ActiveVersions,
+				ServiceVpcInterfaces:  &serviceVpcInterfaces,
+			}
+			versionUpdate.VersionInfo.FromProto(controllerDpuExtensionService.LatestVersionInfo, updatedDpuExtensionService.Updated)
+			versionUpdate.Status = cutil.GetPtr(cdbm.DpuExtensionServiceStatusReady)
+
+			// Core reconciles a DPF Helm chart asynchronously, so its lifecycle state owns
+			// the status and the stored status is kept when Core does not report one.
+			if dpuExtensionService.ServiceType == cdbm.DpuExtensionServiceServiceTypeDpfHelmChart {
+				versionUpdate.Status = nil
+
+				updatedStatus, cerr := cdbm.DpuExtensionServiceStatusFromLifecycleStatus(controllerDpuExtensionService.LifecycleStatus)
+				if cerr != nil {
+					logger.Error().Err(cerr).Msg("error deriving DPU Extension Service status from Core lifecycle status")
+				} else {
+					versionUpdate.Status = &updatedStatus
+				}
+			}
+		}
 		return nil
 	})
 	// Surface real tx-helper errors first so they aren't masked by the
@@ -906,6 +992,19 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		return common.HandleTxError(c, logger, err, "Failed to update DPU Extension Service, DB transaction error")
 	}
 
+	// Best effort to update version fields and interfaces; inventory repairs failures and a changed row supersedes this reply.
+	if versionUpdate.VersionInfo != nil {
+		refreshedService, uerr := desDAO.Update(ctx, nil, versionUpdate)
+		if uerr != nil {
+			if !errors.Is(uerr, cdb.ErrDoesNotExist) {
+				logger.Error().Err(uerr).Msg("error updating DPU Extension Service version fields; inventory will reconcile")
+			}
+		} else {
+			// Use the refreshed row only after the update and reload both succeed.
+			updatedDpuExtensionService = refreshedService
+		}
+	}
+
 	// Get updated status details (post-commit; this read does not need to be in the tx)
 	sdDAO := cdbm.NewStatusDetailDAO(udesh.dbSession)
 	statusDetails, err := sdDAO.GetRecentByEntityIDs(ctx, nil, []string{updatedDpuExtensionService.ID.String()}, common.RECENT_STATUS_DETAIL_COUNT)
@@ -914,44 +1013,8 @@ func (udesh UpdateDpuExtensionServiceHandler) Handle(c echo.Context) error {
 		// Don't fail the request, just use what we have
 	}
 
-	// Best effort to update the DPU Extension Service version and versionInfo from received response
-	reUpdatedDpuExtensionService := updatedDpuExtensionService
-
-	if controllerDpuExtensionService != nil && controllerDpuExtensionService.LatestVersionInfo != nil {
-		version := controllerDpuExtensionService.LatestVersionInfo.Version
-		activeVersions := controllerDpuExtensionService.ActiveVersions
-		versionInfo := &cdbm.DpuExtensionServiceVersionInfo{}
-		versionInfo.FromProto(controllerDpuExtensionService.LatestVersionInfo, updatedDpuExtensionService.Updated)
-		status := cutil.GetPtr(cdbm.DpuExtensionServiceStatusReady)
-
-		// Core reconciles a DPF Helm chart asynchronously, so its lifecycle state owns
-		// the status and the stored status is kept when Core does not report one.
-		if dpuExtensionService.ServiceType == cdbm.DpuExtensionServiceServiceTypeDpfHelmChart {
-			status = nil
-
-			updatedStatus, cerr := cdbm.DpuExtensionServiceStatusFromLifecycleStatus(controllerDpuExtensionService.LifecycleStatus)
-			if cerr != nil {
-				logger.Error().Err(cerr).Msg("error deriving DPU Extension Service status from Core lifecycle status")
-			} else {
-				status = &updatedStatus
-			}
-		}
-		reUpdatedDpuExtensionService, err = desDAO.Update(ctx, nil, cdbm.DpuExtensionServiceUpdateInput{
-			DpuExtensionServiceID: dpuExtensionService.ID,
-			Version:               &version,
-			VersionInfo:           versionInfo,
-			ActiveVersions:        activeVersions,
-			Status:                status,
-		})
-
-		if err != nil {
-			logger.Error().Err(err).Msg("error updating DPU Extension Service record in DB")
-			// Don't fail the request, the service will get updated on next inventory sync
-		}
-	}
-
 	// Create response
-	apiDpuExtensionService := model.NewAPIDpuExtensionService(reUpdatedDpuExtensionService, statusDetails)
+	apiDpuExtensionService := model.NewAPIDpuExtensionService(updatedDpuExtensionService, statusDetails)
 
 	logger.Info().Msg("finishing API handler")
 	return c.JSON(http.StatusOK, apiDpuExtensionService)
@@ -1033,7 +1096,7 @@ func (ddesh DeleteDpuExtensionServiceHandler) Handle(c echo.Context) error {
 	dpuExtensionService, err := desDAO.GetByID(ctx, nil, dpuExtensionServiceID, nil)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving DPU Extension Service from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service, DB error", nil)
@@ -1257,7 +1320,7 @@ func (gdesvh GetDpuExtensionServiceVersionHandler) Handle(c echo.Context) error 
 	dpuExtensionService, err := desDAO.GetByID(ctx, nil, dpuExtensionServiceID, nil)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving DPU Extension Service from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service, DB error", nil)
@@ -1419,7 +1482,7 @@ func (ddesvh DeleteDpuExtensionServiceVersionHandler) Handle(c echo.Context) err
 	dpuExtensionService, err := desDAO.GetByID(ctx, nil, dpuExtensionServiceID, nil)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Could not find DPU Extension Service with ID: %s", dpuExtensionServiceID), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving DPU Extension Service from DB")
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve DPU Extension Service, DB error", nil)
@@ -1442,7 +1505,7 @@ func (ddesvh DeleteDpuExtensionServiceVersionHandler) Handle(c echo.Context) err
 			}
 		}
 		if !versionFound {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Version: %s not found for DPU Extension Service: %s", versionID, dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIErrorResponse(c, http.StatusNotFound, fmt.Sprintf("Version: %s not found for DPU Extension Service: %s", versionID, dpuExtensionServiceID), nil)
 		}
 	}
 
@@ -1506,7 +1569,7 @@ func (ddesvh DeleteDpuExtensionServiceVersionHandler) Handle(c echo.Context) err
 			remainingVersions = append(remainingVersions, version)
 		}
 		if !versionFound {
-			return cutil.NewAPIError(http.StatusNotFound, fmt.Sprintf("Version: %s not found for DPU Extension Service: %s", versionID, dpuExtensionServiceID.String()), nil)
+			return cutil.NewAPIError(http.StatusNotFound, fmt.Sprintf("Version: %s not found for DPU Extension Service: %s", versionID, dpuExtensionServiceID), nil)
 		}
 
 		// Check if this was the last version

@@ -17,18 +17,19 @@
 
 use carbide_uuid::rack::RackGroupId;
 use clap::Args;
-use model::expected_rack_group::ExpectedRackGroupRack;
+use model::rack_type::RackCapabilityType;
 use rpc::forge;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[derive(Args, Debug)]
 pub(super) struct Attributes {
     /// Rack JSON; repeat for each rack. Example:
-    /// {"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01"}]}
+    /// {"rack_id":"rack-01","members":[{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","position":19}]}
     /// Both fields are required; use "members": [] for a rack without devices.
     /// Member type must be Compute, Switch, or PowerShelf. Omitting --rack supplies no racks.
+    /// Member position is optional. Supply a rack-unit (U) integer from 0 to 4294967295 when known.
     #[arg(long = "rack", value_parser = parse_rack)]
-    racks: Vec<ExpectedRackGroupRack>,
+    racks: Vec<RackInput>,
     /// Metadata name (ASCII, at most 256 characters). Defaults to empty.
     #[arg(long)]
     meta_name: Option<String>,
@@ -40,7 +41,27 @@ pub(super) struct Attributes {
     labels: Vec<String>,
 }
 
-fn parse_rack(value: &str) -> Result<ExpectedRackGroupRack, String> {
+/// Rack input accepted by the CLI. Unlike the stored model, it rejects unknown
+/// member keys so a misspelled `position` cannot silently clear a known value.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RackInput {
+    rack_id: carbide_uuid::rack::RackId,
+    members: Vec<MemberInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MemberInput {
+    #[serde(default)]
+    position: Option<u32>,
+    #[serde(rename = "type")]
+    device_type: RackCapabilityType,
+    manufacturer: String,
+    id: String,
+}
+
+fn parse_rack(value: &str) -> Result<RackInput, String> {
     serde_json::from_str(value).map_err(|e| format!("expected rack JSON {{rack_id, members}}: {e}"))
 }
 
@@ -66,15 +87,15 @@ impl Attributes {
     }
 }
 
-/// JSON import shape, compatible with `--format json expected-rack-group show`.
-#[derive(Debug, Serialize, Deserialize)]
+/// JSON import shape for `--format json expected-rack-group show` output.
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ExpectedRackGroupJson {
     rack_group_id: RackGroupId,
     protocol: String,
     topology: String,
     #[serde(default)]
-    racks: Vec<ExpectedRackGroupRack>,
+    racks: Vec<RackInput>,
     #[serde(default)]
     metadata: Option<forge::Metadata>,
 }
@@ -94,6 +115,7 @@ impl From<ExpectedRackGroupJson> for forge::ExpectedRackGroup {
                         .members
                         .into_iter()
                         .map(|member| forge::ExpectedRackGroupMember {
+                            position: member.position,
                             r#type: member.device_type.to_string(),
                             manufacturer: member.manufacturer,
                             id: member.id,

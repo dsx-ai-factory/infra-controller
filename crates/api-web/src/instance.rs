@@ -198,10 +198,7 @@ async fn fetch_instances(api: Arc<Api>) -> Result<forgerpc::InstanceList, tonic:
             return ord;
         }
 
-        i1.id
-            .as_ref()
-            .map(|id| id.to_string())
-            .cmp(&i2.id.as_ref().map(|id| id.to_string()))
+        i1.id.cmp(&i2.id)
     });
 
     Ok(forgerpc::InstanceList { instances })
@@ -228,7 +225,9 @@ struct InstanceDetail {
     nvlink_gpus: Vec<InstanceNvLinkGpu>,
     nvlink_config_synced: String,
     nvlink_config_version: String,
-    metadata: rpc::forge::Metadata,
+    spx_config_synced: String,
+    spx_config_version: String,
+    metadata_detail: super::MetadataDetail,
 }
 
 #[derive(Default)]
@@ -357,7 +356,8 @@ impl From<forgerpc::Instance> for InstanceDetail {
                         phone_home_enabled: os.phone_home_enabled,
                         ..Default::default()
                     },
-                    forgerpc::instance_operating_system_config::Variant::OsImageId(_id) => {
+                    forgerpc::instance_operating_system_config::Variant::OsImageId(_)
+                    | forgerpc::instance_operating_system_config::Variant::External(_) => {
                         InstanceOs {
                             userdata: os.user_data.clone().unwrap_or_default(),
                             run_provisioning_instructions_on_every_boot: os
@@ -433,7 +433,10 @@ impl From<forgerpc::Instance> for InstanceDetail {
                 .and_then(|status| forgerpc::SyncState::try_from(status.configs_synced).ok())
                 .map(|state| format!("{state:?}"))
                 .unwrap_or_default(),
-            metadata: instance.metadata.unwrap_or_default(),
+            metadata_detail: super::MetadataDetail {
+                metadata: instance.metadata.unwrap_or_default(),
+                metadata_version: String::new(),
+            },
             network_config_version: instance.network_config_version,
             config_version: instance.config_version,
             ib_config_version: instance.ib_config_version,
@@ -450,6 +453,14 @@ impl From<forgerpc::Instance> for InstanceDetail {
                 .map(|state| format!("{state:?}"))
                 .unwrap_or_default(),
             nvlink_config_version: instance.nvlink_config_version,
+            spx_config_synced: instance
+                .status
+                .as_ref()
+                .and_then(|status| status.spx_status.as_ref())
+                .and_then(|status| forgerpc::SyncState::try_from(status.configs_synced).ok())
+                .map(|state| format!("{state:?}"))
+                .unwrap_or_default(),
+            spx_config_version: instance.spx_config_version,
         }
     }
 }
@@ -572,7 +583,7 @@ async fn get_interfaces_for_instance_detail(
             let mac_address = status
                 .mac_address
                 .clone()
-                .unwrap_or("<unknown>".to_string());
+                .unwrap_or_else(|| "<unknown>".to_string());
             InstanceInterface {
                 function_type,
                 vf_id: status
@@ -763,12 +774,89 @@ mod tests {
         let html = detail.render()?;
         assert!(html.contains("192.0.2.10, 2001:db8::10"));
         assert!(html.contains("2001:db8::20"));
-        assert!(html.contains("<th>IP Prefixes</th><td>192.0.2.0/24, 2001:db8::/64</td>"));
-        assert!(html.contains("<th>IP Prefixes</th><td></td>"));
-        assert!(html.contains("<th>IP Prefixes</th><td>2001:db8:1::/64</td>"));
-        assert!(html.contains("<th>IP Addresses</th><td></td>"));
+        // Addresses, prefixes, and gateways cells of the interface row containing
+        // `needle`; empty values render as a muted dash.
+        let address_cells = |needle: &str| -> Vec<String> {
+            let row = html
+                .split("<tr>")
+                .find(|row| row.contains(needle))
+                .and_then(|row| row.split("</tr>").next())
+                .unwrap();
+            row.split("<td>")
+                .skip(2)
+                .take(3)
+                .map(|cell| cell.split("</td>").next().unwrap_or_default().to_string())
+                .collect()
+        };
+        let empty = r#"<span class="text-muted">—</span>"#;
+        assert_eq!(
+            address_cells("02:00:00:00:00:01"),
+            [
+                "192.0.2.10, 2001:db8::10",
+                "192.0.2.0/24, 2001:db8::/64",
+                "192.0.2.1/24, 2001:db8::1/64",
+            ]
+        );
+        assert_eq!(
+            address_cells("02:00:00:00:00:02"),
+            ["2001:db8::20", empty, "2001:db8::1/64"]
+        );
+        assert_eq!(
+            address_cells("2001:db8:1::/64"),
+            [empty, "2001:db8:1::/64", empty]
+        );
         assert!(html.contains(&format!("/admin/vpc/{vpc_id}")));
         assert!(!html.contains("href=\"/admin/network-segment/\""));
+
+        Ok(())
+    }
+
+    #[test]
+    fn instance_detail_renders_spx_config_version_and_sync_state() -> eyre::Result<()> {
+        // The SPX stat, like InfiniBand and NVLink, appears only when the instance reports an
+        // SPX status; the version row is always present.
+        let spx_stat = |html: &str| {
+            html.split(r#"entity-summary-label">SPX</span>"#)
+                .nth(1)
+                .and_then(|rest| rest.split("</div>").next())
+                .map(str::trim)
+                .map(str::to_string)
+        };
+        let spx_version = "V2-T1748645613333260";
+
+        for (spx_status, expected_stat) in [
+            (
+                Some(forgerpc::SyncState::Pending),
+                Some(r#"<span class="bubble warning">Pending</span>"#),
+            ),
+            (
+                Some(forgerpc::SyncState::Synced),
+                Some(r#"<span class="bubble success">Synced</span>"#),
+            ),
+            (None, None),
+        ] {
+            let instance = forgerpc::Instance {
+                status: Some(forgerpc::InstanceStatus {
+                    spx_status: spx_status.map(|state| forgerpc::InstanceSpxStatus {
+                        attachment_statuses: Vec::new(),
+                        configs_synced: state.into(),
+                    }),
+                    ..Default::default()
+                }),
+                spx_config_version: spx_version.to_string(),
+                ..Default::default()
+            };
+
+            let html = InstanceDetail::from(instance).render()?;
+
+            assert_eq!(spx_stat(&html).as_deref(), expected_stat, "{spx_status:?}");
+            let version_row = html
+                .split("<dt>SPX</dt>")
+                .nth(1)
+                .and_then(|rest| rest.split("</dd>").next())
+                .unwrap_or_default();
+            assert!(version_row.contains(spx_version), "{spx_status:?}");
+        }
 
         Ok(())
     }

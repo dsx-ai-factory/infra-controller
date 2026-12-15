@@ -19,6 +19,11 @@ name = "sqlx_app"
 version = "0.1.0"
 edition = "2024"
 
+[[bin]]
+# The driver identifies our reader trait by its defining crate and module.
+name = "db"
+path = "src/main.rs"
+
 [dependencies]
 sqlx = { version = "0.8", features = ["runtime-tokio", "postgres"] }
 tokio = { version = "1", features = ["full"] }

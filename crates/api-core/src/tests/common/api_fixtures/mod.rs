@@ -20,10 +20,12 @@
 use std::collections::HashMap;
 use std::default::Default;
 use std::str::FromStr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use bmc_backend::BmcConnector;
 use carbide_extension_service_controller::context::{
     ExtensionServiceStateHandlerServices, ServiceVpcRegistrationConfig,
 };
@@ -60,7 +62,7 @@ use carbide_redfish::libredfish::test_support::RedfishSim;
 use carbide_resource_pool::{PoolDefinitionSource, ResourcePoolRegistry};
 use carbide_secrets::credentials::{
     CompositeCredentialManager, CredentialKey, CredentialManager, CredentialReader, CredentialType,
-    Credentials,
+    CredentialWriter as _, Credentials,
 };
 use carbide_secrets::test_support::credentials::TestCredentialManager;
 use carbide_secrets::{ChainedCredentialReader, CredentialSnapshot, UsernamePassword};
@@ -86,7 +88,7 @@ use chrono::{DateTime, Duration, Utc};
 use db::db_read::PgPoolReader;
 use db::instance_type::create as create_instance_type;
 use db::network_security_group::create as create_network_security_group;
-use db::work_lock_manager;
+use db::{TransactionVending as _, work_lock_manager};
 use futures::FutureExt as _;
 use health_report::{HealthReport, HealthReportApplyMode};
 use ipnetwork::IpNetwork;
@@ -112,8 +114,7 @@ use model::tenant::TenantOrganizationId;
 use model::test_support::dpu::{DPU_BF3_INFO_JSON, DPU_BF4_INFO_JSON};
 use model::test_support::{DpuConfig, HardwareInfoTemplate, ManagedHostConfig, rms_rack_profiles};
 use nras::{
-    DeviceAttestationInfo, NrasError, ProcessedAttestationOutcome, RawAttestationOutcome,
-    VerifierClient,
+    DeviceAttestationInfo, EarClaims, EarStatus, NrasError, VerifierClient, VerifierResponseJwt,
 };
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{
@@ -159,8 +160,10 @@ fn test_nvos_update_manager(
     rms_sim: &RmsSim,
 ) -> Option<Arc<dyn component_manager::NvosUpdateManager>> {
     rms_sim.as_rms_client().map(|client| {
-        Arc::new(component_manager::rms::rms_nvos_update_manager(client))
-            as Arc<dyn component_manager::NvosUpdateManager>
+        Arc::new(component_manager::rms::rms_nvos_update_manager(
+            client,
+            carbide_instrument::Instrumentation::noop(),
+        )) as Arc<dyn component_manager::NvosUpdateManager>
     })
 }
 
@@ -170,6 +173,7 @@ fn test_rack_firmware_update_manager(
     rms_sim.as_rms_client().map(|client| {
         Arc::new(component_manager::rms::rms_rack_firmware_update_manager(
             client,
+            carbide_instrument::Instrumentation::noop(),
         )) as Arc<dyn component_manager::RackFirmwareUpdateManager>
     })
 }
@@ -202,7 +206,7 @@ pub(in crate::tests) type TestManagedHost = test_managed_host::TestManagedHost;
 #[derive(Clone, Debug, Default)]
 pub(in crate::tests) struct TestEnvOverrides {
     pub(in crate::tests) site_prefixes: Option<Vec<IpNetwork>>,
-    pub(in crate::tests) config: Option<CarbideConfig>,
+    pub(in crate::tests) config: Option<Box<CarbideConfig>>,
     pub(in crate::tests) create_network_segments: Option<bool>,
     pub(in crate::tests) dpu_agent_version_staleness_threshold: Option<chrono::Duration>,
     pub(in crate::tests) prevent_allocations_on_stale_dpu_agent_version: Option<bool>,
@@ -235,7 +239,17 @@ pub(in crate::tests) struct TestEnvOverrides {
     /// Optional firmware-object fetcher shared by the API and rack state handler.
     pub(in crate::tests) firmware_object_fetcher: Option<Arc<dyn FirmwareObjectFetcher>>,
 
-    pub(in crate::tests) nras_should_fail_parsing: Option<Arc<AtomicBool>>,
+    pub(in crate::tests) nras_appraisal_status: Option<Arc<StdMutex<EarStatus>>>,
+    pub(in crate::tests) nras_appraisal_error_details:
+        Option<Arc<StdMutex<Option<serde_json::Value>>>>,
+    /// None echoes each submitted nonce; a JSON null omits the returned nonce claim.
+    pub(in crate::tests) nras_appraisal_nonce_override:
+        Option<Arc<StdMutex<Option<serde_json::Value>>>>,
+    /// Replaces top-level claims to exercise incomplete or unrecognised appraisals.
+    pub(in crate::tests) nras_appraisal_claim_overrides:
+        Option<Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>>,
+    /// An error to return instead of the appraisal, such as a failed signature check.
+    pub(in crate::tests) nras_parse_error: Option<Arc<StdMutex<Option<NrasError>>>>,
     pub(in crate::tests) vpc_prefixes_drain_period: Option<chrono::Duration>,
     pub(in crate::tests) dhcp_lease_expiry_handling: Option<bool>,
 }
@@ -243,7 +257,7 @@ pub(in crate::tests) struct TestEnvOverrides {
 impl TestEnvOverrides {
     pub(in crate::tests) fn with_config(config: CarbideConfig) -> Self {
         Self {
-            config: Some(config),
+            config: Some(Box::new(config)),
             ..Default::default()
         }
     }
@@ -364,10 +378,12 @@ impl TestEnv {
     /// test environment
     pub(in crate::tests) fn machine_state_handler_services(&self) -> MachineStateHandlerServices {
         MachineStateHandlerServices {
+            resource_pool_registry: Arc::new(self.api.resource_pool_registry.clone()),
+            instrumentation: self.api.instrumentation.clone(),
             db_pool: self.pool.clone(),
             db_reader: self.pool.clone().into(),
             redfish_client_pool: self.redfish_sim.clone(),
-            bmc_credential_ops: self.redfish_sim.clone(),
+            bmc_connector: BmcConnector::Libredfish(self.redfish_sim.clone()),
             ipmi_tool: self.ipmi_tool.clone(),
             site_config: self.config.machine_state_handler_site_config().into(),
             component_manager: self.test_component_manager.clone(),
@@ -381,6 +397,8 @@ impl TestEnv {
             dpu_uefi_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::DpuUefi,
             ),
+            dpf_per_dpu_bmc_credentials: false,
+            dpf_rotation_locks: Some(self.api.work_lock_manager_handle.clone()),
             dpu_bmc_service_rotation_gate:
                 carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::DpuBmcService,
@@ -413,9 +431,9 @@ impl TestEnv {
     }
 
     /// Create database transaction for tests.
-    pub(in crate::tests) async fn db_txn(&self) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    pub(in crate::tests) async fn db_txn(&self) -> db::Transaction<'_> {
         self.pool
-            .begin()
+            .txn_begin()
             .await
             .expect("Unable to create transaction on database pool")
     }
@@ -439,7 +457,8 @@ impl TestEnv {
                     model::machine::MachineState::SetBootOrder { .. } => machine_state,
                     model::machine::MachineState::UefiSetup { .. } => machine_state,
                     model::machine::MachineState::WaitingForDiscovery => machine_state,
-                    model::machine::MachineState::Discovered { .. } => machine_state,
+                    model::machine::MachineState::Discovered { .. }
+                    | model::machine::MachineState::CheckingNicFirmware { .. } => machine_state,
                     model::machine::MachineState::WaitingForLockdown { .. } => machine_state,
                     model::machine::MachineState::Measuring { .. } => machine_state,
                     model::machine::MachineState::SpdmMeasuring { .. } => machine_state,
@@ -591,10 +610,8 @@ impl TestEnv {
                 .boxed()
                 .await;
 
-            let mut txn: sqlx::Transaction<'static, sqlx::Postgres> =
-                self.pool.begin().await.unwrap();
             let machine = db::machine::find_one(
-                txn.as_mut(),
+                &self.pool,
                 host_machine_id,
                 model::machine::machine_search_config::MachineSearchConfig::default(),
             )
@@ -606,9 +623,8 @@ impl TestEnv {
                 return machine.state.value;
             }
         }
-        let mut txn = self.pool.begin().await.unwrap();
         let machine = db::machine::find_one(
-            txn.as_mut(),
+            &self.pool,
             host_machine_id,
             model::machine::machine_search_config::MachineSearchConfig::default(),
         )
@@ -1226,32 +1242,78 @@ pub(in crate::tests) async fn create_test_env_with_host_inband(db_pool: sqlx::Pg
     env
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(in crate::tests) struct VerifierSimImpl {
-    should_fail_parsing: Arc<AtomicBool>,
+    appraisal_status: Arc<StdMutex<EarStatus>>,
+    appraisal_error_details: Arc<StdMutex<Option<serde_json::Value>>>,
+    appraisal_nonce_override: Arc<StdMutex<Option<serde_json::Value>>>,
+    appraisal_claim_overrides: Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>,
+    parse_error: Arc<StdMutex<Option<NrasError>>>,
 }
 
 #[async_trait::async_trait]
 impl Verifier for VerifierSimImpl {
     fn client(&self, _nras_config: nras::Config) -> Box<dyn nras::VerifierClient> {
-        Box::new(VerifierClientSim::default())
+        Box::new(VerifierClientSim {})
     }
+
     async fn parse_attestation_outcome(
         &self,
         _nras_config: &nras::Config,
-        _state: &RawAttestationOutcome,
-    ) -> Result<ProcessedAttestationOutcome, NrasError> {
-        if self.should_fail_parsing.load(Ordering::Relaxed) {
-            Ok(ProcessedAttestationOutcome {
-                attestation_passed: false,
-                devices: HashMap::new(),
-            })
-        } else {
-            Ok(ProcessedAttestationOutcome {
-                attestation_passed: true,
-                devices: HashMap::new(),
-            })
+        state: &VerifierResponseJwt,
+    ) -> Result<EarClaims, NrasError> {
+        if let Some(error) = self.parse_error.lock().unwrap().clone() {
+            return Err(error);
         }
+        // Preserve each submitted label and nonce so the controller can bind the
+        // appraisal to the device and request it is processing.
+        let devices: Vec<(String, String)> = serde_json::from_str(state.as_ref()).unwrap();
+        let status = match &*self.appraisal_status.lock().unwrap() {
+            EarStatus::Affirming => "affirming",
+            EarStatus::Warning => "warning",
+            EarStatus::Contraindicated => "contraindicated",
+            EarStatus::Unknown(status) => status,
+        }
+        .to_string();
+        let error_details = self.appraisal_error_details.lock().unwrap().clone();
+        let nonce_override = self.appraisal_nonce_override.lock().unwrap().clone();
+        // Omit optional attester data so controller tests also exercise sparse appraisals.
+        let submods: serde_json::Map<String, serde_json::Value> = devices
+            .into_iter()
+            .map(|(label, nonce)| {
+                let mut appraisal = serde_json::json!({
+                    "eat_profile": "simulated-ear",
+                    "ear_status": status,
+                    "ear_verifier_claims": {},
+                    "ear_nvidia_error_details": error_details,
+                });
+                // Fault injection changes only the returned claim, leaving the request intact.
+                match &nonce_override {
+                    Some(serde_json::Value::Null) => {}
+                    Some(value) => appraisal["eat_nonce"] = value.clone(),
+                    None => appraisal["eat_nonce"] = serde_json::json!(nonce),
+                }
+                (label, appraisal)
+            })
+            .collect();
+        let mut claims = serde_json::json!({
+            "eat_profile": "simulated-ear",
+            "iss": "simulated-nras",
+            "jti": "simulated-token",
+            "iat": 0,
+            "nbf": 0,
+            "exp": 0,
+            "ear_verifier_id": {},
+            "ear_status": status,
+            "ear_nvidia_inputs": {"digests": []},
+            "submods": submods,
+        });
+        // Replace claims after constructing the normal response so the request remains intact.
+        claims
+            .as_object_mut()
+            .unwrap()
+            .extend(self.appraisal_claim_overrides.lock().unwrap().clone());
+        Ok(serde_json::from_value(claims).unwrap())
     }
 }
 
@@ -1260,28 +1322,19 @@ pub(in crate::tests) struct VerifierClientSim {}
 
 #[async_trait]
 impl VerifierClient for VerifierClientSim {
-    async fn attest_gpu(
+    async fn attest(
         &self,
-        _device_attestation_info: &DeviceAttestationInfo,
-    ) -> Result<RawAttestationOutcome, NrasError> {
-        let verifier_response = RawAttestationOutcome {
-            overall_outcome: ("JWT".to_string(), "All_good".to_string()),
-            devices_outcome: HashMap::new(),
-        };
-        Ok(verifier_response)
-    }
-
-    async fn attest_dpu(
-        &self,
-        _device_attestation_info: &DeviceAttestationInfo,
-    ) -> Result<RawAttestationOutcome, NrasError> {
-        Err(NrasError::NotImplemented)
-    }
-    async fn attest_cx7(
-        &self,
-        _device_attestation_info: &DeviceAttestationInfo,
-    ) -> Result<RawAttestationOutcome, NrasError> {
-        Err(NrasError::NotImplemented)
+        device_info: Vec<DeviceAttestationInfo>,
+    ) -> Result<VerifierResponseJwt, NrasError> {
+        // This test double bypasses cryptography; NRAS crate tests cover signatures.
+        let devices: Vec<_> = device_info
+            .into_iter()
+            .map(|info| {
+                let nonce = URL_SAFE_NO_PAD.encode(hex::decode(info.nonce).unwrap());
+                (info.device_id, nonce)
+            })
+            .collect();
+        Ok(serde_json::to_string(&devices).unwrap().into())
     }
 }
 
@@ -1327,15 +1380,17 @@ async fn create_test_env_with_overrides_inner(
     let cancel_token = CancellationToken::new();
     let mut join_set = JoinSet::new();
 
+    let test_meter = TestMeter::default();
+    let instrumentation = carbide_instrument::Instrumentation::new(test_meter.meter());
     let work_lock_manager_handle = work_lock_manager::start(
         &mut join_set,
         db_pool.clone(),
         work_lock_manager::KeepaliveConfig::default(),
+        instrumentation.clone(),
     )
     .await
     .expect("work_lock_manager failed to start: no availble connections?");
 
-    let test_meter = TestMeter::default();
     let credential_manager = Arc::new(TestCredentialManager::default());
 
     let firmware_object_fetcher = overrides
@@ -1356,11 +1411,9 @@ async fn create_test_env_with_overrides_inner(
 
     // Seed the site-wide host and DPU UEFI site-default credentials (version 0).
     // These are written during site setup in production; tests don't run that.
-    // UEFI setup resolves and reads the site-wide credential in the controller
-    // (`read_site_uefi_credentials`) through `redfish_client_pool`'s reader --
-    // which in tests is the `RedfishSim`'s own store -- before calling the
-    // (mocked) `uefi_setup`, so a missing credential surfaces as a hard error.
-    // Seed centrally so every machine-driving test has them regardless of fixture.
+    // UEFI setup reads the site-wide credential through the credential manager,
+    // so a missing credential surfaces as a hard error. Seed centrally so every
+    // machine-driving test has them regardless of fixture.
     for key in [
         CredentialKey::HostUefi {
             credential_type: CredentialType::SiteDefault,
@@ -1369,15 +1422,16 @@ async fn create_test_env_with_overrides_inner(
             credential_type: CredentialType::SiteDefault,
         },
     ] {
-        redfish_sim
-            .seed_credential(
+        credential_manager
+            .set_credentials(
                 &key,
                 &Credentials::UsernamePassword {
                     username: "".to_string(),
                     password: "notforprod".to_string(),
                 },
             )
-            .await;
+            .await
+            .expect("seed site UEFI credential");
     }
 
     let nvlink_for_nmxc_sim = overrides
@@ -1390,6 +1444,7 @@ async fn create_test_env_with_overrides_inner(
     let nmxc_grpc_simulator = overrides.nmxc_simulator == Some(true);
     let nmxc_sim_client = Arc::new(if nmxc_grpc_simulator {
         NmxcSimClient::simulator_for_nvlink_config(&nvlink_for_nmxc_sim)
+            .expect("test fixture requires valid NMX-C TLS configuration")
     } else if let Some(n) = overrides.nmxc_fail_after_n_creates {
         NmxcSimClient::with_fail_after_n_creates(n)
     } else if overrides.nmxc_default_partition == Some(true) {
@@ -1401,7 +1456,7 @@ async fn create_test_env_with_overrides_inner(
     });
     let nmxc_sim: Arc<dyn NmxcPool> = nmxc_sim_client.clone();
 
-    let mut config = overrides.config.unwrap_or(get_config());
+    let mut config = overrides.config.unwrap_or_else(|| Box::new(get_config()));
     if let Some(threshold) = overrides.dpu_agent_version_staleness_threshold {
         config.host_health.dpu_agent_version_staleness_threshold = threshold;
     }
@@ -1440,7 +1495,7 @@ async fn create_test_env_with_overrides_inner(
         Box::pin(seed_mock_host_attestation_profile(&db_pool)).await;
     }
 
-    let config = Arc::new(config);
+    let config: Arc<CarbideConfig> = Arc::from(config);
 
     let site_fabric_networks = overrides
         .site_prefixes
@@ -1460,7 +1515,7 @@ async fn create_test_env_with_overrides_inner(
     // Populate resource pools, leaving room for at least 5 networks, more if there are lots of
     // configured site prefixes
     let pool_size = site_fabric_count.max(5);
-    let mut txn = db_pool.begin().await.unwrap();
+    let mut txn = db_pool.txn_begin().await.unwrap();
     db::resource_pool::define_all_from(&mut txn, &pool_defs(pool_size))
         .await
         .unwrap();
@@ -1474,10 +1529,12 @@ async fn create_test_env_with_overrides_inner(
     .unwrap();
     txn.commit().await.unwrap();
 
-    let common_pools =
-        db::resource_pool::create_common_pools(db_pool.clone(), ["default".to_string()].into())
-            .await
-            .expect("Creating pools should work");
+    let common_pools = db::resource_pool::create_common_pools(
+        &mut PgPoolReader::from(db_pool.clone()),
+        ["default".to_string()].into(),
+    )
+    .await
+    .expect("Creating pools should work");
 
     let ib_fabric_manager = ib_fabric_test_manager(&config, composite_manager.clone());
 
@@ -1507,6 +1564,8 @@ async fn create_test_env_with_overrides_inner(
         None,
         Some(db_pool.clone()),
         None,
+        None,
+        instrumentation.clone(),
     )
     .await
     .expect("test component manager should build");
@@ -1540,6 +1599,7 @@ async fn create_test_env_with_overrides_inner(
     .with_eth_data(eth_virt_data)
     .with_nmxc_client_pool(nmxc_sim.clone())
     .with_metric_emitter(ApiMetricsEmitter::new(&test_meter.meter()))
+    .with_instrumentation(instrumentation.clone())
     .with_redfish_pool(redfish_sim.clone())
     .with_ib_fabric_manager(ib_fabric_manager.clone())
     .with_firmware_object_fetcher(firmware_object_fetcher.clone())
@@ -1566,6 +1626,7 @@ async fn create_test_env_with_overrides_inner(
         api.ib_fabric_manager.clone(),
         config.host_health,
         api.work_lock_manager_handle.clone(),
+        api.instrumentation.clone(),
     );
 
     let nvl_partition_monitor = NvlPartitionMonitor::new(
@@ -1575,6 +1636,7 @@ async fn create_test_env_with_overrides_inner(
         config.nvlink_config.clone().unwrap(),
         config.host_health,
         api.work_lock_manager_handle.clone(),
+        api.instrumentation.clone(),
     );
 
     let switch_cert_monitor = SwitchCertificateMonitor::new(
@@ -1583,6 +1645,7 @@ async fn create_test_env_with_overrides_inner(
         config.nvlink_config.clone().unwrap(),
         test_component_manager.clone(),
         api.work_lock_manager_handle.clone(),
+        api.instrumentation.clone(),
     );
 
     let attestation_enabled = config.attestation_enabled;
@@ -1605,7 +1668,7 @@ async fn create_test_env_with_overrides_inner(
 
     let machine_swap = SwapHandler {
         inner: Arc::new(Mutex::new(
-            MachineStateHandlerBuilder::builder()
+            MachineStateHandlerBuilder::builder(api.instrumentation.clone())
                 .hardware_models(config.get_firmware_config())
                 .reachability_params(reachability_params)
                 .attestation_enabled(attestation_enabled)
@@ -1625,6 +1688,17 @@ async fn create_test_env_with_overrides_inner(
                         .machine_validation_config
                         .allowed_plugin_types
                         .clone(),
+                    allowed_container_plugin_adapters: config
+                        .machine_validation_config
+                        .allowed_container_plugin_adapters
+                        .clone(),
+                    allow_plugin_host_network: config
+                        .machine_validation_config
+                        .allow_plugin_host_network,
+                    allow_plugin_host_pid: config.machine_validation_config.allow_plugin_host_pid,
+                    allow_plugin_host_sockets: config
+                        .machine_validation_config
+                        .allow_plugin_host_sockets,
                     allow_privileged_plugins: config
                         .machine_validation_config
                         .allow_privileged_plugins,
@@ -1644,15 +1718,24 @@ async fn create_test_env_with_overrides_inner(
     };
 
     let verifier = VerifierSimImpl {
-        should_fail_parsing: overrides
-            .nras_should_fail_parsing
-            .unwrap_or(Arc::new(AtomicBool::new(false))),
+        appraisal_status: overrides
+            .nras_appraisal_status
+            .unwrap_or_else(|| Arc::new(StdMutex::new(EarStatus::Affirming))),
+        appraisal_error_details: overrides
+            .nras_appraisal_error_details
+            .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
+        appraisal_nonce_override: overrides
+            .nras_appraisal_nonce_override
+            .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
+        appraisal_claim_overrides: overrides.nras_appraisal_claim_overrides.unwrap_or_default(),
+        parse_error: overrides.nras_parse_error.unwrap_or_default(),
     };
 
     let spdm_swap = SwapHandler {
         inner: Arc::new(Mutex::new(SpdmAttestationStateHandler::new(
             Arc::new(verifier),
             nras::Config::default(),
+            config.spdm_state_controller.cancellation_timeout,
         ))),
     };
 
@@ -1667,7 +1750,11 @@ async fn create_test_env_with_overrides_inner(
     );
 
     let machine_controller_builder = StateController::<MachineStateControllerIO>::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter(
             overrides
                 .machine_metric_prefix
@@ -1686,10 +1773,12 @@ async fn create_test_env_with_overrides_inner(
     let machine_controller = machine_controller_builder
         .services(
             MachineStateHandlerServices {
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 db_reader: db_pool.clone().into(),
                 redfish_client_pool: redfish_sim.clone(),
-                bmc_credential_ops: redfish_sim.clone(),
+                bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
                 ipmi_tool: ipmi_tool.clone(),
                 site_config: config.machine_state_handler_site_config().into(),
                 component_manager: test_component_manager.clone(),
@@ -1703,6 +1792,8 @@ async fn create_test_env_with_overrides_inner(
                 dpu_uefi_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::DpuUefi,
                 ),
+                dpf_per_dpu_bmc_credentials: false,
+                dpf_rotation_locks: Some(api.work_lock_manager_handle.clone()),
                 dpu_bmc_service_rotation_gate:
                     carbide_credential_rotation::RotationGate::new_for_family(
                         db::credential_rotation::CredentialRotationType::DpuBmcService,
@@ -1727,13 +1818,18 @@ async fn create_test_env_with_overrides_inner(
         .expect("Unable to build state controller");
 
     let spdm_controller = StateController::<SpdmStateControllerIO>::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("spdm", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
             SpdmStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
-                redfish_client_pool: redfish_sim.clone(),
+                bmc_connector: BmcConnector::Libredfish(redfish_sim.clone()),
             }
             .into(),
         )
@@ -1747,14 +1843,23 @@ async fn create_test_env_with_overrides_inner(
     };
 
     let ib_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .io(Arc::new(IBPartitionStateControllerIO::new(
+            api.instrumentation.clone(),
+        )))
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_machines", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
             IBPartitionStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 ib_fabric_manager: api.ib_fabric_manager.clone(),
                 ib_pools: common_pools.infiniband.clone(),
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
             }
             .into(),
         )
@@ -1762,23 +1867,31 @@ async fn create_test_env_with_overrides_inner(
         .build_for_manual_iterations(cancel_token.clone())
         .expect("Unable to build state controller");
 
+    // `delete_instance` relies on a zero drain period for manual cleanup.
+    // Tests can override it; allocated-IP checks still apply at zero.
     let network_swap = SwapHandler {
         inner: Arc::new(Mutex::new(NetworkSegmentStateHandler::new(
             overrides
                 .network_segments_drain_period
-                .unwrap_or(chrono::Duration::milliseconds(500)),
+                .unwrap_or(chrono::Duration::zero()),
             common_pools.ethernet.pool_vlan_id.clone(),
             common_pools.ethernet.pool_vni.clone(),
         ))),
     };
 
     let mut network_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_machines", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
+                resource_pool_registry: Arc::new(api.resource_pool_registry.clone()),
             }
             .into(),
         )
@@ -1795,7 +1908,11 @@ async fn create_test_env_with_overrides_inner(
     };
 
     let vpc_prefix_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_vpc_prefixes", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1809,7 +1926,11 @@ async fn create_test_env_with_overrides_inner(
         .expect("Unable to build VpcPrefixStateController");
 
     let extension_service_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_extension_services", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
@@ -1831,11 +1952,16 @@ async fn create_test_env_with_overrides_inner(
         .expect("Unable to build ExtensionServiceStateController");
 
     let rack_controller = StateController::builder()
-        .database(db_pool.clone(), api.work_lock_manager_handle.clone())
+        .database(
+            db_pool.clone(),
+            api.work_lock_manager_handle.clone(),
+            &api.instrumentation,
+        )
         .meter("carbide_racks", test_meter.meter())
         .processor_id(state_controller_id.clone())
         .services(
             RackStateHandlerServices {
+                instrumentation: api.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: config.rms.clone(),
@@ -1883,6 +2009,7 @@ async fn create_test_env_with_overrides_inner(
             ),
             switch_and_power_shelf_pass_interval:
                 SiteExplorerConfig::default_switch_and_power_shelf_pass_interval(),
+            machine_creation_timeout: SiteExplorerConfig::default_machine_creation_timeout(),
             override_target_ip: None,
             override_target_port: None,
             bmc_proxy: Arc::new(Default::default()),
@@ -1894,6 +2021,8 @@ async fn create_test_env_with_overrides_inner(
             create_switches: Arc::new(true.into()),
             switches_created_per_run: 1,
             rotate_switch_nvos_credentials: Arc::new(false.into()),
+            host_bluefield_rules: Default::default(),
+            host_serial_rules: Default::default(),
             dpu_policy: None,
             deprecated_force_dpu_nic_mode: None,
             deprecated_explore_mode: None,
@@ -1909,6 +2038,7 @@ async fn create_test_env_with_overrides_inner(
         test_machine_info_provider(&rms_sim),
         credential_manager.clone(),
         api.runtime_config.dpf.enabled && api.dpf_sdk.is_some(),
+        api.instrumentation.clone(),
     );
 
     // Create some instance types
@@ -1938,28 +2068,19 @@ async fn create_test_env_with_overrides_inner(
 
     txn.commit().await.unwrap();
 
-    // Restart tests keep their database. Reuse the domain so its name stays
-    // unique and existing segments keep the same domain ID.
-    let domain_name = "dwrt1.com";
-    let existing_domain = db::dns::domain::find_by_name(&db_pool, domain_name)
+    // Create domain
+    let domain: carbide_uuid::domain::DomainId = api
+        .create_domain(Request::new(rpc::protos::dns::CreateDomainRequest {
+            name: "dwrt1.com".to_string(),
+            default_ttl: None,
+        }))
         .await
-        .expect("fixture domain lookup succeeds")
-        .into_iter()
-        .find(|domain| domain.vpc_id.is_none());
-    let domain = match existing_domain {
-        Some(domain) => domain.id,
-        None => api
-            .create_domain(Request::new(rpc::protos::dns::CreateDomainRequest {
-                name: domain_name.to_string(),
-                default_ttl: None,
-                vpc_id: None,
-            }))
-            .await
-            .expect("fixture domain creation succeeds")
-            .into_inner()
-            .id
-            .expect("created domain has an ID"),
-    };
+        .unwrap()
+        .into_inner()
+        .id
+        .map(::carbide_uuid::domain::DomainId::try_from)
+        .unwrap()
+        .unwrap();
 
     let (admin_segments, underlay_segment) = if overrides.create_network_segments.unwrap_or(true) {
         // Create admin network
@@ -2355,7 +2476,7 @@ pub(in crate::tests) async fn network_configured_with_health(
 }
 
 /// Fake an iteration of forge-dpu-agent requesting network config, applying it, and reporting back.
-/// When reporting back, the health and extension services statuses reported by the DPU can be overrridden
+/// When reporting back, the health and extension services statuses reported by the DPU can be overridden.
 pub(in crate::tests) async fn network_configured_with_health_and_ext_services(
     env: &TestEnv,
     dpu_machine_id: &DpuMachineId,
@@ -2368,9 +2489,10 @@ pub(in crate::tests) async fn network_configured_with_health_and_ext_services(
         dpu_health,
         extension_services_state,
         None,
+        NetworkStatusClient::Legacy,
     )
     .await
-    .unwrap()
+    .unwrap();
 }
 
 /// Fake an iteration of forge-dpu-agent that attaches `lldp` to its network status report.
@@ -2379,18 +2501,85 @@ pub(in crate::tests) async fn network_configured_with_lldp(
     dpu_machine_id: &DpuMachineId,
     lldp: rpc::forge::LldpReport,
 ) {
+    let expected_fingerprint = (lldp.result == rpc::forge::LldpReportResult::Updated as i32)
+        .then(|| ::rpc::lldp_snapshot::fingerprint(&lldp.interfaces));
+
     try_network_configured_with_lldp(env, dpu_machine_id, lldp)
         .await
-        .unwrap()
+        .unwrap();
+
+    // RPC success is insufficient; config must confirm the exact fingerprint.
+    if let Some(expected_fingerprint) = expected_fingerprint {
+        let config = env
+            .api
+            .get_managed_host_network_config(Request::new(
+                rpc::forge::ManagedHostNetworkConfigRequest {
+                    dpu_machine_id: Some(*dpu_machine_id),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            config.accepted_lldp_snapshot_fingerprint,
+            Some(expected_fingerprint)
+        );
+    }
 }
 
-/// Like [`network_configured_with_lldp`], but returns the status report's result.
 pub(in crate::tests) async fn try_network_configured_with_lldp(
     env: &TestEnv,
     dpu_machine_id: &DpuMachineId,
     lldp: rpc::forge::LldpReport,
 ) -> Result<(), tonic::Status> {
-    report_network_status(env, dpu_machine_id, None, None, Some(lldp)).await
+    report_network_status(
+        env,
+        dpu_machine_id,
+        None,
+        None,
+        Some(lldp),
+        NetworkStatusClient::FingerprintAware,
+    )
+    .await
+}
+
+pub(in crate::tests) async fn try_network_configured_with_lldp_fingerprint(
+    env: &TestEnv,
+    dpu_machine_id: &DpuMachineId,
+    lldp: rpc::forge::LldpReport,
+    fingerprint: Vec<u8>,
+) -> Result<(), tonic::Status> {
+    report_network_status(
+        env,
+        dpu_machine_id,
+        None,
+        None,
+        Some(lldp),
+        NetworkStatusClient::FingerprintOverride(fingerprint),
+    )
+    .await
+}
+
+pub(in crate::tests) async fn try_legacy_network_configured_with_lldp(
+    env: &TestEnv,
+    dpu_machine_id: &DpuMachineId,
+    lldp: rpc::forge::LldpReport,
+) -> Result<(), tonic::Status> {
+    report_network_status(
+        env,
+        dpu_machine_id,
+        None,
+        None,
+        Some(lldp),
+        NetworkStatusClient::Legacy,
+    )
+    .await
+}
+
+enum NetworkStatusClient {
+    Legacy,
+    FingerprintAware,
+    FingerprintOverride(Vec<u8>),
 }
 
 // This fixture reports the compatibility fields populated for older agents.
@@ -2401,6 +2590,7 @@ async fn report_network_status(
     dpu_health: Option<rpc::health::HealthReport>,
     extension_services_state: Option<rpc::forge::DpuExtensionServiceDeploymentStatus>,
     lldp: Option<rpc::forge::LldpReport>,
+    client: NetworkStatusClient,
 ) -> Result<(), tonic::Status> {
     let network_config = env
         .api
@@ -2517,6 +2707,23 @@ async fn report_network_status(
             )
             .collect();
 
+    let lldp_snapshot_fingerprint = match (&client, &lldp) {
+        (NetworkStatusClient::FingerprintOverride(fingerprint), Some(_)) => {
+            Some(fingerprint.clone())
+        }
+        (NetworkStatusClient::FingerprintAware, Some(report))
+            if report.result == rpc::forge::LldpReportResult::Updated as i32 =>
+        {
+            Some(::rpc::lldp_snapshot::fingerprint(&report.interfaces))
+        }
+        (NetworkStatusClient::FingerprintAware, Some(report))
+            if report.result == rpc::forge::LldpReportResult::Unchanged as i32 =>
+        {
+            network_config.accepted_lldp_snapshot_fingerprint.clone()
+        }
+        _ => None,
+    };
+
     let status = rpc::forge::DpuNetworkStatus {
         dpu_machine_id: Some(*dpu_machine_id),
         dpu_agent_version: Some(dpu::TEST_DPU_AGENT_VERSION.to_string()),
@@ -2537,6 +2744,8 @@ async fn report_network_status(
         dpu_extension_services,
         astra_config_status: None,
         lldp,
+        lldp_snapshot_fingerprint,
+        service_vpc_network_observation: None,
     };
     tracing::trace!(
         network_config_version = %status.network_config_version.as_ref().unwrap(),
@@ -2826,7 +3035,7 @@ pub(in crate::tests) async fn insert_nvlink_nmxc_endpoint_from_managed_host(
     if chassis_serial.is_empty() {
         return;
     }
-    let Ok(mut txn) = db::Transaction::begin(&env.pool).await else {
+    let Ok(mut txn) = env.pool.txn_begin().await else {
         return;
     };
     let Ok(existing) =
@@ -2855,7 +3064,9 @@ pub(in crate::tests) async fn set_nvlink_nmxc_endpoint(
     chassis_serial: &str,
     endpoint: &str,
 ) {
-    let mut txn = db::Transaction::begin(&env.pool)
+    let mut txn = env
+        .pool
+        .txn_begin()
         .await
         .expect("begin txn for nvlink_nmxc_endpoint");
     match db::nvlink_nmxc_endpoints::find_by_chassis_serial(&mut txn, chassis_serial).await {
@@ -2881,7 +3092,7 @@ pub(in crate::tests) async fn update_time_params(
     retry_count: i64,
     last_reboot_requested: Option<DateTime<Utc>>,
 ) {
-    let mut txn = pool.begin().await.unwrap();
+    let mut txn = pool.txn_begin().await.unwrap();
     let data = MachineLastRebootRequested {
         time: if let Some(last_reboot_requested) = last_reboot_requested {
             last_reboot_requested
@@ -2908,7 +3119,7 @@ pub(in crate::tests) async fn update_time_params(
     let query = "UPDATE machines SET last_reboot_requested=$1, controller_state_version=$3, last_reboot_time=$4, last_discovery_time=$5 WHERE id=$2 RETURNING *";
     sqlx::query(query)
         .bind(sqlx::types::Json(&data))
-        .bind(machine.id.to_string())
+        .bind(machine.id)
         .bind(version)
         .bind(last_reboot_time)
         .bind(last_discovery_time)

@@ -22,11 +22,15 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// Collectors parse responses on one runtime thread and the exporters free
+/// them on another. glibc malloc keeps what each thread's arena has freed, so
+/// the process held several times its live data; mimalloc returns it to the
+/// system.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 async fn main() -> Result<(), HealthError> {
-    let config_path = std::env::args().nth(1).map(std::path::PathBuf::from);
-    let config = Config::load(config_path.as_deref()).map_err(HealthError::GenericError)?;
-
     let env_filter = EnvFilter::builder()
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();
@@ -44,6 +48,10 @@ async fn main() -> Result<(), HealthError> {
         )
         .with(env_filter)
         .init();
+
+    // Config validation emits warnings, so logging must already be initialized.
+    let config_path = std::env::args().nth(1).map(std::path::PathBuf::from);
+    let config = Config::load(config_path.as_deref()).map_err(HealthError::GenericError)?;
 
     tracing::info!(
         version = carbide_version::v!(build_version),

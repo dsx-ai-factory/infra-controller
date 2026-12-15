@@ -37,11 +37,11 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::bmc::client_pool::BmcPoolMetrics;
 use crate::bmc::connection_impl::echo_connected_message;
+use crate::bmc::console_spec::{ConsoleFallback, SshShellSpec};
 use crate::bmc::message_proxy::{
     ExecReply, MessageProxyError, ToBmcMessage, ToFrontendMessage, proxy_channel_message,
 };
 use crate::bmc::pending_output_line::PendingOutputLine;
-use crate::bmc::vendor::SshBmcVendor;
 use crate::{POWER_RESET_COMMAND, fork_cancel_token};
 
 static RUSSH_CLIENT_CONFIG: LazyLock<Arc<russh::client::Config>> =
@@ -62,7 +62,6 @@ pub(in crate::bmc) async fn spawn(
     )];
 
     let machine_id = connection_details.machine_id;
-    let bmc_vendor = connection_details.bmc_vendor;
 
     let bmc_ssh_client = cancel_token
         .run_until_cancelled(make_authenticated_client(&connection_details))
@@ -82,14 +81,13 @@ pub(in crate::bmc) async fn spawn(
         .run_until_cancelled(trigger_and_await_sol_console(
             machine_id,
             &mut ssh_client_channel,
-            bmc_vendor,
+            connection_details.shell.as_ref(),
         ))
         .await
         .ok_or(SpawnError::Cancelled(CancelPhase::TriggeringSolConsole))??;
     tracing::info!(%machine_id, "SOL console setup completed");
 
     let mut output_ringbuf: LocalRb<Array<u8, 1024>> = ringbuf::LocalRb::default();
-    let bmc_prompt = bmc_vendor.bmc_prompt();
     let mut prior_escape_pending = false;
     let mut bytes_received = 0usize;
     let mut output_last_received = None;
@@ -97,6 +95,14 @@ pub(in crate::bmc) async fn spawn(
     let join_handle = tokio::spawn(async move {
         let (mut ssh_client_rx, ssh_client_tx) = ssh_client_channel.split();
         let mut pending_line = PendingOutputLine::with_max_size(1024);
+        let bmc_prompt = connection_details
+            .shell
+            .as_ref()
+            .map(|shell| shell.prompt.as_slice());
+        let escape_filter = connection_details
+            .shell
+            .as_ref()
+            .map(|shell| &shell.escape_filter);
 
         loop {
             tokio::select! {
@@ -138,7 +144,9 @@ pub(in crate::bmc) async fn spawn(
                     Some(msg) => {
                         let msg = match msg {
                             ToBmcMessage::ChannelMsg(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, ..}) => {
-                                let (data, escape_pending) = bmc_vendor.filter_escape_sequences(data.as_ref(), prior_escape_pending);
+                                let (data, escape_pending) = escape_filter
+                                    .map(|filter| filter.filter(data.as_ref(), prior_escape_pending))
+                                    .unwrap_or((std::borrow::Cow::Borrowed(data.as_ref()), false));
                                 prior_escape_pending = escape_pending;
                                 ToBmcMessage::ChannelMsg(ChannelMsg::Data { data: data.into_owned().into() })
                             }
@@ -204,7 +212,7 @@ pub(in crate::bmc) enum SpawnError {
     #[error("error sending message from BMC to frontend: no active receivers")]
     SendingMsgToFrontend,
     #[error("error connecting to SSH BMC: {0}")]
-    ClientCreation(#[from] ClientCreationError),
+    ClientCreation(#[source] Box<ClientCreationError>),
     #[error("error opening session to SSH BMC: {error}")]
     OpeningSession { error: russh::Error },
     #[error("error activating serial console: {0}")]
@@ -213,6 +221,12 @@ pub(in crate::bmc) enum SpawnError {
     MessageProxying { error: MessageProxyError },
     #[error("cancelled during {0:?}")]
     Cancelled(CancelPhase),
+}
+
+impl From<ClientCreationError> for SpawnError {
+    fn from(error: ClientCreationError) -> Self {
+        Self::ClientCreation(Box::new(error))
+    }
 }
 
 impl SpawnError {
@@ -250,7 +264,7 @@ pub(in crate::bmc) enum ClientCreationError {
         kind: &'static str,
         user: String,
         addr: SocketAddr,
-        error: russh::Error,
+        error: Box<russh::Error>,
     },
 
     #[error("could not authenticate to {addr} as {user}, all authentication attempts failed")]
@@ -330,7 +344,7 @@ async fn make_authenticated_client(
                         kind: "PublicKey",
                         user: user.to_owned(),
                         addr: *addr,
-                        error,
+                        error: Box::new(error),
                     })? {
                     AuthResult::Success => {
                         tracing::debug!(
@@ -352,7 +366,7 @@ async fn make_authenticated_client(
                         kind: "KeyboardInteractive",
                         user: user.to_owned(),
                         addr: *addr,
-                        error,
+                        error: Box::new(error),
                     })?;
 
                 loop {
@@ -367,7 +381,7 @@ async fn make_authenticated_client(
                                     kind: "KeyboardInteractive authentication response",
                                     user: user.to_owned(),
                                     addr: *addr,
-                                    error,
+                                    error: Box::new(error),
                                 })?;
                             // We may get multiple info requests, so we to do this in a loop
                             // until we get a success or failure.
@@ -397,7 +411,7 @@ async fn make_authenticated_client(
                         kind: "Password",
                         user: user.to_owned(),
                         addr: *addr,
-                        error,
+                        error: Box::new(error),
                     })? {
                     AuthResult::Success => {
                         tracing::debug!(
@@ -423,17 +437,17 @@ async fn make_authenticated_client(
     })
 }
 
-// Interact with the serial-on-lan console within the BMC ssh session, calling the vendor's serial
-// activation command (`connect com1`, etc), falling back when needed, and ensuring we're in the
+// Interact with the serial-on-lan console within the BMC ssh session, calling the shell's serial
+// activation command (`connect com2`, etc), falling back when needed, and ensuring we're in the
 // serial console before continuing.
 async fn trigger_and_await_sol_console(
     machine_id: MachineId,
     ssh_client_channel: &mut Channel<russh::client::Msg>,
-    bmc_vendor: SshBmcVendor,
+    shell: Option<&SshShellSpec>,
 ) -> Result<(), ConsoleActivateError> {
     // BMC activation sequence:
     // - Send PTY and shell requests to establish terminal
-    // - Send vendor-specific activation command
+    // - Send activation command if this console sits behind a BMC shell
     // - Wait for command echo to confirm activation
     // - Only then allow client to use the console
 
@@ -452,15 +466,13 @@ async fn trigger_and_await_sol_console(
             error,
         })?;
 
-    let Some(bmc_prompt) = bmc_vendor.bmc_prompt() else {
-        // This vendor lets us get a console directly by SSH'ing in (e.g. a DPU.)
+    let Some(shell) = shell else {
+        // Direct SSH console (e.g. DPU or Lenovo AMI).
         return Ok(());
     };
-    let Some(activate_command) = bmc_vendor.serial_activate_command() else {
-        // All vendors in bmc_vendor.rs must either return Some for both bmc_prompt() and
-        // serial_activate_command(), or None for both of them.
-        panic!("BUG: vendor has a BMC prompt but not a serial_activate_command")
-    };
+    let bmc_prompt = shell.prompt.as_slice();
+    let activate_command = shell.activate.as_slice();
+    let fallback = shell.fallback.as_ref();
 
     ssh_client_channel
         .data(b"\n".as_slice())
@@ -478,7 +490,7 @@ async fn trigger_and_await_sol_console(
     // be in the console.)
     let mut skip_data_read_len = bmc_prompt.len() + activate_command.len();
     let mut fallback_activate_sent = false;
-    let mut fallback_activate_commands: Option<&'static [&'static [u8]]> = None;
+    let mut fallback_activate_commands: Option<&[Vec<u8>]> = None;
     let mut next_fallback_command_index = 0;
 
     let mut activation_step = SerialConsoleActivationStep::WaitingForBmcPrompt;
@@ -498,8 +510,8 @@ async fn trigger_and_await_sol_console(
 
                         if matches!(activation_step, SerialConsoleActivationStep::WaitingForBmcPrompt) {
                             // Do we see the bmc prompt?
-                            if prompt_buf.windows(bmc_prompt.len()).any(|window| window == bmc_prompt) {
-                                // We saw the prompt, send the serial activate command (`connect com1`,
+                            if bytes_contains(&prompt_buf, bmc_prompt) {
+                                // We saw the prompt, send the serial activate command (`connect com2`,
                                 // etc) one byte at a time: This seems to work better with some
                                 // consoles.
                                 send_command_bytewise(
@@ -519,21 +531,21 @@ async fn trigger_and_await_sol_console(
                         // get false positives about seeing a bmc prompt while we're supposed to be
                         // in the console.)
                         if matches!(activation_step, SerialConsoleActivationStep::ActivateSent)
-                            && let Some(fallback_commands) = bmc_vendor
-                                .fallback_serial_activate_commands_if_needed(
-                                    &prompt_buf,
-                                    fallback_activate_sent,
-                                )
+                            && let Some(fallback_commands) = fallback_commands_if_needed(
+                                fallback,
+                                bmc_prompt,
+                                &prompt_buf,
+                                fallback_activate_sent,
+                            )
                         {
                             tracing::info!(
                                 %machine_id,
                                 "Primary SOL activation failed, trying fallback"
                             );
                             fallback_activate_sent = true;
+                            let fallback_command = &fallback_commands[0];
                             fallback_activate_commands = Some(fallback_commands);
-                            next_fallback_command_index = 0;
-                            let fallback_command = fallback_commands[next_fallback_command_index];
-                            next_fallback_command_index += 1;
+                            next_fallback_command_index = 1;
                             skip_data_read_len = bmc_prompt.len() + fallback_command.len();
                             timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
                             send_command_bytewise(
@@ -549,9 +561,9 @@ async fn trigger_and_await_sol_console(
                             && let Some(fallback_commands) = fallback_activate_commands
                             && next_fallback_command_index < fallback_commands.len()
                             && prompt_buf.len() > skip_data_read_len
-                            && prompt_buf.windows(bmc_prompt.len()).any(|window| window == bmc_prompt)
+                            && bytes_contains(&prompt_buf, bmc_prompt)
                         {
-                            let fallback_command = fallback_commands[next_fallback_command_index];
+                            let fallback_command = &fallback_commands[next_fallback_command_index];
                             next_fallback_command_index += 1;
                             skip_data_read_len = bmc_prompt.len() + fallback_command.len();
                             timeout = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -571,7 +583,7 @@ async fn trigger_and_await_sol_console(
                         let activation_output = if fallback_sequence_complete
                             && let Some(fallback_commands) = fallback_activate_commands
                         {
-                            let final_fallback_command = fallback_commands[fallback_commands.len() - 1];
+                            let final_fallback_command = &fallback_commands[fallback_commands.len() - 1];
                             prompt_buf
                                 .windows(final_fallback_command.len())
                                 .rposition(|window| window == final_fallback_command)
@@ -583,10 +595,9 @@ async fn trigger_and_await_sol_console(
                             && !waiting_for_fallback_prompt
                             && let Some(activation_output) = activation_output
                             && !(fallback_sequence_complete
-                                && activation_output
-                                    .windows(bmc_prompt.len())
-                                    .any(|window| window == bmc_prompt))
-                            && bmc_vendor.should_accept_sol_activation_output(
+                                && bytes_contains(activation_output, bmc_prompt))
+                            && should_accept_sol_activation_output(
+                                fallback,
                                 activation_output,
                                 skip_data_read_len,
                             ) {
@@ -607,6 +618,37 @@ async fn trigger_and_await_sol_console(
     }
 
     Ok(())
+}
+
+fn bytes_contains(buf: &[u8], pat: &[u8]) -> bool {
+    !pat.is_empty() && buf.windows(pat.len()).any(|window| window == pat)
+}
+
+fn fallback_commands_if_needed<'a>(
+    fallback: Option<&'a ConsoleFallback>,
+    bmc_prompt: &[u8],
+    prompt_buf: &[u8],
+    fallback_sent: bool,
+) -> Option<&'a [Vec<u8>]> {
+    let fallback = fallback?;
+    if !fallback_sent
+        && bytes_contains(prompt_buf, fallback.trigger())
+        && bytes_contains(prompt_buf, bmc_prompt)
+    {
+        Some(fallback.commands())
+    } else {
+        None
+    }
+}
+
+fn should_accept_sol_activation_output(
+    fallback: Option<&ConsoleFallback>,
+    prompt_buf: &[u8],
+    skip_data_read_len: usize,
+) -> bool {
+    let fallback_failure_pending =
+        fallback.is_some_and(|fallback| bytes_contains(prompt_buf, fallback.trigger()));
+    !fallback_failure_pending && prompt_buf.len() > skip_data_read_len
 }
 
 struct Handler;
@@ -734,7 +776,8 @@ pub(in crate::bmc) struct ConnectionDetails {
     pub(in crate::bmc) user: String,
     pub(in crate::bmc) password: String,
     pub(in crate::bmc) ssh_key_path: Option<PathBuf>,
-    pub(in crate::bmc) bmc_vendor: SshBmcVendor,
+    /// `Some` when the console sits behind a BMC shell; `None` for direct SSH consoles.
+    pub(in crate::bmc) shell: Option<SshShellSpec>,
 }
 
 impl Debug for ConnectionDetails {
@@ -744,8 +787,76 @@ impl Debug for ConnectionDetails {
             .field("addr", &self.addr)
             .field("user", &self.user)
             .field("ssh_key_path", &self.ssh_key_path)
-            .field("bmc_vendor", &self.bmc_vendor)
+            .field("shell", &self.shell)
             .field("machine_id", &self.machine_id.to_string())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_test_support::value_scenarios;
+
+    use super::*;
+
+    #[test]
+    fn fallback_commands_trigger_only_once_after_prompt() {
+        let fallback = ConsoleFallback::new(
+            b"The command line contains extraneous arguments".to_vec(),
+            vec![b"console kill".to_vec(), b"console start".to_vec()],
+        )
+        .expect("valid fallback");
+        let prompt = b"\nsystem>";
+        let primary_failure =
+            b"console kill 1\r\nThe command line contains extraneous arguments\r\nsystem>";
+
+        value_scenarios!(
+            run = |(has_fallback, output, sent): (bool, &[u8], bool)| {
+                fallback_commands_if_needed(
+                    has_fallback.then_some(&fallback),
+                    prompt,
+                    output,
+                    sent,
+                )
+                .is_some()
+            };
+            "triggers once when both trigger and prompt appear" {
+                (true, primary_failure.as_slice(), false) => true,
+                (true, b"console kill 1\r\nThe command line contains extraneous arguments\r\n".as_slice(), false) => false,
+                (true, primary_failure.as_slice(), true) => false,
+                (false, primary_failure.as_slice(), false) => false,
+            }
+        );
+
+        let commands = fallback_commands_if_needed(Some(&fallback), prompt, primary_failure, false)
+            .expect("fallback should trigger");
+        assert_eq!(
+            commands,
+            &[b"console kill".to_vec(), b"console start".to_vec()]
+        );
+    }
+
+    #[test]
+    fn should_accept_sol_activation_output_waits_for_fallback_trigger() {
+        let fallback = ConsoleFallback::new(
+            b"The command line contains extraneous arguments".to_vec(),
+            vec![b"console kill".to_vec(), b"console start".to_vec()],
+        )
+        .expect("valid fallback");
+
+        value_scenarios!(
+            run = |(has_fallback, output, skip_len): (bool, &[u8], usize)| {
+                should_accept_sol_activation_output(
+                    has_fallback.then_some(&fallback),
+                    output,
+                    skip_len,
+                )
+            };
+            "pending fallback failure blocks acceptance" {
+                (true, b"console kill 1\r\nThe command line contains extraneous arguments\r\n".as_slice(), 32) => false,
+                (true, b"console start\r\nroot@host # ".as_slice(), 21) => true,
+                (false, b"connect com2\r\nready".as_slice(), 12) => true,
+            }
+        );
     }
 }

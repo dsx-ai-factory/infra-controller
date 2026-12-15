@@ -16,6 +16,7 @@
  */
 use std::collections::HashMap;
 use std::error::Error;
+use std::sync::Arc;
 
 use carbide_host_support::bootstrap_ca::BootstrapCaSource;
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
@@ -24,7 +25,9 @@ use common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_test_env, create_test_env_with_overrides, get_config,
 };
 use config_version::ConfigVersion;
-use db::{self};
+use db::{
+    TransactionVending as _, {self},
+};
 use futures_util::FutureExt;
 use mac_address::MacAddress;
 use model::firmware::FirmwareComponentType;
@@ -37,6 +40,7 @@ use model::test_support::ManagedHostConfig;
 use rpc::forge::CloudInitInstructionsRequest;
 use rpc::forge::forge_server::Forge;
 
+use crate::test_support::builder::TestApiBuilder;
 use crate::test_support::fixture_config::FixtureDefault as _;
 use crate::test_support::mac_address_pool::DPU_OOB_MAC_ADDRESS_POOL;
 use crate::tests::common;
@@ -49,7 +53,7 @@ async fn move_machine_to_needed_state(
     pool: &sqlx::PgPool,
 ) {
     let mut txn = pool
-        .begin()
+        .txn_begin()
         .await
         .expect("Unable to create transaction on database pool");
     let machine = db::machine::find_one(
@@ -73,11 +77,9 @@ async fn get_pxe_instructions(
     arch: rpc::forge::MachineArchitecture,
     product: Option<String>,
 ) -> rpc::forge::PxeInstructions {
-    let mut txn = env.pool.begin().await.unwrap();
-    let iface = db::machine_interface::find_one(txn.as_mut(), interface_id)
+    let iface = db::machine_interface::find_one(&env.pool, interface_id)
         .await
         .unwrap();
-    txn.commit().await.unwrap();
     let client_ip = iface
         .addresses
         .first()
@@ -102,16 +104,10 @@ async fn test_pxe_dpu_ready(pool: sqlx::PgPool) {
     let (_host_id, dpu_id) = common::api_fixtures::create_managed_host(&env).await.into();
     move_machine_to_needed_state(dpu_id.into(), &ManagedHostState::Ready, &env.pool).await;
 
-    let mut txn = env
-        .pool
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    let dpu_interface_id = db::machine_interface::find_by_machine_ids(&mut txn, &[dpu_id])
+    let dpu_interface_id = db::machine_interface::find_by_machine_ids(&env.pool, &[dpu_id])
         .await
         .unwrap()[&dpu_id][0]
         .id;
-    txn.commit().await.unwrap();
 
     let instructions = get_pxe_instructions(
         &env,
@@ -140,9 +136,7 @@ async fn test_pxe_dpu_waiting_for_network_install(pool: sqlx::PgPool) {
     )
     .await;
 
-    let mut txn = env.pool.begin().await.unwrap();
-
-    let machine = mh.dpu().db_machine(&mut txn).await;
+    let machine = mh.dpu().db_machine(&env.pool).await;
 
     assert_eq!(
         machine.current_state(),
@@ -222,6 +216,8 @@ async fn test_dpu_pxe_gets_correct_os_when_machine_is_not_created(
             .contains("bfks=${dpu-cloudinit-url}/user-data"),
         "DPU should fetch its kickstart from the dpu cloud-init prefix"
     );
+    assert!(instructions.pxe_script.contains("pxe_uri=[pxe_url]"));
+    assert!(!instructions.pxe_script.contains("set nico-service-url"));
     assert!(
         !instructions.pxe_script.contains("scout-cloudinit-url"),
         "the Scout snippet datasource is for hosts, not DPUs"
@@ -308,16 +304,10 @@ async fn test_pxe_when_dpu_is_not_ingested(pool: sqlx::PgPool) -> eyre::Result<(
 async fn test_pxe_host(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let (host_id, _dpu_id) = common::api_fixtures::create_managed_host(&env).await.into();
-    let mut txn = env
-        .pool
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    let host_interface_id = db::machine_interface::find_by_machine_ids(&mut txn, &[host_id])
+    let host_interface_id = db::machine_interface::find_by_machine_ids(&env.pool, &[host_id])
         .await
         .unwrap()[&host_id][0]
         .id;
-    txn.commit().await.unwrap();
     move_machine_to_needed_state(
         host_id.into(),
         &ManagedHostState::HostInit {
@@ -327,20 +317,33 @@ async fn test_pxe_host(pool: sqlx::PgPool) {
     )
     .await;
 
-    let instructions = get_pxe_instructions(
-        &env,
-        host_interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-    assert!(instructions.pxe_script.contains("x86_64/scout.efi"));
-    assert!(
-        instructions
-            .pxe_script
-            .contains("ds=nocloud;s=${scout-cloudinit-url}"),
-        "a host booting Scout should be given the discovery cloud-init datasource"
-    );
+    for (arch, kernel) in [
+        (rpc::forge::MachineArchitecture::X86, "x86_64/scout.efi"),
+        (rpc::forge::MachineArchitecture::Arm, "aarch64/scout.efi"),
+    ] {
+        let instructions = get_pxe_instructions(&env, host_interface_id, arch, None).await;
+        let script = instructions.pxe_script;
+        let mut lines = script.lines();
+        for command in [
+            "set nico-service-url [pxe_url]",
+            "isset ${nico-discovered-pxe-url} && set nico-service-url ${nico-discovered-pxe-url} ||",
+        ] {
+            assert!(
+                lines.any(|line| line == command),
+                "{arch:?}: missing or out of order: {command}\n{script}"
+            );
+        }
+        assert!(
+            lines.any(|line| {
+                line.starts_with("kernel ")
+                    && line.contains(kernel)
+                    && line.contains(
+                        "server_uri=[api_url] pxe_uri=${nico-service-url} ds=nocloud;s=${scout-cloudinit-url}",
+                    )
+            }),
+            "{arch:?}: missing Scout kernel after URL setup\n{script}"
+        );
+    }
 
     move_machine_to_needed_state(
         host_id.into(),
@@ -490,14 +493,7 @@ async fn test_pxe_instance(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let segment_id = env.create_vpc_and_tenant_segment().await;
     let mh = common::api_fixtures::create_managed_host(&env).await;
-    let mut txn = env
-        .pool
-        .clone()
-        .begin()
-        .await
-        .expect("Unable to create transaction on database pool");
-    let host_interface = mh.host().first_interface(&mut txn).await;
-    txn.commit().await.unwrap();
+    let host_interface = mh.host().first_interface(&env.pool.clone()).await;
 
     mh.instance_builer(&env)
         .single_interface_network_config(segment_id)
@@ -563,9 +559,8 @@ async fn test_cloud_init_when_machine_is_not_created(pool: sqlx::PgPool) {
         .into_inner();
 
     // Interface is created. Let's fetch interface id.
-    let mut txn = env.pool.begin().await.unwrap();
     let interfaces = db::machine_interface::find_by_mac_address(
-        txn.as_mut(),
+        &env.pool,
         mac_address.parse::<MacAddress>().unwrap(),
     )
     .await
@@ -606,14 +601,12 @@ async fn test_cloud_init_uses_configured_dpu_provisioning_values(pool: sqlx::PgP
         .unwrap();
 
     // Look up the allocated IP address to request cloud-init instructions.
-    let mut txn = env.pool.begin().await.unwrap();
     let interfaces = db::machine_interface::find_by_mac_address(
-        txn.as_mut(),
+        &env.pool,
         mac_address.parse::<MacAddress>().unwrap(),
     )
     .await
     .unwrap();
-    txn.commit().await.unwrap();
 
     let cloud_init_cfg = env
         .api
@@ -690,18 +683,16 @@ async fn preallocate_external_interface(
     let mac_address: MacAddress = mac.parse().unwrap();
     let ip_addr: std::net::IpAddr = ip.parse().unwrap();
 
-    let mut txn = env.pool.begin().await.unwrap();
+    let mut txn = env.pool.txn_begin().await.unwrap();
     db::machine_interface::preallocate_machine_interface(&mut txn, mac_address, ip_addr, None)
         .await
         .unwrap();
     txn.commit().await.unwrap();
 
     // Look up the interface ID that was created.
-    let mut txn = env.pool.begin().await.unwrap();
-    let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), mac_address)
+    let interfaces = db::machine_interface::find_by_mac_address(&env.pool, mac_address)
         .await
         .unwrap();
-    txn.commit().await.unwrap();
 
     assert_eq!(
         interfaces.len(),
@@ -712,69 +703,120 @@ async fn preallocate_external_interface(
 }
 
 #[crate::sqlx_test]
-async fn test_pxe_url_overrides_for_external_host(pool: sqlx::PgPool) {
+async fn test_boot_instruction_pxe_url_selection(pool: sqlx::PgPool) {
     let env = create_env_with_external_urls(pool).await;
-
-    // Use an IP outside any managed prefix so it lands on static-assignments.
-    let (interface_id, _ip) =
+    let (_, external_ip) =
         preallocate_external_interface(&env, "AA:BB:CC:DD:EE:01", "10.99.0.50").await;
 
-    let instructions = get_pxe_instructions(
-        &env,
-        interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-
-    // The interface is on the static-assignments segment, so the API should
-    // return the configured external URLs as overrides.
-    assert_eq!(
-        instructions.api_url_override.as_deref(),
-        Some("https://10.99.0.1:1079"),
-        "expected api_url_override for external host"
-    );
-    assert_eq!(
-        instructions.pxe_url_override.as_deref(),
-        Some("http://10.99.0.1:8080"),
-        "expected pxe_url_override for external host"
-    );
-    assert_eq!(
-        instructions.static_pxe_url_override.as_deref(),
-        Some("http://10.99.0.1:8081"),
-        "expected static_pxe_url_override for external host"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_cloud_init_url_overrides_for_external_host(pool: sqlx::PgPool) {
-    let env = create_env_with_external_urls(pool).await;
-
-    let (_interface_id, ip) =
-        preallocate_external_interface(&env, "AA:BB:CC:DD:EE:02", "10.99.0.51").await;
-
-    let cloud_init = env
-        .api
-        .get_cloud_init_instructions(tonic::Request::new(CloudInitInstructionsRequest { ip }))
+    let mac = "AA:BB:CC:DD:EE:03";
+    env.api
+        .discover_dhcp(DhcpDiscovery::builder(mac, "192.0.2.1").tonic_request())
         .await
-        .expect("get_cloud_init_instructions returned an error")
-        .into_inner();
+        .unwrap();
+    let interfaces = db::machine_interface::find_by_mac_address(&env.pool, mac.parse().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(interfaces.len(), 1);
+    let internal_ip = interfaces[0].addresses[0].to_string();
 
-    assert!(
-        cloud_init.discovery_instructions.is_some(),
-        "expected discovery instructions for external host"
-    );
+    let mut api = TestApiBuilder::new(
+        env.pool.clone(),
+        env.common_pools.clone(),
+        env.api.work_lock_manager_handle.clone(),
+    )
+    .with_runtime_config(env.config.clone())
+    .build();
 
-    assert_eq!(
-        cloud_init.api_url_override.as_deref(),
-        Some("https://10.99.0.1:1079"),
-        "expected api_url_override for external host cloud-init"
-    );
-    assert_eq!(
-        cloud_init.pxe_url_override.as_deref(),
-        Some("http://10.99.0.1:8080"),
-        "expected pxe_url_override for external host cloud-init"
-    );
+    let service_url = Some("http://Boot.Example:8080/");
+    let external_url = Some("http://10.99.0.1:8080");
+    for (scenario, client_ip, service_url, external_pxe_url, expect) in [
+        (
+            "internal uses service URL",
+            &internal_ip,
+            service_url,
+            external_url,
+            service_url,
+        ),
+        (
+            "external without override uses service URL",
+            &external_ip,
+            service_url,
+            None,
+            service_url,
+        ),
+        (
+            "external override takes precedence",
+            &external_ip,
+            service_url,
+            external_url,
+            external_url,
+        ),
+        (
+            "empty external override retains precedence",
+            &external_ip,
+            service_url,
+            Some(""),
+            Some(""),
+        ),
+        (
+            "omitted service URL leaves field absent",
+            &internal_ip,
+            None,
+            external_url,
+            None,
+        ),
+        (
+            "empty service URL leaves field absent",
+            &internal_ip,
+            Some(""),
+            external_url,
+            None,
+        ),
+    ] {
+        let config = Arc::make_mut(&mut api.runtime_config);
+        config.nico_pxe_service_url = service_url.map(str::to_owned);
+        config.external_pxe_url = external_pxe_url.map(str::to_owned);
+
+        let pxe = api
+            .get_pxe_instructions(tonic::Request::new(rpc::forge::PxeInstructionRequest {
+                arch: rpc::forge::MachineArchitecture::X86 as i32,
+                client_ip: Some(client_ip.clone()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let cloud_init = api
+            .get_cloud_init_instructions(tonic::Request::new(CloudInitInstructionsRequest {
+                ip: client_ip.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+
+        assert_eq!(pxe.pxe_url_override.as_deref(), expect, "{scenario} (PXE)");
+        assert_eq!(
+            cloud_init.pxe_url_override.as_deref(),
+            expect,
+            "{scenario} (cloud-init)"
+        );
+        assert!(cloud_init.discovery_instructions.is_some(), "{scenario}");
+
+        let is_external = client_ip == &external_ip;
+        let api_override = is_external.then_some("https://10.99.0.1:1079");
+        let static_override = is_external.then_some("http://10.99.0.1:8081");
+        assert_eq!(pxe.api_url_override.as_deref(), api_override, "{scenario}");
+        assert_eq!(
+            cloud_init.api_url_override.as_deref(),
+            api_override,
+            "{scenario}"
+        );
+        assert_eq!(
+            pxe.static_pxe_url_override.as_deref(),
+            static_override,
+            "{scenario}"
+        );
+    }
 }
 
 #[crate::sqlx_test]
@@ -866,91 +908,6 @@ async fn test_boot_instructions_without_static_assignments_omit_url_overrides(po
     assert!(cloud_init.discovery_instructions.is_some());
     assert_eq!(cloud_init.api_url_override, None);
     assert_eq!(cloud_init.pxe_url_override, None);
-}
-
-#[crate::sqlx_test]
-async fn test_pxe_url_overrides_none_for_internal_host(pool: sqlx::PgPool) {
-    let env = create_env_with_external_urls(pool).await;
-
-    // Create a normal managed host -- its interface is on the admin segment, not
-    // static-assignments.
-    let (host_id, _dpu_id) = common::api_fixtures::create_managed_host(&env).await.into();
-    let mut txn = env.pool.begin().await.unwrap();
-    let host_interface_id = db::machine_interface::find_by_machine_ids(&mut txn, &[host_id])
-        .await
-        .unwrap()[&host_id][0]
-        .id;
-    txn.commit().await.unwrap();
-
-    let instructions = get_pxe_instructions(
-        &env,
-        host_interface_id,
-        rpc::forge::MachineArchitecture::X86,
-        None,
-    )
-    .await;
-
-    // Internal hosts should NOT get URL overrides.
-    assert_eq!(
-        instructions.api_url_override, None,
-        "internal host should not get api_url_override"
-    );
-    assert_eq!(
-        instructions.pxe_url_override, None,
-        "internal host should not get pxe_url_override"
-    );
-    assert_eq!(
-        instructions.static_pxe_url_override, None,
-        "internal host should not get static_pxe_url_override"
-    );
-}
-
-#[crate::sqlx_test]
-async fn test_cloud_init_url_overrides_none_for_internal_host(pool: sqlx::PgPool) {
-    let env = create_env_with_external_urls(pool).await;
-
-    // Discover a regular DHCP interface on a managed segment.
-    let mac_address = "AA:BB:CC:DD:EE:03".to_string();
-    // Use the admin segment gateway IP as the relay so the interface lands
-    // on the admin segment.
-    env.api
-        .discover_dhcp(DhcpDiscovery::builder(&mac_address, "192.0.2.1").tonic_request())
-        .await
-        .unwrap();
-
-    // Look up the actual allocated IP for this interface.
-    let mut txn = env.pool.begin().await.unwrap();
-    let interfaces = db::machine_interface::find_by_mac_address(
-        txn.as_mut(),
-        mac_address.parse::<MacAddress>().unwrap(),
-    )
-    .await
-    .unwrap();
-    txn.commit().await.unwrap();
-
-    assert_eq!(interfaces.len(), 1);
-    let allocated_ip = interfaces[0].addresses[0].to_string();
-
-    let cloud_init = env
-        .api
-        .get_cloud_init_instructions(tonic::Request::new(CloudInitInstructionsRequest {
-            ip: allocated_ip,
-        }))
-        .await
-        .expect("get_cloud_init_instructions returned an error")
-        .into_inner();
-
-    assert!(cloud_init.discovery_instructions.is_some());
-
-    // Internal hosts should NOT get URL overrides.
-    assert_eq!(
-        cloud_init.api_url_override, None,
-        "internal host should not get api_url_override"
-    );
-    assert_eq!(
-        cloud_init.pxe_url_override, None,
-        "internal host should not get pxe_url_override"
-    );
 }
 
 // carbide-pxe identifies the booting machine by the client IP it observed

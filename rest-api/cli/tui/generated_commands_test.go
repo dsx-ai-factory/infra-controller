@@ -6,6 +6,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -602,15 +603,19 @@ func TestGeneratedCommand_SensitiveNestedAndArrayBodiesRedactHistory(t *testing.
 	for _, name := range []string{
 		"dpu-extension-service create",
 		"expected-machine batch-create",
+		"rack firmware",
+		"rack firmware-all",
+		"tray firmware",
+		"tray firmware-all",
 	} {
-		info := requireGeneratedInfo(t, name)
-		assert.True(t, generatedCommandHasSensitiveBody(info), name)
-
 		command := requireTUICommand(t, name)
 		assert.True(t, command.Sensitive, name)
 		commandMap := map[string]Command{name: command}
-		got := commandHistoryLine(name+` --data '{"password":"secret"}'`, commandMap, []Command{command})
-		assert.Equal(t, name+" <redacted>", got)
+		for _, field := range []string{"authenticationData", "downloadCredentials"} {
+			line := fmt.Sprintf(`%s --data '{%q:{"shared":"synthetic-secret"}}'`, name, field)
+			got := commandHistoryLine(line, commandMap, []Command{command})
+			assert.Equal(t, name+" <redacted>", got)
+		}
 	}
 }
 
@@ -737,6 +742,9 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{
+		"dns-domain delete|id",
+		"dns-domain get|id",
+		"dns-domain update|id",
 		"measured-boot machine remove|id",
 		"measured-boot profile remove|id",
 		"measured-boot-trusted-machine delete|id",
@@ -749,6 +757,8 @@ func TestGeneratedPathResourcePolicy_CoversEveryParameter(t *testing.T) {
 	}, freeForm)
 }
 
+// TestCanonicalGeneratedResourceType_NormalizesSelectorKeys preserves resource
+// fetcher names across field spellings so guided selectors can list their resources.
 func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 	for name, test := range map[string]struct {
 		command   string
@@ -769,6 +779,10 @@ func TestCanonicalGeneratedResourceType_NormalizesSelectorKeys(t *testing.T) {
 		},
 		"numbered vpc": {
 			command: "vpc-peering create", parameter: "vpc1Id", want: "vpc",
+		},
+		// Service VPC selections use the VPC fetcher despite the deployment-specific field name.
+		"service vpc": {
+			command: "instance batch-create", parameter: "serviceVpcIds", want: "vpc",
 		},
 		"tenant account": {
 			command: "tenant-account get", parameter: "accountId", want: "tenant-account",
@@ -1098,7 +1112,7 @@ func TestFetchAllocationConstraints_UsesIDWhenDisplayPartsAreEmpty(t *testing.T)
 	defer server.Close()
 	session := &Session{Client: appcli.NewClient(server.URL, "acme", "token", nil, false)}
 
-	items, err := session.fetchAllocationConstraints("allocation-1")
+	items, err := session.fetchAllocationConstraints(context.Background(), "allocation-1")
 
 	require.NoError(t, err)
 	require.Len(t, items, 1)

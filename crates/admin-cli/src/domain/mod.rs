@@ -30,7 +30,12 @@ use crate::cfg::dispatch::Dispatch;
 pub(crate) enum Cmd {
     #[clap(about = "Display Domain information")]
     Show(show::Args),
-    #[clap(about = "Create a Domain, optionally owned by a VPC")]
+    #[clap(
+        about = "Create a Domain",
+        long_about = "Create a Domain.\n\n\
+            On success, JSON mode prints the created domain as pretty JSON. Other output modes \
+            print labelled fields: ID, NAME, DEFAULT TTL, CREATED, UPDATED, and DELETED."
+    )]
     Create(create::Args),
     #[clap(about = "Update domain default TTL")]
     Update(update::Args),

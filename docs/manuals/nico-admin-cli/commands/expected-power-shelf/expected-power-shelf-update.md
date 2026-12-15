@@ -15,8 +15,7 @@ nico-admin-cli expected-power-shelf update
 [-s|--shelf-serial-number] [--meta-name]
 [--meta-description] [--label] [--host_name]
 [--rack_id] [--bmc-ip-address]
-[--bmc-retain-credentials] [--extended] [--sort-by]
-[-h|--help]
+[--bmc-retain-credentials] [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -106,27 +105,9 @@ factory-default credentials in Vault as-is
 >
 > - false
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 ## Examples
 

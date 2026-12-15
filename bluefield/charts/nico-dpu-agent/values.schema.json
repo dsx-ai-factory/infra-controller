@@ -5,6 +5,34 @@
   "type": "object",
   "required": ["serviceDaemonSet", "lldpSidecar"],
   "properties": {
+    "multiClusterSupport": {
+      "type": "boolean",
+      "default": false
+    },
+    "dpf": {
+      "type": "object",
+      "properties": {
+        "dpuService": {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string" },
+            "namespace": { "type": "string" }
+          }
+        }
+      }
+    },
+    "serviceVpcIpam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cniBinDir"],
+      "properties": {
+        "cniBinDir": {
+          "type": "string",
+          "pattern": "^/",
+          "description": "Absolute host CNI executable directory; must match the DPF OVS CNI installer and remain writable by the privileged init container even with IPv6 disabled. Installation failures prevent agent startup."
+        }
+      }
+    },
     "xplaneMaintenance": {
       "type": "object",
       "additionalProperties": false,

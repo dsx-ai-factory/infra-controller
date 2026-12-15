@@ -47,8 +47,14 @@ use tokio::time::timeout;
 use crate::nvue::NetworkSecurityGroupRule;
 use crate::{HBNDeviceNames, acl_rules, dhcp, hbn, nvue, service_network};
 
-/// None of the files we deal with should be bigger than this
-const MAX_EXPECTED_SIZE: u64 = 1048576; // 1 MiB
+/// Bounds NVUE startup-file reads and writes unless admin recovery forces replacement.
+const MAX_EXPECTED_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
+
+/// Retains forced admin replacement above the original 1 MiB file limit.
+const ADMIN_FORCE_WRITE_THRESHOLD: u64 = 1024 * 1024; // 1 MiB
+
+/// Bounds DHCP and ACL files independently of the NVUE startup-file allowance.
+const MAX_DHCP_ACL_SIZE: u64 = 1024 * 1024; // 1 MiB
 
 /// ACL to prevent access to nvued's API
 const NVUED_BLOCK_RULE: &str = r"
@@ -169,34 +175,39 @@ fn dhcpv6_server_preference(
         .wrap_err("DHCPv6 server preference must be between 0 and 255")
 }
 
-/// Resolve site-configured DHCPv4 NTP and DNS-discovered DHCPv6 NTP options.
+/// Resolve DHCP NTP options, letting each valid site-configured family replace its service-discovered fallback.
 fn build_dhcp_ntp_servers(
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
 ) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     // Start with the NTP servers from the service addresses, which is read from carbide-ntp.forge.
-    let (mut ntpservers_v4, ntpservers_v6) = split_addresses_by_family(&service_addrs.ntpservers);
+    let (mut ntpservers_v4, mut ntpservers_v6) =
+        split_addresses_by_family(&service_addrs.ntpservers);
 
-    // The site configuration contract is IPv4-only, so it replaces option 42
-    // without suppressing the DNS-derived DHCPv6 option 56 fallback.
+    // Site-configured addresses replace service-discovered addresses only for the same family.
     if !nc.ntp_servers.is_empty() {
-        let site_v4 = nc
+        let site_addrs: Vec<IpAddr> = nc
             .ntp_servers
             .iter()
-            .filter_map(|server| match Ipv4Addr::from_str(server) {
+            .filter_map(|server| match server.parse::<IpAddr>() {
                 Ok(address) => Some(address),
                 Err(error) => {
                     tracing::debug!(
                         ntp_server = %server,
                         error = %error,
-                        "Invalid IPv4 NTP server from ManagedHostNetworkConfigResponse, ignoring"
+                        "Invalid NTP server from ManagedHostNetworkConfigResponse, ignoring"
                     );
                     None
                 }
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let (site_v4, site_v6) = split_addresses_by_family(&site_addrs);
+
         if !site_v4.is_empty() {
             ntpservers_v4 = site_v4;
+        }
+        if !site_v6.is_empty() {
+            ntpservers_v6 = site_v6;
         }
     }
 
@@ -284,10 +295,12 @@ fn route_target_from_rpc(
         !target.vni_self,
         "received unresolved route target with vni_self set"
     );
-    Ok(nvue::RouteTargetConfig {
+    let target = nvue::RouteTargetConfig {
         asn: target.asn,
         vni: target.vni.unwrap_or_default(),
-    })
+    };
+    target.validate()?;
+    Ok(target)
 }
 
 /// Converts a concrete RPC routing profile while rejecting Core-owned symbolic values.
@@ -296,7 +309,28 @@ impl TryFrom<&rpc::RoutingProfile> for nvue::RoutingProfile {
 
     fn try_from(profile: &rpc::RoutingProfile) -> Result<Self, Self::Error> {
         // Preserve the API-provided routing policy without applying template concerns here.
+        let route_targets_on_exports_by_prefix = profile
+            .route_targets_on_exports_by_prefix
+            .iter()
+            .map(|entry| {
+                let match_type = rpc::ExportPrefixMatchType::try_from(entry.match_type)?;
+                let entry = nvue::PrefixRouteTargetConfig {
+                    prefix: entry.prefix.parse::<IpNet>()?.trunc(),
+                    match_type: match_type.into(),
+                    max_prefix_length: entry.max_prefix_length,
+                    route_targets: entry
+                        .route_targets
+                        .iter()
+                        .map(route_target_from_rpc)
+                        .collect::<eyre::Result<_>>()?,
+                };
+                entry.validate()?;
+                Ok(entry)
+            })
+            .collect::<eyre::Result<Vec<_>>>()?;
+        nvue::PrefixRouteTargetConfig::validate_entries(&route_targets_on_exports_by_prefix)?;
         Ok(nvue::RoutingProfile {
+            route_targets_on_exports_by_prefix,
             leak_default_route_from_underlay: profile.leak_default_route_from_underlay,
             leak_tenant_host_routes_to_underlay: profile.leak_tenant_host_routes_to_underlay,
             tenant_leak_communities_accepted: profile.tenant_leak_communities_accepted,
@@ -480,19 +514,19 @@ fn ipv6_segment_prefix(interface: &FlatInterfaceConfig, legacy_fallback: &str) -
     normalized_ipv6_segment_prefix(address).map(|prefix| prefix.to_string())
 }
 
-/// Builds stateful RA inputs for the existing primary-DPU admin VLAN SVI.
+/// Builds stateful RA inputs from an admin host `/128` and its containing segment.
 ///
+/// Callers must select admin ports only on the primary DPU.
 /// The canonical address entry keeps the host `/128` distinct from the
 /// containing segment so the host route cannot become the advertised prefix.
 fn admin_ipv6_router_advertisement(
     virtualization_type: VpcVirtualizationType,
-    interface: &FlatInterfaceConfig,
     address: &rpc::InterfaceAddressConfig,
     rdnss_servers: &[Ipv6Addr],
 ) -> Option<nvue::Ipv6RouterAdvertisementConfig> {
     // The caller supplies admin ports only on the primary DPU. Keep the
-    // render-side guard for the FNN L2 SVI that can actually emit RA.
-    if virtualization_type != VpcVirtualizationType::Fnn || !interface.is_l2_segment {
+    // render-side FNN guard for both the VLAN SVI and the routed PF.
+    if virtualization_type != VpcVirtualizationType::Fnn {
         return None;
     }
 
@@ -526,33 +560,28 @@ pub(super) fn tenant_vrf_loopback_ip(interface: &FlatInterfaceConfig) -> Option<
         .or(interface.tenant_vrf_loopback_ip.as_deref())
 }
 
-/// Update the NVUE network config, returning whether NVUE applied a change.
-/// With `StartupFile` and `skip_post`, only save the desired file and return
-/// whether that file was replaced. Errors from saving or applying the desired
-/// configuration are returned to the caller.
-/// `fmds_ipv6_gateway` is resolved from the local agent configuration, not
-/// the Core response, so both startup-file and REST updates use the same peer.
-// The fetcher projects `addresses` into these compatibility fields before rendering.
+struct NvuePlatform<F> {
+    hostname: F,
+    hbn_version: String,
+    device_names: HBNDeviceNames,
+    is_dpu_os: bool,
+}
+
 #[allow(deprecated)]
-pub(super) async fn update_nvue(
+fn render_nvue(
     vpc_virtualization_type: VpcVirtualizationType,
-    update_flavor: NvueUpdateFlavor<'_>,
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
-    hbn_device_names: HBNDeviceNames,
+    platform: NvuePlatform<impl FnOnce() -> eyre::Result<Hostname>>,
     supplemental_config: Option<&str>,
     fmds_ipv6_gateway: Option<ipnetwork::Ipv6Network>,
-) -> eyre::Result<bool> {
-    let hbn_version = match update_flavor {
-        NvueUpdateFlavor::StartupFile { .. } => hbn::read_version().await?,
-        NvueUpdateFlavor::RestApi { ref nvue_context } => nvue_context
-            .nvue_client
-            .system_build_info()
-            .await
-            .map_err(|e| eyre::eyre!("couldn't get HBN version from NVUE: {e}"))
-            .and_then(|build_value| hbn::parse_nvue_build_as_hbn_version(&build_value))?,
-    };
-
+) -> eyre::Result<String> {
+    let NvuePlatform {
+        hostname,
+        hbn_version,
+        device_names: hbn_device_names,
+        is_dpu_os,
+    } = platform;
     let managed_host_config = nc
         .managed_host_config
         .as_ref()
@@ -644,7 +673,6 @@ pub(super) async fn update_nvue(
                     svi_ip: ipv6.svi_ip.clone(),
                     router_advertisement: admin_ipv6_router_advertisement(
                         vpc_virtualization_type,
-                        admin_interface,
                         ipv6,
                         &rdnss_servers,
                     ),
@@ -805,8 +833,7 @@ pub(super) async fn update_nvue(
             .collect::<Result<Vec<NetworkSecurityGroupRule>, eyre::Error>>()?
     };
 
-    let hostname = hostname().wrap_err("gethostname error")?;
-    let is_dpu_os = matches!(update_flavor, NvueUpdateFlavor::StartupFile { .. });
+    let hostname = hostname()?;
     let dhcp_servers = nc
         .dhcp_servers
         .iter()
@@ -909,11 +936,75 @@ pub(super) async fn update_nvue(
         _ => next_contents,
     };
 
+    Ok(next_contents)
+}
+
+/// Update the NVUE network config, returning whether NVUE applied a change.
+/// With `StartupFile` and `skip_post`, only save the desired file and return
+/// whether that file was replaced. Startup-file YAML must fit within 10 MiB after
+/// supplemental merging unless an admin update replaces an existing file above 1 MiB.
+/// Errors from saving or applying the desired configuration are returned to the caller.
+/// `fmds_ipv6_gateway` is resolved from the local agent configuration, not
+/// the Core response, so both startup-file and REST updates use the same peer.
+// The fetcher projects `addresses` into these compatibility fields before rendering.
+#[allow(deprecated)]
+pub(super) async fn update_nvue(
+    vpc_virtualization_type: VpcVirtualizationType,
+    update_flavor: NvueUpdateFlavor<'_>,
+    nc: &rpc::ManagedHostNetworkConfigResponse,
+    service_addrs: &ServiceAddresses,
+    hbn_device_names: HBNDeviceNames,
+    supplemental_config: Option<&str>,
+    fmds_ipv6_gateway: Option<ipnetwork::Ipv6Network>,
+) -> eyre::Result<bool> {
+    let hbn_version = match update_flavor {
+        NvueUpdateFlavor::StartupFile { .. } => hbn::read_version().await?,
+        NvueUpdateFlavor::RestApi { ref nvue_context } => nvue_context
+            .nvue_client
+            .system_build_info()
+            .await
+            .map_err(|e| eyre::eyre!("couldn't get HBN version from NVUE: {e}"))
+            .and_then(|build_value| hbn::parse_nvue_build_as_hbn_version(&build_value))?,
+    };
+
+    let next_contents = render_nvue(
+        vpc_virtualization_type,
+        nc,
+        service_addrs,
+        NvuePlatform {
+            hostname: || hostname().wrap_err("gethostname error"),
+            hbn_version,
+            device_names: hbn_device_names,
+            is_dpu_os: matches!(update_flavor, NvueUpdateFlavor::StartupFile { .. }),
+        },
+        supplemental_config,
+        fmds_ipv6_gateway,
+    )?;
+
     match update_flavor {
         NvueUpdateFlavor::StartupFile {
             hbn_root,
             skip_post,
         } => {
+            let startup_path = hbn_root.join(nvue::PATH);
+            // If switching to the admin network, we want to just force the write.
+            // We've seen a past incident where a tenant managed to create a config
+            // that exceeded the original 1 MiB limit. Because of the diff check failing, it
+            // also prevented a successful termination because the NVUE config couldn't
+            // be switched to the admin network.
+            let force = nc.use_admin_network
+                && startup_path.exists()
+                && startup_path.metadata()?.len() > ADMIN_FORCE_WRITE_THRESHOLD;
+
+            // Bound startup files before cleanup or writes unless admin recovery forces replacement.
+            // Keep REST submissions outside this file-size check.
+            eyre::ensure!(
+                force || next_contents.len() <= MAX_EXPECTED_SIZE as usize,
+                "NVUE configuration exceeds maximum size: {} > {} bytes",
+                next_contents.len(),
+                MAX_EXPECTED_SIZE,
+            );
+
             // Cleanup non-NVUE ACL files
             // We can remove this once az01 is upgraded
             cleanup_old_acls(hbn_root);
@@ -921,9 +1012,12 @@ pub(super) async fn update_nvue(
             // Write the extra ACL config
             let path_acl = FPath(hbn_root.join(nvue::PATH_ACL));
             path_acl.cleanup();
-            let mut rules = NVUED_BLOCK_RULE.to_string();
-            rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
-            match write(rules, &path_acl, "NVUE ACL", false) {
+            let acl_write = {
+                let mut rules = NVUED_BLOCK_RULE.to_string();
+                rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
+                write(&rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false)
+            };
+            match acl_write {
                 Ok(true) => {
                     if !skip_post {
                         let cmd = acl_rules::RELOAD_CMD;
@@ -957,22 +1051,11 @@ pub(super) async fn update_nvue(
             }
 
             // Write the config we're going to apply
-            let path = FPath(hbn_root.join(nvue::PATH));
+            let path = FPath(startup_path);
             path.cleanup();
-            // If switching to the admin network, we want to just force the write.
-            // We've seen a past incident where a tenant managed to create a config
-            // that exceeded MAX_EXPECTED_SIZE.  Because of the diff check failing, it
-            // also prevented a successful termination because the NVUE config couldn't
-            // be switched to the admin network.
-            let file_changed = write(
-                next_contents,
-                &path,
-                "NVUE",
-                nc.use_admin_network
-                    && path.0.exists()
-                    && path.0.metadata()?.len() > MAX_EXPECTED_SIZE,
-            )
-            .wrap_err(format!("NVUE config at {path}"))?;
+            let file_changed = write(&next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
+                .wrap_err_with(|| format!("NVUE config at {path}"))?;
+            drop(next_contents);
 
             if !skip_post {
                 // The agent can restart after saving the file but before
@@ -1208,11 +1291,12 @@ fn build_dhcp_server_config(
             network_config.tenant_interfaces.as_slice()
         };
         // Explicit interface boot URLs do not use the discovered PXE address;
-        // an explicitly empty URL disables boot URL generation.
+        // an explicitly empty URL disables boot URL generation, and an interface with tenant
+        // DHCP options never generates one.
         // Keep requiring one if any interface still needs a generated URL.
         if interfaces
             .iter()
-            .any(|interface| interface.booturl.is_none())
+            .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
         {
             eyre::bail!(
                 "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
@@ -1234,6 +1318,7 @@ fn build_dhcp_server_config(
     dhcp_config.dhcpv6_preferred_lifetime_secs = dhcp::DHCPV6_PREFERRED_LIFETIME_SECS;
     dhcp_config.dhcpv6_valid_lifetime_secs = dhcp::DHCPV6_VALID_LIFETIME_SECS;
     dhcp_config.dhcpv6_server_preference = dhcpv6_server_preference(network_config)?;
+    dhcp_config.nico_pxe_service_url = network_config.nico_pxe_service_url.clone();
     if loopback_ip.is_none() {
         dhcp_config.dhcpv6_server_id =
             Some(DhcpV6ServerId::from_remote_id(&network_config.remote_id)?);
@@ -1694,6 +1779,79 @@ pub(super) async fn update_dhcp(
     Ok(true)
 }
 
+/// Reads the fetched Instance network generation independently of host-facing Admin mode so
+/// service-only DPUs can acknowledge service activation and removal without a Tenant host port.
+pub(super) fn service_vpc_network_config_version(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+) -> Option<&str> {
+    // Tenant responses carry the fetched HBN generation explicitly; Admin responses omit it
+    // while the embedded Instance still identifies service-only activation and removal.
+    if !network_config.instance_network_config_version.is_empty() {
+        Some(network_config.instance_network_config_version.as_str())
+    } else {
+        network_config
+            .instance
+            .as_ref()
+            .map(|instance| instance.network_config_version.as_str())
+            .filter(|version| !version.is_empty())
+    }
+}
+
+/// Builds an observation for every supplied service interface so shared HBN ports retain each
+/// stable interface identity without adding host-visible PF or VF entries.
+/// Reports the first tenant/service NSG version for each ID to match NVUE policy selection while
+/// retaining the service interface's selected-VPC source.
+///
+/// Callers must supply a successfully reconciled response and check that it is still current before
+/// publishing the observation.
+pub(super) fn service_vpc_network_observation(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+) -> rpc::ServiceVpcNetworkStatusObservation {
+    if network_config.service_interfaces.is_empty() {
+        return rpc::ServiceVpcNetworkStatusObservation {
+            network_config_version: service_vpc_network_config_version(network_config)
+                .map(str::to_owned),
+            ..Default::default()
+        };
+    }
+
+    // NVUE keeps the first policy for each ID, regardless of attachment source.
+    let mut applied_nsgs = HashMap::new();
+    for nsg in network_config
+        .tenant_interfaces
+        .iter()
+        .filter_map(|interface| interface.network_security_group.as_ref())
+        .chain(
+            network_config
+                .service_interfaces
+                .iter()
+                .filter_map(|interface| interface.network_security_group.as_ref()),
+        )
+    {
+        applied_nsgs.entry(nsg.id.as_str()).or_insert(nsg);
+    }
+
+    rpc::ServiceVpcNetworkStatusObservation {
+        network_config_version: service_vpc_network_config_version(network_config)
+            .map(str::to_owned),
+        interfaces: network_config
+            .service_interfaces
+            .iter()
+            .map(|interface| rpc::ServiceVpcInterfaceStatusObservation {
+                internal_uuid: interface.internal_uuid.clone(),
+                network_security_group: interface.network_security_group.as_ref().map(|nsg| {
+                    let applied_nsg = applied_nsgs.get(nsg.id.as_str()).copied().unwrap_or(nsg);
+                    rpc::NetworkSecurityGroupStatus {
+                        source: nsg.source,
+                        id: nsg.id.clone(),
+                        version: applied_nsg.version.clone(),
+                    }
+                }),
+            })
+            .collect(),
+    }
+}
+
 /// Interfaces to report back to server
 // The fetcher projects `addresses` into these compatibility fields before status reporting.
 #[allow(deprecated)]
@@ -1702,6 +1860,59 @@ pub(super) async fn interfaces(
     factory_mac_address: MacAddress,
     nvue_client: Option<&NvueClient>,
 ) -> eyre::Result<Vec<rpc::InstanceInterfaceStatusObservation>> {
+    // Only load virtual interface details when reporting a tenant VF.
+    let fdb = if !network_config.use_admin_network
+        && network_config
+            .tenant_interfaces
+            .iter()
+            .any(|iface| iface.function_type == rpc::InterfaceFunctionType::Virtual as i32)
+    {
+        match nvue_client {
+            Some(nvue_client) => {
+                let mac_table = nvue_client.bridge_mac_table("br_default").await?;
+                vlan_fdb_map_from_nvue_mac_table(mac_table)
+            }
+            None => {
+                let fdb_json = hbn::run_in_container(
+                    &hbn::get_hbn_container_id().await?,
+                    &["bridge", "-j", "fdb", "show"],
+                    true,
+                )
+                .await?;
+                parse_fdb(&fdb_json)?
+            }
+        }
+    } else {
+        HashMap::new()
+    };
+    let fdb = &fdb;
+    build_interface_observations(network_config, factory_mac_address, |vlan_id| async move {
+        match fdb.get(&vlan_id) {
+            Some(vlan_fdb) => match tenant_vf_mac(vlan_fdb).await {
+                Ok(mac) => Some(mac.to_string()),
+                Err(err) => {
+                    tracing::error!(error = %err, vlan_id, "Error fetching tenant VF MAC");
+                    None
+                }
+            },
+            None => {
+                tracing::error!(vlan_id, "Missing fdb bridge info for vlan");
+                None
+            }
+        }
+    })
+    .await
+}
+
+#[allow(deprecated)]
+async fn build_interface_observations<F>(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+    factory_mac_address: MacAddress,
+    virtual_mac: impl Fn(u32) -> F,
+) -> eyre::Result<Vec<rpc::InstanceInterfaceStatusObservation>>
+where
+    F: Future<Output = Option<String>> + Send,
+{
     let mut interfaces = vec![];
     if network_config.use_admin_network {
         let Some(iface) = network_config.admin_interface.as_ref() else {
@@ -1729,55 +1940,11 @@ pub(super) async fn interfaces(
             internal_uuid: iface.internal_uuid.clone(),
         });
     } else {
-        // Only load virtual interface details if there are any
-        let fdb = if network_config
-            .tenant_interfaces
-            .iter()
-            .any(|iface| iface.function_type == rpc::InterfaceFunctionType::Virtual as i32)
-        {
-            match nvue_client {
-                Some(nvue_client) => {
-                    let mac_table = nvue_client.bridge_mac_table("br_default").await?;
-                    vlan_fdb_map_from_nvue_mac_table(mac_table)
-                }
-                None => {
-                    let fdb_json = hbn::run_in_container(
-                        &hbn::get_hbn_container_id().await?,
-                        &["bridge", "-j", "fdb", "show"],
-                        true,
-                    )
-                    .await?;
-                    parse_fdb(&fdb_json)?
-                }
-            }
-        } else {
-            HashMap::new()
-        };
-
         for iface in network_config.tenant_interfaces.iter() {
             let mac = if iface.function_type == rpc::InterfaceFunctionType::Physical as i32 {
                 Some(factory_mac_address.to_string())
             } else {
-                match fdb.get(&iface.vlan_id) {
-                    Some(vlan_fdb) => match tenant_vf_mac(vlan_fdb).await {
-                        Ok(mac) => Some(mac.to_string()),
-                        Err(err) => {
-                            tracing::error!(
-                                error = %err,
-                                vlan_id = iface.vlan_id,
-                                "Error fetching tenant VF MAC"
-                            );
-                            None
-                        }
-                    },
-                    None => {
-                        tracing::error!(
-                            vlan_id = iface.vlan_id,
-                            "Missing fdb bridge info for vlan"
-                        );
-                        None
-                    }
-                }
+                virtual_mac(iface.vlan_id).await
             };
 
             let network_security_group =
@@ -1838,7 +2005,13 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     let mut errs = vec![];
     let mut post_actions = vec![];
     let dhcp_relay_path = FPath(hbn_root.join(dhcp::RELAY_PATH));
-    match write(dhcp::blank(), &dhcp_relay_path, "DHCP relay", false) {
+    match write(
+        &dhcp::blank(),
+        &dhcp_relay_path,
+        "DHCP relay",
+        MAX_DHCP_ACL_SIZE,
+        false,
+    ) {
         Ok(true) => post_actions.push(PostAction {
             cmd: dhcp::RELOAD_CMD,
         }),
@@ -1846,7 +2019,13 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
         Err(err) => errs.push(format!("Write blank DHCP relay: {err:#}")),
     }
     let dhcp_server_path = FPath(hbn_root.join(dhcp::SERVER_PATH));
-    match write(dhcp::blank(), &dhcp_server_path, "DHCP server", false) {
+    match write(
+        &dhcp::blank(),
+        &dhcp_server_path,
+        "DHCP server",
+        MAX_DHCP_ACL_SIZE,
+        false,
+    ) {
         Ok(true) => post_actions.push(PostAction {
             cmd: dhcp::RELOAD_CMD,
         }),
@@ -1882,12 +2061,21 @@ fn prepare_dhcp_server_config(
     hbn_device_names: &HBNDeviceNames,
 ) -> eyre::Result<PreparedDhcpServerConfig> {
     let interfaces = if nc.use_admin_network {
-        let vlan_intf = nc
+        let interface_name = nc
             .admin_interface
             .as_ref()
-            .map(|x| format!("vlan{}", x.vlan_id))
+            .map(|interface| {
+                // Routed admin ports have no VLAN SVI for the DHCP listener.
+                if nc.network_virtualization_type() == ::rpc::forge::VpcVirtualizationType::Fnn
+                    && !interface.is_l2_segment
+                {
+                    hbn_device_names.reps[0].to_string()
+                } else {
+                    format!("vlan{}", interface.vlan_id)
+                }
+            })
             .ok_or_else(|| eyre::eyre!("admin interface missing on admin network"))?;
-        vec![vlan_intf]
+        vec![interface_name]
     } else {
         let mut interfaces = Vec::with_capacity(nc.tenant_interfaces.len());
         for interface in &nc.tenant_interfaces {
@@ -1959,7 +2147,7 @@ impl PreparedDhcpServerConfig {
                 return Err(error).wrap_err_with(|| format!("read DHCP identity {identity_path}"));
             }
         }
-        let previous = match read_limited(live_config) {
+        let previous = match read_limited(live_config, MAX_DHCP_ACL_SIZE) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
@@ -2041,7 +2229,7 @@ struct DhcpFileUpdate {
 
 impl DhcpFileUpdate {
     fn new(path: &FPath, next: Option<String>) -> eyre::Result<Self> {
-        let previous = match read_limited(path) {
+        let previous = match read_limited(path, MAX_DHCP_ACL_SIZE) {
             Ok(contents) => Some(contents),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).wrap_err_with(|| format!("read DHCP file {path}")),
@@ -2056,7 +2244,13 @@ impl DhcpFileUpdate {
     fn write(&self, contents: Option<&str>) -> eyre::Result<()> {
         match contents {
             Some(contents) => {
-                write(contents.to_owned(), &self.path, "DHCP configuration", false)?;
+                write(
+                    contents,
+                    &self.path,
+                    "DHCP configuration",
+                    MAX_DHCP_ACL_SIZE,
+                    false,
+                )?;
             }
             None => match fs::remove_file(&self.path) {
                 Ok(()) => {}
@@ -2074,31 +2268,34 @@ impl DhcpFileUpdate {
 // Returns true if the file has changes, false otherwise.
 fn write(
     // What to write into the file
-    next_contents: String,
+    next_contents: &str,
     // The file to write to
     path: &FPath,
     // Human readable description of the file, for error messages
     file_type: &str,
+    // Maximum file size in bytes; force bypasses size checks and bounded comparison reads.
+    maximum_size: u64,
     force: bool,
 ) -> eyre::Result<bool> {
     let path_tmp = path.temp();
-    fs::write(&path_tmp, next_contents.clone())
+    fs::write(&path_tmp, next_contents)
         .wrap_err_with(|| format!("fs::write {}", path_tmp.display()))?;
 
     if !force {
         let path_tmp_size = path_tmp.metadata()?.len();
-        if path_tmp_size > MAX_EXPECTED_SIZE {
+        if path_tmp_size > maximum_size {
             return Err(eyre::eyre!(
-                "new content for '{}' would exceed MAX_EXPECTED_SIZE: {} > {}",
+                "new content for '{}' would exceed maximum size: {} > {}",
                 path_tmp.display(),
                 path_tmp_size,
-                MAX_EXPECTED_SIZE
+                maximum_size
             ));
         }
     }
 
     let has_changed = if !force && path.0.exists() {
-        let current = read_limited(path).wrap_err_with(|| format!("read_limited {path}"))?;
+        let current =
+            read_limited(path, maximum_size).wrap_err_with(|| format!("read_limited {path}"))?;
         current != next_contents
     } else {
         true
@@ -2144,7 +2341,8 @@ impl From<nvue_client::types::MacTableEntry> for Fdb {
         Self {
             mac,
             ifname: interface,
-            state: entry_type,
+            // A missing `entry-type` is a dynamic (locally learned) entry.
+            state: entry_type.unwrap_or_default(),
             vlan,
         }
     }
@@ -2227,13 +2425,13 @@ async fn tenant_vf_mac(vlan_fdb: &[Fdb]) -> eyre::Result<&str> {
     let ovs_side = format!("{}_r", vlan_fdb[0].ifname);
     let mut cmd = TokioCommand::new("ip");
     cmd.kill_on_drop(true);
-    let cmd = cmd.args(["-j", "address", "show", &ovs_side.to_string()]);
+    let cmd = cmd.args(["-j", "address", "show", ovs_side.as_str()]);
     let cmd_str = super::pretty_cmd(cmd.as_std());
 
     let cmd_res = timeout(Duration::from_secs(5), cmd.output())
         .await
         .wrap_err_with(|| format!("timeout calling {cmd_str}"))?;
-    let ip_out = cmd_res.wrap_err(cmd_str.to_string())?;
+    let ip_out = cmd_res.wrap_err_with(|| cmd_str)?;
 
     if !ip_out.status.success() {
         tracing::debug!(
@@ -2248,7 +2446,7 @@ async fn tenant_vf_mac(vlan_fdb: &[Fdb]) -> eyre::Result<&str> {
         ));
     }
 
-    let ip_json = String::from_utf8_lossy(&ip_out.stdout).to_string();
+    let ip_json = String::from_utf8_lossy(&ip_out.stdout);
     let ip_show: Vec<IpShow> = serde_json::from_str(&ip_json)?;
     if ip_show.len() != 1 {
         eyre::bail!("getting local side MAC should return 1 entry, got {ip_show:?}");
@@ -2266,18 +2464,18 @@ async fn tenant_vf_mac(vlan_fdb: &[Fdb]) -> eyre::Result<&str> {
     Ok(&remote_side[0].mac)
 }
 
-// std::fs::read_to_string but limited to 4k bytes for safety
-fn read_limited<P: AsRef<Path>>(path: P) -> io::Result<String> {
+// std::fs::read_to_string but limited to maximum_size bytes for safety
+fn read_limited<P: AsRef<Path>>(path: P, maximum_size: u64) -> io::Result<String> {
     let f = File::open(path)?;
     let l = f.metadata()?.len();
-    if l > MAX_EXPECTED_SIZE {
+    if l > maximum_size {
         return Err(io::Error::other(
             // ErrorKind::FileTooLarge but it's nightly only
-            format!("{l} > {MAX_EXPECTED_SIZE} bytes"),
+            format!("{l} > {maximum_size} bytes"),
         ));
     }
     // in case it changes as we read
-    let mut f_limit = f.take(MAX_EXPECTED_SIZE);
+    let mut f_limit = f.take(maximum_size);
     let mut s = String::with_capacity(l as usize);
     f_limit.read_to_string(&mut s)?;
     Ok(s)
@@ -2301,8 +2499,12 @@ fn hostname() -> eyre::Result<Hostname> {
         .split('.')
         .next()
         .map(|s| s.to_owned())
-        .ok_or(eyre::eyre!("empty hostname?"))?;
-    let search_domain = fqdn.split('.').skip(1).collect::<Vec<&str>>().join(".");
+        .ok_or_else(|| eyre::eyre!("empty hostname?"))?;
+    let search_domain = fqdn
+        .split_once('.')
+        .map(|(_, domain)| domain)
+        .unwrap_or_default()
+        .to_owned();
     Ok(Hostname {
         hostname,
         search_domain,
@@ -2469,6 +2671,8 @@ mod tests {
 
     /// Verifies the agent preserves legacy zero while rejecting symbolic values
     /// that only Core can resolve.
+    /// Also rejects concrete targets with two oversized components while accepting
+    /// either component at 65535 so both ASN-specific encodings stay available.
     #[test]
     fn route_target_conversion_handles_legacy_and_unresolved_values() {
         use carbide_test_support::Outcome::*;
@@ -2494,6 +2698,34 @@ mod tests {
                     vni: None,
                     vni_self: true, // Core must resolve this before agent delivery.
                 } => Fails,
+            }
+            "agent encoding" {
+                // Two oversized components fit neither encoding and must fail before rendering.
+                rpc_common::RouteTarget {
+                    asn: 65_536, // Requires the four-byte ASN encoding.
+                    vni: Some(65_536), // Exceeds its two-byte local-administrator limit.
+                    vni_self: false,
+                } => Fails,
+
+                // A four-byte ASN accepts the inclusive two-byte local-administrator limit.
+                rpc_common::RouteTarget {
+                    asn: 65_536, // Selects the four-byte ASN encoding.
+                    vni: Some(65_535), // Retains the largest two-byte local administrator.
+                    vni_self: false,
+                } => Yields(nvue::RouteTargetConfig {
+                    asn: 65_536,
+                    vni: 65_535,
+                }),
+
+                // A two-byte ASN accepts a local administrator requiring four bytes.
+                rpc_common::RouteTarget {
+                    asn: 65_535, // Retains the inclusive two-byte ASN limit.
+                    vni: Some(65_536), // Requires the four-byte local-administrator encoding.
+                    vni_self: false,
+                } => Yields(nvue::RouteTargetConfig {
+                    asn: 65_535,
+                    vni: 65_536,
+                }),
             }
         );
     }
@@ -2593,8 +2825,11 @@ mod tests {
                 .await
                 .expect("NVUE server should stop cleanly");
         });
-        let client = NvueClient::new(NvueServerAddress::UnixSocket { socket_path })
-            .expect("NVUE client should be constructed");
+        let client = NvueClient::new(
+            NvueServerAddress::UnixSocket { socket_path },
+            carbide_instrument::Instrumentation::noop(),
+        )
+        .expect("NVUE client should be constructed");
         let mut context = NvueClientContext::new(client);
 
         // Only the hostname differs; the other fields provide an otherwise empty NVUE configuration.
@@ -2678,11 +2913,32 @@ mod tests {
         server.await.expect("NVUE server task should finish");
     }
 
+    /// Verifies unknown conditional match enums fail at the RPC conversion before GE can be assumed.
+    #[test]
+    fn conditional_export_conversion_rejects_unknown_match() {
+        // Keep the target concrete so only the unknown wire enum drives rejection.
+        let profile = rpc::RoutingProfile {
+            route_targets_on_exports_by_prefix: vec![rpc::PrefixRouteTarget {
+                prefix: "0.0.0.0/0".into(),
+                match_type: 99, // Prost preserves this unsupported value.
+                route_targets: vec![rpc_common::RouteTarget {
+                    asn: 64512,
+                    vni: Some(100),
+                    vni_self: false,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Convert through the same adapter used by update_nvue.
+        assert!(nvue::RoutingProfile::try_from(&profile).is_err());
+    }
+
     /// Verifies unresolved Core-owned route targets stop `update_nvue` before
     /// publication, preventing the DPU from guessing the missing VNI.
     #[tokio::test]
     async fn unresolved_route_target_stops_nvue_before_publication() -> eyre::Result<()> {
-        // Make only the response-level export target unresolved.
+        // Make only a nested conditional export target unresolved.
         let mut network_config = netconf(
             VpcVirtualizationType::Fnn,
             32,
@@ -2692,16 +2948,19 @@ mod tests {
             false,
             false,
         );
-        let unresolved_target = network_config
+        network_config
             .routing_profile
             .as_mut()
             .expect("fixture response-level routing profile")
-            .route_targets_on_exports
-            .first_mut()
-            .expect("fixture export route target");
-        // Remove the literal value so only the symbolic source remains.
-        unresolved_target.vni = None;
-        unresolved_target.vni_self = true;
+            .route_targets_on_exports_by_prefix = vec![rpc::PrefixRouteTarget {
+            prefix: "0.0.0.0/0".into(),
+            route_targets: vec![rpc_common::RouteTarget {
+                asn: 64512,
+                vni: None, // Core must resolve the nested target before publication.
+                vni_self: true,
+            }],
+            ..Default::default()
+        }];
 
         // Precreate every destination directory so publication could succeed.
         let tempdir = tempfile::tempdir()?;
@@ -2734,6 +2993,501 @@ mod tests {
         Ok(())
     }
 
+    /// Builds twelve 256-action VPC profiles so publication tests exercise aggregate YAML size
+    /// independently of the per-profile expansion limit.
+    #[allow(deprecated)]
+    fn large_conditional_export_config() -> rpc::ManagedHostNetworkConfigResponse {
+        // Retain ordinary host networking while varying only conditional policy and VPC membership.
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        // Set FNN explicitly because netconf preserves an omitted network_virtualization_type.
+        config.network_virtualization_type = Some(rpc::VpcVirtualizationType::Fnn as i32);
+        let conditional_export = rpc::PrefixRouteTarget {
+            // Use a full-width IPv6 prefix with a non-exact maximum to retain the LE stanza.
+            prefix: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe/127".into(),
+            match_type: rpc::ExportPrefixMatchType::Le as i32,
+            max_prefix_length: Some(128),
+            route_targets: (0..256)
+                .map(|target| rpc_common::RouteTarget {
+                    asn: u32::MAX,
+                    vni: Some(target), // Keep every four-byte-ASN target encodable and distinct.
+                    vni_self: false,
+                })
+                .collect(),
+        };
+
+        // Give the required PF and its VFs separate VPCs and disjoint subnets without prefix reuse.
+        let interface = config.tenant_interfaces[0].clone();
+        config.tenant_interfaces = (0_u32..12)
+            .map(|index| {
+                let mut interface = interface.clone();
+                interface.virtual_function_id = index.checked_sub(1);
+                if index == 0 {
+                    interface.function_type = rpc::InterfaceFunctionType::Physical.into();
+                }
+                interface.vlan_id = 200 + index;
+                interface.vni = 1000 + index;
+                interface.vpc_vni = 2000 + index;
+                let subnet = format!("10.217.{}", 100 + index);
+                interface.ip = Some(format!("{subnet}.2"));
+                interface.interface_prefix = Some(format!("{subnet}.2/32"));
+                interface.prefix = Some(format!("{subnet}.0/29"));
+                interface.gateway = Some(format!("{subnet}.1/29"));
+                interface.svi_ip = Some(format!("{subnet}.3/29"));
+                interface.vpc_prefixes = vec![format!("{subnet}.0/24")];
+                // Clear copied peer prefixes and VNIs to avoid describing the cloned VPC's peerings.
+                interface.vpc_peer_prefixes.clear();
+                interface.vpc_peer_vnis.clear();
+                interface
+                    .vpc_routing_profile
+                    .as_mut()
+                    .expect("fixture VPC routing profile")
+                    .route_targets_on_exports_by_prefix = vec![conditional_export.clone()];
+                interface
+            })
+            .collect();
+        config
+    }
+
+    /// Rejects oversized startup-file YAML before file changes while preserving REST submission
+    /// above 10 MiB so the legacy file limit does not restrict the REST publication contract.
+    #[tokio::test]
+    async fn oversized_nvue_config_is_rejected_only_for_startup_files() -> eyre::Result<()> {
+        use nvue_client::client::NvueServerAddress;
+        use tokio::net::UnixListener;
+
+        // Retain ordinary host networking without conditional targets and add supplemental content above 10 MiB.
+        let ordinary_config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        let oversized_patch = serde_json::json!({
+            "system": {"hostname": "x".repeat(MAX_EXPECTED_SIZE as usize + 1)}
+        })
+        .to_string();
+
+        // Seed files that the StartupFile path can change before writing its desired YAML.
+        let directory = tempfile::tempdir()?;
+        let hbn_root = directory.path();
+        let startup = FPath(hbn_root.join(nvue::PATH));
+        let protected_paths = [
+            startup.0.clone(),
+            startup.temp(),
+            startup.backup(),
+            hbn_root.join(nvue::PATH_ACL),
+            hbn_root.join(nvue::SAVE_PATH),
+            hbn_root.join(acl_rules::PATH),
+        ];
+        for path in &protected_paths {
+            fs::create_dir_all(path.parent().expect("fixture file has a directory"))?;
+            fs::write(path, "previous configuration")?;
+        }
+
+        // Capture revision submission and report no semantic diff without simulating vendor acceptance.
+        let socket_path = hbn_root.join("nvue.sock");
+        let listener = UnixListener::bind(&socket_path)?;
+        let publication_requests = Arc::new(AtomicUsize::new(0));
+        let revision_requests = Arc::clone(&publication_requests);
+        let submitted_body = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured_body = Arc::clone(&submitted_body);
+        let app = Router::new()
+            .route(
+                "/nvue_v1/system",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"build": "HBN 2.3.0"}))
+                }),
+            )
+            .route(
+                "/nvue_v1/revision",
+                axum::routing::post(move || {
+                    let revision_requests = Arc::clone(&revision_requests);
+                    async move {
+                        revision_requests.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({"1": {}}))
+                    }
+                }),
+            )
+            .route(
+                "/nvue_v1/",
+                axum::routing::delete(|| async { axum::Json(serde_json::json!({})) })
+                    .patch(move |request: axum::extract::Request| {
+                        let captured_body = Arc::clone(&captured_body);
+                        async move {
+                            // Read the raw request above Axum's default JSON body limit.
+                            let body = axum::body::to_bytes(
+                                request.into_body(),
+                                2 * MAX_EXPECTED_SIZE as usize,
+                            )
+                            .await
+                            .expect("bounded oversized NVUE request");
+                            *captured_body.lock().await = body.to_vec();
+                            axum::Json(serde_json::json!({}))
+                        }
+                    })
+                    .get(|| async { axum::Json(serde_json::json!({})) }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("NVUE test server should run");
+        });
+        let client = NvueClient::new(
+            NvueServerAddress::UnixSocket { socket_path },
+            carbide_instrument::Instrumentation::noop(),
+        )?;
+        let mut context = NvueClientContext::new(client);
+        // Seed the prior REST hash before exercising either publication path.
+        context.last_applied_hash = Some(7);
+
+        for (scenario, config, supplemental, use_rest) in [
+            // StartupFile rejection must precede cleanup or replacement of existing artifacts.
+            (
+                "supplemental StartupFile YAML",
+                &ordinary_config,
+                Some(oversized_patch.as_str()),
+                false,
+            ),
+            // REST must submit the same oversized supplemental content without applying a local file limit.
+            (
+                "supplemental REST YAML",
+                &ordinary_config,
+                Some(oversized_patch.as_str()),
+                true,
+            ),
+        ] {
+            // Exercise each real publication path without allowing a live container apply.
+            let flavor = if use_rest {
+                NvueUpdateFlavor::RestApi {
+                    nvue_context: &mut context,
+                }
+            } else {
+                NvueUpdateFlavor::StartupFile {
+                    hbn_root,
+                    skip_post: true,
+                }
+            };
+            let result = update_nvue(
+                VpcVirtualizationType::Fnn,
+                flavor,
+                config,
+                &test_service_addresses(),
+                HBNDeviceNames::hbn_23(),
+                supplemental,
+                None,
+            )
+            .await;
+
+            // Verify REST submits the complete content while StartupFile rejects before publication.
+            if use_rest {
+                assert!(!result?, "mocked no-diff revision must skip apply");
+                assert_eq!(publication_requests.load(Ordering::SeqCst), 1, "{scenario}");
+                let body = submitted_body.lock().await;
+                assert!(body.len() > MAX_EXPECTED_SIZE as usize);
+                let submitted: NvueConfig = serde_json::from_slice(&body)?;
+                let submitted_json: serde_json::Value = serde_json::from_slice(&body)?;
+                assert_eq!(
+                    submitted_json["system"]["hostname"],
+                    "x".repeat(MAX_EXPECTED_SIZE as usize + 1)
+                );
+                assert_eq!(context.last_applied_hash, Some(submitted.u64_hash()));
+            } else {
+                let error = result.expect_err("oversized startup YAML must stop publication");
+                assert!(
+                    format!("{error:#}").contains("NVUE configuration exceeds maximum size"),
+                    "{scenario}: {error:#}"
+                );
+                assert_eq!(publication_requests.load(Ordering::SeqCst), 0, "{scenario}");
+                assert_eq!(context.last_applied_hash, Some(7), "{scenario}");
+            }
+
+            // Neither publication path may change the pre-existing local artifacts in this scenario.
+            for path in &protected_paths {
+                assert_eq!(
+                    fs::read_to_string(path)?,
+                    "previous configuration",
+                    "{scenario}: {} changed",
+                    path.display()
+                );
+            }
+        }
+        server.abort();
+        Ok(())
+    }
+
+    /// Rejects DHCP files above 1 MiB on writes and previous-file reads so oversized DHCP
+    /// state cannot pass file staging or rollback preparation.
+    #[test]
+    fn dhcp_files_retain_existing_size_limit() -> eyre::Result<()> {
+        // Create a DHCP candidate one byte above 1 MiB in an empty directory.
+        let directory = tempfile::tempdir()?;
+        let path = FPath(directory.path().join("dhcp.yaml"));
+        let oversized = "x".repeat(1024 * 1024 + 1);
+        let update = DhcpFileUpdate::new(&path, Some(oversized.clone()))?;
+
+        // Verify the DHCP writer rejects the candidate before creating the live file.
+        assert!(update.write(update.next.as_deref()).is_err());
+        assert!(!path.0.exists());
+
+        // Seed an oversized live DHCP file using the same contents.
+        fs::write(&path, &oversized)?;
+
+        // Verify previous-file loading rejects oversized state before preparing rollback contents.
+        assert!(DhcpFileUpdate::new(&path, None).is_err());
+        Ok(())
+    }
+
+    /// Publishes NVUE YAML above 1 MiB and applies supplemental deletions so large configurations
+    /// remain readable during reconciliation and retain merge-patch support.
+    #[tokio::test]
+    async fn larger_nvue_configs_support_readback_and_supplemental_deletions() -> eyre::Result<()> {
+        // Use twelve profiles with 256 IPv6 actions each and ordinary host networking.
+        let config = large_conditional_export_config();
+        let directory = tempfile::tempdir()?;
+        let hbn_root = directory.path();
+        fs::create_dir_all(hbn_root.join("var/support"))?;
+        fs::create_dir_all(hbn_root.join("etc/cumulus/acl/policy.d"))?;
+
+        // Publish all twelve profiles within the NVUE startup-file budget.
+        assert!(
+            update_nvue(
+                VpcVirtualizationType::Fnn,
+                NvueUpdateFlavor::StartupFile {
+                    hbn_root,
+                    skip_post: true,
+                },
+                &config,
+                &test_service_addresses(),
+                HBNDeviceNames::hbn_23(),
+                None,
+                None,
+            )
+            .await?
+        );
+
+        // Read back an artifact above the former limit to prove the larger configuration persisted.
+        let published = read_limited(hbn_root.join(nvue::PATH), MAX_EXPECTED_SIZE)?;
+        assert!(published.len() > 1024 * 1024);
+        assert!(published.len() <= MAX_EXPECTED_SIZE as usize);
+        assert!(published.contains("EXPORT_RT_"));
+
+        // Reconcile the same response to exercise comparison against an existing large file.
+        assert!(
+            !update_nvue(
+                VpcVirtualizationType::Fnn,
+                NvueUpdateFlavor::StartupFile {
+                    hbn_root,
+                    skip_post: true,
+                },
+                &config,
+                &test_service_addresses(),
+                HBNDeviceNames::hbn_23(),
+                None,
+                None,
+            )
+            .await?
+        );
+
+        // Build a patch removing only conditional export maps, their prefix lists, and their VRF references.
+        let mut prefix_lists = serde_json::Map::new();
+        let mut route_maps = serde_json::Map::new();
+        let mut vrfs = serde_json::Map::new();
+        for interface in &config.tenant_interfaces {
+            let vrf = format!("vpc_{}", interface.vpc_vni);
+            let route_map = format!("EXPORT_RT_{vrf}_V6");
+            for index in 1..=256 {
+                prefix_lists.insert(format!("{route_map}_{index}"), serde_json::Value::Null);
+            }
+            route_maps.insert(route_map, serde_json::Value::Null);
+            vrfs.insert(
+                vrf,
+                serde_json::json!({
+                    "router": {"bgp": {"address-family": {
+                        "ipv6-unicast": {"route-export": {"to-evpn": {"route-map": null}}}
+                    }}}
+                }),
+            );
+        }
+        let supplemental = serde_json::json!({
+            "router": {"policy": {"prefix-list": prefix_lists, "route-map": route_maps}},
+            "vrf": vrfs,
+        })
+        .to_string();
+
+        // Publish the complete replacement after supplemental merging has removed those actions.
+        assert!(
+            update_nvue(
+                VpcVirtualizationType::Fnn,
+                NvueUpdateFlavor::StartupFile {
+                    hbn_root,
+                    skip_post: true,
+                },
+                &config,
+                &test_service_addresses(),
+                HBNDeviceNames::hbn_23(),
+                Some(&supplemental),
+                None,
+            )
+            .await?
+        );
+
+        // Read the saved artifact to prove the final document fits and retained VPC state survives.
+        let published = fs::read_to_string(hbn_root.join(nvue::PATH))?;
+        assert!(published.len() <= MAX_EXPECTED_SIZE as usize);
+        assert!(published.contains("vpc_2000:"));
+        assert!(!published.contains("EXPORT_RT_"));
+        Ok(())
+    }
+
+    /// Verifies admin updates force replacement only when the old file exceeds 1 MiB, bypassing
+    /// new-document size checks and bounded comparison reads so size limits cannot block saving
+    /// the admin configuration during release. Other updates retain the 10 MiB document guard.
+    #[tokio::test]
+    async fn nvue_size_guard_preserves_admin_recovery() -> eyre::Result<()> {
+        // Vary admin selection and file sizes while retaining the ordinary response-level profile fallback.
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        // Set FNN explicitly because netconf preserves an omitted network_virtualization_type.
+        config.network_virtualization_type = Some(rpc::VpcVirtualizationType::Fnn as i32);
+
+        // Add supplemental content above 10 MiB without enabling conditional export targets.
+        let oversized_size = MAX_EXPECTED_SIZE as usize + 1;
+        let oversized_hostname = "x".repeat(oversized_size);
+        let oversized_patch = serde_json::json!({
+            "system": {"hostname": oversized_hostname.as_str()}
+        })
+        .to_string();
+        // Fix the original limit independently of the production constant to catch threshold changes.
+        let original_limit = 1024 * 1024;
+
+        for (scenario, previous_size, use_admin_network, oversized, should_replace) in [
+            // The original threshold is exclusive, so an admin update at exactly 1 MiB keeps the guard.
+            ("admin at original limit", original_limit, true, true, false),
+            // Crossing the original limit must force an admin write even below the new 10 MiB allowance.
+            (
+                "admin above original limit",
+                original_limit + 1,
+                true,
+                true,
+                true,
+            ),
+            // An admin replacement may exceed 10 MiB even when bounded comparison cannot read the old file.
+            (
+                "admin oversized replacement",
+                oversized_size,
+                true,
+                true,
+                true,
+            ),
+            // A bounded admin replacement must still recover an old file rejected by bounded comparison.
+            (
+                "admin bounded replacement",
+                oversized_size,
+                true,
+                false,
+                true,
+            ),
+            // An oversized old file cannot grant tenant updates the admin-only bypass.
+            (
+                "tenant oversized replacement",
+                oversized_size,
+                false,
+                true,
+                false,
+            ),
+        ] {
+            // Select admin or tenant networking independently for each candidate.
+            config.use_admin_network = use_admin_network;
+
+            // Seed exact old-file lengths independently; comparison does not parse previous YAML.
+            let directory = tempfile::tempdir()?;
+            let hbn_root = directory.path();
+            fs::create_dir_all(hbn_root.join("var/support"))?;
+            fs::create_dir_all(hbn_root.join("etc/cumulus/acl/policy.d"))?;
+            let startup = hbn_root.join(nvue::PATH);
+            let previous = "x".repeat(previous_size);
+            fs::write(&startup, &previous)?;
+
+            // Confirm old files above 10 MiB cannot pass the ordinary bounded comparison.
+            if previous_size > MAX_EXPECTED_SIZE as usize {
+                assert!(
+                    read_limited(&startup, MAX_EXPECTED_SIZE).is_err(),
+                    "{scenario}"
+                );
+            }
+
+            // Save the candidate without applying it to a container; these checks prove local file behavior.
+            let result = update_nvue(
+                VpcVirtualizationType::Fnn,
+                NvueUpdateFlavor::StartupFile {
+                    hbn_root,
+                    skip_post: true,
+                },
+                &config,
+                &test_service_addresses(),
+                HBNDeviceNames::hbn_23(),
+                oversized.then_some(oversized_patch.as_str()),
+                None,
+            )
+            .await;
+
+            if should_replace {
+                // Read the saved document to prove replacement retained admin configuration at either size.
+                assert!(result?, "{scenario}");
+                let saved = fs::read_to_string(&startup)?;
+                assert_eq!(
+                    saved.len() > MAX_EXPECTED_SIZE as usize,
+                    oversized,
+                    "{scenario}"
+                );
+                let saved_config: serde_yaml::Value = serde_yaml::from_str(&saved)?;
+                let saved_set = &saved_config[1]["set"];
+                assert!(saved_set["vrf"]["vpc_1002"].is_mapping(), "{scenario}");
+                assert_eq!(
+                    saved_set["interface"]["vlan1"]["ip"]["vrf"].as_str(),
+                    Some("vpc_1002"),
+                    "{scenario}"
+                );
+
+                // Compare the complete supplemental value so forced writes cannot silently truncate it.
+                if oversized {
+                    assert!(
+                        saved_set["system"]["hostname"].as_str()
+                            == Some(oversized_hostname.as_str()),
+                        "{scenario}: complete supplemental hostname must persist"
+                    );
+                }
+            } else {
+                // Reject an unforced oversized candidate without changing any previous startup-file content.
+                let error = result.expect_err("unforced oversized candidate must be rejected");
+                assert!(
+                    format!("{error:#}").contains("NVUE configuration exceeds maximum size"),
+                    "{scenario}: {error:#}"
+                );
+                assert_eq!(fs::read_to_string(&startup)?, previous, "{scenario}");
+            }
+        }
+        Ok(())
+    }
+
     /// Supplies stable PXE, NTP, and DNS discovery results to NVUE and DHCP tests so RDNSS and
     /// DHCPv6 can be compared against one agent-local source.
     /// The DHCPv4 server address comes from the managed-host loopback.
@@ -2747,6 +3501,24 @@ mod tests {
                 "2001:db8::54".parse().unwrap(),
             ],
         }
+    }
+
+    #[test]
+    fn nico_pxe_service_url_in_prepared_update() -> eyre::Result<()> {
+        let mut config = netconf(VpcVirtualizationType::Fnn, 32, 24, false, None, true, false);
+        let service_addresses = test_service_addresses();
+        for url in [Some("http://PXE.example:8080/path%2F/"), None] {
+            config.nico_pxe_service_url = url.map(str::to_string);
+            let prepared = prepare_dhcp_grpc_update(
+                &config,
+                &service_addresses,
+                HBNDeviceNames::hbn_23(),
+                None,
+            )?
+            .expect("tenant topology must prepare a DHCP update");
+            assert_eq!(prepared.dhcp_config.nico_pxe_service_url.as_deref(), url);
+        }
+        Ok(())
     }
 
     /// Builds one service-interface fixture with caller-selected attachment ID, interface ordinal,
@@ -3457,8 +4229,8 @@ mod tests {
 
     #[test]
     fn explicit_boot_urls_do_not_require_a_default_ipv6_provisioning_address() -> eyre::Result<()> {
-        for (scenario, use_admin_network, tenant_boot_urls, expected_success) in [
-            ("admin override", true, vec![], true),
+        for (scenario, use_admin_network, tenant_boot_urls, tenant_options, expected_success) in [
+            ("admin override", true, vec![], false, true),
             (
                 "every tenant interface has an override",
                 false,
@@ -3466,6 +4238,7 @@ mod tests {
                     Some("http://[2001:db8::80]/boot.efi"),
                     Some("http://[2001:db8::81]/boot.efi"),
                 ],
+                false,
                 true,
             ),
             (
@@ -3473,17 +4246,27 @@ mod tests {
                 false,
                 vec![Some("http://[2001:db8::80]/boot.efi"), None],
                 false,
+                false,
             ),
             (
                 "empty override disables boot URL generation",
                 false,
                 vec![Some("")],
+                false,
                 true,
             ),
             (
                 "no interfaces need a generated boot URL",
                 false,
                 vec![],
+                false,
+                true,
+            ),
+            (
+                "tenant DHCP options without an IPv6 boot URL never generate one",
+                false,
+                vec![None],
+                true,
                 true,
             ),
         ] {
@@ -3505,6 +4288,13 @@ mod tests {
                 .into_iter()
                 .map(|booturl| rpc::FlatInterfaceConfig {
                     booturl: booturl.map(str::to_string),
+                    tenant_dhcp_options: tenant_options.then(|| rpc::DhcpOptions {
+                        v4: Some(rpc::DhcpOptionsV4 {
+                            boot_url: Some("http://192.0.2.80/boot.efi".to_string()),
+                            ..Default::default()
+                        }),
+                        v6: None,
+                    }),
                     ..interface.clone()
                 })
                 .collect();
@@ -4079,7 +4869,7 @@ esac
         );
     }
 
-    /// Verifies IPv4 site NTP overrides do not suppress DNS-derived DHCPv6 NTP.
+    /// Verifies site NTP overrides replace service fallbacks per family independently.
     #[test]
     fn test_build_dhcp_ntp_servers() {
         use carbide_test_support::value_scenarios;
@@ -4106,6 +4896,16 @@ esac
                     vec![Ipv4Addr::from([198, 51, 100, 1])],
                     vec!["2001:db8::20".parse::<Ipv6Addr>().unwrap()],
                 ),
+                // The site IPv6 value replaces only its DHCPv6 fallback.
+                vec!["2001:db8::99".to_string()] => (
+                    vec![Ipv4Addr::from([192, 0, 2, 20])],
+                    vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()],
+                ),
+                // Both site families override their respective fallbacks.
+                vec!["198.51.100.1".to_string(), "2001:db8::99".to_string()] => (
+                    vec![Ipv4Addr::from([198, 51, 100, 1])],
+                    vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()],
+                ),
             }
             "empty configuration fallback" {
                 // With no site values, both service-provided families survive.
@@ -4115,7 +4915,7 @@ esac
                 ),
             }
             "invalid-address fallback" {
-                // An invalid site IPv4 value retains both service-provided families.
+                // An invalid site value retains both service-provided families.
                 vec!["not-an-ip".to_string()] => (
                     vec![Ipv4Addr::from([192, 0, 2, 20])],
                     vec!["2001:db8::20".parse::<Ipv6Addr>().unwrap()],
@@ -4281,7 +5081,7 @@ esac
             .collect()
     }
 
-    /// Proves an interrupted service-bearing NVUE apply remains unapplied and is retried from the
+    /// Proves an interrupted mixed-family service NVUE apply remains unapplied and is retried from the
     /// saved desired YAML after an agent restart.
     #[tokio::test]
     async fn startup_file_retries_after_interrupted_apply() -> eyre::Result<()> {
@@ -4296,7 +5096,7 @@ esac
             let mut network_config = netconf(virtualization_type, 32, 24, false, None, true, false);
             add_service_slot(
                 &mut network_config,
-                &["192.0.2.10/31", "192.0.2.12/31"],
+                &["192.0.2.10/31", "192.0.2.12/31", "2001:db8:100::10/127"],
                 None,
                 None,
                 false,
@@ -4379,11 +5179,16 @@ esac
         run_startup_file_attempt(root, "save").await?;
         assert!(!root.join("commands").exists(), "skip_reload ran a command");
         let desired = fs::read_to_string(root.join(nvue::PATH))?;
-        assert!(
-            desired.contains("iface_svc_0:")
-                && desired.contains("192.0.2.10/31: {}")
-                && desired.contains("192.0.2.12/31: {}"),
-            "saved desired state must include the grouped service port"
+        // Verify the saved slot's peers and VRF before checking byte-preserving retries.
+        let saved_documents: serde_yaml::Value = serde_yaml::from_str(&desired)?;
+        let saved_service_port = &saved_documents.as_sequence().expect("two YAML documents")[1]["set"]
+            ["interface"]["iface_svc_0"];
+        assert_eq!(saved_service_port["ip"]["vrf"], "vpc_1500001");
+        assert_eq!(
+            saved_service_port["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "192.0.2.10/31: {}\n192.0.2.12/31: {}\n2001:db8:100::10/127: {}"
+            )?
         );
 
         // Fail the first live apply so the previous NVUE state and saved desired YAML remain
@@ -4424,6 +5229,7 @@ esac
     /// loopback, accepts a later service loopback for that VRF, and removes that loopback when the
     /// service endpoints depart.
     /// Also verifies MTU omission so service ports follow existing host-port rendering.
+    /// Equivalent conditional target orders on host and service ports must not cause a state mismatch.
     #[tokio::test]
     #[allow(deprecated)]
     async fn groups_service_endpoints_and_preserves_shared_vpc_state_on_removal() -> eyre::Result<()>
@@ -4452,17 +5258,56 @@ esac
             false,
         );
 
+        // Give host and service ports the same conditional targets in different orders.
+        let conditional_export = rpc::PrefixRouteTarget {
+            prefix: "0.0.0.0/0".into(),
+            match_type: rpc::ExportPrefixMatchType::Exact as i32,
+            route_targets: vec![
+                rpc_common::RouteTarget {
+                    asn: 64512,
+                    vni: Some(50000),
+                    vni_self: false,
+                },
+                rpc_common::RouteTarget {
+                    asn: 64512,
+                    vni: Some(50001),
+                    vni_self: false,
+                },
+            ],
+            ..Default::default()
+        };
+        config.tenant_interfaces[1]
+            .vpc_routing_profile
+            .as_mut()
+            .expect("host profile")
+            .route_targets_on_exports_by_prefix = vec![conditional_export.clone()];
+        for interface in &mut config.service_interfaces {
+            let mut reordered = conditional_export.clone();
+            reordered.route_targets.reverse();
+            interface
+                .vpc_routing_profile
+                .as_mut()
+                .expect("service profile")
+                .route_targets_on_exports_by_prefix = vec![reordered];
+        }
+
         // Render all endpoints and inspect their address set on the shared slot port.
         let output = render_startup_yaml(&config).await?;
         let documents: serde_yaml::Value = serde_yaml::from_str(&output)?;
         let set = &documents.as_sequence().expect("two YAML documents")[1]["set"];
+        // Equivalent target order must pass host/service validation and attach the shared VPC export map.
+        assert_eq!(
+            set["vrf"]["vpc_1025186"]["router"]["bgp"]["address-family"]["ipv4-unicast"]["route-export"]
+                ["to-evpn"]["route-map"],
+            "EXPORT_RT_vpc_1025186_V4"
+        );
         let service_port = &set["interface"]["iface_svc_0"];
         let addresses = service_port["ip"]["address"]
             .as_mapping()
             .expect("service port has addresses");
         for address in ["10.217.5.168/31", "10.217.5.170/31", "2001:db8:100::10/127"] {
             assert!(
-                addresses.contains_key(serde_yaml::Value::String(address.to_string())),
+                addresses.contains_key(address),
                 "missing grouped service address {address}"
             );
         }
@@ -4484,17 +5329,9 @@ esac
             .expect("two YAML documents")[1]["set"]["interface"]["iface_svc_0"]["ip"]["address"]
             .as_mapping()
             .expect("surviving service port has addresses");
-        assert!(
-            !survivor_addresses
-                .contains_key(serde_yaml::Value::String("10.217.5.168/31".to_string()))
-        );
-        assert!(
-            survivor_addresses
-                .contains_key(serde_yaml::Value::String("10.217.5.170/31".to_string()))
-        );
-        assert!(survivor_addresses.contains_key(serde_yaml::Value::String(
-            "2001:db8:100::10/127".to_string()
-        )));
+        assert!(!survivor_addresses.contains_key("10.217.5.168/31"));
+        assert!(survivor_addresses.contains_key("10.217.5.170/31"));
+        assert!(survivor_addresses.contains_key("2001:db8:100::10/127"));
 
         // Remove the final endpoints and prove the host keeps its port, VRF, and routing neighbor.
         config.service_interfaces.clear();
@@ -4613,6 +5450,235 @@ esac
         Ok(())
     }
 
+    /// Verifies withdrawing each IPv6 peer preserves the surviving service addresses and shared
+    /// host VRF so IPv6 cleanup cannot disrupt IPv4 connectivity or routing.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn withdraws_ipv6_service_peers_without_changing_shared_routing() -> eyre::Result<()> {
+        // Share the host VPC with one IPv4 endpoint and two independent IPv6 /127 allocations.
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        config.tenant_interfaces[1]
+            .vpc_prefixes
+            .push("2001:db8:100::/48".to_string());
+        config.tenant_interfaces[1].tenant_vrf_loopback_ip = Some("10.217.5.200".to_string());
+        add_service_slot(
+            &mut config,
+            &[
+                "10.217.5.168/31",
+                "2001:db8:100::10/127",
+                "2001:db8:100::12/127",
+            ],
+            Some(1),
+            None,
+            false,
+        );
+
+        // Render static peers without enabling RA or importing an upstream IPv6 default.
+        let initial_output = render_startup_yaml(&config).await?;
+        let initial_documents: serde_yaml::Value = serde_yaml::from_str(&initial_output)?;
+        let initial_set = &initial_documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let shared_vrf = &initial_set["vrf"]["vpc_1025186"];
+        let ipv6_routing = &shared_vrf["router"]["bgp"]["address-family"]["ipv6-unicast"];
+        assert_eq!(ipv6_routing["redistribute"]["connected"]["enable"], "on");
+        assert!(ipv6_routing["route-import"].is_null());
+        assert!(initial_set["system"]["config"]["snippet"].is_null());
+        assert_eq!(
+            initial_set["interface"]["iface_svc_0"]["ip"]["vrf"],
+            "vpc_1025186"
+        );
+        assert!(shared_vrf["loopback"]["ip"]["address"]["10.217.5.200/32"].is_mapping());
+        assert_eq!(
+            initial_set["interface"]["iface_svc_0"]["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "10.217.5.168/31: {}\n2001:db8:100::10/127: {}\n2001:db8:100::12/127: {}"
+            )?
+        );
+
+        // Withdraw peers in order because the last IPv6 departure must preserve the IPv4 slot.
+        for (departing_peer, expected_addresses) in [
+            // Removing one IPv6 endpoint must retain the other endpoint's independent /127.
+            (
+                "2001:db8:100::10/127",
+                "10.217.5.168/31: {}\n2001:db8:100::12/127: {}",
+            ),
+            // Removing the last IPv6 endpoint must leave the IPv4 address on the same port.
+            ("2001:db8:100::12/127", "10.217.5.168/31: {}"),
+        ] {
+            config
+                .service_interfaces
+                .retain(|interface| interface.link_prefix != departing_peer);
+            let remaining_output = render_startup_yaml(&config).await?;
+            let remaining_documents: serde_yaml::Value = serde_yaml::from_str(&remaining_output)?;
+            let remaining_set = &remaining_documents
+                .as_sequence()
+                .expect("two YAML documents")[1]["set"];
+
+            // Compare complete routing and host-port state to catch loss of shared references.
+            assert_eq!(
+                remaining_set["interface"]["iface_svc_0"]["ip"]["address"],
+                serde_yaml::from_str::<serde_yaml::Value>(expected_addresses)?,
+                "withdrawing {departing_peer}"
+            );
+            assert_eq!(
+                remaining_set["interface"]["iface_svc_0"]["ip"]["vrf"],
+                "vpc_1025186"
+            );
+            assert!(remaining_set["system"]["config"]["snippet"].is_null());
+            assert_eq!(remaining_set["vrf"]["vpc_1025186"], *shared_vrf);
+            assert_eq!(remaining_set["router"], initial_set["router"]);
+            assert_eq!(
+                remaining_set["interface"]["pf0hpf_if"],
+                initial_set["interface"]["pf0hpf_if"]
+            );
+        }
+        Ok(())
+    }
+
+    /// Verifies IPv6 service traffic uses the selected VPC NSG and gains quarantine ACL attachments
+    /// so an instance NSG cannot replace service policy or bypass quarantine.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn renders_ipv6_service_policy_and_quarantine() -> eyre::Result<()> {
+        // Give the host its own NSG while the shared service VPC permits a distinct IPv6 prefix pair.
+        let mut config = netconf(VpcVirtualizationType::Fnn, 32, 24, true, None, false, false);
+        config.tenant_interfaces[1]
+            .network_security_group
+            .as_mut()
+            .expect("host fixture has a security group")
+            .source = rpc::NetworkSecurityGroupSource::NsgSourceInstance.into();
+        config.tenant_interfaces[1]
+            .vpc_prefixes
+            .push("2001:db8:100::/48".to_string());
+        let service_rules = [
+            // Permit remote traffic to the service VPC through the SF's outbound ACL.
+            (
+                rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionIngress,
+                "2001:db8:200::/48",
+                "2001:db8:100::/48",
+            ),
+            // Reverse the prefixes so reusing the ingress body cannot satisfy the egress check.
+            (
+                rpc::NetworkSecurityGroupRuleDirection::NsgRuleDirectionEgress,
+                "2001:db8:100::/48",
+                "2001:db8:200::/48",
+            ),
+        ]
+        .into_iter()
+        .map(
+            |(direction, source, destination)| rpc::ResolvedNetworkSecurityGroupRule {
+                src_prefixes: vec![source.to_string()],
+                dst_prefixes: vec![destination.to_string()],
+                rule: Some(rpc::NetworkSecurityGroupRuleAttributes {
+                    direction: direction.into(), // Exercise both SF ACL directions.
+                    ipv6: true,                  // Keep these permits in the IPv6 ACLs.
+                    protocol: rpc::NetworkSecurityGroupRuleProtocol::NsgRuleProtoAny.into(),
+                    action: rpc::NetworkSecurityGroupRuleAction::NsgRuleActionPermit.into(),
+                    priority: 100,
+                    ..Default::default()
+                }),
+            },
+        )
+        .collect();
+        add_service_slot(
+            &mut config,
+            &["2001:db8:100::10/127"],
+            Some(1),
+            Some(service_network_security_group(
+                "service-ipv6-nsg",
+                service_rules,
+            )),
+            false,
+        );
+
+        // Inspect the actual ACLs referenced by the SF rather than unattached ACL definitions.
+        let output = render_startup_yaml(&config).await?;
+        let documents: serde_yaml::Value = serde_yaml::from_str(&output)?;
+        let set = &documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let service_acls = rendered_acl_names(&documents, "iface_svc_0");
+        let host_acls = rendered_acl_names(&documents, "pf0hpf_if");
+        for (suffix, direction, source, destination) in [
+            // Host ingress corresponds to remote traffic leaving HBN for the service pod.
+            (
+                "security_group_ipv6_host_ingress",
+                "outbound",
+                "2001:db8:200::/48",
+                "2001:db8:100::/48",
+            ),
+            // Host egress carries the opposite flow from the service pod into HBN.
+            (
+                "security_group_ipv6_host_egress",
+                "inbound",
+                "2001:db8:100::/48",
+                "2001:db8:200::/48",
+            ),
+        ] {
+            let service_acl = service_acls
+                .iter()
+                .find(|name| name.ends_with(suffix))
+                .expect("service port references its IPv6 NSG ACL");
+            assert!(!host_acls.contains(service_acl));
+            assert!(
+                set["interface"]["iface_svc_0"]["acl"][service_acl.as_str()][direction]
+                    .is_mapping()
+            );
+            let acl = &set["acl"][service_acl.as_str()];
+            assert_eq!(acl["type"], "ipv6");
+            assert!(acl["rule"]["2000"]["action"]["permit"].is_mapping());
+            assert_eq!(acl["rule"]["2000"]["match"]["ip"]["source-ip"], source);
+            assert_eq!(acl["rule"]["2000"]["match"]["ip"]["dest-ip"], destination);
+            assert!(acl["rule"]["65535"]["action"]["deny"].is_mapping());
+        }
+
+        // Quarantine must add IPv6 deny overrides while retaining the selected VPC's NSG.
+        config
+            .managed_host_config
+            .as_mut()
+            .expect("fixture has managed-host config")
+            .quarantine_state = Some(rpc::ManagedHostQuarantineState {
+            mode: rpc::ManagedHostQuarantineMode::BlockAllTraffic.into(),
+            reason: Some("IPv6 service policy test".to_string()),
+        });
+        let quarantined_output = render_startup_yaml(&config).await?;
+        let quarantined_documents: serde_yaml::Value = serde_yaml::from_str(&quarantined_output)?;
+        let quarantined_set = &quarantined_documents
+            .as_sequence()
+            .expect("two YAML documents")[1]["set"];
+
+        // Quarantine adds the missing overrides without changing existing NSG attachment directions.
+        let mut retained_acls = quarantined_set["interface"]["iface_svc_0"]["acl"]
+            .as_mapping()
+            .expect("quarantined service port has ACL references")
+            .clone();
+        for name in [
+            // The fixture already has an IPv4 ingress override, but no IPv4 egress override.
+            "p0004_security_policy_override_ipv4_host_egress",
+            // IPv6 egress gains its first override on quarantine.
+            "p0004_security_policy_override_ipv6_host_egress",
+            // IPv6 ingress must receive its own override independently of egress.
+            "p0004_security_policy_override_ipv6_host_ingress",
+        ] {
+            assert!(
+                retained_acls.remove(name).is_some(),
+                "missing quarantine ACL {name}"
+            );
+        }
+        assert_eq!(
+            &retained_acls,
+            set["interface"]["iface_svc_0"]["acl"]
+                .as_mapping()
+                .expect("service port has ACL references")
+        );
+        Ok(())
+    }
+
     /// Verifies independent fixed slots render separate service VPCs, retain multiple IPv6 links
     /// on one port, and remove every service-only port and VRF after the final endpoint departs.
     #[tokio::test]
@@ -4724,7 +5790,8 @@ esac
     }
 
     /// Verifies one NSG shared by instance and VPC attachments uses one ACL index because the NSG
-    /// ID is the sole rendered policy identity.
+    /// ID is the sole rendered policy identity. A newer service version leaves the first host
+    /// policy rendered and reported while preserving service identity and VPC attachment source.
     #[tokio::test]
     #[allow(deprecated)]
     async fn deduplicates_host_and_service_nsg_by_id() -> eyre::Result<()> {
@@ -4737,6 +5804,7 @@ esac
                 .clone()
                 .expect("host fixture has a security group");
             host_nsg.id = "shared-nsg".to_string();
+            host_nsg.version = "V1-T1".to_string(); // Identify the host policy rendered first.
             host_nsg.source = rpc::NetworkSecurityGroupSource::NsgSourceInstance.into();
             config.tenant_interfaces[1].network_security_group = Some(host_nsg.clone());
 
@@ -4779,6 +5847,35 @@ esac
         assert_eq!(host_acl.len(), 4);
         assert_eq!(host_acl, service_acl);
         assert_eq!(host_acl, globally_defined_nsg_acls);
+
+        // Model a newer attached-empty policy read after the host NSG was already loaded.
+        let newer_service_policy = config.service_interfaces[0]
+            .network_security_group
+            .as_mut()
+            .expect("service fixture has the shared security group");
+        newer_service_policy.version = "V2-T2".to_string();
+        newer_service_policy.rules.clear();
+
+        // Render the mixed response so the status assertion is tied to the selected HBN policy.
+        let mixed_output = render_startup_yaml(&config).await?;
+        let mixed_documents: serde_yaml::Value = serde_yaml::from_str(&mixed_output)?;
+
+        // ID-only deduplication keeps the host ACLs and reports their version with service provenance.
+        assert_eq!(
+            mixed_documents.as_sequence().expect("two YAML documents")[1]["set"]["acl"],
+            documents.as_sequence().expect("two YAML documents")[1]["set"]["acl"]
+        );
+        assert_eq!(
+            service_vpc_network_observation(&config).interfaces,
+            vec![rpc::ServiceVpcInterfaceStatusObservation {
+                internal_uuid: config.service_interfaces[0].internal_uuid.clone(),
+                network_security_group: Some(rpc::NetworkSecurityGroupStatus {
+                    source: rpc::NetworkSecurityGroupSource::NsgSourceVpc.into(),
+                    id: "shared-nsg".to_string(),
+                    version: "V1-T1".to_string(),
+                }),
+            }]
+        );
         Ok(())
     }
 
@@ -5021,7 +6118,7 @@ esac
             vni_self: false,
         }];
         external_profile.route_targets_on_exports = vec![rpc_common::RouteTarget {
-            asn: 77_000,
+            asn: 57_000,
             vni: Some(88_000),
             vni_self: false,
         }];
@@ -5049,7 +6146,7 @@ esac
             !service_vrf
                 .as_mapping()
                 .expect("service VPC VRF")
-                .contains_key(serde_yaml::Value::String("loopback".to_string()))
+                .contains_key("loopback")
         );
 
         // Inspect only this service VRF's default imports and route targets.
@@ -5111,7 +6208,7 @@ esac
             std::collections::BTreeSet::from([
                 "11414:1500001".to_string(),
                 "11415:200".to_string(),
-                "77000:88000".to_string(),
+                "57000:88000".to_string(),
             ])
         );
         assert_eq!(
@@ -5679,6 +6776,163 @@ esac
         Ok(())
     }
 
+    /// Verifies routed admin renders existing gateway prefixes, PF DHCP/RA, and host routes
+    /// without a host-facing bridge or SVI, so enabling it preserves the client addressing contract.
+    /// Secondary admin service ports must retain link-prefix leaks because they use separate addressing.
+    #[tokio::test]
+    async fn routed_admin_preserves_subnet_addressing() -> eyre::Result<()> {
+        // Retain matching canonical and legacy addresses while selecting routed admin and host leaks.
+        let mut config = netconf(
+            VpcVirtualizationType::Fnn,
+            32,
+            24,
+            false,
+            None,
+            false,
+            false,
+        );
+        config.use_admin_network = true;
+        config.network_virtualization_type = Some(rpc::VpcVirtualizationType::Fnn.into());
+        let mut admin_interface = dual_stack_admin_interface();
+        admin_interface.is_l2_segment = false; // Route the existing /26 and /64 on the PF.
+        admin_interface.vpc_routing_profile = Some(rpc::RoutingProfile {
+            leak_tenant_host_routes_to_underlay: true, // Preserve the admin host-export policy.
+            ..Default::default()
+        });
+        config.admin_interface = Some(admin_interface);
+
+        // Render the complete response through the same startup-file path used by DPU OS agents.
+        let output = render_startup_yaml(&config).await?;
+        let documents: serde_yaml::Value = serde_yaml::from_str(&output)?;
+        let set = &documents.as_sequence().expect("two YAML documents")[1]["set"];
+        let host_port = &set["interface"]["pf0hpf_if"];
+
+        // Keep the existing gateway prefixes on the PF and remove the admin L2 attachment.
+        assert!(set.get("bridge").is_none());
+        assert!(set["interface"].get("vlan123").is_none());
+        assert!(host_port.get("bridge").is_none());
+        assert!(host_port["ip"].get("vrr").is_none());
+        assert_eq!(host_port["ip"]["vrf"].as_str(), Some("vpc_7777"));
+        assert_eq!(
+            host_port["ip"]["address"],
+            serde_yaml::from_str::<serde_yaml::Value>(
+                "10.217.4.65/26: {}\n2001:db8:100::/64: {}\n"
+            )?
+        );
+        assert!(set["vrf"]["vpc_7777"]["evpn"]["vni"]["7777"].is_mapping());
+
+        // Originate each host route through its local PF while preserving both EVPN exports.
+        let router = &set["vrf"]["vpc_7777"]["router"];
+        for (prefix, family) in [
+            // IPv4 must advertise the individual host rather than rely on the shared /26.
+            ("10.217.4.70/32", "ipv4-unicast"),
+            // IPv6 must retain a host /128 independently of the /64 advertised by RA.
+            ("2001:db8:100::70/128", "ipv6-unicast"),
+        ] {
+            assert_eq!(
+                router["static"][prefix],
+                serde_yaml::from_str::<serde_yaml::Value>(&format!(
+                    "address-family: {family}\nvia:\n  pf0hpf_if:\n    type: interface\n"
+                ))?
+            );
+            assert_eq!(
+                router["bgp"]["address-family"][family]["network"],
+                serde_yaml::from_str::<serde_yaml::Value>(&format!("{prefix}: {{}}\n"))?
+            );
+            assert_eq!(
+                router["bgp"]["address-family"][family]["route-export"]["to-evpn"]["enable"]
+                    .as_str(),
+                Some("on")
+            );
+        }
+
+        // Preserve the existing per-host IPv6 underlay leak instead of exporting the shared /64.
+        let prefix_lists = &set["router"]["policy"]["prefix-list"];
+        assert_eq!(
+            prefix_lists["ALLOW_TO_UNDERLAY_PREFIX_LIST_IPV6"]["rule"]["65002"]["match"],
+            serde_yaml::from_str::<serde_yaml::Value>("2001:db8:100::70/128: {}\n")?
+        );
+
+        // Emit stateful RA on the PF using the retained admin /64 rather than a /127 linknet.
+        let snippet = set["system"]["config"]["snippet"]["frr.conf"]
+            .as_str()
+            .expect("routed admin RA");
+        assert!(snippet.contains("interface pf0hpf_if vrf vpc_7777"));
+        assert!(!snippet.contains("interface vlan123 vrf vpc_7777"));
+        assert!(snippet.contains("ipv6 nd prefix 2001:db8:100::/64 no-autoconfig"));
+        assert!(
+            snippet
+                .lines()
+                .any(|line| line.trim() == "ipv6 nd managed-config-flag")
+        );
+
+        // Match the file-based DHCP listener and reservation to the PF without changing client masks.
+        let prepared = prepare_dhcp_server_config(
+            &config,
+            &test_service_addresses(),
+            &HBNDeviceNames::hbn_23(),
+        )?;
+        assert!(prepared.supervisor.contains("--interfaces pf0hpf_if "));
+        assert!(!prepared.supervisor.contains("--interfaces vlan123 "));
+        let host_config: HostConfig = serde_yaml::from_str(&prepared.host)?;
+        assert_eq!(host_config.host_ip_addresses.len(), 1);
+        let host_binding = host_config
+            .host_ip_addresses
+            .get("pf0hpf_if")
+            .expect("admin PF binding");
+        assert_eq!(
+            (
+                host_binding.address,
+                host_binding.gateway,
+                host_binding.prefix.as_deref()
+            ),
+            (
+                Some("10.217.4.70".parse()?),
+                Some("10.217.4.65".parse()?),
+                Some("10.217.4.64/26")
+            )
+        );
+        let ipv6_binding = host_binding
+            .ipv6
+            .as_ref()
+            .expect("stateful admin IPv6 binding");
+        assert_eq!(ipv6_binding.address, Some("2001:db8:100::70".parse()?));
+        assert_eq!(ipv6_binding.prefix, "2001:db8:100::70/128");
+
+        // Preserve the DPF DHCP control path's host PF listener for the same routed response.
+        let control_update = prepare_dhcp_grpc_update(
+            &config,
+            &test_service_addresses(),
+            HBNDeviceNames::hbn_23(),
+            None,
+        )?
+        .expect("primary admin DHCP update");
+        assert_eq!(control_update.interfaces, vec!["pf0hpf_if".to_string()]);
+
+        // Retain a service on a secondary Admin DPU, where the host PF is not rendered.
+        config.is_primary_dpu = false;
+        add_service_slot(&mut config, &["2001:db8:100:1::10/127"], None, None, false);
+        config.service_interfaces[0]
+            .vpc_routing_profile
+            .as_mut()
+            .expect("service routing profile")
+            .leak_tenant_host_routes_to_underlay = true;
+
+        // Render the secondary response and verify its service keeps the routed link-prefix leak.
+        let secondary_output = render_startup_yaml(&config).await?;
+        let secondary_documents: serde_yaml::Value = serde_yaml::from_str(&secondary_output)?;
+        let secondary_set = &secondary_documents
+            .as_sequence()
+            .expect("two YAML documents")[1]["set"];
+        assert!(secondary_set["interface"].get("pf0hpf_if").is_none());
+        assert_eq!(
+            secondary_set["router"]["policy"]["prefix-list"]["ALLOW_TO_UNDERLAY_PREFIX_LIST_IPV6"]
+                ["rule"]["65002"]["match"],
+            serde_yaml::from_str::<serde_yaml::Value>("2001:db8:100:1::10/127: {}\n")?
+        );
+        Ok(())
+    }
+
     /// Verifies a realistic dual-stack admin response drives the existing SVI,
     /// explicit RA target, resolver changes, and complete IPv6 withdrawal.
     /// Host routes must be originated and withdrawn with that state so routed reachability follows it.
@@ -6192,7 +7446,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -6252,7 +7506,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -6321,7 +7575,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -6377,7 +7631,7 @@ esac
                 let mut f = fs::File::create(ERR_FILE).unwrap();
                 f.write_all(startup_yaml.as_bytes()).unwrap();
             })
-            .wrap_err(format!("YAML parser error. output written to {ERR_FILE}"))?;
+            .wrap_err_with(|| format!("YAML parser error. output written to {ERR_FILE}"))?;
 
         Ok(())
     }
@@ -6469,6 +7723,7 @@ esac
             prefix: Some("10.217.5.123/28".to_string()),
             fqdn: "myhost.forge".to_string(),
             booturl: Some("test".to_string()),
+            tenant_dhcp_options: None,
             svi_ip: None,
             tenant_vrf_loopback_ip: Some("10.217.5.124".to_string()),
             is_l2_segment: true,
@@ -6516,6 +7771,7 @@ esac
                 prefix: Some("10.217.5.169/29".to_string()),
                 fqdn: "myhost.forge.1".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(
                     &Some(svi_ip1),
                     virtualization_type,
@@ -6531,6 +7787,7 @@ esac
                 mtu: None,
                 ipv6_interface_config: None,
                 vpc_routing_profile: Some(rpc::RoutingProfile {
+                    route_targets_on_exports_by_prefix: vec![],
                     leak_default_route_from_underlay:
                         include_network_host_route_and_default_leaking,
                     leak_tenant_host_routes_to_underlay:
@@ -6577,6 +7834,7 @@ esac
                 prefix: Some("10.217.5.162/30".to_string()),
                 fqdn: "myhost.forge.2".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(
                     &Some(svi_ip2),
                     virtualization_type,
@@ -6736,6 +7994,7 @@ esac
                 mtu: None,
                 ipv6_interface_config: None,
                 vpc_routing_profile: Some(rpc::RoutingProfile {
+                    route_targets_on_exports_by_prefix: vec![],
                     leak_default_route_from_underlay:
                         include_network_host_route_and_default_leaking,
                     leak_tenant_host_routes_to_underlay:
@@ -6810,6 +8069,7 @@ esac
 
             // This should be ignored because we've defined the routing profile on the "flat interface" config.
             routing_profile: Some(rpc::RoutingProfile {
+                route_targets_on_exports_by_prefix: vec![],
                 leak_default_route_from_underlay: include_network_host_route_and_default_leaking,
                 leak_tenant_host_routes_to_underlay: include_network_host_route_and_default_leaking,
                 tenant_leak_communities_accepted: include_network_host_route_and_default_leaking,
@@ -6867,6 +8127,7 @@ esac
             dhcp_servers: vec!["10.217.5.197".to_string(), "10.217.5.197".to_string()],
             ntp_servers: vec![],
             dhcpv6_server_preference: Some(255),
+            nico_pxe_service_url: None,
             vni_device: "vxlan48".to_string(),
 
             managed_host_config: Some(netconf),
@@ -6908,6 +8169,7 @@ esac
             dpu_extension_services: vec![],
             astra_config: None,
             use_admin_network_changed: None,
+            accepted_lldp_snapshot_fingerprint: None,
         }
     }
 
@@ -6931,10 +8193,28 @@ esac
 
         // check dhcp server
         let dhcp_path = hbn_root.join("etc/supervisor/conf.d/default-forge-dhcp-server.conf");
-        let dhcp_contents =
-            super::read_limited(&dhcp_path).wrap_err(format!("failed reading {dhcp_path:?}"))?;
+        let dhcp_contents = super::read_limited(&dhcp_path, MAX_DHCP_ACL_SIZE)
+            .wrap_err_with(|| format!("failed reading {dhcp_path:?}"))?;
         assert_eq!(dhcp_contents, crate::dhcp::TMPL_EMPTY);
         Ok(())
+    }
+
+    #[test]
+    fn nvue_mac_table_without_entry_type_is_kept_as_dynamic() {
+        let entry = |mac: &str, entry_type: Option<&str>| nvue_client::types::MacTableEntry {
+            mac: mac.to_string(),
+            interface: "pf0hpf_if".to_string(),
+            entry_type: entry_type.map(str::to_string),
+            vlan: Some(111),
+        };
+        let out = super::vlan_fdb_map_from_nvue_mac_table(vec![
+            entry("66:d0:c4:dc:8f:b9", None),
+            entry("aa:bb:cc:dd:ee:ff", Some("permanent")),
+        ]);
+        let vlan = out.get(&111).expect("VLAN 111 should have entries");
+        assert_eq!(vlan.len(), 1);
+        assert_eq!(vlan[0].mac, "66:d0:c4:dc:8f:b9");
+        assert!(!vlan[0].is_permanent());
     }
 
     #[test]
@@ -7083,6 +8363,7 @@ esac
             // Global and per-VPC targets each contribute a separate rendered
             // entry, so use distinct values in this YAML syntax fixture.
             ct_routing_profile: Some(nvue::RoutingProfile {
+                route_targets_on_exports_by_prefix: vec![],
                 tenant_leak_communities_accepted: false,
                 leak_default_route_from_underlay: false,
                 leak_tenant_host_routes_to_underlay: false,
@@ -7141,7 +8422,7 @@ esac
         p1: P,
         expected: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let left_contents = super::read_limited(p1.as_ref())?;
+        let left_contents = fs::read_to_string(p1.as_ref())?;
         let left_contents = left_contents.as_str();
         let right_contents = expected;
         let r = crate::util::compare_lines(left_contents, right_contents, None);
@@ -7341,7 +8622,8 @@ esac
         );
     }
 
-    /// Verifies admin RA accepts only an FNN VLAN with a contained host `/128`.
+    /// Verifies admin RA requires FNN and a contained host `/128`, so the
+    /// containing segment is advertised without requiring a tenant `/127`.
     /// Primary-DPU/admin-mode gating remains at its sole production call site.
     #[test]
     #[allow(deprecated)]
@@ -7349,8 +8631,10 @@ esac
         use carbide_test_support::value_scenarios;
 
         let valid = dual_stack_admin_interface();
+        // Retain complete canonical IPv6 while omitting its deprecated sidecar.
         let mut canonical_only = valid.clone();
         canonical_only.ipv6_interface_config = None;
+        // Replace the individual host route with the shared segment to exercise validation.
         let mut invalid_host_route = valid.clone();
         invalid_host_route
             .addresses
@@ -7358,6 +8642,7 @@ esac
             .find(|address| address.address_family == i32::from(rpc::AddressFamily::V6))
             .expect("fixture should contain canonical IPv6")
             .interface_prefix = "2001:db8:100::/64".to_string();
+        // Keep the host address while replacing its containing segment with an unrelated prefix.
         let mut outside_segment = valid.clone();
         outside_segment
             .addresses
@@ -7372,7 +8657,6 @@ esac
                     .expect("test interface should contain canonical IPv6");
                 admin_ipv6_router_advertisement(
                     virtualization_type,
-                    &interface,
                     address,
                     &resolvers,
                 )
@@ -7391,7 +8675,7 @@ esac
                 )),
             }
             "non-FNN admin interface" {
-                // ETV has no supported admin VPC SVI RA path.
+                // ETV has no supported admin VPC RA path.
                 (VpcVirtualizationType::EthernetVirtualizer, valid) => None,
             }
             "non-host interface prefix" {
@@ -7446,6 +8730,7 @@ esac
             received.dhcpv6_server_preference,
             expected.dhcpv6_server_preference
         );
+        assert_eq!(received.nico_pxe_service_url, expected.nico_pxe_service_url);
     }
 
     fn validate_host_config(received: HostConfig, expected: HostConfig) {
@@ -7494,6 +8779,7 @@ esac
             prefix: Some("10.217.5.123".to_string()),
             fqdn: "myhost.forge".to_string(),
             booturl: Some("test".to_string()),
+            tenant_dhcp_options: None,
             svi_ip: None,
             tenant_vrf_loopback_ip: Some("10.213.2.1".to_string()),
             is_l2_segment: true,
@@ -7548,6 +8834,7 @@ esac
                 prefix: Some("10.217.5.169/29".to_string()),
                 fqdn: "myhost.forge.1".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(&Some(svi_ip), VpcVirtualizationType::Fnn, true, 24)
                     .unwrap()
                     .map(|x| x.to_string()),
@@ -7576,6 +8863,7 @@ esac
                 prefix: Some("10.217.5.162/30".to_string()),
                 fqdn: "myhost.forge.2".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(&Some(svi_ip), VpcVirtualizationType::Fnn, false, 24)
                     .unwrap()
                     .map(|x| x.to_string()),
@@ -7628,6 +8916,7 @@ esac
             dhcpv6_preferred_lifetime_secs: dhcp::DHCPV6_PREFERRED_LIFETIME_SECS,
             dhcpv6_valid_lifetime_secs: dhcp::DHCPV6_VALID_LIFETIME_SECS,
             dhcpv6_server_preference: Some(0),
+            nico_pxe_service_url: Some("http://pxe.example:8080".to_string()),
             ..Default::default()
         };
 
@@ -7652,6 +8941,7 @@ esac
             anycast_site_prefixes: vec!["5.255.255.0/24".to_string()],
             tenant_host_asn: Some(65100),
             routing_profile: Some(rpc::RoutingProfile {
+                route_targets_on_exports_by_prefix: vec![],
                 tenant_leak_communities_accepted: false,
                 leak_default_route_from_underlay: false,
                 leak_tenant_host_routes_to_underlay: false,
@@ -7675,6 +8965,7 @@ esac
             dhcp_servers: vec!["10.217.5.197".to_string(), "10.217.5.197".to_string()],
             ntp_servers: vec![],
             dhcpv6_server_preference: Some(0),
+            nico_pxe_service_url: Some("http://pxe.example:8080".to_string()),
             vni_device: "vxlan48".to_string(),
 
             managed_host_config: Some(netconf),
@@ -7715,6 +9006,7 @@ esac
             dpu_extension_services: vec![],
             astra_config: None,
             use_admin_network_changed: None,
+            accepted_lldp_snapshot_fingerprint: None,
         };
 
         // Include sibling backup files in the fixture's cleanup on every exit.
@@ -7779,14 +9071,15 @@ esac
                 // success
             }
         }
-        let dhcp_contents = super::read_limited(g.path())?;
+        let dhcp_contents = super::read_limited(g.path(), MAX_DHCP_ACL_SIZE)?;
         assert!(dhcp_contents.contains("vlan1"));
 
         let dhcp_config_received: DhcpConfig =
-            serde_yaml::from_str(&super::read_limited(h.path())?)?;
+            serde_yaml::from_str(&super::read_limited(h.path(), MAX_DHCP_ACL_SIZE)?)?;
         validate_dhcp_config(dhcp_config_received, dhcp_config);
 
-        let dhcp_host_config: HostConfig = serde_yaml::from_str(&super::read_limited(i.path())?)?;
+        let dhcp_host_config: HostConfig =
+            serde_yaml::from_str(&super::read_limited(i.path(), MAX_DHCP_ACL_SIZE)?)?;
         assert_eq!(
             dhcp_host_config
                 .host_ip_addresses
@@ -7859,17 +9152,19 @@ esac
             dhcpv6_valid_lifetime_secs: dhcp::DHCPV6_VALID_LIFETIME_SECS,
             carbide_nameservers_v6: vec!["2001:db8::53".parse().unwrap()],
             dhcpv6_server_preference: Some(0),
+            nico_pxe_service_url: Some("http://pxe.example:8080".to_string()),
             ..Default::default()
         };
-        let dhcp_contents = super::read_limited(g.path())?;
+        let dhcp_contents = super::read_limited(g.path(), MAX_DHCP_ACL_SIZE)?;
         assert!(dhcp_contents.contains("vlan196"));
         assert!(dhcp_contents.contains("vlan185"));
 
         let dhcp_config_received: DhcpConfig =
-            serde_yaml::from_str(&super::read_limited(h.path())?)?;
+            serde_yaml::from_str(&super::read_limited(h.path(), MAX_DHCP_ACL_SIZE)?)?;
         validate_dhcp_config(dhcp_config_received, dhcp_config);
 
-        let dhcp_host_config: HostConfig = serde_yaml::from_str(&super::read_limited(i.path())?)?;
+        let dhcp_host_config: HostConfig =
+            serde_yaml::from_str(&super::read_limited(i.path(), MAX_DHCP_ACL_SIZE)?)?;
         assert!(
             dhcp_host_config
                 .host_ip_addresses
@@ -7927,6 +9222,7 @@ esac
             dhcp_servers: vec![],
             ntp_servers: vec![],
             dhcpv6_server_preference: Some(255),
+            nico_pxe_service_url: None,
             vni_device: "vxlan48".to_string(),
             managed_host_config: Some(netconf),
             managed_host_config_version: "V1-T1".to_string(),
@@ -7957,6 +9253,7 @@ esac
             dpu_extension_services: vec![],
             astra_config: None,
             use_admin_network_changed: None,
+            accepted_lldp_snapshot_fingerprint: None,
         };
 
         let directory = tempfile::tempdir()?;
@@ -8076,7 +9373,7 @@ esac
                 service_interfaces: vec![],
                 service_vpc_slot_inventory: None,
                 use_admin_network,
-                admin_interface: use_admin_network.then_some(iface.clone()),
+                admin_interface: use_admin_network.then(|| iface.clone()),
                 tenant_interfaces: (!use_admin_network)
                     .then_some(vec![iface])
                     .unwrap_or_default(),

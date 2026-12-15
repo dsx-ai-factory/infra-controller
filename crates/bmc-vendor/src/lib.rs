@@ -53,8 +53,19 @@ impl<'de> Deserialize<'de> for BMCVendor {
 
 impl fmt::Display for BMCVendor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = format!("{self:?}").to_lowercase();
-        write!(f, "{s}")
+        f.write_str(match self {
+            Self::Lenovo => "lenovo",
+            Self::LenovoAMI => "lenovoami",
+            Self::GigaComputing => "gigacomputing",
+            Self::Dell => "dell",
+            Self::Supermicro => "supermicro",
+            Self::Hpe => "hpe",
+            Self::Nvidia => "nvidia",
+            Self::Liteon => "liteon",
+            Self::Delta => "delta",
+            Self::Sushy => "sushy",
+            Self::Unknown => "unknown",
+        })
     }
 }
 
@@ -114,7 +125,7 @@ impl fmt::Display for DpuModel {
             DpuModel::BlueField4 => "bf4",
             DpuModel::Unknown => "unknown",
         };
-        write!(f, "{s}")
+        f.write_str(s)
     }
 }
 
@@ -216,6 +227,16 @@ impl BMCVendor {
 
     pub fn is_unknown(&self) -> bool {
         *self == Self::Unknown
+    }
+
+    /// The vendor whose firmware to use when none is configured for this one.
+    /// LenovoAMI identifies the BMC implementation; firmware bundle
+    /// compatibility is still scoped by the Lenovo hardware model.
+    pub fn firmware_fallback(self) -> Option<Self> {
+        match self {
+            Self::LenovoAMI => Some(Self::Lenovo),
+            _ => None,
+        }
     }
 }
 

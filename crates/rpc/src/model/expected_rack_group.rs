@@ -41,10 +41,10 @@ impl From<ExpectedRackGroup> for rpc::forge::ExpectedRackGroup {
     }
 }
 
-/// Distinguishes declarations from legacy stored groups that may contain a blank protocol.
+/// Distinguishes write validation from legacy stored data.
 #[derive(Clone, Copy)]
-enum Protocol {
-    Declaration,
+enum ConversionMode {
+    Write,
     Stored,
 }
 
@@ -52,7 +52,7 @@ impl TryFrom<rpc::forge::ExpectedRackGroup> for ExpectedRackGroup {
     type Error = RpcDataConversionError;
 
     fn try_from(value: rpc::forge::ExpectedRackGroup) -> Result<Self, Self::Error> {
-        convert(value, Protocol::Declaration)
+        convert(value, ConversionMode::Write)
     }
 }
 
@@ -60,12 +60,12 @@ impl TryFrom<rpc::forge::ExpectedRackGroup> for ExpectedRackGroup {
 pub fn stored_expected_rack_group(
     value: rpc::forge::ExpectedRackGroup,
 ) -> Result<ExpectedRackGroup, RpcDataConversionError> {
-    convert(value, Protocol::Stored)
+    convert(value, ConversionMode::Stored)
 }
 
 fn convert(
     value: rpc::forge::ExpectedRackGroup,
-    protocol: Protocol,
+    mode: ConversionMode,
 ) -> Result<ExpectedRackGroup, RpcDataConversionError> {
     let invalid = |message: &str| RpcDataConversionError::InvalidArgument(message.to_string());
     let rack_group_id = value
@@ -77,9 +77,9 @@ fn convert(
             "topology must contain 1 to 128 characters and not be blank",
         ));
     }
-    let protocol = match protocol {
-        Protocol::Stored if value.protocol.trim().is_empty() => None,
-        Protocol::Declaration if value.protocol.is_empty() => None,
+    let protocol = match mode {
+        ConversionMode::Stored if value.protocol.trim().is_empty() => None,
+        ConversionMode::Write if value.protocol.is_empty() => None,
         _ if value.protocol.trim().is_empty() || value.protocol.chars().count() > 128 => {
             return Err(invalid(
                 "protocol must contain 1 to 128 characters and not be blank",
@@ -116,6 +116,7 @@ fn convert(
                 return Err(invalid("duplicate device member across racks"));
             }
             devices.push(ExpectedRackGroupMember {
+                position: member.position,
                 device_type,
                 manufacturer: member.manufacturer,
                 id: member.id,
@@ -129,7 +130,7 @@ fn convert(
     let metadata = Metadata::try_from(value.metadata.unwrap_or_default())?;
     metadata
         .validate(false)
-        .map_err(|e| invalid(&e.to_string()))?;
+        .map_err(|e| RpcDataConversionError::InvalidArgument(e.to_string()))?;
     Ok(ExpectedRackGroup {
         rack_group_id,
         topology: RackGroupTopology::new(value.topology),
@@ -147,6 +148,7 @@ impl From<ExpectedRackGroupRack> for rpc::forge::ExpectedRackGroupRack {
                 .members
                 .into_iter()
                 .map(|m| rpc::forge::ExpectedRackGroupMember {
+                    position: m.position,
                     r#type: m.device_type.to_string(),
                     manufacturer: m.manufacturer,
                     id: m.id,
@@ -171,6 +173,7 @@ mod tests {
                 rpc::forge::ExpectedRackGroupRack {
                     rack_id: Some(RackId::new("rack-02")),
                     members: vec![rpc::forge::ExpectedRackGroupMember {
+                        position: Some(0),
                         r#type: "Compute".to_string(),
                         manufacturer: "NVIDIA".to_string(),
                         id: "device-01".to_string(),
@@ -281,6 +284,25 @@ mod tests {
                 "name={name_len}, description={description_len}"
             );
         }
+    }
+
+    #[test]
+    fn position_round_trip() {
+        for position in [None, Some(0), Some(7), Some(u32::MAX)] {
+            let mut input = wire();
+            input.racks[0].members[0].position = position;
+            let mut group = ExpectedRackGroup::try_from(input.clone()).unwrap();
+            assert_eq!(stored_expected_rack_group(input.clone()).unwrap(), group);
+            let stored = serde_json::to_value(&group.racks).unwrap();
+            group.racks = serde_json::from_value(stored).unwrap();
+            let output: rpc::forge::ExpectedRackGroup = group.into();
+            assert_eq!(output.racks, input.racks);
+        }
+        let member: ExpectedRackGroupMember = serde_json::from_str(
+            r#"{"type":"Switch","manufacturer":"NVIDIA","id":"switch-01","cartridge_index":7}"#,
+        )
+        .unwrap();
+        assert_eq!(member.position, None);
     }
 
     #[test]

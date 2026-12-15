@@ -32,11 +32,14 @@ use uuid::Uuid;
 
 use super::{list, load};
 use crate::ConditionalWrite::Applied;
+use crate::TransactionVending as _;
+use crate::db_read::PgPoolReader;
 use crate::resource_pool::{allocate, allocate_exact, populate, release, stats};
 use crate::test_support::postgres::wait_for_blocked_query;
 
 #[crate::sqlx_test]
 async fn integrated_helpers_record_each_allocation(pool: PgPool) -> eyre::Result<()> {
+    let instrumentation = carbide_instrument::Instrumentation::noop();
     let inventory = ResourcePool::new("integrated-grants".to_owned(), ValueType::Integer);
     let limit = NonZeroU16::new(10).unwrap();
     let mut connection = pool.acquire().await?;
@@ -124,6 +127,7 @@ async fn integrated_helpers_record_each_allocation(pool: PgPool) -> eyre::Result
         .unwrap();
     assert_eq!(
         release(
+            &instrumentation,
             &inventory,
             &mut connection,
             automatic,
@@ -219,6 +223,7 @@ async fn ipv4_tagged_ip_pools_preserve_ipv6_allocations(pool: PgPool) -> eyre::R
 async fn integrated_allocation_record_failure_rolls_back_autocommit_inventory(
     pool: PgPool,
 ) -> eyre::Result<()> {
+    let instrumentation = carbide_instrument::Instrumentation::noop();
     let inventory = ResourcePool::new("atomic-grant".to_owned(), ValueType::Integer);
     let mut connection = pool.acquire().await?;
     populate(&inventory, &mut connection, vec![1_i64], true).await?;
@@ -278,9 +283,16 @@ async fn integrated_allocation_record_failure_rolls_back_autocommit_inventory(
         .bind(allocation.allocation_id)
         .execute(&pool)
         .await?;
-    let error = release(&inventory, &mut connection, 1, OwnerType::Machine, "owner")
-        .await
-        .expect_err("allocation record failure must roll back release");
+    let error = release(
+        &instrumentation,
+        &inventory,
+        &mut connection,
+        1,
+        OwnerType::Machine,
+        "owner",
+    )
+    .await
+    .expect_err("allocation record failure must roll back release");
     assert!(
         error
             .to_string()
@@ -296,7 +308,15 @@ async fn integrated_allocation_record_failure_rolls_back_autocommit_inventory(
         .execute(&mut *connection)
         .await?;
     assert_eq!(
-        release(&inventory, &mut connection, 1, OwnerType::Machine, "owner").await?,
+        release(
+            &instrumentation,
+            &inventory,
+            &mut connection,
+            1,
+            OwnerType::Machine,
+            "owner"
+        )
+        .await?,
         Applied(())
     );
     assert_eq!(stats(&pool, inventory.name()).await?.free, 1);
@@ -308,11 +328,12 @@ async fn integrated_allocation_record_failure_rolls_back_autocommit_inventory(
 async fn integrated_transaction_rollback_restores_inventory_and_allocation_record(
     pool: PgPool,
 ) -> eyre::Result<()> {
+    let instrumentation = carbide_instrument::Instrumentation::noop();
     let inventory = ResourcePool::new("rollback-grant".to_owned(), ValueType::Integer);
     let limit = NonZeroU16::new(1).unwrap();
     let mut connection = pool.acquire().await?;
     populate(&inventory, &mut connection, vec![1_i64], true).await?;
-    let mut allocation = pool.begin().await?;
+    let mut allocation = pool.txn_begin().await?;
     allocate_exact(&inventory, &mut allocation, OwnerType::Machine, "owner", 1).await?;
     let rolled_back = list(allocation.as_mut(), inventory.name(), None, limit)
         .await?
@@ -324,9 +345,17 @@ async fn integrated_transaction_rollback_restores_inventory_and_allocation_recor
 
     allocate_exact(&inventory, &mut connection, OwnerType::Machine, "owner", 1).await?;
     let retained = list(&pool, inventory.name(), None, limit).await?.remove(0);
-    let mut deletion = pool.begin().await?;
+    let mut deletion = pool.txn_begin().await?;
     assert_eq!(
-        release(&inventory, &mut deletion, 1, OwnerType::Machine, "owner").await?,
+        release(
+            &instrumentation,
+            &inventory,
+            &mut deletion,
+            1,
+            OwnerType::Machine,
+            "owner"
+        )
+        .await?,
         Applied(())
     );
     assert_eq!(load(deletion.as_mut(), retained.allocation_id).await?, None);
@@ -340,6 +369,7 @@ async fn integrated_transaction_rollback_restores_inventory_and_allocation_recor
 async fn integrated_release_succeeds_without_an_allocation_record(
     pool: PgPool,
 ) -> eyre::Result<()> {
+    let instrumentation = carbide_instrument::Instrumentation::noop();
     let inventory = ResourcePool::new("missing-record".to_owned(), ValueType::Integer);
     let mut connection = pool.acquire().await?;
     populate(&inventory, &mut connection, vec![1_i64], true).await?;
@@ -350,7 +380,15 @@ async fn integrated_release_succeeds_without_an_allocation_record(
         .await?;
 
     assert_eq!(
-        release(&inventory, &mut connection, 1, OwnerType::Machine, "owner").await?,
+        release(
+            &instrumentation,
+            &inventory,
+            &mut connection,
+            1,
+            OwnerType::Machine,
+            "owner"
+        )
+        .await?,
         Applied(())
     );
     assert_eq!(stats(&pool, inventory.name()).await?.used, 0);
@@ -361,6 +399,7 @@ async fn integrated_release_succeeds_without_an_allocation_record(
 async fn integrated_release_waits_for_reallocation_and_removes_its_record(
     pool: PgPool,
 ) -> eyre::Result<()> {
+    let instrumentation = carbide_instrument::Instrumentation::noop();
     let inventory = ResourcePool::new("reallocated-record".to_owned(), ValueType::Integer);
     let mut connection = pool.acquire().await?;
     populate(&inventory, &mut connection, vec![1_i64], true).await?;
@@ -368,9 +407,10 @@ async fn integrated_release_waits_for_reallocation_and_removes_its_record(
 
     // Reusing the same owner means a waiting release still matches the new
     // allocation. Its receipt must be removed along with that inventory claim.
-    let mut reallocation = pool.begin().await?;
+    let mut reallocation = pool.txn_begin().await?;
     assert_eq!(
         release(
+            &instrumentation,
             &inventory,
             &mut reallocation,
             1,
@@ -391,9 +431,21 @@ async fn integrated_release_waits_for_reallocation_and_removes_its_record(
     let reallocation_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(&mut *reallocation)
         .await?;
-    let release = release(&inventory, &mut connection, 1, OwnerType::Machine, "owner");
+    let release = release(
+        &instrumentation,
+        &inventory,
+        &mut connection,
+        1,
+        OwnerType::Machine,
+        "owner",
+    );
     let commit_reallocation = async {
-        wait_for_blocked_query(&pool, reallocation_pid, "UPDATE resource_pool").await;
+        wait_for_blocked_query(
+            &mut PgPoolReader::from(pool.clone()),
+            reallocation_pid,
+            "UPDATE resource_pool",
+        )
+        .await;
         reallocation.commit().await?;
         Ok::<_, eyre::Report>(())
     };

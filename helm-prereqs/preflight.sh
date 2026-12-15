@@ -21,13 +21,37 @@
 #   source ./preflight.sh
 #
 # Also sourced automatically at the start of every setup.sh run.
+# -y accepts routine prompts. To bypass ordinary preflight errors explicitly,
+# run bash ./preflight.sh --ignore-preflight-errors. Database safety errors
+# always stop preflight.
 #
 # Checks (in order — fails fast so the most actionable issues appear first):
 #   1. Environment variables:    presence and format
 #   2. Required tools:           helm, helmfile, kubectl, jq, ssh-keygen
-#                                Core VIP validation also needs python3 + PyYAML
+#                                Core VIP validation and the DPF CoreDNS
+#                                default also need python3 + PyYAML.
+#                                The default DPF image tag and --skip-vault
+#                                also need a TOML parser (3.11 tomllib or tomli)
 #   3. values/metallb-config.yaml: YAML, pools, advertisement mode, ASNs
+#   3b. Site values completeness: no placeholder or empty required value
+#   3c. Core values (--skip-vault): nothing in them makes nico-api need a Vault
+#                                client: [secrets] in the site TOML, no Transit
+#                                KMS provider, cert-manager flags, no issuer
+#                                reference to vault-nico-issuer (check-vault-free.py);
+#                                blocking: --ignore-preflight-errors cannot skip these findings
+#   3d. DPF VIP and Kea hook IPs: IPv4-only checks of the Core values
 #   4. Cluster reachability:     kubectl can reach the API server
+#   4e. --skip-vault legacy markers: PSM/NSM hook resources whose cleanup needs
+#                                Vault (blocking: --ignore-preflight-errors cannot skip this finding)
+#   4f. --skip-vault consumers:    Deployments and Certificates that still reference
+#                                Vault and that this run does not redeploy keep the
+#                                Vault resources in nico-prereqs (warning)
+#   4g. DPF upgrade source:      an installed DPF operator is on a release the
+#                                operator this run installs upgrades from
+#                                (warning: the installed version cannot be read,
+#                                the DPFOperatorConfig has no status.version, or
+#                                status.version is a prerelease of the operator
+#                                image tag)
 #   5. Node resources:           at least 3 schedulable (Ready + untainted) nodes
 #   6. MetalLB BGPPeer nodes:    hostnames in config exist in the cluster
 #   7. Per-node checks:          kernel params (sysctl) and DNS on every node
@@ -38,6 +62,8 @@
 #   10. NICo REST source/charts: in-tree rest-api/ and helm/rest/ are present
 #
 # Configurable:
+#   NICO_CORE_IMAGE_NAME  — NICo Core image name under NICO_IMAGE_REGISTRY
+#                           (default: nico; use nvmetal-carbide for legacy images)
 #   PREFLIGHT_CHECK_IMAGE — image used for per-node pod checks (default: busybox:1.36)
 #                           Override for air-gapped clusters:
 #                           export PREFLIGHT_CHECK_IMAGE=my-registry.example.com/busybox:1.36
@@ -50,7 +76,7 @@
 #                           auth/not-found/transport findings are warnings.
 #
 # Exit codes:
-#   0 — all checks passed (or user chose to continue despite issues)
+#   0 — checks passed, warnings accepted, or ordinary errors explicitly ignored
 #   1 — hard failure or user declined to continue
 # =============================================================================
 
@@ -73,6 +99,10 @@ fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# _vault_deployment_references, shared with health-check.sh.
+# shellcheck source=vault-consumers.sh
+source "${SCRIPT_DIR}/vault-consumers.sh"
+
 # Detect whether we are being sourced or executed directly.
 # return in a function always returns from the function, not the script —
 # so we use _SOURCED inline at every exit point instead.
@@ -86,11 +116,14 @@ _SOURCED=false
 # setup.sh has consumed its own args, so this block is a no-op there.
 # ---------------------------------------------------------------------------
 if ! ${_SOURCED}; then
+    IGNORE_PREFLIGHT_ERRORS=false
     # DPF is on by default; derive INSTALL_DPF from env, then let flags override.
     INSTALL_DPF="${INSTALL_DPF:-${NICO_INSTALL_DPF:-true}}"
     [[ "${NICO_SKIP_DPF:-false}" == "true" ]] && INSTALL_DPF=false
     INSTALL_RMS="${INSTALL_RMS:-${NICO_INSTALL_RMS:-true}}"
     [[ "${NICO_SKIP_RMS:-false}" == "true" ]] && INSTALL_RMS=false
+    INSTALL_VAULT="${INSTALL_VAULT:-${NICO_INSTALL_VAULT:-true}}"
+    [[ "${NICO_SKIP_VAULT:-false}" == "true" ]] && INSTALL_VAULT=false
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --skip-core)      SKIP_CORE=true ;;
@@ -99,18 +132,33 @@ if ! ${_SOURCED}; then
             --install-dpf)    INSTALL_DPF=true ;;
             --skip-rms)       INSTALL_RMS=false ;;
             --install-rms)    INSTALL_RMS=true ;;
+            --skip-vault)     INSTALL_VAULT=false ;;
+            --install-vault)  INSTALL_VAULT=true ;;
             -y|--yes)         AUTO_YES=true ;;
+            --ignore-preflight-errors) IGNORE_PREFLIGHT_ERRORS=true ;;
             --core-values)    CORE_VALUES="$2"; shift ;;
             --metallb-config) METALLB_CONFIG="$2"; shift ;;
             *) ;;  # ignore unknown args when run standalone
         esac
         shift
     done
+    # The Vault-free Core values checks run only when INSTALL_VAULT is exactly
+    # false, so a misspelt value must not silently pass as "install Vault".
+    # setup.sh validates the same way before sourcing this file.
+    case "${INSTALL_VAULT}" in
+        true|false) ;;
+        *) echo "ERROR: INSTALL_VAULT (or NICO_INSTALL_VAULT) must be true or false (got '${INSTALL_VAULT}')." >&2; exit 1 ;;
+    esac
+    case "${NICO_SKIP_VAULT:-false}" in
+        true|false) ;;
+        *) echo "ERROR: NICO_SKIP_VAULT must be true or false (got '${NICO_SKIP_VAULT}')." >&2; exit 1 ;;
+    esac
 fi
 
 ERRORS=()
 WARNINGS=()
-# Errors that neither -y nor answering y at the prompt can skip.
+NICO_CORE_IMAGE_NAME="${NICO_CORE_IMAGE_NAME:-nico}"
+# Errors that --ignore-preflight-errors cannot skip.
 BLOCKING_ERRORS=()
 
 _CORE_VALUES_CFG="${CORE_VALUES:-${SCRIPT_DIR}/values/nico-core.yaml}"
@@ -228,6 +276,7 @@ _curl_registry_manifest() {
 _validate_image_manifest_access() {
     local _image_ref="$1"
     local _label="$2"
+    local _not_found_hint="${3:-}"
     local _image_no_tag _tag _registry _repo _url
     local _header_file _err_file _token_file
     local _http_code _curl_rc _stderr
@@ -368,9 +417,9 @@ _validate_image_manifest_access() {
             ;;
         404)
             if [[ -n "${_host_secret}" ]]; then
-                ERRORS+=("${_label} '${_image_ref}' was not found (HTTP 404) - check NICO_IMAGE_REGISTRY, NICO_CORE_IMAGE_TAG, and repository access")
+                ERRORS+=("${_label} '${_image_ref}' was not found (HTTP 404) - check NICO_IMAGE_REGISTRY, NICO_CORE_IMAGE_TAG, and repository access${_not_found_hint}")
             else
-                WARNINGS+=("${_label} '${_image_ref}' was not found (HTTP 404); setup may still work if the image is preloaded")
+                WARNINGS+=("${_label} '${_image_ref}' was not found (HTTP 404); setup may still work if the image is preloaded${_not_found_hint}")
             fi
             ;;
         5??)
@@ -396,8 +445,9 @@ _validate_nico_core_image_access() {
         return
     fi
 
-    _core_image_ref="${NICO_IMAGE_REGISTRY%/}/nvmetal-carbide:${NICO_CORE_IMAGE_TAG}"
-    _validate_image_manifest_access "${_core_image_ref}" "Rendered NICo Core image"
+    _core_image_ref="${NICO_IMAGE_REGISTRY%/}/${NICO_CORE_IMAGE_NAME}:${NICO_CORE_IMAGE_TAG}"
+    _validate_image_manifest_access "${_core_image_ref}" "Rendered NICo Core image" \
+        "; check NICO_CORE_IMAGE_NAME (nvmetal-carbide in registries that use the legacy Core image name)"
 
     if [[ -f "${_CORE_VALUES_CFG}" ]]; then
         while IFS= read -r _literal_image_ref; do
@@ -458,6 +508,12 @@ if [[ -n "${NICO_IMAGE_REGISTRY:-}" ]] && [[ "${NICO_IMAGE_REGISTRY}" =~ ^https?
     ERRORS+=("NICO_IMAGE_REGISTRY must not include a protocol prefix — remove 'https://' or 'http://'")
 fi
 
+# NICO_CORE_IMAGE_NAME is one repository path component under NICO_IMAGE_REGISTRY.
+if [[ "${SKIP_CORE:-false}" != "true" ]] && \
+   [[ ! "${NICO_CORE_IMAGE_NAME}" =~ ^[a-z0-9][a-z0-9._-]*$ ]]; then
+    ERRORS+=("NICO_CORE_IMAGE_NAME='${NICO_CORE_IMAGE_NAME}' is not a valid image name — use one lowercase path component without a tag (e.g. nico or nvmetal-carbide)")
+fi
+
 # NICO_SITE_UUID must be a valid UUID if set (used as Temporal namespace + CLUSTER_ID)
 if [[ -n "${NICO_SITE_UUID:-}" ]]; then
     if [[ ! "${NICO_SITE_UUID}" =~ ${_UUID_RE} ]]; then
@@ -476,6 +532,91 @@ fi
 if [[ -n "${KUBECONFIG:-}" && ! -f "${KUBECONFIG}" ]]; then
     ERRORS+=("KUBECONFIG='${KUBECONFIG}' does not exist — check the path to your cluster kubeconfig")
 fi
+
+# Prints nico-dhcp.config.kea.hookParameters.nameservers from core values file
+# $1. Prints nothing when the file or value is missing.
+_kea_nameservers() {
+    [[ -f "$1" ]] && command -v python3 &>/dev/null || return 0
+    python3 - "$1" <<'PY' 2>/dev/null || true
+import sys, yaml
+v = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
+for k in ("nico-dhcp", "config", "kea", "hookParameters", "nameservers"):
+    v = v.get(k) if isinstance(v, dict) else None
+print(v if isinstance(v, str) else "")
+PY
+}
+
+# Prints $1 with commas and runs of white space turned into single spaces.
+_space_separated() {
+    local _parts
+    read -r -a _parts <<< "${1//[,[:space:]]/ }"
+    echo "${_parts[*]:-}"
+}
+
+# Release line of the DPF operator in dpf-versions.toml, and the only other
+# line that operator upgrades from (LastReleasedDPFGAVersion in
+# NVIDIA/doca-platform internal/release/version.go). Update both with
+# dpf-versions.toml. tests/dpf-versions_test.sh checks only the first.
+_DPF_PINNED_LINE="30.0"
+_DPF_UPGRADE_SOURCE_LINE="26.8"
+
+# Sets _DPF_TARGET_TAG to the operator image tag setup.sh installs:
+# NICO_DPF_IMAGE_TAG, or the version in dpf-versions.toml, which needs a TOML
+# parser. Records an error and leaves it empty when that cannot be read.
+_resolve_dpf_target_tag() {
+    local _version
+    _DPF_TARGET_TAG="${NICO_DPF_IMAGE_TAG:-}"
+    [[ -z "${_DPF_TARGET_TAG}" ]] || return 0
+    if command -v python3 &>/dev/null \
+        && _version="$(python3 "${SCRIPT_DIR}/read-dpf-version.py" 2>/dev/null)"; then
+        _DPF_TARGET_TAG="v${_version}"
+    else
+        ERRORS+=("DPF requires python3 with a TOML parser (Python 3.11 or later, or the tomli package) to read the default operator image tag from dpf-versions.toml - install one, set NICO_DPF_IMAGE_TAG, or pass --skip-dpf")
+    fi
+    return 0
+}
+
+# Prints "<name>:<status.version>" of the DPFOperatorConfig (the version part
+# may be empty), or nothing when the CRD or the object is absent. Fails when
+# the cluster cannot be read.
+_dpf_installed_version() {
+    local _crd
+    _crd="$(kubectl get crd dpfoperatorconfigs.operator.dpu.nvidia.com \
+        --ignore-not-found -o name 2>/dev/null)" || return 1
+    [[ -n "${_crd}" ]] || return 0
+    kubectl get dpfoperatorconfigs.operator.dpu.nvidia.com dpfoperatorconfig \
+        -n dpf-operator-system --ignore-not-found \
+        -o jsonpath='{.metadata.name}:{.status.version}' 2>/dev/null
+}
+
+# Records an error when the installed DPF operator is on a release line that
+# the operator this run installs ($1, its image tag) does not upgrade from.
+# Warns when the installed version cannot be read, when the DPFOperatorConfig
+# reports no status.version, or when it reports a prerelease of $1, which
+# nico-api treats as below it. A tag on another release line, or without a
+# release, is left to that operator's own validation.
+_check_dpf_upgrade_source() {
+    local _target="$1" _state _installed
+    [[ "${_target#v}" == "${_DPF_PINNED_LINE}."* ]] || return 0
+    if ! _state="$(_dpf_installed_version)"; then
+        WARNINGS+=("Could not read DPFOperatorConfig dpf-operator-system/dpfoperatorconfig to check the installed DPF version - the ${_target} operator upgrades only from v${_DPF_UPGRADE_SOURCE_LINE}.x and v${_DPF_PINNED_LINE}.x (docs/manuals/upgrade.md, section \"DPF Upgrade Source\")")
+        return 0
+    fi
+    [[ -n "${_state}" ]] || return 0
+    _installed="${_state#*:}"
+    if [[ -z "${_installed}" ]]; then
+        WARNINGS+=("DPFOperatorConfig dpf-operator-system/dpfoperatorconfig has no status.version, so the installed DPF version cannot be checked - the ${_target} operator upgrades only from v${_DPF_UPGRADE_SOURCE_LINE}.x and v${_DPF_PINNED_LINE}.x (docs/manuals/upgrade.md, section \"DPF Upgrade Source\")")
+        return 0
+    fi
+    case "${_installed#v}" in
+        "${_target#v}-"*)
+            WARNINGS+=("DPFOperatorConfig dpf-operator-system/dpfoperatorconfig reports DPF ${_installed} (status.version), a prerelease of ${_target} - nico-api treats a prerelease as below ${_target} by semver precedence and does not start on it, so the ${_target} operator must finish its upgrade first (docs/manuals/upgrade.md, section \"DPF Upgrade Source\")")
+            return 0 ;;
+        "${_DPF_PINNED_LINE}."* | "${_DPF_UPGRADE_SOURCE_LINE}."*) return 0 ;;
+    esac
+    ERRORS+=("DPFOperatorConfig dpf-operator-system/dpfoperatorconfig reports DPF ${_installed} (status.version). The ${_target} operator that setup.sh installs upgrades only from v${_DPF_UPGRADE_SOURCE_LINE}.x and v${_DPF_PINNED_LINE}.x. A DPF older than v${_DPF_UPGRADE_SOURCE_LINE}.x would stay at its version and nico-api would not start - in that case upgrade DPF to v${_DPF_UPGRADE_SOURCE_LINE}.x first (docs/manuals/upgrade.md, section \"DPF Upgrade Source\")")
+    return 0
+}
 
 # A phase that installs from a pinned helm-prereqs/<name> submodule needs git
 # and a record of the pinned commit: the gitlink in a git checkout of this
@@ -526,10 +667,20 @@ if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
     fi
     command -v envsubst &>/dev/null || \
         ERRORS+=("DPF requires 'envsubst' (gettext) to render DPF manifests — install it, or pass --skip-dpf")
+    _resolve_dpf_target_tag
     [[ -z "${NICO_DPF_DPU_INTERFACE:-}" ]] && \
         ERRORS+=("NICO_DPF_DPU_INTERFACE is not set    (controller interface for the DPU cluster keepalived VIP; required unless --skip-dpf)")
     [[ -z "${NICO_DPF_DPU_CLUSTER_VIP:-}" ]] && \
         ERRORS+=("NICO_DPF_DPU_CLUSTER_VIP is not set    (VIP the DPUs use to reach their control plane; required unless --skip-dpf)")
+    # The DPU cluster CoreDNS otherwise forwards to the host node's resolv.conf,
+    # which usually does not serve the .forge zone. Default to the DHCP resolver.
+    # Kept in a private variable so that sourcing this file does not turn the
+    # default into an override in the operator's shell.
+    _DPF_COREDNS_UPSTREAM="$(_space_separated "${NICO_DPF_COREDNS_UPSTREAM:-}")"
+    [[ -n "${_DPF_COREDNS_UPSTREAM}" ]] || \
+        _DPF_COREDNS_UPSTREAM="$(_space_separated "$(_kea_nameservers "${_CORE_VALUES_CFG}")")"
+    [[ -z "${_DPF_COREDNS_UPSTREAM}" ]] && \
+        ERRORS+=("NICO_DPF_COREDNS_UPSTREAM is not set and no nico-dhcp.config.kea.hookParameters.nameservers value was found in ${_CORE_VALUES_LABEL} - set nameservers there (reading the file needs python3 with PyYAML), pass --core-values <file>, or export NICO_DPF_COREDNS_UPSTREAM    (resolver serving .forge for the DPU cluster CoreDNS; required unless --skip-dpf)")
     if [[ -z "${NICO_DPF_NGC_API_KEY:-${REGISTRY_PULL_SECRET:-}}" ]]; then
         WARNINGS+=("NICO_DPF_NGC_API_KEY / REGISTRY_PULL_SECRET not set — the DPF operator + public DOCA images still pull anonymously, but the Argo repo secrets are skipped, so the private NICo DPUService charts (carbide) won't authenticate unless you mirror/build them into your own registry")
     fi
@@ -1029,6 +1180,171 @@ if [[ "${SKIP_CORE:-false}" != "true" && -f "${_CORE_VALUES_CFG}" ]]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# 3c. Validate Core values for --skip-dpf before the deployment phases.
+# The renderer checks the same YAML, TOML, and parser dependencies used in phase 6.
+# ---------------------------------------------------------------------------
+_check_skip_dpf_core_values() {
+    local _skip_dpf_checks
+    if ! _skip_dpf_checks="$(python3 "${SCRIPT_DIR}/render-skip-dpf-values.py" "${_CORE_VALUES_CFG}" /dev/null 2>&1)"; then
+        BLOCKING_ERRORS+=("${_CORE_VALUES_LABEL}: ${_skip_dpf_checks}")
+    fi
+}
+if [[ "${INSTALL_DPF:-true}" == "false" && "${SKIP_CORE:-false}" != "true" && -f "${_CORE_VALUES_CFG}" ]]; then
+    _check_skip_dpf_core_values
+fi
+
+# ---------------------------------------------------------------------------
+# 3d. --skip-vault: nothing in the Core values may make nico-api build a Vault
+#     client. setup.sh sets global.certificate.issuerRef (site-issuer, kind
+#     ClusterIssuer, group cert-manager.io), both cert-manager flags, and
+#     nico-api.vault.enabled=false; the checker
+#     covers what those --set values do not reach: the site TOML's [secrets]
+#     section (absent means the Vault credential store), Transit KMS
+#     providers, [certificates] flags set to false in the site TOML, issuer
+#     references to vault-nico-issuer below the top level, and
+#     nico-api.vaultClusterInfo. It needs python3 with PyYAML and a TOML
+#     parser (3.11 tomllib or the tomli package): the [secrets] section must
+#     be read, so a missing parser is an error here, not a warning.
+#     Findings block setup even with --ignore-preflight-errors: continuing would drop the Vault
+#     ConfigMap and Secrets from nico-prereqs in phase 5 and crash-loop
+#     nico-api until the phase 6 --wait times out, taking an existing
+#     Vault site down.
+# ---------------------------------------------------------------------------
+_check_vault_free_core_values() {
+    local _vault_free_checks _check
+    if ! command -v python3 &>/dev/null; then
+        BLOCKING_ERRORS+=("--skip-vault preflight requires python3 with PyYAML and a TOML parser (python3 3.11 or the tomli package) to check ${_CORE_VALUES_LABEL} — install them before running setup.sh")
+        return 0
+    fi
+    if _vault_free_checks="$(python3 "${SCRIPT_DIR}/check-vault-free.py" "${_CORE_VALUES_CFG}" 2>&1)"; then
+        while IFS= read -r _check; do
+            case "${_check}" in
+                "ERROR: "*) BLOCKING_ERRORS+=("${_CORE_VALUES_LABEL}: ${_check#ERROR: }") ;;
+                "WARNING: "*) WARNINGS+=("${_CORE_VALUES_LABEL}: ${_check#WARNING: }") ;;
+            esac
+        done <<< "${_vault_free_checks}"
+    else
+        BLOCKING_ERRORS+=("${_CORE_VALUES_LABEL}: ${_vault_free_checks}")
+    fi
+    return 0
+}
+if [[ "${INSTALL_VAULT:-true}" == "false" && "${SKIP_CORE:-false}" != "true" && -f "${_CORE_VALUES_CFG}" ]]; then
+    _check_vault_free_core_values
+fi
+
+# Prints the legacy PSM/NSM hook resources that cleanup-legacy-flow-managers.sh
+# removes, one per line, probing the same resource names and namespaces as that
+# script. Returns 1 when a probe failed, so the caller can tell "none" from
+# "unknown"; the names found by the other probes are still printed.
+_legacy_flow_manager_markers() {
+    local _rc=0 _found
+    _found="$(kubectl get job/flow-vault-tokens serviceaccount/flow-vault-tokens-sa \
+        -n "${NICO_SYSTEM_NS:-nico-system}" --ignore-not-found -o name 2>/dev/null)" || _rc=1
+    printf '%s\n' "${_found}"
+    _found="$(kubectl get secret/psm-vault-token secret/nsm-vault-token \
+        -n "${NICO_FLOW_NAMESPACE:-flow}" --ignore-not-found -o name 2>/dev/null)" || _rc=1
+    printf '%s\n' "${_found}"
+    _found="$(kubectl get clusterrole/flow-vault-tokens-writer \
+        clusterrolebinding/flow-vault-tokens-writer --ignore-not-found -o name 2>/dev/null)" || _rc=1
+    printf '%s\n' "${_found}"
+    return "${_rc}"
+}
+
+# --skip-vault with legacy PSM/NSM hook resources: their cleanup
+# (cleanup-legacy-flow-managers.sh, after the Core phase) revokes Vault tokens
+# through vaultroottoken and vault-0, so it needs Vault. Report the markers
+# here, before any mutation, instead of stopping setup after phase 6; the
+# cleanup script keeps its own guard as the backstop. Needs the cluster.
+# Blocking: --ignore-preflight-errors cannot skip it, because the run would mutate the cluster
+# and then stop on the same markers after the Core phase.
+_check_skip_vault_legacy_flow_managers() {
+    local _markers _rc=0
+    [[ "${INSTALL_VAULT:-true}" == "false" ]] || return 0
+    _markers="$(_legacy_flow_manager_markers)" || _rc=$?
+    _markers="$(printf '%s\n' "${_markers}" | sed '/^$/d' | paste -sd ' ' -)"
+    if [[ -n "${_markers}" ]]; then
+        BLOCKING_ERRORS+=("--skip-vault: legacy PSM/NSM hook resources exist (${_markers}) and their cleanup revokes Vault tokens, so it needs Vault — run setup.sh once with Vault installed before using --skip-vault (see helm-prereqs/README.md, section \"Installing without Vault\")")
+    elif (( _rc != 0 )); then
+        WARNINGS+=("--skip-vault: could not inspect the legacy PSM/NSM hook resources (job/flow-vault-tokens, secret/psm-vault-token, clusterrole/flow-vault-tokens-writer and their companions); if they exist, cleanup-legacy-flow-managers.sh stops setup after the Core phase because their cleanup needs Vault")
+    fi
+    return 0
+}
+
+# Prints every Vault consumer in the cluster, one per line:
+#   deployment/<namespace>/<name> (<references>)        a Deployment in the NICo
+#       namespace that references Vault, by VAULT_ADDR or by the nico-prereqs
+#       Vault Secrets and ConfigMap (_vault_deployment_references in
+#       vault-consumers.sh, which health-check.sh uses too; no Deployment name
+#       is assumed)
+#   certificate/<namespace>/<name> (vault-nico-issuer)  a cert-manager Certificate
+#       issued by the Vault PKI ClusterIssuer, which renews through the
+#       cert-manager Vault-auth ServiceAccount and token
+# Returns 1 when a probe failed (the error goes to stderr), so callers never
+# read a failure as "no consumers". A cluster without the cert-manager CRDs has no
+# Certificates. Used by setup.sh (phase 5 and the end of the run) and preflight 4f;
+# health-check.sh mirrors the Certificate probe.
+_vault_consumers() {
+    local _rc=0 _out _name _references _ref _issuer _errfile
+    local _ns="${NICO_SYSTEM_NS:-nico-system}"
+    if _out="$(_vault_deployment_references "${_ns}")"; then
+        while read -r _name _references; do
+            if [[ -n "${_name}" && -n "${_references}" ]]; then
+                printf 'deployment/%s/%s (%s)\n' "${_ns}" "${_name}" "${_references}"
+            fi
+        done <<< "${_out}"
+    else
+        _rc=1
+    fi
+    _errfile="$(mktemp)"
+    if _out="$(kubectl get certificates.cert-manager.io -A \
+            -o jsonpath='{range .items[*]}{.metadata.namespace}{"/"}{.metadata.name}{" "}{.spec.issuerRef.name}{"\n"}{end}' 2>"${_errfile}")"; then
+        while read -r _ref _issuer; do
+            if [[ -n "${_ref}" && "${_issuer}" == "vault-nico-issuer" ]]; then
+                printf 'certificate/%s (vault-nico-issuer)\n' "${_ref}"
+            fi
+        done <<< "${_out}"
+    elif grep -qE "doesn't have a resource type|no matches for kind|could not find the requested resource" "${_errfile}"; then
+        : # cert-manager is not installed, so there are no Certificates
+    else
+        cat "${_errfile}" >&2
+        _rc=1
+    fi
+    rm -f "${_errfile}"
+    return "${_rc}"
+}
+
+# --skip-vault consumers that this run does not redeploy: Core (--skip-core),
+# Flow and the site-agent (--skip-rest), RMS (--skip-rms), or any Certificate
+# outside those releases. setup.sh keeps the Vault resources in nico-prereqs
+# until none of them references Vault, so the run changes less than the flags
+# suggest. A warning, not an error: the run is safe. Needs the cluster.
+_check_skip_vault_consumers_not_redeployed() {
+    local _consumers _consumer _kept=""
+    local _core_ns="${NICO_SYSTEM_NS:-nico-system}" _flow_ns="${NICO_FLOW_NAMESPACE:-flow}" _rms_ns="${_RMS_NS:-rack-manager}"
+    [[ "${INSTALL_VAULT:-true}" == "false" ]] || return 0
+    if ! _consumers="$(_vault_consumers)"; then
+        WARNINGS+=("--skip-vault: could not inspect the Vault consumers (Deployments in ${_core_ns} and cert-manager Certificates); setup.sh stops before phase 5 while that query fails, because it keeps the Vault resources in nico-prereqs for any consumer that still references Vault")
+        return 0
+    fi
+    while IFS= read -r _consumer; do
+        [[ -n "${_consumer}" ]] || continue
+        case "${_consumer}" in
+            "deployment/${_core_ns}/"*|"certificate/${_core_ns}/"*)
+                if [[ "${SKIP_CORE:-false}" != "true" ]]; then continue; fi ;;
+            "certificate/${_flow_ns}/"*|"certificate/nico-rest/"*)
+                if [[ "${SKIP_REST:-false}" != "true" ]]; then continue; fi ;;
+            "certificate/${_rms_ns}/"*)
+                if [[ "${INSTALL_RMS:-true}" == "true" ]]; then continue; fi ;;
+        esac
+        _kept="${_kept}${_kept:+, }${_consumer}"
+    done <<< "${_consumers}"
+    if [[ -n "${_kept}" ]]; then
+        WARNINGS+=("--skip-vault: these still reference Vault and this run does not redeploy them: ${_kept}; the Vault resources stay in nico-prereqs until they are migrated (redeployed without Vault, or their Certificates reissued from site-issuer)")
+    fi
+    return 0
+}
+
 # Keep the prerequisite-only empty-pool check independent of Python when Core is skipped.
 # Core installs validate both address families from parsed pools above.
 if [[ "${SKIP_CORE:-false}" == "true" && -f "${_METALLB_CFG}" && ! -d "${_METALLB_CFG}" ]]; then
@@ -1046,7 +1362,7 @@ if [[ -f "${_SITE_VALUES_CFG}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 3c. IPv4-only DPF VIP and Kea DHCP hook IP validation.
+# 3d. IPv4-only DPF VIP and Kea DHCP hook IP validation.
 #     External Service VIPs and MetalLB pool syntax are checked above for both families.
 # ---------------------------------------------------------------------------
 _ip2int() { local a b c d; IFS=. read -r a b c d <<<"$1"; echo $(( (a<<24)+(b<<16)+(c<<8)+d )); }
@@ -1212,6 +1528,36 @@ if [[ "${_CLUSTER_REACHABLE}" == "true" ]]; then
     fi
 
     # -----------------------------------------------------------------------
+    # 4d. --skip-vault on a cluster that runs Vault. setup.sh never uninstalls
+    #     Vault: the vault release keeps running, and the Vault resources stay
+    #     in the nico-prereqs release until no Deployment in nico-system or
+    #     cert-manager Certificate references Vault (_vault_consumers), so
+    #     credentials, KEK wrapping, and certificate issuance must have been
+    #     moved off Vault beforehand.
+    # -----------------------------------------------------------------------
+    if [[ "${INSTALL_VAULT:-true}" == "false" ]] && \
+       kubectl get statefulset vault -n "${VAULT_NS:-vault}" >/dev/null 2>&1; then
+        WARNINGS+=("--skip-vault: a vault StatefulSet is running in namespace ${VAULT_NS:-vault}; setup leaves it running and keeps the Vault resources in the nico-prereqs release until no Deployment in nico-system or cert-manager Certificate references Vault, then removes them — credentials, KEK wrapping, and certificate issuance must already have been moved off Vault (see helm-prereqs/README.md, section \"Installing without Vault\")")
+    fi
+
+    # -----------------------------------------------------------------------
+    # 4e. --skip-vault with legacy PSM/NSM hook resources (see the function).
+    # -----------------------------------------------------------------------
+    _check_skip_vault_legacy_flow_managers
+
+    # -----------------------------------------------------------------------
+    # 4f. --skip-vault consumers this run does not redeploy (see the function).
+    # -----------------------------------------------------------------------
+    _check_skip_vault_consumers_not_redeployed
+
+    # -----------------------------------------------------------------------
+    # 4g. DPF upgrade source (see the function).
+    # -----------------------------------------------------------------------
+    if [[ "${INSTALL_DPF:-true}" == "true" ]]; then
+        _check_dpf_upgrade_source "${_DPF_TARGET_TAG:-}"
+    fi
+
+    # -----------------------------------------------------------------------
     # 5. Node resources — at least 3 schedulable nodes required
     # -----------------------------------------------------------------------
     _schedulable=$(kubectl get nodes -o json 2>/dev/null | jq -r '
@@ -1226,7 +1572,9 @@ if [[ "${_CLUSTER_REACHABLE}" == "true" ]]; then
     _total=$(kubectl get nodes --no-headers 2>/dev/null | wc -l | tr -d '[:space:]')
 
     if [[ "${_schedulable}" -lt 3 ]]; then
-        ERRORS+=("Only ${_schedulable}/${_total} nodes are schedulable (Ready + untainted) — at least 3 required for HA Vault and Postgres")
+        _ha_stores="HA Vault and Postgres"
+        [[ "${INSTALL_VAULT:-true}" == "false" ]] && _ha_stores="HA Postgres"
+        ERRORS+=("Only ${_schedulable}/${_total} nodes are schedulable (Ready + untainted) — at least 3 required for ${_ha_stores}")
     fi
 
     # -----------------------------------------------------------------------
@@ -1552,25 +1900,15 @@ if [[ ${#ERRORS[@]} -eq 0 ]]; then
     if ${_SOURCED}; then return 0; else exit 0; fi
 fi
 
-# Hard errors — default abort
+# Hard errors require an explicit override; database safety errors always abort.
 if [[ ${#BLOCKING_ERRORS[@]} -gt 0 ]]; then
-    echo "  The database errors above stop setup, even with -y. Fix them and re-run setup.sh."
+    echo "  Some errors above block setup even with --ignore-preflight-errors. Fix them and re-run setup.sh."
     if ${_SOURCED}; then return 1; else exit 1; fi
 fi
-if [[ "${AUTO_YES:-false}" == "true" ]]; then
-    echo "  Errors above noted — continuing (-y flag set). Things may fail."
+if [[ "${IGNORE_PREFLIGHT_ERRORS:-false}" == "true" ]]; then
+    echo "  Errors above ignored — continuing (--ignore-preflight-errors set). Setup may fail."
     if ${_SOURCED}; then return 0; else exit 0; fi
 fi
 
-echo ""
-echo "  The issues above will likely cause setup to fail."
-echo ""
-read -r -p "  ➤  Continue anyway at your own risk? [y/N]: " _reply
-echo ""
-if [[ "${_reply:-N}" =~ ^[Yy]$ ]]; then
-    echo "  Continuing — good luck."
-    if ${_SOURCED}; then return 0; else exit 0; fi
-fi
-
-echo "  Fix the issues above and re-run setup.sh."
+echo "  Fix the errors above and re-run setup.sh, or pass --ignore-preflight-errors to continue explicitly."
 if ${_SOURCED}; then return 1; else exit 1; fi

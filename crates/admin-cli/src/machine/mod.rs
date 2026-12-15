@@ -27,6 +27,7 @@ mod nvlink_info;
 mod positions;
 mod reboot;
 mod show;
+mod states;
 
 #[cfg(test)]
 mod tests;
@@ -45,7 +46,11 @@ use crate::cfg::dispatch::Dispatch;
 #[derive(Parser, Debug, Dispatch)]
 pub(crate) enum Cmd {
     #[clap(about = "Display Machine information")]
+    #[command(defer = crate::cfg::cli_options::show_sort_by)]
     Show(show::Args),
+    #[clap(about = "Display machine lifecycle states without full records")]
+    #[command(defer = crate::cfg::cli_options::show_sort_by)]
+    States(states::Args),
     // Hidden: the view moved to the top-level `boot-interface show`. This
     // variant keeps `machine boot-interfaces` parsing for existing scripts and
     // runs the exact same handler (the payload type is the new command's Args).

@@ -6,7 +6,7 @@
 //! A BMC serving fixed Redfish documents, for driver tests shaped after
 //! recorded hardware rather than a whole simulated machine.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::Router;
@@ -15,7 +15,7 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bmc_mock::test_support::TestBmc;
 use bmc_mock::test_support::axum_http_client::{AxumRouterHttpClient, RecordedRequest};
-use bmc_platform::{ManagerIdentity, OpCx, PlatformIdentity, SystemIdentity};
+use bmc_platform::{FixedBiosSettings, ManagerIdentity, OpCx, PlatformIdentity, SystemIdentity};
 use nv_redfish::ServiceRoot;
 use nv_redfish::bmc_http::{BmcCredentials, CacheSettings, HttpBmc};
 use serde_json::{Value, json};
@@ -28,6 +28,24 @@ pub(crate) struct FixtureBmc {
     root: ServiceRoot<TestBmc>,
     client: AxumRouterHttpClient,
     identity: PlatformIdentity,
+}
+
+/// Resolve the same site rule combination that a driver-backed connection uses.
+pub(crate) fn power_with_restart_quirk(
+    driver: crate::Driver,
+) -> (
+    crate::SelectedDrivers<TestBmc>,
+    std::collections::BTreeSet<bmc_platform::Quirk>,
+) {
+    let custom = crate::Rule::new("site-power", [])
+        .drivers([driver])
+        .quirks([bmc_platform::Quirk::RedfishRestartCutsDpuPower]);
+    let rules = crate::rules_with_overrides([custom]).unwrap();
+    let selection = crate::Drivers::select(&rules, &PlatformIdentity::default()).unwrap();
+    (
+        crate::SelectedDrivers::resolve(&selection.drivers),
+        selection.quirks,
+    )
 }
 
 /// Builds a BMC that answers `GET` with its documents and any other method
@@ -52,8 +70,7 @@ impl Fixture {
                 }),
                 manager: Some(ManagerIdentity {
                     id: manager.to_string(),
-                    model: None,
-                    firmware: None,
+                    ..ManagerIdentity::default()
                 }),
                 ..PlatformIdentity::default()
             },
@@ -146,10 +163,17 @@ impl Fixture {
         self
     }
 
-    pub(crate) async fn build(self) -> FixtureBmc {
+    /// Expose the same documents over either in-process or real HTTP transport
+    /// so tests of reply decoding do not replace the production decoder.
+    pub(crate) fn into_router(self) -> (Router, PlatformIdentity) {
         let router = Router::new()
             .fallback(respond)
             .with_state(Arc::new(self.responses));
+        (router, self.identity)
+    }
+
+    pub(crate) async fn build(self) -> FixtureBmc {
+        let (router, identity) = self.into_router();
         let client = AxumRouterHttpClient::new(router);
         let bmc = Arc::new(HttpBmc::new(
             client.clone(),
@@ -164,7 +188,7 @@ impl Fixture {
             bmc,
             root,
             client,
-            identity: self.identity,
+            identity,
         }
     }
 }
@@ -193,6 +217,11 @@ impl FixtureBmc {
         OpCx::new(self.bmc.as_ref(), &self.root, &self.identity)
     }
 
+    /// Every request issued since the last call.
+    pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
+        self.client.take_requests()
+    }
+
     /// Every request other than `GET` issued since the last call.
     pub(crate) fn writes(&self) -> Vec<RecordedRequest> {
         self.client
@@ -216,6 +245,45 @@ pub(crate) fn path(request: &RecordedRequest) -> &str {
         .unwrap_or(&request.uri)
 }
 
+/// The value of query parameter `key` in the request URI.
+pub(crate) fn query(request: &RecordedRequest, key: &str) -> Option<String> {
+    Url::parse(&request.uri)
+        .ok()?
+        .query_pairs()
+        .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
+}
+
+pub(crate) fn assert_bios_writes_covered(
+    bmc: &FixtureBmc,
+    fixed: &FixedBiosSettings,
+    scenario: &str,
+) {
+    assert_writes_covered(&bmc.writes(), fixed, scenario);
+}
+
+pub(crate) fn assert_writes_covered(
+    writes: &[RecordedRequest],
+    fixed: &FixedBiosSettings,
+    scenario: &str,
+) {
+    let written: BTreeSet<String> = writes
+        .iter()
+        .filter(|request| path(request).contains("/Bios"))
+        .filter_map(|request| serde_json::from_slice::<Value>(&request.body).ok())
+        .filter_map(|body| body.get("Attributes")?.as_object().cloned())
+        .flat_map(|attributes| attributes.into_iter().map(|(name, _)| name))
+        .collect();
+    assert!(
+        !written.is_empty(),
+        "{scenario}: no BIOS attribute is written"
+    );
+    let uncovered: Vec<&String> = written.iter().filter(|name| !fixed.covers(name)).collect();
+    assert!(
+        uncovered.is_empty(),
+        "{scenario}: {uncovered:?} are written but not fixed: {fixed:?}"
+    );
+}
+
 async fn respond(State(responses): State<Responses>, method: Method, uri: Uri) -> Response {
     let key = (method.clone(), uri.path().to_string());
     match responses.get(&key) {
@@ -223,5 +291,23 @@ async fn respond(State(responses): State<Responses>, method: Method, uri: Uri) -
         Some((status, None)) => status.into_response(),
         None if method == Method::GET => StatusCode::NOT_FOUND.into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingIpmi {
+    pub(crate) power_resets: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl bmc_platform::IpmiOps for RecordingIpmi {
+    async fn bmc_cold_reset(&self) -> Result<(), bmc_platform::PlatformError> {
+        Ok(())
+    }
+
+    async fn chassis_power_reset(&self) -> Result<(), bmc_platform::PlatformError> {
+        self.power_resets
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     }
 }

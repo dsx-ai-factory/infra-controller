@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -22,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
 	"go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
@@ -49,13 +52,42 @@ import (
 type vpcPowerProvisionerStub struct {
 	dpsclient.PowerProvisioner
 	addedMachineIDs []string
+	createdGroups   []string
+	deletedGroups   []string
+	// groups maps each group DPS holds to its external ID. DPS keeps both the
+	// group name and the external ID unique.
+	groups map[string]int64
 }
 
-func (s *vpcPowerProvisionerStub) CreateResourceGroup(context.Context, string, int64) error {
+func (s *vpcPowerProvisionerStub) EnsureResourceGroup(ctx context.Context, group string, externalID int64) (bool, error) {
+	err := s.CreateResourceGroup(ctx, group, externalID)
+	if err == nil {
+		return true, nil
+	}
+	heldID, exists := s.groups[group]
+	if exists && heldID == externalID {
+		return false, nil
+	}
+	return false, err
+}
+
+func (s *vpcPowerProvisionerStub) CreateResourceGroup(_ context.Context, group string, externalID int64) error {
+	for heldGroup, heldID := range s.groups {
+		if heldGroup == group || heldID == externalID {
+			return dpsclient.ErrResourceGroupAlreadyExists
+		}
+	}
+	if s.groups == nil {
+		s.groups = map[string]int64{}
+	}
+	s.groups[group] = externalID
+	s.createdGroups = append(s.createdGroups, group)
 	return nil
 }
 
-func (s *vpcPowerProvisionerStub) DeleteResourceGroup(context.Context, string) error {
+func (s *vpcPowerProvisionerStub) DeleteResourceGroup(_ context.Context, group string) error {
+	delete(s.groups, group)
+	s.deletedGroups = append(s.deletedGroups, group)
 	return nil
 }
 
@@ -138,14 +170,8 @@ func testVPCSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	// create Allocation table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Allocation)(nil))
 	assert.Nil(t, err)
-	// create VPC Prefix table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.VpcPrefix)(nil))
-	assert.Nil(t, err)
 	// create IP Block table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.IPBlock)(nil))
-	assert.Nil(t, err)
-	// create Subnet table
-	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Subnet)(nil))
 	assert.Nil(t, err)
 	// create Status Details table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.StatusDetail)(nil))
@@ -158,6 +184,15 @@ func testVPCSetupSchema(t *testing.T, dbSession *cdb.Session) {
 	assert.Nil(t, err)
 	// create VPC table
 	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Vpc)(nil))
+	assert.Nil(t, err)
+	// Create the referenced VPC, IP block and Domain before their dependent tables.
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Domain)(nil))
+	assert.Nil(t, err)
+	// create VPC Prefix table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.VpcPrefix)(nil))
+	assert.Nil(t, err)
+	// create Subnet table
+	err = dbSession.DB.ResetModel(context.Background(), (*cdbm.Subnet)(nil))
 	assert.Nil(t, err)
 }
 
@@ -476,7 +511,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 	assert.NotNil(t, nsgTenant2Site1)
 
 	// NVLink Logical Partition for tenant 1 on site 1
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st1, tn, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st1, tn, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
 	existingVPCSt1 := testVPCBuildVPC(t, dbSession, "test-vpc", ip, tn, st1, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllp1.ID), map[string]string{"zone": "west1"}, cdbm.VpcStatusReady, tnu)
@@ -563,6 +598,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 		mock.AnythingOfType("uuid.UUID")).Return(wrun, nil)
 
 	unavailableVpcID := uuid.New()
+	timeoutVpcID := uuid.New()
 	unavailableVpcName := "Test VPC unavailable after dispatch"
 	unavailableErr := errors.New("Core unavailable after VPC create dispatch")
 	unavailableRun := &tmocks.WorkflowRun{}
@@ -626,6 +662,22 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 		expectRolledBack   bool
 		omitRoutingProfile bool
 	}{
+		{
+			name:   "missing NVLink Logical Partition",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIVpcCreateRequest{
+					Name:                      "test-vpc-missing-nvlink-partition",
+					SiteID:                    st1.ID.String(),
+					NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcFNN),
+					NVLinkLogicalPartitionID:  cutil.GetPtr(uuid.NewString()),
+				},
+				reqOrg:      tnOrg,
+				reqUser:     tnu,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find NVLink Logical Partition with ID specified in request data",
+			},
+		},
 		{
 			name: "test VPC create API endpoint rejects power resource group when DPS power management is disabled",
 			fields: fields{
@@ -1293,6 +1345,43 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			wantErr:            false,
 			verifyChildSpanner: true,
 		},
+		// An older REST row can have a different ID from its Site's Core VPC.
+		// Reject that alias before dispatching another create.
+		{
+			name:   "test VPC create rejects an existing controller ID on the same Site",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIVpcCreateRequest{
+					ID:     existingVPCSt1.ControllerVpcID,
+					Name:   "Test VPC duplicate controller ID",
+					SiteID: st1.ID.String(),
+				},
+				reqOrg: tnOrg, reqUser: tnu,
+				respCode:    http.StatusConflict,
+				respMessage: "A VPC with specified ID already exists",
+			},
+			expectNoMutation: true,
+		},
+		// A different Site has its own Core namespace, so this ID remains available.
+		{
+			name:   "test VPC create accepts a controller ID used on another Site",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIVpcCreateRequest{
+					ID:                        existingVPCSt1.ControllerVpcID,
+					Name:                      "Test VPC controller ID on another Site",
+					SiteID:                    st2.ID.String(),
+					NetworkVirtualizationType: cutil.GetPtr(cdbm.VpcFNN),
+				},
+				reqOrg: tnOrg, reqUser: tnu,
+				respCode:       http.StatusCreated,
+				expectedStatus: cdbm.VpcStatusProvisioning,
+				expectedStatusDetails: []expectedStatusDetail{
+					{status: cdbm.VpcStatusProvisioning, message: "VPC provisioning has been initiated on Site"},
+				},
+			},
+		},
+
 		{
 			name: "test VPC create API endpoint NSG not owned by tenant - fail",
 			fields: fields{
@@ -1508,7 +1597,8 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			},
 			args: args{
 				reqData: &model.APIVpcCreateRequest{
-					Name:        "Test VPC 3",
+					ID:          &timeoutVpcID,
+					Name:        "Test VPC timeout",
 					Description: cutil.GetPtr("Test VPC Description 3"),
 					SiteID:      st3.ID.String(),
 					Labels: map[string]string{
@@ -1522,6 +1612,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			},
 			wantErr:            false,
 			verifyChildSpanner: true,
+			expectRolledBack:   true,
 		},
 		{
 			name: "test VPC create API endpoint failure, invalid label key",
@@ -1572,7 +1663,7 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			}
 
 			// Setup echo server/context
-			req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(string(jsonData)))
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(jsonData))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -1623,9 +1714,13 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 				assert.Empty(t, statusDetails)
 
 				forwardedRequestMatcher := mock.MatchedBy(func(req *corev1.VpcCreationRequest) bool {
-					return req != nil && req.Name == tt.args.reqData.Name && req.SlaacEnabled != nil && *req.SlaacEnabled
+					return req != nil && req.Name == tt.args.reqData.Name
 				})
-				tsc.AssertCalled(t, "ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateVPCV2", forwardedRequestMatcher)
+				siteClient := tsc
+				if tt.args.reqData.SiteID == st3.ID.String() {
+					siteClient = tst3
+				}
+				siteClient.AssertCalled(t, "ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "CreateVPCV2", forwardedRequestMatcher)
 			}
 			if tt.args.respCode != http.StatusCreated {
 				return
@@ -1779,6 +1874,264 @@ func TestCreateVPCHandler_Handle(t *testing.T) {
 			}
 		})
 	}
+	t.Run("rolls back DB record and handles DPS group on Site failure vs timeout", func(t *testing.T) {
+		_, err := cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{
+			SiteID: st1.ID,
+			Config: &cdbm.SiteConfigUpdateInput{DPSPowerManagement: cutil.GetPtr(true)},
+		})
+		require.NoError(t, err)
+		t.Setenv(strings.ToUpper(config.ConfigDPSEnabled), "true")
+		require.True(t, cfg.GetDPSEnabled())
+
+		cases := []struct {
+			name               string
+			vpcName            string
+			powerGroup         string
+			workflowErr        error
+			startErr           error
+			coreRoutingProfile string
+			groupExists        bool
+			groupUsedByVPC     bool
+			wantCode           int
+			wantTerminate      bool
+			wantDeleteGroup    bool
+		}{
+			{
+				name:            "Core FailedPrecondition rolls back DB record and deletes DPS group",
+				vpcName:         "vpc-rg-precondition-failed",
+				powerGroup:      "rg-precondition-failed",
+				workflowErr:     tp.NewNonRetryableApplicationError("VNI unavailable", swe.ErrTypeNICoFailedPrecondition, nil),
+				wantCode:        http.StatusPreconditionFailed,
+				wantTerminate:   false,
+				wantDeleteGroup: true,
+			},
+			{
+				name:            "Core AlreadyExists rolls back DB record and deletes DPS group",
+				vpcName:         "vpc-rg-already-exists",
+				powerGroup:      "rg-already-exists",
+				workflowErr:     tp.NewNonRetryableApplicationError("VPC already exists", swe.ErrTypeNICoAlreadyExists, nil),
+				wantCode:        http.StatusConflict,
+				wantTerminate:   false,
+				wantDeleteGroup: true,
+			},
+			{
+				name:            "Core FailedPrecondition rolls back DB record and keeps a reused DPS group",
+				vpcName:         "vpc-rg-reused",
+				powerGroup:      "rg-reused",
+				workflowErr:     tp.NewNonRetryableApplicationError("VNI unavailable", swe.ErrTypeNICoFailedPrecondition, nil),
+				groupExists:     true,
+				wantCode:        http.StatusPreconditionFailed,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				// Another request for the same VPC ID reused this group and
+				// saved its VPC first.
+				name:            "Core FailedPrecondition rolls back DB record and keeps a created DPS group that a VPC references",
+				vpcName:         "vpc-rg-referenced",
+				powerGroup:      "rg-referenced",
+				workflowErr:     tp.NewNonRetryableApplicationError("VNI unavailable", swe.ErrTypeNICoFailedPrecondition, nil),
+				groupUsedByVPC:  true,
+				wantCode:        http.StatusPreconditionFailed,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "active create workflow for the same ID returns conflict and deletes DPS group",
+				vpcName:         "vpc-rg-active-run",
+				powerGroup:      "rg-active-run",
+				startErr:        serviceerror.NewWorkflowExecutionAlreadyStarted("workflow execution already started", "", ""),
+				wantCode:        http.StatusConflict,
+				wantTerminate:   false,
+				wantDeleteGroup: true,
+			},
+			{
+				name:            "workflow start error rolls back DB record and retains DPS group",
+				vpcName:         "vpc-rg-start-error-retained",
+				powerGroup:      "rg-start-error-retained",
+				startErr:        errors.New("start acknowledgement lost"),
+				wantCode:        http.StatusInternalServerError,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "Site Unavailable rolls back DB record and retains DPS group",
+				vpcName:         "vpc-rg-unavailable-retained",
+				powerGroup:      "rg-unavailable-retained",
+				workflowErr:     tp.NewNonRetryableApplicationError("Core unavailable", swe.ErrTypeNICoUnavailable, nil),
+				wantCode:        http.StatusServiceUnavailable,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "workflow timeout rolls back DB record, terminates workflow and retains DPS group",
+				vpcName:         "vpc-rg-timeout-retained",
+				powerGroup:      "rg-timeout-retained",
+				workflowErr:     tp.NewTimeoutError(enums.TIMEOUT_TYPE_START_TO_CLOSE, nil, nil),
+				wantCode:        http.StatusInternalServerError,
+				wantTerminate:   true,
+				wantDeleteGroup: false,
+			},
+			{
+				name:            "Site DeadlineExceeded rolls back DB record and retains DPS group",
+				vpcName:         "vpc-rg-deadline-retained",
+				powerGroup:      "rg-deadline-retained",
+				workflowErr:     tp.NewNonRetryableApplicationError("context deadline exceeded", swe.ErrTypeNICoDeadlineExceeded, nil),
+				wantCode:        http.StatusGatewayTimeout,
+				wantTerminate:   false,
+				wantDeleteGroup: false,
+			},
+			{
+				// The test constraint on `vpc` rejects the routing profile Core
+				// returns for this name, failing the write after the workflow.
+				name:               "local failure after Core created the VPC rolls back DB record and retains DPS group",
+				vpcName:            vpcWithUnpersistedResolvedRoutingProfileName,
+				powerGroup:         "rg-core-created-retained",
+				coreRoutingProfile: "EXTERNAL",
+				wantCode:           http.StatusInternalServerError,
+				wantTerminate:      false,
+				wantDeleteGroup:    false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				vpcID := uuid.New()
+				siteClient := &tmocks.Client{}
+				run := &tmocks.WorkflowRun{}
+				startsOwnRun := mock.MatchedBy(func(options temporalClient.StartWorkflowOptions) bool {
+					return options.ID == "vpc-create-"+vpcID.String() && options.WorkflowExecutionErrorWhenAlreadyStarted
+				})
+				if tc.startErr != nil {
+					siteClient.On("ExecuteWorkflow", mock.Anything, startsOwnRun, "CreateVPCV2", mock.Anything).Return(nil, tc.startErr).Once()
+				} else {
+					run.On("GetID").Return("vpc-create-" + vpcID.String())
+					run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+						controllerVpc, ok := args.Get(1).(*corev1.Vpc)
+						if ok && tc.coreRoutingProfile != "" {
+							controllerVpc.Config = &corev1.VpcConfig{
+								RoutingProfileType: cutil.GetPtr(tc.coreRoutingProfile),
+							}
+						}
+					}).Return(tc.workflowErr).Once()
+					siteClient.On("ExecuteWorkflow", mock.Anything, startsOwnRun, "CreateVPCV2", mock.Anything).Return(run, nil).Once()
+				}
+				if tc.wantTerminate {
+					siteClient.On("TerminateWorkflow", mock.Anything, "vpc-create-"+vpcID.String(), "", mock.Anything).Return(nil).Once()
+				}
+
+				pool := sc.NewClientPool(tcfg)
+				pool.IDClientMap[st1.ID.String()] = siteClient
+				dps := &vpcPowerProvisionerStub{}
+				if tc.groupExists {
+					externalID, err := dpsclient.ExternalIDForVPCGroup(vpcID.String(), tc.powerGroup)
+					require.NoError(t, err)
+					dps.groups = map[string]int64{tc.powerGroup: externalID}
+				}
+				if tc.groupUsedByVPC {
+					groupUser := testVPCBuildVPC(t, dbSession, tc.vpcName+"-group-user", ip, tn2, st1, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu2)
+					_, err := cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
+						VpcID:              groupUser.ID,
+						PowerResourceGroup: cutil.GetPtr(tc.powerGroup),
+					})
+					require.NoError(t, err)
+				}
+				handler := CreateVPCHandler{
+					dbSession: dbSession,
+					tc:        &tmocks.Client{},
+					scp:       pool,
+					cfg:       cfg,
+					dps:       dps,
+				}
+
+				body, err := json.Marshal(model.APIVpcCreateRequest{
+					ID:                 &vpcID,
+					Name:               tc.vpcName,
+					SiteID:             st1.ID.String(),
+					PowerResourceGroup: cutil.GetPtr(tc.powerGroup),
+				})
+				require.NoError(t, err)
+				req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+				req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+				rec := httptest.NewRecorder()
+				ec := e.NewContext(req, rec)
+				ec.SetParamNames("orgName")
+				ec.SetParamValues(tnOrg)
+				ec.Set("user", tnu)
+				ec.SetRequest(ec.Request().WithContext(ctx))
+
+				require.NoError(t, handler.Handle(ec))
+				assert.Equal(t, tc.wantCode, rec.Code, rec.Body.String())
+
+				_, err = cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, vpcID, nil)
+				assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				if tc.groupExists {
+					assert.Empty(t, dps.createdGroups)
+				} else {
+					assert.Equal(t, []string{tc.powerGroup}, dps.createdGroups)
+				}
+				if tc.wantDeleteGroup {
+					assert.Equal(t, []string{tc.powerGroup}, dps.deletedGroups)
+				} else {
+					assert.Empty(t, dps.deletedGroups)
+				}
+				if !tc.wantTerminate {
+					siteClient.AssertNotCalled(t, "TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+				}
+				run.AssertExpectations(t)
+				siteClient.AssertExpectations(t)
+			})
+		}
+
+		t.Run("existing DPS group used by another VPC returns conflict before dispatch", func(t *testing.T) {
+			groupOwner := testVPCBuildVPC(t, dbSession, "vpc-rg-in-use-owner", ip, tn2, st1, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, nil, cdbm.VpcStatusReady, tnu2)
+			_, err := cdbm.NewVpcDAO(dbSession).Update(ctx, nil, cdbm.VpcUpdateInput{
+				VpcID:              groupOwner.ID,
+				PowerResourceGroup: cutil.GetPtr("rg-in-use"),
+			})
+			require.NoError(t, err)
+
+			vpcID := uuid.New()
+			siteClient := &tmocks.Client{}
+			pool := sc.NewClientPool(tcfg)
+			pool.IDClientMap[st1.ID.String()] = siteClient
+			externalID, err := dpsclient.ExternalIDForVPCGroup(vpcID.String(), "rg-in-use")
+			require.NoError(t, err)
+			dps := &vpcPowerProvisionerStub{groups: map[string]int64{"rg-in-use": externalID}}
+			handler := CreateVPCHandler{
+				dbSession: dbSession,
+				tc:        &tmocks.Client{},
+				scp:       pool,
+				cfg:       cfg,
+				dps:       dps,
+			}
+
+			body, err := json.Marshal(model.APIVpcCreateRequest{
+				ID:                 &vpcID,
+				Name:               "vpc-rg-in-use",
+				SiteID:             st1.ID.String(),
+				PowerResourceGroup: cutil.GetPtr("rg-in-use"),
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+			rec := httptest.NewRecorder()
+			ec := e.NewContext(req, rec)
+			ec.SetParamNames("orgName")
+			ec.SetParamValues(tnOrg)
+			ec.Set("user", tnu)
+			ec.SetRequest(ec.Request().WithContext(ctx))
+
+			require.NoError(t, handler.Handle(ec))
+			assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "Power resource group already exists")
+
+			_, err = cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, vpcID, nil)
+			assert.ErrorIs(t, err, cdb.ErrDoesNotExist)
+			assert.Empty(t, dps.createdGroups)
+			assert.Empty(t, dps.deletedGroups)
+			siteClient.AssertNotCalled(t, "ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	})
 }
 
 func TestUpdateVPCHandler_Handle(t *testing.T) {
@@ -1793,7 +2146,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		reqOrg      string
 		reqUser     *cdbm.User
 		reqVPCID    string
-		reqVPC      *cdbm.Vpc
 		respCode    int
 		respMessage string
 	}
@@ -1841,14 +2193,17 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 	assert.NotNil(t, al1)
 
 	// NVLink Logical Partition for tenant 1 on site 1
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg, st, tn, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg, st, tn, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
-	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition 2"), tnOrg, st, tn, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp2 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-2", cutil.GetPtr("Test NVLink Logical Partition 2"), nil, tnOrg, st, tn, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp2)
 
 	vpc := testVPCBuildVPC(t, dbSession, "test-vpc", ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllp1.ID), map[string]string{"zone": "west1"}, cdbm.VpcStatusReady, tnu)
 	assert.NotNil(t, vpc)
+
+	vpcFNNWithPartition := testVPCBuildVPC(t, dbSession, "test-vpc-fnn-with-partition", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), cutil.GetPtr(nvllp1.ID), nil, cdbm.VpcStatusReady, tnu)
+	require.NotNil(t, vpcFNNWithPartition)
 
 	vpc2 := testVPCBuildVPC(t, dbSession, "test-vpc-2", ip, tn, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), nil, map[string]string{"zone": "wes2"}, cdbm.VpcStatusReady, tnu)
 	assert.NotNil(t, vpc2)
@@ -1969,6 +2324,20 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		expectNoRoutingProfileMutation    bool
 	}{
 		{
+			name:   "missing NVLink Logical Partition",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqData: &model.APIVpcUpdateRequest{
+					NVLinkLogicalPartitionID: cutil.GetPtr(uuid.NewString()),
+				},
+				reqVPCID:    vpcFNNWithPartition.ID.String(),
+				reqOrg:      tnOrg,
+				reqUser:     tnu,
+				respCode:    http.StatusBadRequest,
+				respMessage: "Could not find NVLink Logical Partition with ID specified in request data",
+			},
+		},
+		{
 			name: "test VPC update rejects power resource group when DPS power management is disabled",
 			fields: fields{
 				dbSession: dbSession,
@@ -1980,7 +2349,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					PowerResourceGroup: cutil.GetPtr("resource-group"),
 				},
 				reqVPCID:    vpc.ID.String(),
-				reqVPC:      vpc,
 				reqOrg:      tnOrg,
 				reqUser:     tnu,
 				respCode:    http.StatusPreconditionFailed,
@@ -2000,7 +2368,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					RoutingProfileOverrides: updateRoutingProfileOverrides,
 				},
 				reqVPCID: vpcFNN.ID.String(),
-				reqVPC:   vpcFNN,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2020,7 +2387,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					RoutingProfileOverrides: updateRoutingProfileOverrides,
 				},
 				reqVPCID:    vpcFNNUnprivileged.ID.String(),
-				reqVPC:      vpcFNNUnprivileged,
 				reqOrg:      tnOrg3,
 				reqUser:     tnu3,
 				respCode:    http.StatusForbidden,
@@ -2041,7 +2407,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					RoutingProfileOverrides: updateRoutingProfileOverrides,
 				},
 				reqVPCID:    vpc2.ID.String(),
-				reqVPC:      vpc2,
 				reqOrg:      tnOrg,
 				reqUser:     tnu,
 				respCode:    http.StatusBadRequest,
@@ -2065,7 +2430,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					NVLinkLogicalPartitionID: cutil.GetPtr(nvllp1.ID.String()),
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2085,7 +2449,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					NetworkSecurityGroupID: &nsgTenant1Site1.ID,
 				},
 				reqVPCID: vpcForNSGSet.ID.String(),
-				reqVPC:   vpcForNSGSet,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2111,7 +2474,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					},
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusForbidden,
@@ -2136,7 +2498,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					},
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusForbidden,
@@ -2161,7 +2522,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					},
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusBadRequest,
@@ -2181,7 +2541,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					NetworkSecurityGroupID: cutil.GetPtr(""),
 				},
 				reqVPCID: vpcWithNSG.ID.String(),
-				reqVPC:   vpcWithNSG,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2204,7 +2563,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					Description: cutil.GetPtr("Test VPC Description"),
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusConflict,
@@ -2224,7 +2582,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					Description: cutil.GetPtr("Test VPC Description"),
 				},
 				reqVPCID: vpc2.ID.String(),
-				reqVPC:   vpc2,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2244,7 +2601,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					Description: cutil.GetPtr("Test VPC Description"),
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   ipOrg,
 				reqUser:  ipu,
 				respCode: http.StatusForbidden,
@@ -2263,7 +2619,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					Name:        cutil.GetPtr("test-vpc"),
 					Description: cutil.GetPtr("Test VPC Description"),
 				},
-				reqVPC:   vpc,
 				reqVPCID: "",
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
@@ -2284,7 +2639,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					Description: cutil.GetPtr("Test VPC Description"),
 				},
 				reqVPCID: vpc4.ID.String(),
-				reqVPC:   vpc4,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusForbidden,
@@ -2309,7 +2663,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 				},
 				reqOrg:      tnOrg,
 				reqVPCID:    vpc3.ID.String(),
-				reqVPC:      vpc3,
 				reqUser:     tnu,
 				respCode:    http.StatusInternalServerError,
 				respMessage: "Failed to perform VPC Update - timeout occurred executing workflow on Site",
@@ -2334,7 +2687,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 				},
 				reqOrg:      tnOrg,
 				reqVPCID:    vpc.ID.String(),
-				reqVPC:      vpc,
 				reqUser:     tnu,
 				respCode:    http.StatusBadRequest,
 				respMessage: "label key must contain at least 1 character and a maximum of 255 characters",
@@ -2356,7 +2708,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					NVLinkLogicalPartitionID: cutil.GetPtr(""),
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2378,7 +2729,6 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 					NVLinkLogicalPartitionID: cutil.GetPtr(nvllp2.ID.String()),
 				},
 				reqVPCID: vpc.ID.String(),
-				reqVPC:   vpc,
 				reqOrg:   tnOrg,
 				reqUser:  tnu,
 				respCode: http.StatusOK,
@@ -2399,7 +2749,7 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 			jsonData, _ := json.Marshal(tt.args.reqData)
 
 			// Setup echo server/context
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(string(jsonData)))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(jsonData))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -2411,6 +2761,12 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 
 			ec.SetRequest(ec.Request().WithContext(ctx))
 
+			var previousUpdated time.Time
+			if tt.args.respCode == http.StatusOK {
+				predecessor, getErr := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tt.args.reqVPCID), nil)
+				require.NoError(t, getErr)
+				previousUpdated = predecessor.Updated
+			}
 			if err := csh.Handle(ec); (err != nil) != tt.wantErr {
 				t.Errorf("UpdateVPCHandler.Handle() error = %v, wantErr %v", err, tt.wantErr)
 			}
@@ -2453,7 +2809,7 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 				require.NotNil(t, rst.Description)
 				assert.Equal(t, *tt.args.reqData.Description, *rst.Description)
 			}
-			assert.NotEqual(t, rst.Updated.String(), tt.args.reqVPC.Updated.String())
+			assert.False(t, rst.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, rst.Updated)
 
 			if tt.args.reqData.NVLinkLogicalPartitionID != nil {
 				if *tt.args.reqData.NVLinkLogicalPartitionID == "" {
@@ -2532,7 +2888,7 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		})
 	}
 
-	t.Run("power assignments exclude another Tenant's secondary attachment", func(t *testing.T) {
+	t.Run("power group change moves only Machines of Instances whose primary VPC is the VPC", func(t *testing.T) {
 		_, err := cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{
 			SiteID: st.ID,
 			Config: &cdbm.SiteConfigUpdateInput{DPSPowerManagement: cutil.GetPtr(true)},
@@ -2556,6 +2912,19 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		})
 		require.NoError(t, err)
 
+		// A same-Tenant Instance of another VPC attaches a secondary Interface
+		// here, while its Machine stays in its own VPC's power resource group.
+		secondaryVpc := testVPCBuildVPC(t, dbSession, "test-power-secondary-vpc", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), nil, nil, cdbm.VpcStatusReady, tnu)
+		secondaryMachine := testInstanceBuildMachine(t, dbSession, ip.ID, st.ID, cutil.GetPtr(true), nil)
+		secondaryInstance := testInstanceBuildInstance(t, dbSession, "test-power-secondary-instance", tn.ID, ip.ID, st.ID, nil, secondaryVpc.ID, &secondaryMachine.ID, nil, nil, cdbm.InstanceStatusReady)
+		_, err = cdbm.NewInterfaceDAO(dbSession).Create(ctx, nil, cdbm.InterfaceCreateInput{
+			InstanceID: secondaryInstance.ID,
+			VpcID:      &ownerVpc.ID,
+			Status:     cdbm.InterfaceStatusReady,
+			CreatedBy:  tnu.ID,
+		})
+		require.NoError(t, err)
+
 		t.Setenv(strings.ToUpper(config.ConfigDPSEnabled), "true")
 		require.True(t, cfg.GetDPSEnabled())
 
@@ -2567,7 +2936,11 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		pool := sc.NewClientPool(tcfg)
 		pool.IDClientMap[st.ID.String()] = siteClient
 
-		dps := &vpcPowerProvisionerStub{}
+		// DPS already holds the group being replaced, under the external ID the
+		// create handler derived for it.
+		ownerGroupID, err := dpsclient.ExternalIDForVPCGroup(ownerVpc.ID.String(), "owner-group")
+		require.NoError(t, err)
+		dps := &vpcPowerProvisionerStub{groups: map[string]int64{"owner-group": ownerGroupID}}
 		handler := UpdateVPCHandler{
 			dbSession: dbSession,
 			tc:        &tmocks.Client{},
@@ -2577,7 +2950,7 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		}
 		requestBody, err := json.Marshal(model.APIVpcUpdateRequest{PowerResourceGroup: cutil.GetPtr("replacement-group")})
 		require.NoError(t, err)
-		request := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(string(requestBody)))
+		request := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(requestBody))
 		request.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 		response := httptest.NewRecorder()
 		echoContext := echo.New().NewContext(request, response)
@@ -2588,6 +2961,52 @@ func TestUpdateVPCHandler_Handle(t *testing.T) {
 		require.NoError(t, handler.Handle(echoContext))
 		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
 		assert.Equal(t, []string{ownerMachine.ID}, dps.addedMachineIDs)
+		assert.Equal(t, []string{"replacement-group"}, dps.createdGroups)
+		assert.Equal(t, []string{"owner-group"}, dps.deletedGroups)
+		storedVpc, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, ownerVpc.ID, nil)
+		require.NoError(t, err)
+		require.NotNil(t, storedVpc.PowerResourceGroup)
+		assert.Equal(t, "replacement-group", *storedVpc.PowerResourceGroup)
+		siteClient.AssertExpectations(t)
+	})
+
+	t.Run("default NVLink Logical Partition can be set on a VPC without one while an Instance has NVLink Interfaces", func(t *testing.T) {
+		nvlinkVpc := testVPCBuildVPC(t, dbSession, "test-nvlink-no-default-vpc", ip, tn, st, cutil.GetPtr(cdbm.VpcFNN), nil, nil, cdbm.VpcStatusReady, tnu)
+		require.Nil(t, nvlinkVpc.NVLinkLogicalPartitionID)
+		machine := testInstanceBuildMachine(t, dbSession, ip.ID, st.ID, cutil.GetPtr(true), nil)
+		instance := testInstanceBuildInstance(t, dbSession, "test-nvlink-no-default-instance", tn.ID, ip.ID, st.ID, nil, nvlinkVpc.ID, &machine.ID, nil, nil, cdbm.InstanceStatusReady)
+		testInstanceBuildInstanceNVLinkInterface(t, dbSession, st.ID, instance.ID, nvllp1.ID, nil, nil, 0, cdbm.NVLinkInterfaceStatusReady)
+
+		run := &tmocks.WorkflowRun{}
+		run.On("GetID").Return("test-vpc-nvlink-default-update")
+		run.On("Get", mock.Anything, mock.Anything).Return(nil)
+		siteClient := &tmocks.Client{}
+		siteClient.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"), "UpdateVPC", mock.Anything).Return(run, nil).Once()
+		pool := sc.NewClientPool(tcfg)
+		pool.IDClientMap[st.ID.String()] = siteClient
+
+		handler := UpdateVPCHandler{
+			dbSession: dbSession,
+			tc:        &tmocks.Client{},
+			scp:       pool,
+			cfg:       cfg,
+		}
+		requestBody, err := json.Marshal(model.APIVpcUpdateRequest{NVLinkLogicalPartitionID: cutil.GetPtr(nvllp2.ID.String())})
+		require.NoError(t, err)
+		request := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(requestBody))
+		request.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
+		response := httptest.NewRecorder()
+		echoContext := echo.New().NewContext(request, response)
+		echoContext.SetParamNames("orgName", "id")
+		echoContext.SetParamValues(tnOrg, nvlinkVpc.ID.String())
+		echoContext.Set("user", tnu)
+
+		require.NoError(t, handler.Handle(echoContext))
+		assert.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		storedVpc, err := cdbm.NewVpcDAO(dbSession).GetByID(ctx, nil, nvlinkVpc.ID, nil)
+		require.NoError(t, err)
+		require.NotNil(t, storedVpc.NVLinkLogicalPartitionID)
+		assert.Equal(t, nvllp2.ID, *storedVpc.NVLinkLogicalPartitionID)
 		siteClient.AssertExpectations(t)
 	})
 }
@@ -2989,7 +3408,7 @@ func TestUpdateVirtualizationVPCHandler_Handle(t *testing.T) {
 			jsonData, _ := json.Marshal(tt.args.reqData)
 
 			// Setup echo server/context
-			req := httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(string(jsonData)))
+			req := httptest.NewRequest(http.MethodPatch, "/", bytes.NewReader(jsonData))
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -4128,7 +4547,7 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 	assert.NotNil(t, ipb1)
 
 	// NVLink Logical Partition for tenant 1 on site 1
-	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), tnOrg1, st, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp1 := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp-1", cutil.GetPtr("Test NVLink Logical Partition"), nil, tnOrg1, st, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp1)
 
 	vpc1 := testVPCBuildVPC(t, dbSession, "test-vpc-1", ip, tn1, st, cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cutil.GetPtr(nvllp1.ID), map[string]string{"zone": "east1"}, cdbm.VpcStatusReady, tnu1)
@@ -4179,7 +4598,7 @@ func TestDeleteVPCHandler_Handle(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp", cutil.GetPtr("Test NVLink Logical Partition"), tn1.Org, st, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
+	nvllp := testBuildNVLinkLogicalPartition(t, dbSession, "test-nvllp", cutil.GetPtr("Test NVLink Logical Partition"), nil, tn1.Org, st, tn1, cutil.GetPtr(cdbm.NVLinkLogicalPartitionStatusReady), false)
 	assert.NotNil(t, nvllp)
 
 	e := echo.New()

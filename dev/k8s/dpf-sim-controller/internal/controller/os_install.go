@@ -88,8 +88,8 @@ func newOSInstaller(cfg OSInstallConfig, secrets client.Reader, namespace string
 	return &osInstaller{OSInstallConfig: cfg, secrets: secrets, ns: namespace}
 }
 
-// bmcPassword returns the shared BMC password. NICo refreshes the Secret when
-// the site credential changes, so a cached value is dropped after credentialTTL.
+// bmcPassword returns the shared BMC password. The Secret can be replaced while
+// the simulator runs, so a cached value is dropped after credentialTTL.
 func (o *osInstaller) bmcPassword(ctx context.Context) (string, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

@@ -25,7 +25,7 @@ use model::machine_validation::{
 use sqlx::PgConnection;
 
 use super::{ColumnInfo, FilterableQueryBuilder, ObjectColumnFilter};
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::machine::MachineRowLockItem;
 use crate::{ConditionalWrite, DatabaseError, DatabaseResult};
 
@@ -301,33 +301,34 @@ pub async fn create_new_run(
 /// `find` returns the discovery, cleanup, and on-demand validation runs referenced
 /// by the machine, or all its runs when `include_history` is set. Without history,
 /// a missing machine returns `NotFoundError`; other lookup errors propagate unchanged.
-pub async fn find<DB>(
+pub async fn find<DB: AsDbReader>(
     txn: &mut DB,
     machine_id: &MachineId,
     include_history: bool,
-) -> DatabaseResult<Vec<MachineValidation>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<MachineValidation>> {
     if include_history {
-        return find_by_machine_id(&mut *txn, machine_id).await;
+        return find_by_machine_id(txn.as_db_reader(), machine_id).await;
     };
-    let machine =
-        match crate::machine::find_one(&mut *txn, machine_id, MachineSearchConfig::default()).await
-        {
-            Err(err) => {
-                tracing::warn!(%machine_id, error = %err, "failed loading machine");
-                return Err(err);
-            }
-            Ok(None) => {
-                tracing::info!(%machine_id, "machine not found");
-                return Err(DatabaseError::NotFoundError {
-                    kind: "machine",
-                    id: machine_id.to_string(),
-                });
-            }
-            Ok(Some(m)) => m,
-        };
+    let machine = match crate::machine::find_one(
+        txn.as_db_reader(),
+        machine_id,
+        MachineSearchConfig::default(),
+    )
+    .await
+    {
+        Err(err) => {
+            tracing::warn!(%machine_id, error = %err, "failed loading machine");
+            return Err(err);
+        }
+        Ok(None) => {
+            tracing::info!(%machine_id, "machine not found");
+            return Err(DatabaseError::NotFoundError {
+                kind: "machine",
+                id: machine_id.to_string(),
+            });
+        }
+        Ok(Some(m)) => m,
+    };
     let discovery_machine_validation_id =
         machine.discovery_machine_validation_id.unwrap_or_default();
     let cleanup_machine_validation_id = machine.cleanup_machine_validation_id.unwrap_or_default();
@@ -335,7 +336,7 @@ where
     let on_demand_machine_validation_id =
         machine.on_demand_machine_validation_id.unwrap_or_default();
     find_by(
-        &mut *txn,
+        txn.as_db_reader(),
         ObjectColumnFilter::List(
             IdColumn,
             &[
@@ -468,6 +469,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::*;
+    use crate::TransactionVending as _;
 
     fn test_machine_id() -> MachineId {
         MachineId::from_str("fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30").unwrap()
@@ -516,7 +518,7 @@ mod tests {
     async fn completion_returns_the_updated_run_and_rejects_repeated_completion(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let id = insert_active_validation(txn.as_mut(), chrono::Utc::now(), 60, None).await?;
         let status = MachineValidationStatus {
             state: MachineValidationState::Failed,
@@ -536,7 +538,7 @@ mod tests {
         );
         txn.commit().await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         assert_eq!(
             mark_machine_validation_complete(
                 txn.as_mut(),
@@ -563,7 +565,7 @@ mod tests {
     async fn finding_current_active_run_ignores_an_older_unfinished_run(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         insert_active_validation(
             txn.as_mut(),
             chrono::Utc::now() - chrono::Duration::minutes(10),
@@ -605,7 +607,7 @@ mod tests {
     async fn mark_stale_if_active_uses_heartbeat_when_present(
         pool: sqlx::PgPool,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let now = chrono::Utc::now();
         let stale_run_timeout = std::time::Duration::from_secs(60);
         let status = MachineValidationStatus {

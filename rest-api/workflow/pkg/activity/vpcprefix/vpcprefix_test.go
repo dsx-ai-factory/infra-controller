@@ -26,6 +26,7 @@ import (
 	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -38,6 +39,81 @@ import (
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"go.temporal.io/sdk/testsuite"
 )
+
+// testVpcPrefixResizeContext limits the resize hook to one inventory call.
+type testVpcPrefixResizeContext struct{}
+
+// testVpcPrefixResizeHook replaces the selected block before acquisition and records its locked reload.
+type testVpcPrefixResizeHook struct {
+	lockID   uint64
+	blockID  uuid.UUID
+	resize   func() error
+	applied  bool
+	err      error
+	reloaded *cdbm.IPBlock
+}
+
+// BeforeQuery applies the resize before inventory takes the shared allocation key.
+// The test checks its result after the inventory transaction has unwound.
+func (h *testVpcPrefixResizeHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if ctx.Value(testVpcPrefixResizeContext{}) == h && !h.applied && strings.Contains(event.Query, fmt.Sprintf("pg_try_advisory_xact_lock(%d)", h.lockID)) {
+		h.applied = true
+		h.err = h.resize()
+	}
+	return ctx
+}
+
+// AfterQuery records the importer's successful block reload, excluding fixture and verification reads.
+func (h *testVpcPrefixResizeHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	if ctx.Value(testVpcPrefixResizeContext{}) != h || !h.applied || event.Err != nil || event.Model == nil {
+		return
+	}
+	if _, ok := event.IQuery.(*bun.SelectQuery); !ok {
+		return
+	}
+	block, ok := event.Model.Value().(*cdbm.IPBlock)
+	if ok && block.ID == h.blockID {
+		snapshot := *block
+		h.reloaded = &snapshot
+	}
+}
+
+// testVpcPrefixCleanupLockContext limits the lock probe to one cleanup call.
+type testVpcPrefixCleanupLockContext struct{}
+
+// testVpcPrefixCleanupLockHook records whether cleanup holds the allocation key when it reloads the row.
+type testVpcPrefixCleanupLockHook struct {
+	dbSession *cdb.Session
+	prefixID  uuid.UUID
+	lockID    uint64
+	observed  bool
+	err       error
+}
+
+// BeforeQuery preserves the context so the probe runs only after the row is scanned.
+func (h *testVpcPrefixCleanupLockHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+// AfterQuery probes the key from another transaction at the successful GetByID reload.
+// Assertions wait until the cleanup transaction unwinds.
+func (h *testVpcPrefixCleanupLockHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	if ctx.Value(testVpcPrefixCleanupLockContext{}) != h || h.observed || event.Err != nil || event.Model == nil {
+		return
+	}
+	if _, ok := event.IQuery.(*bun.SelectQuery); !ok {
+		return
+	}
+	prefix, ok := event.Model.Value().(*cdbm.VpcPrefix)
+	if !ok || prefix.ID != h.prefixID {
+		return
+	}
+	h.observed = true
+	h.err = cdb.WithTx(ctx, h.dbSession, func(tx *cdb.Tx) error {
+		// A single nonblocking attempt is enough to prove the lock is already held.
+		return tx.TryAcquireAdvisoryLock(ctx, h.lockID, &cdb.LockRetryOptions{Retries: cutil.GetPtr(1)})
+	})
+}
 
 // testTemporalSiteClientPool Building site client pool
 func testTemporalSiteClientPool(t *testing.T) *sc.ClientPool {
@@ -631,6 +707,10 @@ func TestManageVpcPrefix_UpdateVpcPrefixesInDB(t *testing.T) {
 			name: "auto creates, replays, and restores VPC Prefixes",
 			run:  testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores,
 		},
+		{
+			name: "updates VPC Prefix name and labels from Site",
+			run:  testManageVpcPrefixUpdateVpcPrefixesInDBUpdatesMetadataFromSite,
+		},
 	}
 	for _, test := range regressionTests {
 		t.Run(test.name, test.run)
@@ -942,6 +1022,13 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		require.NotNil(t, deleted[0].Deleted)
 		assert.Equal(t, cdbm.VpcPrefixStatusDeleting, deleted[0].Status)
 
+		// The Site reports no labels, so the ones stored before the delete must go.
+		_, err = dbSession.DB.NewUpdate().Table("vpc_prefix").
+			Set("labels = ?", cdbm.Labels{"owner": "before-delete"}).
+			Where("id = ?", controllerVpcPrefixID).
+			Exec(ctx)
+		require.NoError(t, err)
+
 		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory)
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted VPC Prefix from Site inventory")
@@ -949,6 +1036,7 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		restored, err := vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
 		require.NoError(t, err)
 		assert.Nil(t, restored.Deleted)
+		assert.Empty(t, restored.Labels)
 		assert.False(t, restored.IsMissingOnSite)
 		assert.Equal(t, cdbm.VpcPrefixStatusReady, restored.Status)
 		ipamer := cipam.NewWithStorage(ipamStorage)
@@ -1020,6 +1108,145 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 	})
 }
 
+func testManageVpcPrefixUpdateVpcPrefixesInDBUpdatesMetadataFromSite(t *testing.T) {
+	ctx := context.Background()
+	dbSession := testVpcPrefixInitDB(t)
+	defer dbSession.Close()
+	testVPCPrefixSetupSchema(t, dbSession)
+
+	providerOrg := "drift-provider-org"
+	providerUser := testVPCBuildUser(t, dbSession, uuid.NewString(), providerOrg, []string{"FORGE_PROVIDER_ADMIN"})
+	provider := testVPCSiteBuildInfrastructureProvider(t, dbSession, "drift-provider", providerOrg, providerUser)
+	tenantOrg := "drift-tenant-org"
+	tenantUser := testVPCBuildUser(t, dbSession, uuid.NewString(), tenantOrg, []string{"FORGE_TENANT_ADMIN"})
+	tenant := testVPCBuildTenant(t, dbSession, "drift-tenant", tenantOrg, tenantUser)
+	site := testVPCBuildSite(t, dbSession, provider, "drift-site", providerUser)
+	vpc := testVPCBuildVPC(t, dbSession, "drift-vpc", provider, tenant, site, cutil.GetPtr(uuid.New()), nil, tenantUser, cdbm.VpcStatusReady)
+	vpcPrefixDAO := cdbm.NewVpcPrefixDAO(dbSession)
+
+	restLabels := map[string]string{"owner": "rest"}
+	siteLabels := []*corev1.Label{{Key: "owner", Value: cutil.GetPtr("site")}}
+
+	tests := []struct {
+		name string
+		// recent leaves the row's Updated time inside the stale inventory threshold.
+		recent     bool
+		restName   string
+		restLabels map[string]string
+		siteName   string
+		siteLabels []*corev1.Label
+		wantName   string
+		wantLabels cdbm.Labels
+	}{
+		{
+			name:       "name and labels changed on Site replace the REST values",
+			restName:   "rest-prefix",
+			restLabels: restLabels,
+			siteName:   "site-prefix",
+			siteLabels: siteLabels,
+			wantName:   "site-prefix",
+			wantLabels: cdbm.Labels{"owner": "site"},
+		},
+		{
+			name:       "labels removed on Site are cleared in REST",
+			restName:   "cleared-prefix",
+			restLabels: restLabels,
+			siteName:   "cleared-prefix",
+			wantName:   "cleared-prefix",
+			wantLabels: cdbm.Labels{},
+		},
+		{
+			name:       "row changed within the stale inventory threshold is left alone",
+			recent:     true,
+			restName:   "recent-prefix",
+			siteName:   "recent-prefix-on-site",
+			siteLabels: siteLabels,
+			wantName:   "recent-prefix",
+			wantLabels: cdbm.Labels{},
+		},
+		{
+			name:       "Site name used by another VPC Prefix is not copied",
+			restName:   "conflict-prefix",
+			restLabels: restLabels,
+			siteName:   "taken-prefix",
+			siteLabels: siteLabels,
+			wantName:   "conflict-prefix",
+			wantLabels: cdbm.Labels{"owner": "site"},
+		},
+		{
+			name:       "empty Site name keeps the REST name",
+			restName:   "unnamed-on-site-prefix",
+			restLabels: restLabels,
+			siteLabels: siteLabels,
+			wantName:   "unnamed-on-site-prefix",
+			wantLabels: cdbm.Labels{"owner": "site"},
+		},
+	}
+
+	newVpcPrefix := func(name, prefix string, labels map[string]string) *cdbm.VpcPrefix {
+		created, cerr := vpcPrefixDAO.Create(ctx, nil, cdbm.VpcPrefixCreateInput{
+			Name:         name,
+			TenantOrg:    tenant.Org,
+			SiteID:       site.ID,
+			VpcID:        vpc.ID,
+			TenantID:     tenant.ID,
+			Labels:       labels,
+			Prefix:       prefix,
+			PrefixLength: 24,
+			Status:       cdbm.VpcPrefixStatusReady,
+			CreatedBy:    tenantUser.ID,
+		})
+		require.NoError(t, cerr)
+		return created
+	}
+	age := func(id uuid.UUID) {
+		_, uerr := dbSession.DB.NewUpdate().Table("vpc_prefix").
+			Set("updated = ?", time.Now().Add(-24*time.Hour)).
+			Where("id = ?", id).
+			Exec(ctx)
+		require.NoError(t, uerr)
+	}
+
+	takenPrefix := newVpcPrefix("taken-prefix", "10.89.0.0/24", nil)
+	age(takenPrefix.ID)
+	inventory := &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{{
+		Id:       &corev1.VpcPrefixId{Value: takenPrefix.ID.String()},
+		VpcId:    &corev1.VpcId{Value: vpc.ID.String()},
+		Config:   &corev1.VpcPrefixConfig{Prefix: takenPrefix.Prefix},
+		Metadata: &corev1.Metadata{Name: takenPrefix.Name},
+		Status:   &corev1.VpcPrefixStatus{TenantState: corev1.TenantState_READY},
+	}}}
+
+	ids := make([]uuid.UUID, len(tests))
+	for i, tc := range tests {
+		created := newVpcPrefix(tc.restName, fmt.Sprintf("10.%d.0.0/24", 90+i), tc.restLabels)
+		if !tc.recent {
+			age(created.ID)
+		}
+		ids[i] = created.ID
+		inventory.VpcPrefixes = append(inventory.VpcPrefixes, &corev1.VpcPrefix{
+			Id:       &corev1.VpcPrefixId{Value: created.ID.String()},
+			VpcId:    &corev1.VpcId{Value: vpc.ID.String()},
+			Config:   &corev1.VpcPrefixConfig{Prefix: created.Prefix},
+			Metadata: &corev1.Metadata{Name: tc.siteName, Labels: tc.siteLabels},
+			Status:   &corev1.VpcPrefixStatus{TenantState: corev1.TenantState_READY},
+		})
+	}
+
+	// No Site client is registered: inventory must not send REST metadata back to the Site.
+	manager := ManageVpcPrefix{dbSession: dbSession, siteClientPool: testTemporalSiteClientPool(t)}
+	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory))
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			persisted, gerr := vpcPrefixDAO.GetByID(ctx, nil, ids[i], nil)
+			require.NoError(t, gerr)
+			assert.Equal(t, tc.wantName, persisted.Name)
+			assert.Equal(t, tc.wantLabels, persisted.Labels)
+		})
+	}
+}
+
 func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testVpcPrefixInitDB(t)
@@ -1088,6 +1315,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 		wantVpcPrefix       bool
 		wantName            string
 		wantNamePref        string
+		wantLabels          cdbm.Labels
 	}{
 		{
 			name: "unknown parent VPC is rejected",
@@ -1189,10 +1417,17 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 				Config: &corev1.VpcPrefixConfig{
 					Prefix: "10.4.0.0/24",
 				},
-				Metadata: &corev1.Metadata{Name: "rest-id-parent-vpc-prefix"},
+				Metadata: &corev1.Metadata{
+					Name: "rest-id-parent-vpc-prefix",
+					Labels: []*corev1.Label{{
+						Key:   "owner",
+						Value: cutil.GetPtr("networking"),
+					}},
+				},
 			},
 			wantVpcPrefix: true,
 			wantName:      "rest-id-parent-vpc-prefix",
+			wantLabels:    cdbm.Labels{"owner": "networking"},
 		},
 		{
 			name: "ignores a more-specific TenantManaged SitePrefix without legacy IPAM",
@@ -1227,6 +1462,9 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 					assert.True(t, len(vpcPrefix.Name) > len(tt.wantNamePref))
 					assert.Equal(t, tt.wantNamePref, vpcPrefix.Name[:len(tt.wantNamePref)])
 				}
+				if tt.wantLabels != nil {
+					assert.Equal(t, tt.wantLabels, vpcPrefix.Labels)
+				}
 			} else {
 				assert.Nil(t, vpcPrefix)
 			}
@@ -1237,6 +1475,7 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 		name                    string
 		storedIPBlockStatus     string
 		createMoreSpecificBlock bool
+		resizeBeforeLock        bool
 		expectedRestore         bool
 	}{
 		{
@@ -1248,6 +1487,12 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 		{
 			name:                "undelete skips a stored IP Block that is not Ready",
 			storedIPBlockStatus: cdbm.IPBlockStatusError,
+		},
+		// Equal lengths must not fully grant a replacement block outside the reported Site CIDR.
+		{
+			name:                "undelete rechecks containment after the block is resized",
+			storedIPBlockStatus: cdbm.IPBlockStatusReady,
+			resizeBeforeLock:    true,
 		},
 	}
 
@@ -1331,8 +1576,53 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 				},
 			}
 
+			operationCtx := testCtx
+			var resizeHook *testVpcPrefixResizeHook
+			if test.resizeBeforeLock {
+				boundedCtx, cancel := context.WithTimeout(testCtx, 10*time.Second)
+				defer cancel()
+				resizeHook = &testVpcPrefixResizeHook{
+					lockID: cdbm.TenantIPBlockLockID(testTenant.ID, storedIPBlock.ID), blockID: storedIPBlock.ID,
+				}
+				resizeHook.resize = func() error {
+					// Commit a valid disjoint replacement under the same key before the importer owns it.
+					// Matching the reported /24 length exercises the full-grant branch if containment is skipped.
+					return cdb.WithTx(boundedCtx, testDBSession, func(tx *cdb.Tx) error {
+						lockErr := tx.AcquireAdvisoryLock(boundedCtx, resizeHook.lockID, false)
+						if lockErr != nil {
+							return lockErr
+						}
+						storage := ipam.NewIpamStorage(testDBSession.DB, tx.GetBunTx())
+						deleteErr := ipam.DeleteIpamEntryForIPBlock(boundedCtx, storage, storedIPBlock.Prefix, storedIPBlock.PrefixLength,
+							storedIPBlock.RoutingType, testProvider.ID.String(), testSite.ID.String())
+						if deleteErr != nil {
+							return deleteErr
+						}
+						_, updateErr := cdbm.NewIPBlockDAO(testDBSession).Update(boundedCtx, tx, cdbm.IPBlockUpdateInput{
+							IPBlockID: storedIPBlock.ID, Prefix: cutil.GetPtr("10.99.0.0"), PrefixLength: cutil.GetPtr(24),
+						})
+						if updateErr != nil {
+							return updateErr
+						}
+						_, createErr := ipam.CreateIpamEntryForIPBlock(boundedCtx, storage, "10.99.0.0", 24,
+							storedIPBlock.RoutingType, testProvider.ID.String(), testSite.ID.String())
+						return createErr
+					})
+				}
+				testDBSession.DB.AddQueryHook(resizeHook)
+				operationCtx = context.WithValue(boundedCtx, testVpcPrefixResizeContext{}, resizeHook)
+			}
+
 			testManager := ManageVpcPrefix{dbSession: testDBSession}
-			restored := testManager.createOrUpdateVpcPrefixFromSite(testCtx, testSite, controllerVpcPrefix)
+			restored := testManager.createOrUpdateVpcPrefixFromSite(operationCtx, testSite, controllerVpcPrefix)
+			if resizeHook != nil {
+				// Observe the injected commit and locked read before any verification query can run.
+				require.True(t, resizeHook.applied)
+				require.NoError(t, resizeHook.err)
+				require.NotNil(t, resizeHook.reloaded)
+				assert.Equal(t, "10.99.0.0", resizeHook.reloaded.Prefix)
+				assert.Equal(t, 24, resizeHook.reloaded.PrefixLength)
+			}
 			if !test.expectedRestore {
 				assert.Nil(t, restored)
 				deleted, _, getErr := testVpcPrefixDAO.GetAll(
@@ -1348,6 +1638,18 @@ func TestManageVpcPrefix_CreateOrUpdateVpcPrefixFromSite(t *testing.T) {
 				require.NoError(t, getErr)
 				require.Len(t, deleted, 1)
 				assert.NotNil(t, deleted[0].Deleted)
+				if test.resizeBeforeLock {
+					assert.Equal(t, cdbm.VpcPrefixStatusDeleting, deleted[0].Status)
+					stored, readErr := cdbm.NewIPBlockDAO(testDBSession).GetByID(testCtx, nil, storedIPBlock.ID, nil)
+					require.NoError(t, readErr)
+					assert.False(t, stored.FullGrant, "the replacement block must remain unclaimed")
+					namespace := ipam.GetIpamNamespaceForIPBlock(testCtx, stored.RoutingType, testProvider.ID.String(), testSite.ID.String())
+					parent, parentErr := testIPAMStorage.ReadPrefix(testCtx, "10.99.0.0/24", namespace)
+					require.NoError(t, parentErr)
+					assert.Zero(t, parent.Usage().AcquiredPrefixes)
+					_, claimErr := testIPAMStorage.ReadPrefix(testCtx, controllerVpcPrefix.Config.Prefix, namespace)
+					require.ErrorIs(t, claimErr, sql.ErrNoRows)
+				}
 				return
 			}
 			require.NotNil(t, restored)
@@ -1623,20 +1925,28 @@ func testCreateOrUpdateVpcPrefixSkipsRestoreWhenPrefixDiffers(t *testing.T) {
 	assert.Nil(t, ipamer.PrefixFrom(ctx, storedCIDR))
 }
 
+// TestManageVpcPrefix_DeleteVpcPrefixFromDB protects current ownership when cleanup uses an older inventory row.
 func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 	tests := []struct {
-		name          string
-		clearRelation bool
-		expectedError bool
+		name        string
+		change      string
+		wantError   bool
+		wantDeleted bool
+		wantClaim   bool
+		wantStatus  string
 	}{
-		{
-			name: "deletes with a loaded IP Block relation",
-		},
-		{
-			name:          "rejects a missing IP Block relation",
-			clearRelation: true,
-			expectedError: true,
-		},
+		// Cleanup must load the relation itself after acquiring the allocation lock.
+		{name: "reloads the allocation and deletes the prefix", wantDeleted: true},
+		// Legacy Deleted status still owns its IPAM claim until inventory removes the row.
+		{name: "releases a prefix in legacy Deleted status", change: "deleted status", wantDeleted: true},
+		// A previously Deleting snapshot cannot remove a row that is active again.
+		{name: "preserves a row that is no longer deleting", change: "ready", wantClaim: true, wantStatus: cdbm.VpcPrefixStatusReady},
+		// Another sweep and claimant can complete before this stale snapshot reaches the lock.
+		{name: "preserves a replacement claim after an earlier cleanup", change: "replacement", wantDeleted: true, wantClaim: true},
+		// The same UUID can return to Deleting after restoration; its newer allocation must survive an old sweep.
+		{name: "preserves a restored row that is deleting again", change: "restored", wantClaim: true, wantStatus: cdbm.VpcPrefixStatusDeleting},
+		// A shared holder distinguishes the required exclusive lock from another shared acquisition.
+		{name: "defers while the tenant block lock is held", change: "locked", wantError: true, wantClaim: true, wantStatus: cdbm.VpcPrefixStatusDeleting},
 	}
 
 	for _, test := range tests {
@@ -1680,37 +1990,148 @@ func TestManageVpcPrefix_DeleteVpcPrefixFromDB(t *testing.T) {
 				t, dbSession, "delete-vpc-prefix", site, tenant, parentVpc.ID, &ipBlock.ID,
 				&prefix, &prefixLength, cdbm.VpcPrefixStatusDeleting, tenantUser,
 			)
-			vpcPrefix, err = cdbm.NewVpcPrefixDAO(dbSession).GetByID(
-				ctx, nil, vpcPrefix.ID, []string{cdbm.IPBlockRelationName},
-			)
-			require.NoError(t, err)
-			require.NotNil(t, vpcPrefix.IPBlock)
-			require.NotNil(t, vpcPrefix.IPBlockID)
-
-			if test.clearRelation {
-				vpcPrefix.IPBlock = nil
+			require.Nil(t, vpcPrefix.IPBlock, "cleanup must reload the allocation relation")
+			manager := ManageVpcPrefix{dbSession: dbSession}
+			vpcPrefixDAO := cdbm.NewVpcPrefixDAO(dbSession)
+			// Bound the interleaving after schema and allocation fixtures are ready.
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			var replacementID uuid.UUID
+			var restoredSnapshot *cdbm.VpcPrefix
+			switch test.change {
+			case "deleted status":
+				// Cleanup of the legacy terminal status uses its current snapshot, with the claim still held.
+				vpcPrefix, err = vpcPrefixDAO.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusDeleted)})
+				require.NoError(t, err)
+			case "ready":
+				// Retain the old Deleting object while the persisted status changes.
+				_, err = vpcPrefixDAO.Update(ctx, nil, cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusReady)})
+				require.NoError(t, err)
+			case "replacement":
+				// Complete the first cleanup, then assign the exact released CIDR to another row.
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					return manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
+				})
+				require.NoError(t, err)
+				_, err = ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, nil, dbSession, ipamStorage, ipBlock, prefix)
+				require.NoError(t, err)
+				replacement := testVPCBuildVPCPrefix(t, dbSession, "replacement-vpc-prefix", site, tenant, parentVpc.ID, &ipBlock.ID, &prefix, &prefixLength, cdbm.VpcPrefixStatusReady, tenantUser)
+				replacementID = replacement.ID
+			case "restored":
+				// Finish the original deletion before restoring the same row and exact claim.
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					return manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
+				})
+				require.NoError(t, err)
+				_, err = vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					lockErr := tx.TryAcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(tenant.ID, ipBlock.ID), nil)
+					if lockErr != nil {
+						return lockErr
+					}
+					freshBlock, restoreErr := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, tx, ipBlock.ID, nil)
+					if restoreErr != nil {
+						return restoreErr
+					}
+					txStorage := ipam.NewIpamStorage(dbSession.DB, tx.GetBunTx())
+					_, restoreErr = ipam.AcquireSpecificChildIpamEntryForIPBlock(ctx, tx, dbSession, txStorage, freshBlock, prefix)
+					if restoreErr != nil {
+						return restoreErr
+					}
+					_, restoreErr = vpcPrefixDAO.Clear(ctx, tx, cdbm.VpcPrefixClearInput{VpcPrefixID: vpcPrefix.ID, Deleted: true})
+					if restoreErr != nil {
+						return restoreErr
+					}
+					_, restoreErr = vpcPrefixDAO.Update(ctx, tx, cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusReady)})
+					if restoreErr != nil {
+						return restoreErr
+					}
+					restoredSnapshot, restoreErr = vpcPrefixDAO.Update(ctx, tx, cdbm.VpcPrefixUpdateInput{VpcPrefixID: vpcPrefix.ID, Status: cutil.GetPtr(cdbm.VpcPrefixStatusDeleting)})
+					return restoreErr
+				})
+				require.NoError(t, err)
+				require.False(t, restoredSnapshot.Updated.Equal(vpcPrefix.Updated), "restoration must advance the deletion snapshot's revision")
+			case "locked":
+				lockingTx, lockErr := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, lockErr)
+				defer lockingTx.RollbackWithLog(ctx, zerolog.Nop())
+				lockErr = lockingTx.TryAcquireSharedAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(tenant.ID, ipBlock.ID), nil)
+				require.NoError(t, lockErr)
 			}
 
-			manager := ManageVpcPrefix{dbSession: dbSession}
-			tx, err := cdb.BeginTx(ctx, dbSession, &sql.TxOptions{})
+			var lockHook *testVpcPrefixCleanupLockHook
+			operationCtx := ctx
+			if test.change == "" {
+				// The successful cleanup must reload ownership after taking the key.
+				lockHook = &testVpcPrefixCleanupLockHook{
+					dbSession: dbSession, prefixID: vpcPrefix.ID,
+					lockID: cdbm.TenantIPBlockLockID(tenant.ID, ipBlock.ID),
+				}
+				dbSession.DB.AddQueryHook(lockHook)
+				operationCtx = context.WithValue(ctx, testVpcPrefixCleanupLockContext{}, lockHook)
+			}
+			tx, err := cdb.BeginTx(ctx, dbSession, nil)
 			require.NoError(t, err)
-			err = manager.deleteVpcPrefixFromDB(ctx, tx, vpcPrefix, zerolog.Nop())
-			assert.Equal(t, test.expectedError, err != nil)
-			if test.expectedError {
+			defer tx.RollbackWithLog(ctx, zerolog.Nop())
+			err = manager.deleteVpcPrefixFromDB(operationCtx, tx, vpcPrefix, zerolog.Nop())
+			if test.wantError {
+				require.ErrorIs(t, err, cdb.ErrXactAdvisoryLockFailed)
+				// The caller must still own rollback after a refused cleanup.
 				require.NoError(t, tx.Rollback())
-				stillActive, getErr := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefix.ID, nil)
-				require.NoError(t, getErr)
-				assert.Nil(t, stillActive.Deleted)
 			} else {
+				require.NoError(t, err)
 				require.NoError(t, tx.Commit())
-				_, getErr := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefix.ID, nil)
-				assert.ErrorIs(t, getErr, cdb.ErrDoesNotExist)
+			}
+			if lockHook != nil {
+				require.True(t, lockHook.observed, "the cleanup must reload its VPC Prefix row")
+				require.ErrorIs(t, lockHook.err, cdb.ErrXactAdvisoryLockFailed, "the allocation key must be held during the reload")
+			}
 
-				ipamer := cipam.NewWithStorage(ipamStorage)
-				ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(
-					ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String(),
-				))
-				assert.Nil(t, ipamer.PrefixFrom(ctx, prefix))
+			current, getErr := vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, nil)
+			if test.wantDeleted {
+				require.ErrorIs(t, getErr, cdb.ErrDoesNotExist)
+			} else {
+				require.NoError(t, getErr)
+				assert.Equal(t, test.wantStatus, current.Status)
+			}
+			if restoredSnapshot != nil {
+				assert.True(t, current.Updated.Equal(restoredSnapshot.Updated), "stale cleanup must preserve the restored revision")
+				assert.Equal(t, prefix, current.Prefix)
+				assert.Equal(t, restoredSnapshot.IPBlockID, current.IPBlockID)
+			}
+			if replacementID != uuid.Nil {
+				replacement, replacementErr := vpcPrefixDAO.GetByID(ctx, nil, replacementID, nil)
+				require.NoError(t, replacementErr)
+				assert.Equal(t, prefix, replacement.Prefix)
+				assert.Equal(t, cdbm.VpcPrefixStatusReady, replacement.Status)
+			}
+
+			// Check both the child row and the parent's allocation map, not just PrefixFrom's nil result.
+			namespace := ipam.GetIpamNamespaceForIPBlock(ctx, ipBlock.RoutingType, ipBlock.InfrastructureProviderID.String(), ipBlock.SiteID.String())
+			_, childErr := ipamStorage.ReadPrefix(ctx, prefix, namespace)
+			parent, parentErr := ipamStorage.ReadPrefix(ctx, "10.20.0.0/16", namespace)
+			require.NoError(t, parentErr)
+			if test.wantClaim {
+				require.NoError(t, childErr)
+				assert.EqualValues(t, 1, parent.Usage().AcquiredPrefixes)
+			} else {
+				require.ErrorIs(t, childErr, sql.ErrNoRows)
+				assert.Zero(t, parent.Usage().AcquiredPrefixes)
+			}
+			if restoredSnapshot != nil {
+				// A later sweep with the current revision must still complete deletion and return capacity.
+				err = cdb.WithTx(ctx, dbSession, func(tx *cdb.Tx) error {
+					return manager.deleteVpcPrefixFromDB(ctx, tx, current, zerolog.Nop())
+				})
+				require.NoError(t, err)
+				_, err = vpcPrefixDAO.GetByID(ctx, nil, vpcPrefix.ID, nil)
+				require.ErrorIs(t, err, cdb.ErrDoesNotExist)
+				_, err = ipamStorage.ReadPrefix(ctx, prefix, namespace)
+				require.ErrorIs(t, err, sql.ErrNoRows)
+				parent, err = ipamStorage.ReadPrefix(ctx, "10.20.0.0/16", namespace)
+				require.NoError(t, err)
+				assert.Zero(t, parent.Usage().AcquiredPrefixes)
 			}
 		})
 	}

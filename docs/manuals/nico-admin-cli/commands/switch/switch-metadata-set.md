@@ -11,8 +11,7 @@ Switch
 
 ```text
 nico-admin-cli switch metadata set [--name]
-[--description] [--extended] [--sort-by]
-[-h|--help] <SWITCH>
+[--description] [-h|--help] <SWITCH>
 ```
 
 ## DESCRIPTION
@@ -29,27 +28,9 @@ The updated name of the Switch
 
 The updated description of the Switch
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with -h)
+Print help (see a summary with '-h')
 
 `<SWITCH>`
 

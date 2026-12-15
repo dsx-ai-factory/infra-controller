@@ -26,6 +26,7 @@ use model::rack::RackFirmwareUpgradeState;
 use sqlx::Connection;
 
 use super::*;
+use crate::TransactionVending as _;
 
 #[crate::sqlx_test]
 async fn power_shelf_reader_survives_added_columns(
@@ -36,7 +37,7 @@ async fn power_shelf_reader_survives_added_columns(
     assert!(api_connection.cached_statements_size() > 0);
 
     // Keep the API's prepared statements while another connection commits DDL.
-    let mut migration = pool.begin().await?;
+    let mut migration = pool.txn_begin().await?;
     sqlx::raw_sql(
         "SET LOCAL lock_timeout = '5s';
          ALTER TABLE power_shelves ADD COLUMN test_added_column text;",
@@ -52,7 +53,7 @@ async fn power_shelf_reader_survives_added_columns(
 async fn exercise_power_shelf_reader(
     connection: &mut PgConnection,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut txn = connection.begin().await?;
+    let mut txn = crate::Transaction::begin_inner(&mut *connection).await?;
     let bmc_mac: MacAddress = "02:00:00:00:68:02".parse()?;
     sqlx::query(
         "INSERT INTO expected_power_shelves
@@ -95,6 +96,7 @@ async fn exercise_power_shelf_reader(
         source_ref: None,
     });
     expected.power_shelf_maintenance_requested = Some(PowerShelfMaintenanceRequest {
+        action_id: None,
         requested_at: timestamp,
         initiator: "projection-test".to_string(),
         operation: PowerShelfMaintenanceOperation::PowerOn,
@@ -114,6 +116,10 @@ async fn exercise_power_shelf_reader(
         started_at: Some(timestamp),
         ended_at: None,
     });
+    expected.rack_firmware_reprovisioning_skip = Some(PowerShelfRackReprovisioningSkip {
+        requested_at: timestamp,
+        reason: "rack_firmware_reprovisioning_enabled is false".to_string(),
+    });
     expected.nvlink_domain_uuid = Some("11111111-1111-1111-1111-111111111111".parse()?);
     expected.health_reports.replace = Some(HealthReport::empty("projection-health".to_string()));
     expected.bmc_credential_rotation_requested = true;
@@ -127,7 +133,8 @@ async fn exercise_power_shelf_reader(
          power_shelf_maintenance_requested = $5, power_shelf_reprovisioning_requested = $6,
          firmware_upgrade_status = $7, nvlink_domain_uuid = $8, health_reports = $9,
          bmc_credential_rotation_requested = $10, decommission_requested = $11,
-         deleted = $12, version = $13 WHERE id = $14",
+         deleted = $12, version = $13, rack_firmware_reprovisioning_skip = $14
+         WHERE id = $15",
     )
     .bind(sqlx::types::Json(&expected.status))
     .bind(sqlx::types::Json(&expected.controller_state.value))
@@ -146,6 +153,9 @@ async fn exercise_power_shelf_reader(
     .bind(expected.decommission_requested)
     .bind(expected.deleted)
     .bind(expected.version)
+    .bind(sqlx::types::Json(
+        &expected.rack_firmware_reprovisioning_skip,
+    ))
     .bind(expected.id)
     .execute(txn.as_mut())
     .await?;
@@ -216,6 +226,10 @@ async fn exercise_power_shelf_reader(
     assert_eq!(
         actual.firmware_upgrade_status,
         expected.firmware_upgrade_status
+    );
+    assert_eq!(
+        actual.rack_firmware_reprovisioning_skip,
+        expected.rack_firmware_reprovisioning_skip
     );
     assert_eq!(actual.nvlink_domain_uuid, expected.nvlink_domain_uuid);
     assert_eq!(actual.rack_id, expected.rack_id);

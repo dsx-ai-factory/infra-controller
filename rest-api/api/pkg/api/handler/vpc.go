@@ -20,6 +20,7 @@ import (
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 
 	"go.opentelemetry.io/otel/attribute"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tp "go.temporal.io/sdk/temporal"
 
@@ -130,7 +131,7 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 	// Verify if site is ready
 	if site.Status != cdbm.SiteStatusRegistered {
-		logger.Warn().Msg(fmt.Sprintf("Site: %v specified in request data must be in Registered state in order to proceed", site.ID))
+		logger.Warn().Msgf("Site: %v specified in request data must be in Registered state in order to proceed", site.ID)
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in request data must be in Registered state in order to proceed", nil)
 	}
 	// Get Tenant for this org
@@ -157,16 +158,23 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 	vpcDAO := cdbm.NewVpcDAO(cvh.dbSession)
 	if apiRequest.ID != nil {
-		_, total, err := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{VpcIDs: []uuid.UUID{*apiRequest.ID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.DefaultLimit)}, nil)
-		if err != nil {
-			logger.Error().Err(err).Msg("db error checking for ID uniqueness of tenant vpc")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Vpc due to DB error", nil)
-		}
-		if total > 0 {
-			logger.Warn().Str("tenantId", tenant.ID.String()).Str("name", apiRequest.ID.String()).Msg("vpc with same ID already exists")
-			return cutil.NewAPIErrorResponse(c, http.StatusConflict, "A Vpc with specified ID already exists", validation.Errors{
-				"id": errors.New(apiRequest.ID.String()),
-			})
+		// REST IDs are global. Core IDs belong to a Site and can differ from
+		// older REST IDs, so check both before saving another creation request.
+		for _, filter := range []cdbm.VpcFilterInput{
+			{VpcIDs: []uuid.UUID{*apiRequest.ID}, IncludeDeleted: true},
+			{ControllerVpcIDs: []uuid.UUID{*apiRequest.ID}, SiteIDs: []uuid.UUID{site.ID}, IncludeDeleted: true},
+		} {
+			_, total, err := vpcDAO.GetAll(ctx, nil, filter, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.DefaultLimit)}, nil)
+			if err != nil {
+				logger.Error().Err(err).Msg("db error checking for ID uniqueness of tenant vpc")
+				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Vpc due to DB error", nil)
+			}
+			if total > 0 {
+				logger.Warn().Str("tenantId", tenant.ID.String()).Str("vpcID", apiRequest.ID.String()).Msg("vpc with same ID already exists")
+				return cutil.NewAPIErrorResponse(c, http.StatusConflict, "A VPC with specified ID already exists", validation.Errors{
+					"id": errors.New(apiRequest.ID.String()),
+				})
+			}
 		}
 	}
 
@@ -218,6 +226,9 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	if apiErr := util.ValidateSitePowerManagement(siteConfig, apiRequest.PowerResourceGroup); apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
+	if apiRequest.PowerResourceGroup != nil && !cvh.cfg.GetDPSEnabled() {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Power resource groups require REST DPS power provisioning to be enabled", nil)
+	}
 
 	// Network Virtualization type support
 	networkVirtualizationType := apiRequest.NetworkVirtualizationType
@@ -235,7 +246,7 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	// Verify if site has been enabled for FNN type
 	if *networkVirtualizationType == cdbm.VpcFNN {
 		if !siteConfig.NativeNetworking {
-			logger.Warn().Msg(fmt.Sprintf("Site: %v specified in request data must have native networking enabled in order to create FNN VPCs", site.ID))
+			logger.Warn().Msgf("Site: %v specified in request data must have native networking enabled in order to create FNN VPCs", site.ID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in request data must have native networking enabled in order to create FNN VPCs", nil)
 		}
 	}
@@ -297,7 +308,7 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 	var defaultNvllPartitionId *uuid.UUID
 	if apiRequest.NVLinkLogicalPartitionID != nil {
 		if !siteConfig.NVLinkPartition {
-			logger.Warn().Msg(fmt.Sprintf("Site: %v specified in request data must have NVLink Partition enabled in order to create VPC with default NVLink Partition", site.ID))
+			logger.Warn().Msgf("Site: %v specified in request data must have NVLink Partition enabled in order to create VPC with default NVLink Partition", site.ID)
 			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site specified in request data must have NVLink Partition enabled in order to create VPC with default NVLink Partition", nil)
 		}
 
@@ -310,6 +321,10 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 		nvllPartition, err := nvllpDAO.GetByID(ctx, nil, nvllpID, nil)
 		if err != nil {
+			if err == cdb.ErrDoesNotExist {
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find NVLink Logical Partition with ID specified in request data", nil)
+			}
+
 			logger.Error().Err(err).Msg("error retrieving NVLink Logical Partition with ID specified in request data")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve NVLink Logical Partition with ID specified in request data", nil)
 		}
@@ -353,35 +368,53 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		if apiRequest.ID == nil {
 			apiRequest.ID = cutil.GetPtr(uuid.New())
 		}
-		externalID, derr := dpsclient.ExternalIDFromVPCID(apiRequest.ID.String())
+		externalID, derr := dpsclient.ExternalIDForVPCGroup(apiRequest.ID.String(), *apiRequest.PowerResourceGroup)
 		if derr != nil {
 			logger.Error().Err(derr).Str("vpcID", apiRequest.ID.String()).Msg("failed to derive DPS resource group ID")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
 		}
-		derr = cvh.dps.CreateResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
+		// A group left by an earlier attempt for the same VPC ID and group name
+		// is reused, so a retry after an ambiguous create does not conflict with
+		// its own group.
+		created, derr := cvh.dps.EnsureResourceGroup(ctx, *apiRequest.PowerResourceGroup, externalID)
 		if derr != nil {
 			logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to create DPS resource group")
 			apiErr := powerResourceGroupAPIError(derr, "Failed to create DPS resource group")
 			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 		}
-		dpsGroupCreated = true
+		if !created {
+			// The DPS external ID is a 63-bit digest of the VPC ID and group
+			// name, so reuse the group only when no VPC references it.
+			_, groupUsers, derr := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
+			if derr != nil {
+				logger.Error().Err(derr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group")
+				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to create Vpc due to DB error", nil)
+			}
+			if groupUsers > 0 {
+				logger.Warn().Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("DPS resource group is already used by a VPC")
+				apiErr := powerResourceGroupAPIError(dpsclient.ErrResourceGroupAlreadyExists, "Failed to create DPS resource group")
+				return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+			}
+		}
+		dpsGroupCreated = created
 	}
 
 	sdDAO := cdbm.NewStatusDetailDAO(cvh.dbSession)
 
 	var vpc *cdbm.Vpc
 	var ssd *cdbm.StatusDetail
-	controllerVpc := &corev1.Vpc{}
-	controllerVpcModel := &cdbm.Vpc{}
+	var statusDetails []cdbm.StatusDetail
 
-	// timeoutResp lets the closure signal a post-rollback handler — the
-	// TerminateWorkflow call has to run after the closure returns so that
-	// the DB tx unwinds before we make the second remote call. nil means
-	// no timeout occurred and the normal flow continues.
+	// timeoutResp signals a post-rollback handler so TerminateWorkflow runs
+	// after the DB transaction unwinds.
 	var timeoutResp func() error
 
+	// coreMayHoldVPC records that Core returned the VPC or that the outcome of
+	// a dispatched create is unknown, so a later failure must not delete the DPS
+	// resource group the VPC references.
+	coreMayHoldVPC := false
+
 	err = cdb.WithTx(ctx, cvh.dbSession, func(tx *cdb.Tx) error {
-		// Create VPC
 		vpcInput := cdbm.VpcCreateInput{
 			ID:                        apiRequest.ID,
 			Name:                      apiRequest.Name,
@@ -405,13 +438,16 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 
 		createdVpc, derr := vpcDAO.Create(ctx, tx, vpcInput)
 		if derr != nil {
+			if (&cdb.PostgresErrorChecker{}).IsUniqueConstraintError(derr) && apiRequest.ID != nil {
+				return cutil.NewAPIError(http.StatusConflict, "A VPC with specified ID already exists", validation.Errors{
+					"id": errors.New(apiRequest.ID.String()),
+				}).WithCause(derr)
+			}
 			logger.Error().Err(derr).Msg("error creating VPC DB entry")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed creating new VPC record, DB error", nil)
 		}
 
-		// Update the controller ID
-		// We need this to match the VPC ID.  This was previously handled
-		// by the async cloud workflow after successful creation on site.
+		// Set ControllerVpcID to match the VPC ID.
 		uvpcInput := cdbm.VpcUpdateInput{
 			VpcID:           createdVpc.ID,
 			ControllerVpcID: cutil.GetPtr(createdVpc.ID),
@@ -423,7 +459,6 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		}
 		vpc = updatedVpc
 
-		// Create status detail
 		createdSsd, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: vpc.ID.String(), Status: cdbm.VpcStatusProvisioning, Message: cutil.GetPtr("VPC provisioning has been initiated on Site")})
 		if derr != nil {
 			logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
@@ -447,17 +482,27 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			ID:                       "vpc-create-" + vpc.ID.String(),
 			TaskQueue:                queue.SiteTaskQueue,
 			WorkflowExecutionTimeout: cutil.WorkflowExecutionTimeout,
+			// A run for this VPC ID that is still active belongs to an earlier
+			// request. Fail the start instead of adopting that run's result.
+			WorkflowExecutionErrorWhenAlreadyStarted: true,
 		}
 
 		logger.Info().Msg("triggering VPC create workflow")
 
-		// Add context deadlines
 		wfCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 		defer cancel()
 
-		// Trigger Site workflow
 		we, wferr := stc.ExecuteWorkflow(wfCtx, workflowOptions, "CreateVPCV2", createVpcRequest)
 		if wferr != nil {
+			var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+			if errors.As(wferr, &alreadyStarted) {
+				logger.Warn().Err(wferr).Msg("an earlier create workflow for the VPC is still running")
+				return cutil.NewAPIError(http.StatusConflict, "A create request for the VPC with specified ID is still in progress", validation.Errors{
+					"id": errors.New(vpc.ID.String()),
+				})
+			}
+			// The Site can have accepted the workflow before the start failed.
+			coreMayHoldVPC = true
 			logger.Error().Err(wferr).Msg("failed to synchronously start Temporal workflow to create VPC")
 			return cutil.NewAPIError(http.StatusInternalServerError, fmt.Sprintf("Failed start sync workflow to create VPC on Site: %s", wferr), nil)
 		}
@@ -465,23 +510,31 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 		wid := we.GetID()
 		logger.Info().Str("Workflow ID", wid).Msg("executed synchronous create VPC workflow")
 
-		// Block until the workflow has completed and returned success/error.
+		controllerVpc := &corev1.Vpc{}
 		wferr = we.Get(wfCtx, controllerVpc)
 		if wferr != nil {
 			var timeoutErr *tp.TimeoutError
-			if errors.As(wferr, &timeoutErr) || wferr == context.DeadlineExceeded || wfCtx.Err() != nil {
+			if errors.As(wferr, &timeoutErr) || errors.Is(wferr, context.DeadlineExceeded) || wfCtx.Err() != nil {
 				logger.Error().Err(wferr).Msg("failed to create VPC, timeout occurred executing workflow on Site.")
+				timeoutCause := wferr
 				timeoutResp = func() error {
-					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, wferr, "VPC", "Create")
+					return common.TerminateWorkflowOnTimeOut(c, logger, stc, wid, timeoutCause, "VPC", "CreateVPCV2")
 				}
 				return cutil.NewAPIError(http.StatusInternalServerError, "VPC create workflow timed out", nil)
 			}
 
 			code, unwrapped := common.UnwrapWorkflowError(wferr)
+			// Only a Core rejection proves that Core did not create the VPC.
+			// An unclassified, unavailable or deadline-exceeded result leaves
+			// that outcome unknown.
+			coreMayHoldVPC = code == http.StatusInternalServerError || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
 			logger.Error().Err(unwrapped).Msg("failed to synchronously execute Temporal workflow to create VPC")
 			return cutil.NewAPIError(code, fmt.Sprintf("Failed to execute sync workflow to create VPC on Site: %s", unwrapped), nil)
 		}
+		coreMayHoldVPC = true
 
+		statusDetails = []cdbm.StatusDetail{*ssd}
+		controllerVpcModel := &cdbm.Vpc{}
 		controllerVpcModel.FromProto(controllerVpc)
 		if controllerVpcModel.RoutingProfile != nil {
 			updatedVpc, derr := vpcDAO.Update(ctx, tx, cdbm.VpcUpdateInput{
@@ -495,73 +548,76 @@ func (cvh CreateVPCHandler) Handle(c echo.Context) error {
 			vpc = updatedVpc
 		}
 
+		activeVni := controllerVpcModel.ActiveVni
+		effectiveRoutingProfile := controllerVpcModel.EffectiveRoutingProfile
+		if activeVni != nil || effectiveRoutingProfile != nil {
+			uvpcInput := cdbm.VpcUpdateInput{
+				VpcID:                   vpc.ID,
+				ActiveVni:               activeVni,
+				EffectiveRoutingProfile: effectiveRoutingProfile,
+			}
+			if activeVni != nil {
+				uvpcInput.Status = cutil.GetPtr(cdbm.VpcStatusReady)
+			}
+			updatedVpc, derr := vpcDAO.Update(ctx, tx, uvpcInput)
+			if derr != nil {
+				logger.Error().Err(derr).Msg("error persisting controller-reported VPC VNI and effective routing profile")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to persist controller-reported VPC state", nil)
+			}
+			vpc = updatedVpc
+
+			if activeVni != nil {
+				readySsd, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{
+					EntityID: vpc.ID.String(),
+					Status:   cdbm.VpcStatusReady,
+					Message:  cutil.GetPtr("VPC is ready for use"),
+				})
+				if derr != nil {
+					logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create Status Detail for VPC", nil)
+				}
+				if readySsd == nil {
+					logger.Error().Msg("Status Detail DB entry not returned from Create")
+					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to get new Status Detail for VPC", nil)
+				}
+				statusDetails = append(statusDetails, *readySsd)
+			}
+		}
+
 		logger.Info().Str("Workflow ID", wid).Msg("completed synchronous create VPC workflow")
 		return nil
 	})
-	// The wrapping `if err != nil` ensures real tx-helper errors (commit /
-	// rollback failures that wrap into something other than the cutil.APIError
-	// marker we returned for the timeout case) are surfaced via HandleTxError,
-	// while the timeout-case APIError falls through to the timeoutResp call.
 	if err != nil {
 		var apiErr *cutil.APIError
 		if !errors.As(err, &apiErr) || timeoutResp == nil {
-			if dpsGroupCreated {
-				cleanupErr := cvh.dps.DeleteResourceGroup(context.WithoutCancel(ctx), *apiRequest.PowerResourceGroup)
+			// Delete the DPS resource group this request created unless Core
+			// holds or may hold the VPC. VPC inventory then restores any Core
+			// VPC along with its group, while EnsureResourceGroup lets a
+			// same-ID retry reuse it.
+			if dpsGroupCreated && !coreMayHoldVPC {
+				cleanupCtx := context.WithoutCancel(ctx)
+				// A concurrent request for the same VPC ID can have reused this
+				// group and saved its VPC first, so keep a group a VPC references.
+				_, groupUsers, cleanupErr := vpcDAO.GetAll(cleanupCtx, nil, cdbm.VpcFilterInput{PowerResourceGroup: apiRequest.PowerResourceGroup}, cdbp.PageInput{Limit: cutil.GetPtr(1)}, nil)
 				if cleanupErr != nil {
-					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
+					logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("db error checking for VPCs using DPS resource group, retaining it")
+				}
+				if cleanupErr == nil && groupUsers == 0 {
+					cleanupErr = cvh.dps.DeleteResourceGroup(cleanupCtx, *apiRequest.PowerResourceGroup)
+					if cleanupErr != nil {
+						logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
+					}
 				}
 			}
 			return common.HandleTxError(c, logger, err, "Failed to create VPC due to DB transaction error")
 		}
 	}
 	if timeoutResp != nil {
-		responseErr := timeoutResp()
-		if dpsGroupCreated {
-			cleanupErr := cvh.dps.DeleteResourceGroup(context.WithoutCancel(ctx), *apiRequest.PowerResourceGroup)
-			if cleanupErr != nil {
-				logger.Error().Err(cleanupErr).Str("powerResourceGroup", *apiRequest.PowerResourceGroup).Msg("failed to compensate DPS resource group after VPC creation failure")
-			}
-		}
-		return responseErr
+		// Core may have committed the VPC before the wait timed out, so keep any
+		// newly created DPS resource group rather than deleting a live VPC's group.
+		return timeoutResp()
 	}
 
-	statusDetails := []cdbm.StatusDetail{*ssd}
-
-	// Make a best-effort attempt to cache the remaining controller-reported
-	// state for the response. The resolved routing profile was committed above.
-	activeVni := controllerVpcModel.ActiveVni
-	effectiveRoutingProfile := controllerVpcModel.EffectiveRoutingProfile
-	if activeVni != nil || effectiveRoutingProfile != nil {
-		uvpcInput := cdbm.VpcUpdateInput{
-			VpcID:                   vpc.ID,
-			ActiveVni:               activeVni,
-			EffectiveRoutingProfile: effectiveRoutingProfile,
-		}
-		if activeVni != nil {
-			uvpcInput.Status = cutil.GetPtr(cdbm.VpcStatusReady)
-		}
-		updatedVpc, err := vpcDAO.Update(ctx, nil, uvpcInput)
-		if err != nil {
-			logger.Error().Err(err).Msg("error while caching controller-reported VPC VNI and effective routing profile")
-		} else {
-			// Update the vpc being returned if all went well.
-			vpc = updatedVpc
-
-			if activeVni != nil {
-				// Best effort create status detail
-				ssd, err = sdDAO.Create(ctx, nil, cdbm.StatusDetailCreateInput{EntityID: vpc.ID.String(), Status: cdbm.VpcStatusReady, Message: cutil.GetPtr("VPC is ready for use")})
-				if err != nil {
-					logger.Error().Err(err).Msg("error creating Status Detail DB entry")
-				} else if ssd == nil {
-					logger.Error().Err(err).Msg("unexpected nil Status Detail returned from DB")
-				} else {
-					statusDetails = append(statusDetails, *ssd)
-				}
-			}
-		}
-	}
-
-	// Create response
 	apiVpc := model.NewAPIVpc(*vpc, statusDetails, tenantCanViewEffectiveRoutingProfile)
 
 	logger.Info().Msg("finishing API handler")
@@ -782,8 +838,8 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 	var defaultNvllPartitionId *uuid.UUID
 	if apiRequest.NVLinkLogicalPartitionID != nil {
 		if !siteConfig.NVLinkPartition {
-			logger.Warn().Msg(fmt.Sprintf("Site: %v specified in request data must have NVLink Partition enabled in order to update VPC with default NVLink Partition", vpc.SiteID.String()))
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Site: %v specified in request data must have NVLink Partition enabled in order to update VPC with default NVLink Partition", vpc.SiteID.String()), nil)
+			logger.Warn().Msgf("Site: %v specified in request data must have NVLink Partition enabled in order to update VPC with default NVLink Partition", vpc.SiteID)
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Site: %v specified in request data must have NVLink Partition enabled in order to update VPC with default NVLink Partition", vpc.SiteID), nil)
 		}
 
 		// Verify that the existing default NVLink Logical Partition is not being used by any Instance from the VPC
@@ -804,7 +860,7 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 			}
 
 			for _, nvlIfc := range nvlIfcs {
-				if nvlIfc.NVLinkLogicalPartitionID == *vpc.NVLinkLogicalPartitionID {
+				if vpc.NVLinkLogicalPartitionID != nil && nvlIfc.NVLinkLogicalPartitionID == *vpc.NVLinkLogicalPartitionID {
 					logger.Error().Msg("Existing default NVLink Logical Partition is already being used by an Instance from the VPC")
 					return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Existing default NVLink Logical Partition is already being used by an Instance from the VPC", nil)
 				}
@@ -823,6 +879,10 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 
 			nvllPartition, err := nvllpDAO.GetByID(ctx, nil, nvllpID, nil)
 			if err != nil {
+				if err == cdb.ErrDoesNotExist {
+					return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Could not find NVLink Logical Partition with ID specified in request data", nil)
+				}
+
 				logger.Error().Err(err).Msg("error retrieving NVLink Logical Partition with ID specified in request data")
 				return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve NVLink Logical Partition with ID specified in request data", nil)
 			}
@@ -892,6 +952,12 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 				}
 				assignments := make([]powerutil.MachinePowerAssignment, 0, len(instances))
 				for _, instance := range instances {
+					// The filter also matches Instances that only attach a
+					// secondary Interface to this VPC. Their Machines stay in
+					// the power resource group of their own VPC.
+					if instance.VpcID != vpc.ID {
+						continue
+					}
 					if instance.MachineID == nil {
 						return cutil.NewAPIError(http.StatusConflict, "Cannot change the power resource group while a VPC instance has no machine", nil)
 					}
@@ -901,7 +967,9 @@ func (uvh UpdateVPCHandler) Handle(c echo.Context) error {
 					}
 					assignments = append(assignments, assignment)
 				}
-				externalID, derr := dpsclient.ExternalIDFromVPCID(vpc.ID.String())
+				// The external ID covers the group name, so the replacement group
+				// does not collide in DPS with the group it replaces.
+				externalID, derr := dpsclient.ExternalIDForVPCGroup(vpc.ID.String(), dpsNewGroup)
 				if derr != nil {
 					logger.Error().Err(derr).Str("vpcID", vpc.ID.String()).Msg("failed to derive DPS resource group ID")
 					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to derive DPS resource group ID", nil)
@@ -1174,13 +1242,6 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC", nil)
 	}
 
-	// Validate request attributes
-	verr := apiRequest.Validate(vpc)
-	if verr != nil {
-		logger.Warn().Err(verr).Msg("error validating VPC update request data")
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating VPC virtualization update request data", verr)
-	}
-
 	// Get Tenant for this org
 	tenant, err := common.GetTenantForOrg(ctx, nil, uvvh.dbSession, org)
 	if err != nil {
@@ -1194,6 +1255,13 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 	// Check that VPC belongs to the Tenant
 	if vpc.TenantID != tenant.ID {
 		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "VPC does not belong to current Tenant", nil)
+	}
+
+	// Validate request attributes
+	verr := apiRequest.Validate(vpc)
+	if verr != nil {
+		logger.Warn().Err(verr).Msg("error validating VPC update request data")
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating VPC virtualization update request data", verr)
 	}
 
 	tenantCanViewEffectiveRoutingProfile, err := common.TenantHasTargetedInstanceCreation(ctx, nil, uvvh.dbSession, tenant, &common.TenantPrivilegeScope{SiteID: &vpc.SiteID})
@@ -1227,7 +1295,7 @@ func (uvvh UpdateVPCVirtualizationHandler) Handle(c echo.Context) error {
 	// Verify if site has been enabled for FNN type
 	// No need to check for FNN type, as the request validator guarantees that
 	if !siteConfig.NativeNetworking {
-		logger.Warn().Msg(fmt.Sprintf("Site: %v that VPC belongs to does not have native networking enabled, unable to update virtualization type to FNN", vpc.SiteID))
+		logger.Warn().Msgf("Site: %v that VPC belongs to does not have native networking enabled, unable to update virtualization type to FNN", vpc.SiteID)
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Site that VPC belongs to does not have native networking enabled, unable to update virtualization type to FNN", nil)
 	}
 
@@ -1384,7 +1452,7 @@ func NewGetVPCHandler(dbSession *cdb.Session, tc temporalClient.Client, cfg *con
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param id path string true "ID of Vpc"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'Tenant'" collectionFormat(multi)
 // @Success 200 {object} model.APIVpc
 // @Router /v2/org/{org}/nico/vpc/{id} [get]
 func (gvh GetVPCHandler) Handle(c echo.Context) error {
@@ -1513,14 +1581,15 @@ func NewGetAllVPCHandler(dbSession *cdb.Session, tc temporalClient.Client, cfg *
 // @Produce json
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
-// @Param siteId query string false "Site ID"
-// @Param nvLinkLogicalPartitionId query string false "NVLink Logical Partition ID"
-// @Param status query string false "Filter by status" e.g. 'Pending', 'Error'"
+// @Param siteId query []string false "Site ID" collectionFormat(multi)
+// @Param nvLinkLogicalPartitionId query []string false "NVLink Logical Partition ID" collectionFormat(multi)
+// @Param status query []string false "Filter VPCs by Status e.g. 'Pending', 'Error'. Can be specified multiple times to filter on more than one Status." collectionFormat(multi)
 // @Param query query string false "Query input for full text search"
-// @Param includeRelation query string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'Tenant'"
+// @Param includeRelation query []string false "Related entities to include in response e.g. 'InfrastructureProvider', 'Site', 'Tenant'" collectionFormat(multi)
 // @Param pageNumber query integer false "Page number of results returned"
 // @Param pageSize query integer false "Number of results per page"
 // @Param orderBy query string false "Order by field"
+// @Param networkSecurityGroupId query []string false "Filter by networkSecurityGroupId; repeat the parameter to specify multiple values" collectionFormat(multi)
 // @Success 200 {array} []model.APIVpc
 // @Router /v2/org/{org}/nico/vpc [get]
 func (gavh GetAllVPCHandler) Handle(c echo.Context) error {
@@ -1602,7 +1671,7 @@ func (gavh GetAllVPCHandler) Handle(c echo.Context) error {
 		// For each siteIDStr, check if the corresponding site exists
 		for _, siteID := range siteIDs {
 			if _, ok := sitesByID[siteID]; !ok {
-				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Could not find Site with ID specified in query: %s", siteID.String()), nil)
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("Could not find Site with ID specified in query: %s", siteID), nil)
 			}
 		}
 	}
@@ -1620,7 +1689,7 @@ func (gavh GetAllVPCHandler) Handle(c echo.Context) error {
 		for _, status := range statusStrings {
 			_, ok := cdbm.VpcStatusMap[status]
 			if !ok {
-				logger.Warn().Msg(fmt.Sprintf("invalid value in status query: %v", status))
+				logger.Warn().Msgf("invalid value in status query: %v", status)
 				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Status value in query", nil)
 			}
 			statuses = append(statuses, status)
@@ -1720,7 +1789,7 @@ func (gavh GetAllVPCHandler) Handle(c echo.Context) error {
 		}
 		for _, nvLinkLogicalPartitionID := range nvLinkLogicalPartitionIDs {
 			if _, ok := nvLinkLogicalPartitionIDsMap[nvLinkLogicalPartitionID]; !ok {
-				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition ID: %s specified in query does not exist for current Tenant", nvLinkLogicalPartitionID.String()), nil)
+				return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, fmt.Sprintf("NVLink Logical Partition ID: %s specified in query does not exist for current Tenant", nvLinkLogicalPartitionID), nil)
 			}
 		}
 		vpcFilter.NVLinkLogicalPartitionIDs = nvLinkLogicalPartitionIDs
@@ -1969,7 +2038,7 @@ func (dvh DeleteVPCHandler) Handle(c echo.Context) error {
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete VPC", nil)
 		}
 
-		// Create status detail (best-effort: original code only logs on error)
+		// Record deletion history and log any failure.
 		if _, derr := sdDAO.Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: vpc.ID.String(), Status: *cutil.GetPtr(cdbm.VpcStatusDeleting), Message: cutil.GetPtr("received request for deletion, pending processing")}); derr != nil {
 			logger.Error().Err(derr).Msg("error creating Status Detail DB entry")
 		}

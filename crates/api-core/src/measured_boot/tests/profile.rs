@@ -38,6 +38,7 @@
 mod tests {
     use std::collections::HashMap;
 
+    use db::TransactionVending as _;
     use db::measured_boot::interface::profile::{
         get_all_measurement_profile_attr_records, get_all_measurement_profile_records,
     };
@@ -50,7 +51,7 @@ mod tests {
     // sure the records themselves are correct.
     #[crate::sqlx_test]
     async fn test_profile_crudl(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let vals = HashMap::from([
             (String::from("sys_vendor"), String::from("dell")),
@@ -185,12 +186,12 @@ mod tests {
         ]);
 
         // Create the first profile and commit it
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile")), &vals).await?;
         txn.commit().await?;
 
         // Try to create a duplicate by name (should fail) - use separate txn since failure aborts it
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let dupe_by_name =
             db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile")), &vals2)
                 .await;
@@ -198,7 +199,7 @@ mod tests {
         // txn is aborted due to error, don't try to use it further
 
         // Try to create a duplicate by attrs (should fail) - use separate txn
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let dupe_by_vals =
             db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile2")), &vals)
                 .await;
@@ -206,7 +207,7 @@ mod tests {
         // txn is aborted due to error, don't try to use it further
 
         // Create a non-duplicate (should succeed)
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         let not_a_dupe =
             db::measured_boot::profile::new(&mut txn, Some(String::from("my-profile2")), &vals2)
                 .await;
@@ -216,13 +217,45 @@ mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn concurrent_profile_discovery_reuses_the_committed_profile(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use db::measured_boot::profile::match_from_attrs_or_new;
+
+        let attrs = HashMap::from([
+            ("sys_vendor".into(), "same".into()),
+            ("product_name".into(), "same".into()),
+        ]);
+        let mut first = pool.txn_begin().await?;
+        let created = match_from_attrs_or_new(&mut first, &attrs).await?;
+        let first_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(first.as_mut())
+            .await?;
+
+        let mut second = pool.txn_begin().await?;
+        let reused = {
+            let lookup = match_from_attrs_or_new(&mut second, &attrs);
+            tokio::pin!(lookup);
+            tokio::select! {
+                result = &mut lookup => panic!("profile lookup finished before commit: {result:?}"),
+                _ = crate::tests::wait_for_blocked_query(&pool, first_pid, "pg_advisory_xact_lock") => {}
+            }
+            first.commit().await?;
+            lookup.await?
+        };
+        assert_eq!(reused.profile_id, created.profile_id);
+        second.commit().await?;
+        Ok(())
+    }
+
     // test_profile_matching creates a 5 profiles. one with
     // a completely different set of attributes, and four with
     // different (but overlapping) attributes, and then makes sure
     // the matching logic works as expected.
     #[crate::sqlx_test]
     async fn test_profile_matching(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
 
         let vals1 = HashMap::from([
             (String::from("sys_vendor"), String::from("dell")),

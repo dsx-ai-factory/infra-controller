@@ -70,6 +70,15 @@ nico-api:
       tag: "latest"
       command: ["sh", "-c", "cp -r /machine-validation /forge-boot-artifacts/blobs/internal"]
 
+  ## Vault runtime configuration. Keep the default (enabled) on a Vault site. A
+  ## site installed with `setup.sh --skip-vault` sets it false, sets both
+  ## global.certificate.useCertManager and global.certificate.useCertManagerUfm
+  ## to true, issues its certificates from the site-issuer ClusterIssuer
+  ## (global.certificate.issuerRef.name: site-issuer), and leaves
+  ## vaultClusterInfo below empty. Refer to helm/charts/nico-api/values.yaml.
+  # vault:
+  #   enabled: false
+
   env:
     VAULT_PKI_ROLE_NAME: "nico-cluster"
     RUST_BACKTRACE: "full"
@@ -148,7 +157,12 @@ nico-api:
       dhcp_servers=["nico-dhcp.nico-system.svc.cluster.local:67"]
       route_servers=[]
 
-  ## Create Vault and DB ConfigMaps from values (alternative to external ConfigMaps)
+      # To enable DPF, see the Site Configuration section in helm/PREREQUISITES.md.
+      [dpf]
+      enabled = false
+
+  ## Create Vault and DB ConfigMaps from values (alternative to external ConfigMaps).
+  ## vaultClusterInfo is rejected (the render fails) while vault.enabled is false.
   vaultClusterInfo:
     VAULT_SERVICE: "https://vault.example.com"
     # Optional. Used for Vault Enterprise/HCP Vault Dedicated; not a Kubernetes namespace.
@@ -202,7 +216,8 @@ nico-dhcp:
 
       ## Subnets the DHCP server serves leases on.
       subnet4:
-        - subnet: "10.0.0.0/24"
+        - id: 1 # Preserve the existing effective subnet ID when upgrading.
+          subnet: "10.0.0.0/24"
           pools:
             - "10.0.0.100-10.0.0.200"
 
@@ -220,7 +235,7 @@ nico-dhcp:
       # rebindTimer: 1800
       # validLifetime: 3600
       # declineProbationPeriod: 900
-      # hookLibraryPath: /usr/lib/x86_64-linux-gnu/kea/hooks/libdhcp.so
+      # hookLibraryPath: /usr/lib/kea/hooks/libdhcp.so
       # additionalHooksLibraries: []
       # loggers:
       #   - name: kea-dhcp4
@@ -266,6 +281,16 @@ nico-dsx-exchange-consumer:
 ## ---------------------------------------------------------------------------
 nico-hardware-health:
   replicas: 1
+
+  ## Optional: a number above 1 spreads the BMC endpoints over that many pods.
+  ## Keep replicas at 1 with it.
+  shards: 1
+
+  ## Optional: hardware health settings as TOML text, mounted as a file.
+  ## Environment variables in `env` override the same keys.
+  # config: |
+  #   [collectors.telemetry]
+  #   fetch_interval = "5m"
 
   serviceMonitor:
     enabled: true

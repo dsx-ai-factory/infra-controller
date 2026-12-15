@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,8 +33,9 @@ use component_manager::nv_switch_manager::{
     Backend as NvSwitchBackend, ConfigureSwitchCertificateJobStatus,
 };
 use component_manager::power_shelf_manager::Backend as PowerShelfBackend;
-use db::{rack as db_rack, switch as db_switch};
+use db::{TransactionVending as _, rack as db_rack, switch as db_switch};
 use librms::protos::rack_manager::SwitchService;
+use model::allocation_type::AllocationType;
 use model::component_manager::ConfigureSwitchCertificateState;
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::rack::{RackConfig, RackErrorRecoveryPolicy, RackState};
@@ -84,7 +86,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, Some("primary-wait".to_string()), None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
         .await?
         .expect("switch exists");
@@ -104,7 +106,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
             is_primary: false,
         },
     ];
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     set_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -117,7 +119,7 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
         .await?
         .expect("switch exists");
@@ -135,11 +137,11 @@ async fn initializing_requires_only_the_primary_nvos_port_to_be_associated(
     for interface in &mut expected.nvos_interfaces {
         interface.is_primary = interface.mac_address == non_primary;
     }
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     txn.commit().await?;
     env.run_switch_controller_iteration().await;
 
-    let switch = db_switch::find_by_id(pool.acquire().await?.as_mut(), &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch exists");
     assert!(matches!(
@@ -160,7 +162,7 @@ async fn initializing_enters_error_when_a_multi_port_switch_has_no_primary(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, Some("missing-primary".to_string()), None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
         .await?
         .expect("switch exists");
@@ -175,7 +177,7 @@ async fn initializing_enters_error_when_a_multi_port_switch_has_no_primary(
             mac_address: "02:00:00:ff:00:02".parse()?,
             is_primary: false,
         });
-    db::expected_switch::update(txn.as_mut(), &expected).await?;
+    db::expected_switch::update(&mut txn, &expected).await?;
     set_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -188,16 +190,14 @@ async fn initializing_enters_error_when_a_multi_port_switch_has_no_primary(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.begin().await?;
-    let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch exists");
     assert!(matches!(
         switch.controller_state.value,
-        SwitchControllerState::Error { ref cause }
+        SwitchControllerState::Error { ref cause, .. }
             if cause.contains("No primary NVOS port")
     ));
-    txn.rollback().await?;
     Ok(())
 }
 
@@ -213,7 +213,7 @@ async fn decommission_request_enters_rms_workflow(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
     transition_switch_controller_state(txn.as_mut(), &switch_id, SwitchControllerState::Ready)
         .await?;
@@ -225,16 +225,13 @@ async fn decommission_request_enters_rms_workflow(
         }))
         .await?;
 
-    let mut connection = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut connection, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(switch.decommission_requested);
-    drop(connection);
 
     env.run_switch_controller_iteration().await;
-    let mut connection = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut connection, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(!switch.decommission_requested);
@@ -247,11 +244,9 @@ async fn decommission_request_enters_rms_workflow(
     let bmc_mac = switch
         .bmc_mac_address
         .expect("switch fixture should have a BMC MAC");
-    drop(connection);
 
     env.run_switch_controller_iteration().await;
-    let mut connection = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut connection, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -261,7 +256,7 @@ async fn decommission_request_enters_rms_workflow(
         }
     ));
     let suppression = db::bmc_suppression::find(
-        &mut *connection,
+        &pool,
         bmc_mac,
         model::bmc_suppression::BmcSuppressionSubsystem::SiteExplorer,
         model::bmc_suppression::BmcSuppressionSource::Decommissioning,
@@ -269,9 +264,8 @@ async fn decommission_request_enters_rms_workflow(
     .await?
     .expect("Site Explorer suppression should be requested");
     assert!(suppression.acknowledged_at.is_none());
-    drop(connection);
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     assert!(
         db::bmc_suppression::acknowledge(
             txn.as_mut(),
@@ -283,8 +277,7 @@ async fn decommission_request_enters_rms_workflow(
     txn.commit().await?;
 
     env.run_switch_controller_iteration().await;
-    let mut connection = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut connection, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -302,22 +295,72 @@ async fn force_delete_switch_clears_associated_mac_state(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = ControllerEnv::new(pool.clone()).await;
-    let switch_id = new_switch(&env, None, None).await?;
+    let cases = [
+        (new_switch(&env, None, None).await?, false, "2001:db8::10"),
+        (new_switch(&env, None, None).await?, true, "2001:db8::11"),
+    ];
+    let unrelated_address: IpAddr = "192.0.2.100".parse()?;
+    let mut txn = pool.txn_begin().await?;
+    db::explored_endpoints::insert(unrelated_address, &Default::default(), false, &mut txn).await?;
+    txn.commit().await?;
 
-    env.api
-        .admin_force_delete_switch(Request::new(AdminForceDeleteSwitchRequest {
-            switch_id: Some(switch_id),
-            delete_interfaces: true,
-            delete_bmc_suppressions: true,
-        }))
-        .await?;
-
-    let mut connection = pool.acquire().await?;
-    assert!(
-        db_switch::find_by_id(&mut connection, &switch_id)
+    for (switch_id, delete_interfaces, ipv6_address) in cases {
+        let mut txn = pool.txn_begin().await?;
+        let switch = db_switch::find_by_id(txn.as_mut(), &switch_id)
             .await?
-            .is_none()
-    );
+            .expect("switch exists");
+        let bmc_mac = switch.bmc_mac_address.expect("switch has a BMC MAC");
+        let interface = db::machine_interface::find_by_mac_address(txn.as_mut(), bmc_mac)
+            .await?
+            .pop()
+            .expect("switch has a BMC interface");
+        let addresses = [interface.addresses[0], ipv6_address.parse()?];
+        db::machine_interface_address::insert(
+            txn.as_mut(),
+            interface.id,
+            addresses[1],
+            AllocationType::Dhcp,
+        )
+        .await?;
+        for address in addresses {
+            db::explored_endpoints::insert(address, &Default::default(), false, &mut txn).await?;
+        }
+        txn.commit().await?;
+
+        let response = env
+            .api
+            .admin_force_delete_switch(Request::new(AdminForceDeleteSwitchRequest {
+                switch_id: Some(switch_id),
+                delete_interfaces,
+                delete_bmc_suppressions: true,
+            }))
+            .await?
+            .into_inner();
+
+        assert!(db_switch::find_by_id(&pool, &switch_id).await?.is_none());
+        assert_eq!(
+            response.interfaces_deleted,
+            if delete_interfaces { 2 } else { 0 }
+        );
+        assert!(
+            db::explored_endpoints::find_by_ips(&pool, addresses.to_vec())
+                .await?
+                .is_empty(),
+            "all BMC aliases must be removed with delete_interfaces={delete_interfaces}"
+        );
+        assert_eq!(
+            db::machine_interface::find_by_ip(&pool, addresses[0])
+                .await?
+                .is_none(),
+            delete_interfaces,
+        );
+        assert_eq!(
+            db::explored_endpoints::find_by_ips(&pool, vec![unrelated_address])
+                .await?
+                .len(),
+            1,
+        );
+    }
 
     Ok(())
 }
@@ -345,6 +388,8 @@ pub(super) async fn build_test_component_manager(
         None,
         Some(env.pool.clone()),
         None,
+        None,
+        carbide_instrument::Instrumentation::noop(),
     )
     .await
     .expect("test component manager should build");
@@ -365,7 +410,7 @@ pub(super) async fn run_switch_controller_with_services(
             processor_dispatch_interval: Duration::from_millis(10),
             ..Default::default()
         })
-        .database(pool, work_lock_manager_handle)
+        .database(pool, work_lock_manager_handle, &services.instrumentation)
         .processor_id(uuid::Uuid::new_v4().to_string())
         .services(services.into())
         .state_handler(Arc::new(SwitchStateHandler::default()))
@@ -397,7 +442,7 @@ async fn test_configure_certificate_start_skips_without_rack_id(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     transition_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -408,8 +453,7 @@ async fn test_configure_certificate_start_skips_without_rack_id(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -431,7 +475,7 @@ async fn test_configure_certificate_start_skips_without_component_manager(
     let switch_id = new_switch(&env, None, None).await?;
     let rack_id = "rack-id-1".into();
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     set_switch_rack_id(txn.as_mut(), &switch_id, &rack_id).await?;
     transition_switch_controller_state(
         txn.as_mut(),
@@ -445,6 +489,7 @@ async fn test_configure_certificate_start_skips_without_component_manager(
         pool.clone(),
         env.api.work_lock_manager_handle(),
         SwitchStateHandlerServices {
+            instrumentation: env.api.instrumentation().clone(),
             db_pool: pool.clone(),
             component_manager: None,
             credential_manager: env.test_credential_manager.clone(),
@@ -453,18 +498,17 @@ async fn test_configure_certificate_start_skips_without_component_manager(
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
-            bmc_credential_ops: env.redfish_sim.clone(),
+            bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
             bmc_rotation_enabled: false,
+            nvos_prober: crate::common::reachable_prober(),
         },
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -503,7 +547,7 @@ async fn test_configure_certificate_start_transitions_to_wait_for_complete_with_
         .await
         .expect("failed to seed NVOS credentials");
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
     transition_switch_controller_state(
         txn.as_mut(),
@@ -519,6 +563,7 @@ async fn test_configure_certificate_start_transitions_to_wait_for_complete_with_
         pool.clone(),
         env.api.work_lock_manager_handle(),
         SwitchStateHandlerServices {
+            instrumentation: env.api.instrumentation().clone(),
             db_pool: pool.clone(),
             component_manager: Some(mock_component_manager(mock_switch_manager.clone())),
             credential_manager: env.test_credential_manager.clone(),
@@ -527,18 +572,17 @@ async fn test_configure_certificate_start_transitions_to_wait_for_complete_with_
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
-            bmc_credential_ops: env.redfish_sim.clone(),
+            bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
             bmc_rotation_enabled: false,
+            nvos_prober: crate::common::reachable_prober(),
         },
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -548,6 +592,7 @@ async fn test_configure_certificate_start_transitions_to_wait_for_complete_with_
                 configure_certificate: ConfigureCertificateState::WaitForComplete {
                     ref job_id
                 },
+                ..
             },
         } if job_id == "mock-switch-cert-job"
     ));
@@ -580,7 +625,7 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, Some("Switch4".to_string()), None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
 
     transition_switch_controller_state(
@@ -595,6 +640,7 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
     let mock_switch_manager = Arc::new(MockNvSwitchManager::default());
 
     let services = SwitchStateHandlerServices {
+        instrumentation: env.api.instrumentation().clone(),
         db_pool: pool.clone(),
         component_manager: Some(mock_component_manager(mock_switch_manager.clone())),
         credential_manager: env.test_credential_manager.clone(),
@@ -603,12 +649,12 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
             Vec::new(),
             Duration::from_secs(60),
         ),
-        redfish_client_pool: env.redfish_sim.clone(),
-        bmc_credential_ops: env.redfish_sim.clone(),
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     };
 
     run_switch_controller_with_services(
@@ -618,9 +664,7 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
     )
     .await;
 
-    let mut conn = pool.acquire().await?;
-
-    let switch = db_switch::find_by_id(&mut conn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
 
@@ -633,9 +677,7 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
         }
     ));
 
-    drop(conn);
-
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
 
     transition_switch_controller_state(
         txn.as_mut(),
@@ -653,9 +695,7 @@ async fn test_non_primary_with_only_cluster_services_skips_certificate_job(
     run_switch_controller_with_services(pool.clone(), env.api.work_lock_manager_handle(), services)
         .await;
 
-    let mut conn = pool.acquire().await?;
-
-    let switch = db_switch::find_by_id(&mut conn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
 
@@ -689,7 +729,7 @@ async fn test_configure_certificate_start_seeds_expected_switch_credentials(
         None
     );
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
 
     transition_switch_controller_state(
@@ -705,6 +745,7 @@ async fn test_configure_certificate_start_seeds_expected_switch_credentials(
         pool.clone(),
         env.api.work_lock_manager_handle(),
         SwitchStateHandlerServices {
+            instrumentation: env.api.instrumentation().clone(),
             db_pool: pool.clone(),
             component_manager: Some(mock_component_manager(Arc::new(
                 MockNvSwitchManager::default(),
@@ -715,19 +756,17 @@ async fn test_configure_certificate_start_seeds_expected_switch_credentials(
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
-            bmc_credential_ops: env.redfish_sim.clone(),
+            bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
             bmc_rotation_enabled: false,
+            nvos_prober: crate::common::reachable_prober(),
         },
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
 
@@ -736,6 +775,7 @@ async fn test_configure_certificate_start_seeds_expected_switch_credentials(
         SwitchControllerState::Configuring {
             config_state: ConfiguringState::ConfigureCertificate {
                 configure_certificate: ConfigureCertificateState::WaitForComplete { .. },
+                ..
             },
         }
     ));
@@ -769,7 +809,7 @@ async fn test_configure_certificate_start_retries_after_credential_import(
 
     let credential_key = CredentialKey::SwitchNvosAdmin { bmc_mac_address };
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
 
     transition_switch_controller_state(
@@ -782,6 +822,7 @@ async fn test_configure_certificate_start_retries_after_credential_import(
     txn.commit().await?;
 
     let services = || SwitchStateHandlerServices {
+        instrumentation: env.api.instrumentation().clone(),
         db_pool: pool.clone(),
         component_manager: Some(mock_component_manager(Arc::new(
             MockNvSwitchManager::default(),
@@ -792,12 +833,12 @@ async fn test_configure_certificate_start_retries_after_credential_import(
             Vec::new(),
             std::time::Duration::from_secs(60),
         ),
-        redfish_client_pool: env.redfish_sim.clone(),
-        bmc_credential_ops: env.redfish_sim.clone(),
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     };
 
     run_switch_controller_with_services(
@@ -807,9 +848,7 @@ async fn test_configure_certificate_start_retries_after_credential_import(
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
 
@@ -823,8 +862,6 @@ async fn test_configure_certificate_start_retries_after_credential_import(
         Some(PersistentStateHandlerOutcome::Wait { reason, .. })
             if reason == &format!("switch {switch_id}: waiting for NVOS admin credentials")
     ));
-
-    drop(txn);
 
     env.test_credential_manager
         .set_credentials(
@@ -844,9 +881,7 @@ async fn test_configure_certificate_start_retries_after_credential_import(
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
 
@@ -855,6 +890,7 @@ async fn test_configure_certificate_start_retries_after_credential_import(
         SwitchControllerState::Configuring {
             config_state: ConfiguringState::ConfigureCertificate {
                 configure_certificate: ConfigureCertificateState::WaitForComplete { .. },
+                ..
             },
         }
     ));
@@ -869,7 +905,7 @@ async fn test_configure_certificate_wait_for_complete_transitions_to_rotate_os_p
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     transition_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -882,6 +918,7 @@ async fn test_configure_certificate_wait_for_complete_transitions_to_rotate_os_p
         pool.clone(),
         env.api.work_lock_manager_handle(),
         SwitchStateHandlerServices {
+            instrumentation: env.api.instrumentation().clone(),
             db_pool: pool.clone(),
             component_manager: Some(mock_component_manager(Arc::new(
                 MockNvSwitchManager::default(),
@@ -892,18 +929,17 @@ async fn test_configure_certificate_wait_for_complete_transitions_to_rotate_os_p
                 Vec::new(),
                 std::time::Duration::from_secs(60),
             ),
-            redfish_client_pool: env.redfish_sim.clone(),
-            bmc_credential_ops: env.redfish_sim.clone(),
+            bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
             bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                 db::credential_rotation::CredentialRotationType::Bmc,
             ),
             bmc_rotation_enabled: false,
+            nvos_prober: crate::common::reachable_prober(),
         },
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -917,60 +953,640 @@ async fn test_configure_certificate_wait_for_complete_transitions_to_rotate_os_p
 }
 
 #[sqlx_test]
-async fn test_configure_certificate_wait_for_complete_transitions_to_error_on_failure(
+async fn test_configure_certificate_failure_retries_then_errors(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = ControllerEnv::new(pool.clone()).await;
+
+    // The ninth failure schedules another attempt; the tenth enters Error.
+    for prior_failures in [8, 9] {
+        let switch_id = new_switch(&env, None, None).await?;
+
+        let mut txn = pool.txn_begin().await?;
+        transition_switch_controller_state(
+            txn.as_mut(),
+            &switch_id,
+            SwitchControllerState::Configuring {
+                config_state: ConfiguringState::ConfigureCertificate {
+                    configure_certificate: ConfigureCertificateState::WaitForComplete {
+                        job_id: "mock-switch-cert-job".to_string(),
+                    },
+                    retry_count: prior_failures,
+                    retry_at: None,
+                    mtls_removed: false,
+                    unknown_since: None,
+                },
+            },
+        )
+        .await?;
+        txn.commit().await?;
+
+        let failing_mock = MockNvSwitchManager::default().with_certificate_job_status(
+            ConfigureSwitchCertificateJobStatus {
+                failure: None,
+                state: ConfigureSwitchCertificateState::Failed,
+                error: Some("cert install failed".to_string()),
+            },
+        );
+        run_switch_controller_with_services(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            SwitchStateHandlerServices {
+                instrumentation: env.api.instrumentation().clone(),
+                db_pool: pool.clone(),
+                component_manager: Some(mock_component_manager(Arc::new(failing_mock))),
+                credential_manager: env.test_credential_manager.clone(),
+                switch_mtls_services: default_switch_mtls_services(),
+                per_object_metrics_registry: carbide_health_metrics::PerObjectMetricsRegistry::new(
+                    Vec::new(),
+                    std::time::Duration::from_secs(60),
+                ),
+                bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
+                bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
+                    db::credential_rotation::CredentialRotationType::Bmc,
+                ),
+                bmc_rotation_enabled: false,
+                nvos_prober: crate::common::reachable_prober(),
+            },
+        )
+        .await;
+
+        let switch = db_switch::find_by_id(&pool, &switch_id)
+            .await?
+            .expect("switch should exist");
+        if prior_failures == 8 {
+            assert!(matches!(
+                switch.controller_state.value,
+                SwitchControllerState::Configuring {
+                    config_state: ConfiguringState::ConfigureCertificate {
+                        configure_certificate: ConfigureCertificateState::Start,
+                        retry_count: 9,
+                        retry_at: Some(retry_at),
+                        mtls_removed: true,
+                        unknown_since: None,
+                    },
+                } if retry_at > chrono::Utc::now()
+            ));
+        } else {
+            assert!(matches!(
+                switch.controller_state.value,
+                SwitchControllerState::Error { ref cause, .. }
+                    if cause.contains("cert install failed")
+                        && cause.contains("after 10 attempts")
+                        && cause.contains("mTLS restoration is incomplete")
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn cert_services(
+    env: &ControllerEnv,
+    pool: &sqlx::PgPool,
+    prober: Arc<dyn carbide_switch_controller::context::NvosProber>,
+) -> SwitchStateHandlerServices {
+    SwitchStateHandlerServices {
+        instrumentation: env.api.instrumentation().clone(),
+        db_pool: pool.clone(),
+        component_manager: Some(mock_component_manager(Arc::new(
+            MockNvSwitchManager::default(),
+        ))),
+        credential_manager: env.test_credential_manager.clone(),
+        switch_mtls_services: default_switch_mtls_services(),
+        per_object_metrics_registry: carbide_health_metrics::PerObjectMetricsRegistry::new(
+            Vec::new(),
+            std::time::Duration::from_secs(60),
+        ),
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
+        bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
+            db::credential_rotation::CredentialRotationType::Bmc,
+        ),
+        bmc_rotation_enabled: false,
+        nvos_prober: prober,
+    }
+}
+
+#[sqlx_test]
+async fn test_configure_certificate_restoration_is_never_skipped_without_component_manager(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = ControllerEnv::new(pool.clone()).await;
+
+    // Restoration is mandatory after a submitted job, and once removal succeeded
+    // even before the first install attempt.
+    for (retry_count, mtls_removed) in [(1, false), (0, true)] {
+        let switch_id = new_switch(&env, None, None).await?;
+
+        let mut txn = pool.txn_begin().await?;
+        set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
+        transition_switch_controller_state(
+            txn.as_mut(),
+            &switch_id,
+            SwitchControllerState::Configuring {
+                config_state: ConfiguringState::ConfigureCertificate {
+                    configure_certificate: ConfigureCertificateState::Start,
+                    retry_count,
+                    retry_at: None,
+                    mtls_removed,
+                    unknown_since: None,
+                },
+            },
+        )
+        .await?;
+        txn.commit().await?;
+
+        let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
+        services.component_manager = None;
+        run_switch_controller_with_services(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            services,
+        )
+        .await;
+
+        let switch = db_switch::find_by_id(&pool, &switch_id)
+            .await?
+            .expect("switch should exist");
+        assert!(
+            matches!(
+                switch.controller_state.value,
+                SwitchControllerState::Error { ref cause, resume_bring_up: true }
+                    if cause.contains("component manager not configured")
+            ),
+            "retry_count {retry_count}, mtls_removed {mtls_removed}: {:?}",
+            switch.controller_state.value
+        );
+    }
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_unknown_certificate_job_status_keeps_job_id_then_errors(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const JOB_ID: &str = "mock-switch-cert-job";
+
+    #[derive(Clone, Copy)]
+    enum JobStatus {
+        /// The component manager reports the job as in progress.
+        Readable,
+        /// No component manager is configured.
+        Missing,
+        /// The lookup fails with a backend error.
+        LookupFails,
+    }
+
+    struct Case {
+        scenario: &'static str,
+        /// How long ago the status first became unreadable.
+        unknown_for: Option<chrono::Duration>,
+        status: JobStatus,
+        check: fn(&SwitchControllerState) -> bool,
+    }
+
+    fn waiting_on_job(
+        state: &SwitchControllerState,
+    ) -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+        match state {
+            SwitchControllerState::Configuring {
+                config_state:
+                    ConfiguringState::ConfigureCertificate {
+                        configure_certificate: ConfigureCertificateState::WaitForComplete { job_id },
+                        unknown_since,
+                        ..
+                    },
+            } if job_id == JOB_ID => Some(*unknown_since),
+            _ => None,
+        }
+    }
+
+    let cases = [
+        Case {
+            scenario: "first unreadable poll keeps the job ID and starts the clock",
+            unknown_for: None,
+            status: JobStatus::Missing,
+            check: |state| matches!(waiting_on_job(state), Some(Some(_))),
+        },
+        Case {
+            scenario: "recent unreadable status keeps waiting on the same job",
+            unknown_for: Some(chrono::Duration::minutes(1)),
+            status: JobStatus::Missing,
+            check: |state| matches!(waiting_on_job(state), Some(Some(_))),
+        },
+        Case {
+            scenario: "status unreadable past the limit errors with the job ID",
+            unknown_for: Some(chrono::Duration::hours(1)),
+            status: JobStatus::Missing,
+            check: |state| {
+                matches!(
+                    state,
+                    SwitchControllerState::Error { cause, .. }
+                        if cause.contains(JOB_ID) && cause.contains("unavailable")
+                )
+            },
+        },
+        Case {
+            scenario: "failed lookup keeps the job ID and starts the clock",
+            unknown_for: None,
+            status: JobStatus::LookupFails,
+            check: |state| matches!(waiting_on_job(state), Some(Some(_))),
+        },
+        Case {
+            scenario: "failed lookup past the limit errors instead of retrying forever",
+            unknown_for: Some(chrono::Duration::hours(1)),
+            status: JobStatus::LookupFails,
+            check: |state| {
+                matches!(
+                    state,
+                    SwitchControllerState::Error { cause, .. }
+                        if cause.contains(JOB_ID) && cause.contains("unavailable")
+                )
+            },
+        },
+        Case {
+            scenario: "readable status resets the clock",
+            unknown_for: Some(chrono::Duration::minutes(1)),
+            status: JobStatus::Readable,
+            check: |state| matches!(waiting_on_job(state), Some(None)),
+        },
+    ];
+
+    let env = ControllerEnv::new(pool.clone()).await;
+
+    for case in cases {
+        let switch_id = new_switch(&env, None, None).await?;
+        let unknown_since = case.unknown_for.map(|ago| chrono::Utc::now() - ago);
+        let pending = SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::WaitForComplete {
+                    job_id: JOB_ID.to_string(),
+                },
+                retry_count: 0,
+                retry_at: None,
+                mtls_removed: true,
+                unknown_since,
+            },
+        };
+
+        let mut txn = pool.txn_begin().await?;
+        transition_switch_controller_state(txn.as_mut(), &switch_id, pending).await?;
+        txn.commit().await?;
+
+        let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
+        services.component_manager = match case.status {
+            JobStatus::Readable => Some(mock_component_manager(Arc::new(
+                MockNvSwitchManager::default().with_certificate_job_status(
+                    ConfigureSwitchCertificateJobStatus {
+                        failure: None,
+                        state: ConfigureSwitchCertificateState::InProgress,
+                        error: None,
+                    },
+                ),
+            ))),
+            JobStatus::Missing => None,
+            JobStatus::LookupFails => Some(mock_component_manager(Arc::new(
+                MockNvSwitchManager::default().with_certificate_job_status_unavailable(),
+            ))),
+        };
+        run_switch_controller_with_services(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            services,
+        )
+        .await;
+
+        let switch = db_switch::find_by_id(&pool, &switch_id)
+            .await?
+            .expect("switch should exist");
+        assert!(
+            (case.check)(&switch.controller_state.value),
+            "{}: got {:?}",
+            case.scenario,
+            switch.controller_state.value
+        );
+    }
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_rejected_submission_clears_nvos_unreachable_timer(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let bmc_mac_address = db_switch::find_switch_endpoints_by_ids(&pool, &[switch_id])
+        .await?
+        .first()
+        .expect("switch endpoint row")
+        .bmc_mac;
+    env.test_credential_manager
+        .set_credentials(
+            &CredentialKey::SwitchNvosAdmin { bmc_mac_address },
+            &Credentials::UsernamePassword {
+                username: "admin".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .await
+        .expect("failed to set NVOS credentials");
+
+    let mut txn = pool.txn_begin().await?;
+    set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
     transition_switch_controller_state(
         txn.as_mut(),
         &switch_id,
-        configure_certificate_wait_state("mock-switch-cert-job"),
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 0,
+                retry_at: None,
+                mtls_removed: true,
+                unknown_since: Some(chrono::Utc::now() - chrono::Duration::minutes(14)),
+            },
+        },
     )
     .await?;
     txn.commit().await?;
 
-    let failing_mock = MockNvSwitchManager::default().with_certificate_job_status(
-        ConfigureSwitchCertificateJobStatus {
-            failure: None,
-            state: ConfigureSwitchCertificateState::Failed,
-            error: Some("cert install failed".to_string()),
-        },
+    // NVOS answers but the component manager rejects the submission.
+    let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
+    services.component_manager = Some(mock_component_manager(Arc::new(
+        MockNvSwitchManager::default().with_certificate_submission_rejected(),
+    )));
+    run_switch_controller_with_services(pool.clone(), env.api.work_lock_manager_handle(), services)
+        .await;
+
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(
+        matches!(
+            switch.controller_state.value,
+            SwitchControllerState::Configuring {
+                config_state: ConfiguringState::ConfigureCertificate {
+                    configure_certificate: ConfigureCertificateState::Start,
+                    unknown_since: None,
+                    retry_at: Some(_),
+                    retry_count: 1,
+                    mtls_removed: true,
+                },
+            }
+        ),
+        "got {:?}",
+        switch.controller_state.value
     );
+
+    // Repeated rejections are bounded: the tenth attempt ends in Error.
+    let mut txn = pool.txn_begin().await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 9,
+                retry_at: None,
+                mtls_removed: true,
+                unknown_since: None,
+            },
+        },
+    )
+    .await?;
+    txn.commit().await?;
+    let mut services = cert_services(&env, &pool, crate::common::reachable_prober());
+    services.component_manager = Some(mock_component_manager(Arc::new(
+        MockNvSwitchManager::default().with_certificate_submission_rejected(),
+    )));
+    run_switch_controller_with_services(pool.clone(), env.api.work_lock_manager_handle(), services)
+        .await;
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(
+        matches!(
+            &switch.controller_state.value,
+            SwitchControllerState::Error { cause, resume_bring_up: true }
+                if cause.contains("submission failed after 10 attempts")
+        ),
+        "got {:?}",
+        switch.controller_state.value
+    );
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_configure_certificate_start_waits_for_nvos_reachable(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = ControllerEnv::new(pool.clone()).await;
+    let switch_id = new_switch(&env, None, None).await?;
+    let prober = crate::common::ScriptedNvosProber::new(false);
+
+    let bmc_mac_address = db_switch::find_switch_endpoints_by_ids(&pool, &[switch_id])
+        .await?
+        .first()
+        .expect("switch endpoint row")
+        .bmc_mac;
+    env.test_credential_manager
+        .set_credentials(
+            &CredentialKey::SwitchNvosAdmin { bmc_mac_address },
+            &Credentials::UsernamePassword {
+                username: "admin".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .await
+        .expect("failed to set NVOS credentials");
+
+    let mut txn = pool.txn_begin().await?;
+    set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        configure_certificate_start_state(),
+    )
+    .await?;
+    txn.commit().await?;
+
     run_switch_controller_with_services(
         pool.clone(),
         env.api.work_lock_manager_handle(),
-        SwitchStateHandlerServices {
-            db_pool: pool.clone(),
-            component_manager: Some(mock_component_manager(Arc::new(failing_mock))),
-            credential_manager: env.test_credential_manager.clone(),
-            switch_mtls_services: default_switch_mtls_services(),
-            per_object_metrics_registry: carbide_health_metrics::PerObjectMetricsRegistry::new(
-                Vec::new(),
-                std::time::Duration::from_secs(60),
-            ),
-            redfish_client_pool: env.redfish_sim.clone(),
-            bmc_credential_ops: env.redfish_sim.clone(),
-            bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
-                db::credential_rotation::CredentialRotationType::Bmc,
-            ),
-            bmc_rotation_enabled: false,
-        },
+        cert_services(&env, &pool, prober.clone()),
     )
     .await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    // First failed probe starts the unreachable clock.
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
         switch.controller_state.value,
-        SwitchControllerState::Error { ref cause }
-            if cause.contains("cert install failed")
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                unknown_since: Some(_),
+                ..
+            },
+        }
+    ));
+
+    // Within the limit the switch keeps waiting.
+    run_switch_controller_with_services(
+        pool.clone(),
+        env.api.work_lock_manager_handle(),
+        cert_services(&env, &pool, prober.clone()),
+    )
+    .await;
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(matches!(
+        switch.controller_state_outcome.as_ref(),
+        Some(PersistentStateHandlerOutcome::Wait { reason, .. })
+            if reason.contains("waiting for NVOS to be reachable")
+    ));
+
+    // Past the limit it errors; then restore a fresh clock for the next phase.
+    let unreachable_state = |ago: chrono::Duration| SwitchControllerState::Configuring {
+        config_state: ConfiguringState::ConfigureCertificate {
+            configure_certificate: ConfigureCertificateState::Start,
+            retry_count: 0,
+            retry_at: None,
+            mtls_removed: true,
+            unknown_since: Some(chrono::Utc::now() - ago),
+        },
+    };
+    let mut txn = pool.txn_begin().await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        unreachable_state(chrono::Duration::minutes(16)),
+    )
+    .await?;
+    txn.commit().await?;
+    run_switch_controller_with_services(
+        pool.clone(),
+        env.api.work_lock_manager_handle(),
+        cert_services(&env, &pool, prober.clone()),
+    )
+    .await;
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(matches!(
+        &switch.controller_state.value,
+        SwitchControllerState::Error { cause, resume_bring_up: true }
+            if cause.contains("NVOS unreachable since")
                 && cause.contains("mTLS restoration is incomplete")
     ));
+    let mut txn = pool.txn_begin().await?;
+    transition_switch_controller_state(
+        txn.as_mut(),
+        &switch_id,
+        unreachable_state(chrono::Duration::minutes(1)),
+    )
+    .await?;
+    txn.commit().await?;
+
+    prober.set_reachable(true);
+    run_switch_controller_with_services(
+        pool.clone(),
+        env.api.work_lock_manager_handle(),
+        cert_services(&env, &pool, prober),
+    )
+    .await;
+
+    let switch = db_switch::find_by_id(&pool, &switch_id)
+        .await?
+        .expect("switch should exist");
+    assert!(matches!(
+        switch.controller_state.value,
+        SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::WaitForComplete { .. },
+                ..
+            },
+        }
+    ));
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_retry_certificate_waits_until_retry_at(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = ControllerEnv::new(pool.clone()).await;
+
+    for (retry_at, expect_resubmit) in [
+        (chrono::Utc::now() + chrono::Duration::hours(1), false),
+        (chrono::Utc::now() - chrono::Duration::seconds(1), true),
+    ] {
+        let switch_id = new_switch(&env, None, None).await?;
+        let waiting = SwitchControllerState::Configuring {
+            config_state: ConfiguringState::ConfigureCertificate {
+                configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 3,
+                retry_at: Some(retry_at),
+                mtls_removed: true,
+                unknown_since: None,
+            },
+        };
+
+        let bmc_mac_address = db_switch::find_switch_endpoints_by_ids(&pool, &[switch_id])
+            .await?
+            .first()
+            .expect("switch endpoint row")
+            .bmc_mac;
+        env.test_credential_manager
+            .set_credentials(
+                &CredentialKey::SwitchNvosAdmin { bmc_mac_address },
+                &Credentials::UsernamePassword {
+                    username: "admin".to_string(),
+                    password: "secret".to_string(),
+                },
+            )
+            .await
+            .expect("failed to set NVOS credentials");
+
+        let mut txn = pool.txn_begin().await?;
+        set_switch_rack_id(txn.as_mut(), &switch_id, &"rack-id-1".into()).await?;
+        transition_switch_controller_state(txn.as_mut(), &switch_id, waiting.clone()).await?;
+        txn.commit().await?;
+
+        run_switch_controller_with_services(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            cert_services(&env, &pool, crate::common::reachable_prober()),
+        )
+        .await;
+
+        let switch = db_switch::find_by_id(&pool, &switch_id)
+            .await?
+            .expect("switch should exist");
+        if expect_resubmit {
+            // The job is resubmitted; retry_count carries over and the deadline clears.
+            assert!(matches!(
+                switch.controller_state.value,
+                SwitchControllerState::Configuring {
+                    config_state: ConfiguringState::ConfigureCertificate {
+                        configure_certificate: ConfigureCertificateState::WaitForComplete { .. },
+                        retry_count: 3,
+                        retry_at: None,
+                        mtls_removed: true,
+                        unknown_since: None,
+                    },
+                }
+            ));
+        } else {
+            assert_eq!(switch.controller_state.value, waiting);
+        }
+    }
 
     Ok(())
 }
@@ -982,7 +1598,7 @@ async fn test_rotate_os_password_transitions_to_fetch_info(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     transition_switch_controller_state(
         txn.as_mut(),
         &switch_id,
@@ -995,8 +1611,7 @@ async fn test_rotate_os_password_transitions_to_fetch_info(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1026,6 +1641,7 @@ async fn test_switch_deletion_with_state_controller(
     const ITERATION_TIME: Duration = Duration::from_millis(50);
 
     let handler_services = Arc::new(SwitchStateHandlerServices {
+        instrumentation: env.api.instrumentation().clone(),
         db_pool: pool.clone(),
         component_manager: None,
         credential_manager: Arc::new(TestCredentialManager::default()),
@@ -1034,12 +1650,12 @@ async fn test_switch_deletion_with_state_controller(
             Vec::new(),
             std::time::Duration::from_secs(60),
         ),
-        redfish_client_pool: env.redfish_sim.clone(),
-        bmc_credential_ops: env.redfish_sim.clone(),
+        bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
         bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     });
 
     let cancel_token = CancellationToken::new();
@@ -1049,7 +1665,11 @@ async fn test_switch_deletion_with_state_controller(
             processor_dispatch_interval: Duration::from_millis(10),
             ..Default::default()
         })
-        .database(pool.clone(), env.api.work_lock_manager_handle())
+        .database(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            env.api.instrumentation(),
+        )
         .processor_id(uuid::Uuid::new_v4().to_string())
         .services(handler_services.clone())
         .state_handler(switch_handler.clone())
@@ -1113,8 +1733,7 @@ async fn test_switch_entire_state_transition_flow(
 
     // Verify initial state is Initializing
     {
-        let mut txn = pool.acquire().await?;
-        let switch = db_switch::find_by_id(&mut txn, &switch_id).await?;
+        let switch = db_switch::find_by_id(&pool, &switch_id).await?;
         let switch = switch.expect("switch should exist");
         assert!(
             matches!(
@@ -1137,22 +1756,27 @@ async fn test_switch_entire_state_transition_flow(
             processor_dispatch_interval: Duration::from_millis(10),
             ..Default::default()
         })
-        .database(pool.clone(), env.api.work_lock_manager_handle())
+        .database(
+            pool.clone(),
+            env.api.work_lock_manager_handle(),
+            env.api.instrumentation(),
+        )
         .processor_id(uuid::Uuid::new_v4().to_string())
         .services(
             SwitchStateHandlerServices {
+                instrumentation: env.api.instrumentation().clone(),
                 db_pool: pool.clone(),
                 component_manager: build_test_component_manager(&env, env.rms_sim.as_rms_client())
                     .await,
                 credential_manager: env.test_credential_manager.clone(),
                 switch_mtls_services: default_switch_mtls_services(),
                 per_object_metrics_registry: env.per_object_metrics_registry.clone(),
-                redfish_client_pool: env.redfish_sim.clone(),
-                bmc_credential_ops: env.redfish_sim.clone(),
+                bmc_connector: bmc_backend::BmcConnector::Libredfish(env.redfish_sim.clone()),
                 bmc_rotation_gate: carbide_credential_rotation::RotationGate::new_for_family(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
                 bmc_rotation_enabled: false,
+                nvos_prober: crate::common::reachable_prober(),
             }
             .into(),
         )
@@ -1171,8 +1795,7 @@ async fn test_switch_entire_state_transition_flow(
     controller.run_single_iteration().await;
 
     // Final assertion: state is Ready
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id).await?;
+    let switch = db_switch::find_by_id(&pool, &switch_id).await?;
     let switch = switch.expect("switch should exist");
     assert!(
         matches!(switch.controller_state.value, SwitchControllerState::Ready),
@@ -1190,7 +1813,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_waits_for_terminal_status
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1232,8 +1855,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_waits_for_terminal_status
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1254,7 +1876,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_transitions_to_waiting_fo
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1296,8 +1918,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_transitions_to_waiting_fo
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1319,7 +1940,7 @@ async fn test_rack_error_unwinds_switch_waiting_for_nvos(
     let rack_id = RackId::new("rack-nvos-source-error");
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     let rack = db_rack::create(txn.as_mut(), &rack_id, None, &RackConfig::default(), None).await?;
 
     assert_eq!(
@@ -1361,9 +1982,7 @@ async fn test_rack_error_unwinds_switch_waiting_for_nvos(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
 
@@ -1431,7 +2050,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_next_state_by_activities(
     for case in cases {
         let switch_id = new_switch(&env, Some(case.input.switch_name.to_string()), None).await?;
 
-        let mut txn = pool.begin().await?;
+        let mut txn = pool.txn_begin().await?;
         db_switch::set_switch_reprovisioning_requested(
             txn.as_mut(),
             switch_id,
@@ -1473,8 +2092,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_next_state_by_activities(
 
         env.run_switch_controller_iteration().await;
 
-        let mut txn = pool.acquire().await?;
-        let switch = db_switch::find_by_id(&mut txn, &switch_id)
+        let switch = db_switch::find_by_id(&pool, &switch_id)
             .await?
             .expect("switch should exist");
         let got = match &switch.controller_state.value {
@@ -1509,7 +2127,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_returns_ready_for_firmwar
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1551,8 +2169,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_returns_ready_for_firmwar
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1571,7 +2188,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_accepts_completion_when_o
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1613,8 +2230,7 @@ async fn test_switch_waiting_for_rack_firmware_upgrade_accepts_completion_when_o
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1635,7 +2251,7 @@ async fn test_switch_ready_routes_rack_requests_to_waiting_for_rack_firmware_upg
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1659,8 +2275,7 @@ async fn test_switch_ready_routes_rack_requests_to_waiting_for_rack_firmware_upg
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1680,7 +2295,7 @@ async fn test_switch_waiting_for_nvos_upgrade_transitions_to_waiting_for_nmxc_on
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1724,8 +2339,7 @@ async fn test_switch_waiting_for_nvos_upgrade_transitions_to_waiting_for_nmxc_on
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1746,7 +2360,7 @@ async fn test_switch_waiting_for_nvos_upgrade_waits_for_current_cycle_status(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1790,8 +2404,7 @@ async fn test_switch_waiting_for_nvos_upgrade_waits_for_current_cycle_status(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
@@ -1812,7 +2425,7 @@ async fn test_switch_waiting_for_nvos_upgrade_transitions_to_error_on_failure(
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1858,13 +2471,12 @@ async fn test_switch_waiting_for_nvos_upgrade_transitions_to_error_on_failure(
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(
         switch.controller_state.value,
-        SwitchControllerState::Error { ref cause } if cause == "image install failed"
+        SwitchControllerState::Error { ref cause, .. } if cause == "image install failed"
     ));
     assert!(switch.switch_reprovisioning_requested.is_none());
 
@@ -1878,7 +2490,7 @@ async fn test_switch_waiting_for_nmxc_configure_returns_ready_when_fm_is_running
     let env = ControllerEnv::new(pool.clone()).await;
     let switch_id = new_switch(&env, None, None).await?;
 
-    let mut txn = pool.begin().await?;
+    let mut txn = pool.txn_begin().await?;
     db_switch::set_switch_reprovisioning_requested(
         txn.as_mut(),
         switch_id,
@@ -1915,8 +2527,7 @@ async fn test_switch_waiting_for_nmxc_configure_returns_ready_when_fm_is_running
 
     env.run_switch_controller_iteration().await;
 
-    let mut txn = pool.acquire().await?;
-    let switch = db_switch::find_by_id(&mut txn, &switch_id)
+    let switch = db_switch::find_by_id(&pool, &switch_id)
         .await?
         .expect("switch should exist");
     assert!(matches!(

@@ -1,0 +1,35 @@
+{
+  "name": "Human authorship for AI-assisted contributions",
+  "target": "branch",
+  "enforcement": "active",
+  "conditions": {
+    "ref_name": {
+      "include": [
+        "~DEFAULT_BRANCH",
+        "refs/heads/release/**/*",
+        "refs/heads/release/*"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "commit_author_email_pattern",
+      "parameters": {
+        "name": "Use the human contributor's Git author email",
+        "operator": "regex",
+        "negate": true,
+        "pattern": "(?i)^((noreply|claude)@anthropic\\.com|noreply@openai\\.com|cursoragent@cursor\\.com|((81847\\+)?claude|(267193182\\+)?codex|((198982749|223556219)\\+)?copilot|([0-9]+\\+)?(claude|coderabbitai|copilot-swe-agent|chatgpt-codex-connector)\\[bot\\])@users\\.noreply\\.github\\.com)\\n?$"
+      }
+    },
+    {
+      "type": "commit_message_pattern",
+      "parameters": {
+        "name": "Remove AI co-author lines or indent quoted examples",
+        "operator": "regex",
+        "negate": true,
+        "pattern": "(?im)^co-authored-by[ \\t]*:[^<>\\r\\n]*<((noreply|claude)@anthropic\\.com|noreply@openai\\.com|cursoragent@cursor\\.com|((81847\\+)?claude|(267193182\\+)?codex|((198982749|223556219)\\+)?copilot|([0-9]+\\+)?(claude|coderabbitai|copilot-swe-agent|chatgpt-codex-connector)\\[bot\\])@users\\.noreply\\.github\\.com)>[ \\t]*\\r?$"
+      }
+    }
+  ]
+}

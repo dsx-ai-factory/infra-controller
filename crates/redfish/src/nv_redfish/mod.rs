@@ -569,7 +569,7 @@ enum NvClientTls {
         /// [`MUTUAL_CLIENT_REBUILD_INTERVAL`] off the request path, so
         /// certificate rotation is picked up without a per-fetch blocking
         /// file read.
-        cached: ArcSwapOption<libredfish::reqwest::Client>,
+        cached: ArcSwapOption<reqwest::Client>,
     },
 }
 
@@ -583,7 +583,7 @@ fn build_mutual_client(
     client_cert: &std::path::Path,
     client_key: &std::path::Path,
     root_ca: &std::path::Path,
-) -> Result<libredfish::reqwest::Client, Error> {
+) -> Result<reqwest::Client, Error> {
     let read = |what: &str, path: &std::path::Path| {
         std::fs::read(path).map_err(|err| {
             Error::Bmc(BmcError::InvalidRequest(format!(
@@ -597,13 +597,13 @@ fn build_mutual_client(
     let mut identity_pem = read("client_cert", client_cert)?;
     identity_pem.push(b'\n');
     identity_pem.extend_from_slice(&read("client_key", client_key)?);
-    let identity = libredfish::reqwest::Identity::from_pem(&identity_pem).map_err(|err| {
+    let identity = reqwest::Identity::from_pem(&identity_pem).map_err(|err| {
         Error::Bmc(BmcError::InvalidRequest(format!(
             "building bmc-proxy client identity: {err}"
         )))
     })?;
-    let roots = libredfish::reqwest::Certificate::from_pem_bundle(&read("root_ca", root_ca)?)
-        .map_err(|err| {
+    let roots =
+        reqwest::Certificate::from_pem_bundle(&read("root_ca", root_ca)?).map_err(|err| {
             Error::Bmc(BmcError::InvalidRequest(format!(
                 "reading bmc-proxy root_ca bundle: {err}"
             )))
@@ -612,7 +612,7 @@ fn build_mutual_client(
     // installs, so replicate it: following a cross-origin redirect would
     // present the SPIFFE client certificate and custom headers to an
     // arbitrary host.
-    let redirect_policy = libredfish::reqwest::redirect::Policy::custom(move |attempt| {
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         let Some(original_url) = attempt.previous().first() else {
             return attempt.error("redirect attempt is missing the original URL");
         };
@@ -624,8 +624,8 @@ fn build_mutual_client(
         }
         attempt.follow()
     });
-    let mut builder = libredfish::reqwest::Client::builder()
-        .use_rustls_tls()
+    let mut builder = reqwest::Client::builder()
+        .tls_backend_rustls()
         .identity(identity)
         .redirect(redirect_policy)
         .timeout(Duration::from_secs(120))
@@ -749,6 +749,18 @@ impl NvRedfishClientPool {
             .await
     }
 
+    /// Reads the BMC's service root with no credentials, for readiness probes
+    /// that must not spend a login attempt. Unlike [`Self::service_root`], it
+    /// dials anonymously on any pool and never caches the root.
+    pub async fn anonymous_service_root(
+        &self,
+        bmc_address: SocketAddr,
+    ) -> Result<Arc<ServiceRoot>, Error> {
+        self.refresh_mutual_client().await?;
+        let bmc = self.create_bmc(bmc_address, BmcCredentials::anonymous(), false)?;
+        ServiceRoot::new(bmc).await.map(Arc::new)
+    }
+
     /// Same as [`Self::service_root`], but a freshly fetched root is cached
     /// only when `should_cache` returns true for it.
     #[tracing::instrument(
@@ -778,6 +790,17 @@ impl NvRedfishClientPool {
         credentials: BmcCredentials,
     ) -> Result<NvRedfishConnection, Error> {
         self.connection_with_cache_predicate(bmc_address, credentials, |_| true)
+            .await
+    }
+
+    /// Like [`Self::connection_with_bmc_credentials`], but never caches the
+    /// connection, for credentials used once rather than the stored ones.
+    pub async fn uncached_connection_with_bmc_credentials(
+        &self,
+        bmc_address: SocketAddr,
+        credentials: BmcCredentials,
+    ) -> Result<NvRedfishConnection, Error> {
+        self.connection_with_cache_predicate(bmc_address, credentials, |_| false)
             .await
     }
 
@@ -862,6 +885,12 @@ impl NvRedfishClientPool {
         }
     }
 
+    /// Whether nico-bmc-proxy authenticates this pool's connections upstream,
+    /// so callers send it no BMC credentials.
+    pub fn authenticates_upstream(&self) -> bool {
+        matches!(self.client_tls, NvClientTls::Mutual { .. })
+    }
+
     /// The credential nv-redfish's client type carries for one BMC. `None`
     /// is valid only on the proxied pool, which sends none: nico-bmc-proxy
     /// authenticates upstream.
@@ -870,9 +899,7 @@ impl NvRedfishClientPool {
             Some(Credentials::UsernamePassword { username, password }) => {
                 Ok(BmcCredentials::new(username, password))
             }
-            None if matches!(self.client_tls, NvClientTls::Mutual { .. }) => {
-                Ok(BmcCredentials::anonymous())
-            }
+            None if self.authenticates_upstream() => Ok(BmcCredentials::anonymous()),
             None => Err(Error::Bmc(BmcError::InvalidRequest(
                 "BMC credentials are required for a direct (non-proxied) connection".to_string(),
             ))),

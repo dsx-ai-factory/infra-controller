@@ -21,6 +21,7 @@ use std::sync::Arc;
 use mac_address::MacAddress;
 use serde_json::json;
 
+use crate::state::update::UpdateModeConfig;
 use crate::{BootOptionKind, Callbacks, hw, redfish};
 
 #[derive(Clone, Copy, Debug)]
@@ -140,21 +141,19 @@ impl Bluefield4<'_> {
         .build();
 
         vec![
-            redfish::network_adapter::builder_from_nic(
-                &redfish::network_adapter::chassis_resource(
+            self.host_nic()
+                .network_adapter_builder(&redfish::network_adapter::chassis_resource(
                     Self::SYSTEM_ID,
                     Self::NETWORK_ADAPTER_ID,
+                ))
+                .status(redfish::resource::Status::Ok.into())
+                .build_with_functions(
+                    &redfish::network_device_function::chassis_collection(
+                        Self::SYSTEM_ID,
+                        Self::NETWORK_ADAPTER_ID,
+                    ),
+                    vec![function],
                 ),
-                &self.host_nic(),
-            )
-            .status(redfish::resource::Status::Ok.into())
-            .build_with_functions(
-                &redfish::network_device_function::chassis_collection(
-                    Self::SYSTEM_ID,
-                    Self::NETWORK_ADAPTER_ID,
-                ),
-                vec![function],
-            ),
         ]
     }
 
@@ -182,16 +181,9 @@ impl Bluefield4<'_> {
             redfish::boot_option::builder(&redfish::boot_option::resource(system_id, id))
                 .boot_option_reference(id)
         };
-        let host_mac = self
-            .host_mac_address
-            .to_string()
-            .replace(':', "")
-            .to_ascii_uppercase();
-        let oob_mac = self
-            .oob_mac_address
-            .to_string()
-            .replace(':', "")
-            .to_ascii_uppercase();
+        let [a, b, c, d, e, f] = self.host_mac_address.bytes();
+        let host_mac = format!("{a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X}");
+        let [a, b, c, d, e, f] = self.oob_mac_address.bytes();
         let nic_base = |function: &str| {
             format!(
                 "VenHw(1E5A432C-0466-4D31-B009-D4D9239271D3)/\
@@ -203,7 +195,7 @@ impl Bluefield4<'_> {
             "VenHw(1E5A432C-0466-4D31-B009-D4D9239271D3)/\
              MemoryMapped(0xB,0x14180000,0x14181FFF)/PciRoot(0x8)/\
              Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x6,0x0)/Pci(0x0,0x0)/\
-             MAC({oob_mac},0x1)"
+             MAC({a:02X}{b:02X}{c:02X}{d:02X}{e:02X}{f:02X},0x1)"
         );
         let pxe_v4_display_name = format!("UEFI PXEv4 (MAC:{host_mac})");
         let pxe_v6_display_name = format!("UEFI PXEv6 (MAC:{host_mac})");
@@ -433,6 +425,9 @@ impl Bluefield4<'_> {
     pub(crate) fn update_service_config(&self) -> redfish::update_service::UpdateServiceConfig {
         redfish::update_service::UpdateServiceConfig {
             firmware_inventory: vec![],
+            mode: UpdateModeConfig::BlueField {
+                bfb_install_target: "DPU_OS",
+            },
             ..Default::default()
         }
     }

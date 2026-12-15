@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
@@ -29,9 +29,6 @@ use uuid::Uuid;
 use crate::machine_interface::InterfaceType;
 use crate::metadata::Metadata;
 use crate::network_segment::NetworkSegmentType;
-use crate::site_explorer::{
-    BlueFieldOperatingMode, is_bf3_dpu_part_number, is_bf3_supernic_part_number,
-};
 
 /// Operator policy for how NICo treats a host's DPU hardware.
 ///
@@ -78,39 +75,6 @@ impl HostDpuPolicy {
     pub fn expects_managed_dpus(self) -> bool {
         matches!(self, Self::Manage)
     }
-
-    /// Returns the target hardware mode for an already-resolved host policy.
-    ///
-    /// `Nic` targets NIC mode regardless of the part number. `Ignore` has no
-    /// target. `Manage` uses BF3 part numbers: SuperNIC targets NIC mode and
-    /// DPU targets DPU mode. Other or missing part numbers have no target.
-    /// `None` means that no mode change is requested.
-    pub fn target_operating_mode(
-        self,
-        dpu_part_number: Option<&str>,
-    ) -> Option<BlueFieldOperatingMode> {
-        match self {
-            Self::Nic => Some(BlueFieldOperatingMode::Nic),
-            Self::Ignore => None,
-            Self::Manage => {
-                // Preserve existing BF3 part-number heuristics when the operator
-                // hasn't explicitly chosen a mode. Missing part numbers only
-                // disable this heuristic fallback; explicit modes above do not
-                // require a part number. BF4 does not currently
-                // expose a reliable DPU/NIC mode signal over Redfish, so the
-                // default path does not infer or reconfigure BF4 mode,
-                dpu_part_number.and_then(|dpu_part_number| {
-                    if is_bf3_supernic_part_number(dpu_part_number) {
-                        Some(BlueFieldOperatingMode::Nic)
-                    } else if is_bf3_dpu_part_number(dpu_part_number) {
-                        Some(BlueFieldOperatingMode::Dpu)
-                    } else {
-                        None
-                    }
-                })
-            }
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -138,6 +102,8 @@ where
 /// - `Fixed`: the operator-specified `bmc_ip_address` (static).
 /// - `Retained`: an auto-allocated DHCP address that stays static for the
 ///   lifetime of its machine-interface record.
+/// - `Preserved`: a DHCP-learned address reserved for this MAC across interface
+///   deletion and re-ingestion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, sqlx::Type, Serialize, Deserialize)]
 #[sqlx(type_name = "bmc_ip_allocation_t", rename_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -147,6 +113,8 @@ pub enum BmcIpAllocationType {
     Dynamic,
     Fixed,
     Retained,
+    /// Learn a Static DHCP address and reserve it for the BMC MAC across deletion.
+    Preserved,
 }
 
 impl BmcIpAllocationType {
@@ -162,6 +130,9 @@ impl BmcIpAllocationType {
             BmcIpAllocationType::Retained if has_address => {
                 Err("bmc_ip_allocation=retained cannot be combined with bmc_ip_address; use fixed")
             }
+            BmcIpAllocationType::Preserved if has_address => {
+                Err("bmc_ip_allocation=preserved cannot be combined with bmc_ip_address; use fixed")
+            }
             _ => Ok(()),
         }
     }
@@ -171,7 +142,7 @@ impl BmcIpAllocationType {
     pub fn retains_dynamic_ip(self, has_address: bool) -> bool {
         match self {
             BmcIpAllocationType::Auto => !has_address,
-            BmcIpAllocationType::Retained => true,
+            BmcIpAllocationType::Retained | BmcIpAllocationType::Preserved => true,
             BmcIpAllocationType::Dynamic | BmcIpAllocationType::Fixed => false,
         }
     }
@@ -188,6 +159,7 @@ impl BmcIpAllocationType {
             Self::Dynamic => ExpectedInterfaceIpAllocation::Dynamic,
             Self::Fixed => ExpectedInterfaceIpAllocation::Fixed,
             Self::Retained => ExpectedInterfaceIpAllocation::Retained,
+            Self::Preserved => ExpectedInterfaceIpAllocation::Preserved,
         }
     }
 }
@@ -200,6 +172,7 @@ impl From<ExpectedInterfaceIpAllocation> for BmcIpAllocationType {
             ExpectedInterfaceIpAllocation::Dynamic => Self::Dynamic,
             ExpectedInterfaceIpAllocation::Fixed => Self::Fixed,
             ExpectedInterfaceIpAllocation::Retained => Self::Retained,
+            ExpectedInterfaceIpAllocation::Preserved => Self::Preserved,
         }
     }
 }
@@ -236,8 +209,8 @@ pub struct ExpectedMachineRequest {
 /// Identifies which machine endpoint an expected interface belongs to.
 ///
 /// The role determines the resulting [`InterfaceType`] and whether the
-/// interface has a role-defined primary state. It does not choose a network
-/// segment or change the allocation policy available to that interface.
+/// physical interface has a role-defined primary state. DpuLoopback instead
+/// declares Fixed loopback intent, identified by the DPU OS/admin MAC.
 ///
 /// Host BMC identity remains on [`ExpectedMachine::bmc_mac_address`], while a
 /// `HostBmc` entry configures that endpoint's network allocation.
@@ -254,6 +227,8 @@ pub enum ExpectedInterfaceRole {
     DpuBmc,
     /// The host's Redfish/BMC interface.
     HostBmc,
+    /// A DPU underlay loopback selected by its OS/admin MAC, not a physical interface.
+    DpuLoopback,
 }
 
 impl std::fmt::Display for ExpectedInterfaceRole {
@@ -264,6 +239,7 @@ impl std::fmt::Display for ExpectedInterfaceRole {
             Self::DpuOs => "dpu_os",
             Self::DpuBmc => "dpu_bmc",
             Self::HostBmc => "host_bmc",
+            Self::DpuLoopback => "dpu_loopback",
         })
     }
 }
@@ -278,6 +254,11 @@ impl ExpectedInterfaceRole {
         matches!(self, Self::Host)
     }
 
+    /// Whether this declaration reserves a loopback instead of a physical interface.
+    pub fn is_dpu_loopback(self) -> bool {
+        self == Self::DpuLoopback
+    }
+
     /// Return whether this role configures the ExpectedMachine's host BMC.
     pub fn is_host_bmc(&self) -> bool {
         matches!(self, Self::HostBmc)
@@ -290,7 +271,7 @@ impl ExpectedInterfaceRole {
     /// BMC-specific routing and address behavior still applies.
     pub fn interface_type(self) -> InterfaceType {
         match self {
-            Self::Host | Self::DpuOs => InterfaceType::Data,
+            Self::Host | Self::DpuOs | Self::DpuLoopback => InterfaceType::Data,
             Self::DpuBmc | Self::HostBmc => InterfaceType::Bmc,
         }
     }
@@ -305,7 +286,7 @@ impl ExpectedInterfaceRole {
         match self {
             Self::Host => None,
             Self::DpuOs => Some(true),
-            Self::DpuBmc | Self::HostBmc => Some(false),
+            Self::DpuBmc | Self::HostBmc | Self::DpuLoopback => Some(false),
         }
     }
 }
@@ -336,13 +317,20 @@ pub enum ExpectedInterfaceIpAllocation {
     /// A configured segment-type guard must match the segment selected by the
     /// DHCP relay.
     Retained,
+    /// Learn this family's first stateful DHCP address as Static and reserve it
+    /// for the interface's MAC across deletion and re-ingestion. Only physical
+    /// infrastructure segments support preservation; DPU-served Host admin
+    /// links and DpuLoopback declarations do not. Existing active addresses and
+    /// SLAAC observations are never converted into reservations.
+    /// Name-only inventory needs a MAC before DHCP can apply this policy.
+    Preserved,
 }
 
 impl ExpectedInterfaceIpAllocation {
     /// Validate whether this explicit or resolved policy may be paired with
     /// the interface's `fixed_ip` declaration.
     ///
-    /// Only `Fixed` accepts a configured address. `Dynamic` and `Retained`
+    /// Only `Fixed` accepts a configured address. DHCP-learned policies
     /// require DHCP to select one.
     pub fn validate(self, has_fixed_ip: bool) -> Result<(), &'static str> {
         match self {
@@ -353,6 +341,9 @@ impl ExpectedInterfaceIpAllocation {
             Self::Retained if has_fixed_ip => {
                 Err("ip_allocation=retained cannot be combined with fixed_ip; use fixed")
             }
+            Self::Preserved if has_fixed_ip => {
+                Err("ip_allocation=preserved cannot be combined with fixed_ip; use fixed")
+            }
             _ => Ok(()),
         }
     }
@@ -361,8 +352,9 @@ impl ExpectedInterfaceIpAllocation {
 /// Configures one interface that NICo may encounter while ingesting an
 /// `ExpectedMachine`.
 ///
-/// Every role uses the same allocation and optional segment-guard fields. The
-/// role only supplies endpoint-specific interface type and primary behavior.
+/// Physical roles share allocation and segment-guard fields. DpuLoopback
+/// reserves a Fixed address from the loopback pool using the DPU OS/admin MAC;
+/// it has no physical-interface settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ExpectedInterface {
     /// MAC address used to match DHCP and discovered interface traffic to this
@@ -387,7 +379,7 @@ pub struct ExpectedInterface {
     pub ip_allocation: Option<ExpectedInterfaceIpAllocation>,
     /// Optional guard for the interface's network segment type.
     ///
-    /// For an explicit allocation policy or DPU role, Dynamic and Retained use
+    /// For an explicit allocation policy or DPU role, Dynamic, Retained and Preserved use
     /// this as a guard on the segment selected by the DHCP relay, while Fixed
     /// uses it as a guard on the segment containing the configured address.
     ///
@@ -408,7 +400,7 @@ pub struct ExpectedInterface {
     pub nic_type: Option<String>,
     pub fixed_ip: Option<IpAddr>,
     pub fixed_mask: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_optional_ip_addr_lossy")]
+    #[serde(default)]
     pub fixed_gateway: Option<IpAddr>,
     /// Host-role interfaces may set `primary=true` to declare the host's boot
     /// interface. When one Host interface is declared primary, the other Host
@@ -423,7 +415,6 @@ pub struct ExpectedInterface {
 impl<'de> Deserialize<'de> for ExpectedInterface {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
-        #[serde(remote = "ExpectedInterface")]
         struct UncheckedExpectedInterface {
             mac_address: Option<MacAddress>,
             physical_ifname: Option<String>,
@@ -435,11 +426,33 @@ impl<'de> Deserialize<'de> for ExpectedInterface {
             nic_type: Option<String>,
             fixed_ip: Option<IpAddr>,
             fixed_mask: Option<String>,
-            #[serde(default, deserialize_with = "deserialize_optional_ip_addr_lossy")]
-            fixed_gateway: Option<IpAddr>,
+            fixed_gateway: Option<String>,
             primary: Option<bool>,
         }
-        let interface = UncheckedExpectedInterface::deserialize(deserializer)?;
+        let raw = UncheckedExpectedInterface::deserialize(deserializer)?;
+        if raw.role.is_dpu_loopback()
+            && raw
+                .fixed_gateway
+                .as_ref()
+                .is_some_and(|gateway| !gateway.is_empty())
+        {
+            return Err(serde::de::Error::custom(
+                "dpu_loopback does not accept fixed_gateway",
+            ));
+        }
+        let interface = ExpectedInterface {
+            mac_address: raw.mac_address,
+            physical_ifname: raw.physical_ifname,
+            logical_ifname: raw.logical_ifname,
+            role: raw.role,
+            ip_allocation: raw.ip_allocation,
+            network_segment_type: raw.network_segment_type,
+            nic_type: raw.nic_type,
+            fixed_ip: raw.fixed_ip,
+            fixed_mask: raw.fixed_mask,
+            fixed_gateway: raw.fixed_gateway.and_then(|address| address.parse().ok()),
+            primary: raw.primary,
+        };
         interface
             .validate_identity()
             .map_err(serde::de::Error::custom)?;
@@ -538,8 +551,33 @@ impl ExpectedInterface {
     }
 
     /// Validate the effective allocation policy against this interface's
-    /// fixed-IP declaration.
+    /// fixed-IP declaration, role, and segment-type guard.
     pub fn validate_ip_allocation(&self) -> Result<(), &'static str> {
+        if self.ip_allocation == Some(ExpectedInterfaceIpAllocation::Preserved)
+            && self.network_segment_type == Some(NetworkSegmentType::Tenant)
+        {
+            return Err("preserved allocation requires an Admin, Underlay or HostInband segment");
+        }
+        if self.role.is_dpu_loopback() {
+            if self.mac_address.is_none() {
+                return Err("dpu_loopback requires the DPU OS/admin mac_address");
+            }
+            if self.resolved_ip_allocation() != ExpectedInterfaceIpAllocation::Fixed {
+                return Err("dpu_loopback supports only fixed allocation with fixed_ip");
+            }
+            if self.physical_ifname.is_some()
+                || self.logical_ifname.is_some()
+                || self.network_segment_type.is_some()
+                || self.nic_type.is_some()
+                || self.fixed_mask.is_some()
+                || self.fixed_gateway.is_some()
+                || self.primary.is_some()
+            {
+                return Err(
+                    "dpu_loopback accepts only mac_address, role, ip_allocation and fixed_ip",
+                );
+            }
+        }
         self.resolved_ip_allocation()
             .validate(self.fixed_ip.is_some())
     }
@@ -563,6 +601,9 @@ impl ExpectedInterface {
             }
             ExpectedInterfaceIpAllocation::Retained => {
                 "expected interface does not use retained IP allocation"
+            }
+            ExpectedInterfaceIpAllocation::Preserved => {
+                "expected interface does not use preserved IP allocation"
             }
         })
     }
@@ -631,14 +672,6 @@ impl ExpectedInterface {
     }
 }
 
-fn deserialize_optional_ip_addr_lossy<'de, D>(deserializer: D) -> Result<Option<IpAddr>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?
-        .and_then(|address| address.parse::<IpAddr>().ok()))
-}
-
 // Important : new fields for expected machine should be Optional _and_ #[serde(default)],
 // unless you want to go update all the files in each production deployment that autoload
 // the expected machines on api startup
@@ -672,6 +705,7 @@ impl ExpectedMachine {
             BmcIpAllocationType::Dynamic => Some(ExpectedInterfaceIpAllocation::Dynamic),
             BmcIpAllocationType::Fixed => Some(ExpectedInterfaceIpAllocation::Fixed),
             BmcIpAllocationType::Retained => Some(ExpectedInterfaceIpAllocation::Retained),
+            BmcIpAllocationType::Preserved => Some(ExpectedInterfaceIpAllocation::Preserved),
         };
 
         ExpectedInterface {
@@ -742,11 +776,9 @@ impl ExpectedMachine {
             return Some(self.effective_host_bmc());
         }
 
-        let mut interfaces = self
-            .data
-            .interfaces
-            .iter()
-            .filter(|interface| interface.mac_address == Some(mac_address));
+        let mut interfaces = self.data.interfaces.iter().filter(|interface| {
+            !interface.role.is_dpu_loopback() && interface.mac_address == Some(mac_address)
+        });
         interfaces
             .clone()
             .find(|interface| {
@@ -775,6 +807,15 @@ impl ExpectedMachine {
                 (self.data.bmc_ip_allocation != BmcIpAllocationType::Auto)
                     .then_some(self.data.bmc_ip_allocation)
             })
+    }
+
+    /// Whether this declaration explicitly selects Fixed, including the legacy
+    /// Host BMC scalar. Its nested policy can be absent to preserve the existing
+    /// external-address fallback, so the resolved policy alone is insufficient.
+    pub fn has_explicit_fixed_policy(&self, interface: &ExpectedInterface) -> bool {
+        interface.ip_allocation == Some(ExpectedInterfaceIpAllocation::Fixed)
+            || (interface.role.is_host_bmc()
+                && self.data.bmc_ip_allocation == BmcIpAllocationType::Fixed)
     }
 
     /// Normalize one Host BMC declaration and its compatibility columns.
@@ -922,20 +963,16 @@ impl ExpectedMachine {
             compatibility_allocation = ip_allocation;
             host_bmc.ip_allocation = match ip_allocation {
                 BmcIpAllocationType::Auto => None,
-                BmcIpAllocationType::Dynamic => {
+                BmcIpAllocationType::Dynamic
+                | BmcIpAllocationType::Retained
+                | BmcIpAllocationType::Preserved => {
                     if !matches!(overrides.ip_address, Some(Some(_))) {
                         host_bmc.fixed_ip = None;
                     }
-                    Some(ExpectedInterfaceIpAllocation::Dynamic)
+                    Some(ip_allocation.resolved(host_bmc.fixed_ip.is_some()))
                 }
                 BmcIpAllocationType::Fixed if host_bmc.fixed_ip.is_some() => None,
                 BmcIpAllocationType::Fixed => Some(ExpectedInterfaceIpAllocation::Fixed),
-                BmcIpAllocationType::Retained => {
-                    if !matches!(overrides.ip_address, Some(Some(_))) {
-                        host_bmc.fixed_ip = None;
-                    }
-                    Some(ExpectedInterfaceIpAllocation::Retained)
-                }
             };
         }
 
@@ -946,7 +983,7 @@ impl ExpectedMachine {
             if overrides.ip_address.is_some() || overrides.ip_allocation.is_some() {
                 let legacy_allocation: BmcIpAllocationType =
                     host_bmc.resolved_ip_allocation().into();
-                return legacy_allocation.validate(host_bmc.fixed_ip.is_some());
+                legacy_allocation.validate(host_bmc.fixed_ip.is_some())?;
             }
             return Err(message);
         }
@@ -961,6 +998,32 @@ impl ExpectedMachine {
         }
 
         Ok(())
+    }
+}
+
+/// Database representation of one DPU's loopback declarations. The public
+/// configuration uses one Fixed DpuLoopback interface per address family.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpuLoopbackReservation {
+    pub dpu_oob_net0_mac_address: MacAddress,
+    pub loopback_ipv4: Option<Ipv4Addr>,
+    pub loopback_ipv6: Option<Ipv6Addr>,
+}
+
+impl DpuLoopbackReservation {
+    /// Hydrate child-table intent into the public interface list, IPv4 before IPv6.
+    pub fn interfaces(&self) -> impl Iterator<Item = ExpectedInterface> + '_ {
+        self.loopback_ipv4
+            .map(IpAddr::V4)
+            .into_iter()
+            .chain(self.loopback_ipv6.map(IpAddr::V6))
+            .map(|fixed_ip| ExpectedInterface {
+                mac_address: Some(self.dpu_oob_net0_mac_address),
+                role: ExpectedInterfaceRole::DpuLoopback,
+                ip_allocation: Some(ExpectedInterfaceIpAllocation::Fixed),
+                fixed_ip: Some(fixed_ip),
+                ..Default::default()
+            })
     }
 }
 
@@ -1016,12 +1079,55 @@ pub struct ExpectedMachineData {
     /// switches in LLDP responses and usable for cable validation.
     #[serde(default)]
     pub server_name: Option<String>,
+    /// Replace the loopback subset, including clearing it when no entries remain.
+    /// False preserves existing declarations for older clients. A supplied
+    /// DpuLoopback entry also explicitly requests replacement of that subset.
+    #[serde(default)]
+    pub replace_dpu_loopbacks: bool,
 }
 // Important : new fields for expected machine (and data) should be optional _and_ serde(default),
 // unless you want to go update all the files in each production deployment that autoload
 // the expected machines on api startup
 
 impl ExpectedMachineData {
+    /// Whether this write explicitly supplies the loopback subset.
+    pub fn replaces_dpu_loopbacks(&self) -> bool {
+        self.replace_dpu_loopbacks || self.interfaces.iter().any(|i| i.role.is_dpu_loopback())
+    }
+
+    /// Extract and validate child-table rows without storing loopbacks in interface JSON.
+    /// Repeated MACs are permitted only when they declare distinct address families.
+    pub fn dpu_loopback_reservations(&self) -> Result<Vec<DpuLoopbackReservation>, &'static str> {
+        let mut reservations: Vec<DpuLoopbackReservation> = Vec::new();
+        for interface in self.interfaces.iter().filter(|i| i.role.is_dpu_loopback()) {
+            interface.validate_ip_allocation()?;
+            let mac = interface.require_mac_address()?;
+            let address = interface.fixed_reservation_ip()?;
+            let index = match reservations
+                .iter()
+                .position(|r| r.dpu_oob_net0_mac_address == mac)
+            {
+                Some(index) => index,
+                None => {
+                    reservations.push(DpuLoopbackReservation {
+                        dpu_oob_net0_mac_address: mac,
+                        loopback_ipv4: None,
+                        loopback_ipv6: None,
+                    });
+                    reservations.len() - 1
+                }
+            };
+            let duplicate = match address {
+                IpAddr::V4(ip) => reservations[index].loopback_ipv4.replace(ip).is_some(),
+                IpAddr::V6(ip) => reservations[index].loopback_ipv6.replace(ip).is_some(),
+            };
+            if duplicate {
+                return Err("duplicate DPU loopback address family for the same MAC");
+            }
+        }
+        Ok(reservations)
+    }
+
     /// The MAC the operator declared as this host's boot interface via
     /// `ExpectedInterface.primary`. This is the single source of declared boot
     /// intent the writers consult -- site-explorer ingestion, DHCP, and
@@ -1047,6 +1153,10 @@ pub struct HostLifecycleProfile {
     /// If unset or false, preserve the default behavior of locking down the server after configuring the BIOS.
     #[serde(default)]
     pub disable_lockdown: Option<bool>,
+    /// If true, designate this machine to retain its HBN configuration on boot even
+    /// if NICo is unavailable.
+    #[serde(default)]
+    pub retain_hbn_config_on_boot: Option<bool>,
 }
 
 impl HostLifecycleProfile {
@@ -1054,7 +1164,7 @@ impl HostLifecycleProfile {
     /// specify any profile value. Used by the UPDATE path to send SQL `NULL`
     /// so that `COALESCE` preserves the existing DB row.
     pub fn is_empty(&self) -> bool {
-        self.disable_lockdown.is_none()
+        self.disable_lockdown.is_none() && self.retain_hbn_config_on_boot.is_none()
     }
 }
 
@@ -1068,8 +1178,28 @@ impl<'r> FromRow<'r, PgRow> for ExpectedMachine {
         };
 
         let json: sqlx::types::Json<Vec<ExpectedInterface>> = row.try_get("host_nics")?;
-        let interfaces: Vec<ExpectedInterface> = json.0;
+        let mut interfaces: Vec<ExpectedInterface> = json.0;
 
+        // Reservations live in a child table and are hydrated by a JSON
+        // subquery column. Reads that do not select that column (for example an
+        // `INSERT ... RETURNING`) leave loopbacks out; the owning db layer
+        // hydrates them explicitly in those paths.
+        let dpu_loopback_reservations = match row
+            .try_get::<sqlx::types::Json<Vec<DpuLoopbackReservation>>, _>(
+                "dpu_loopback_reservations",
+            ) {
+            Ok(json) => Some(json.0),
+            Err(sqlx::Error::ColumnNotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+
+        if let Some(reservations) = dpu_loopback_reservations {
+            interfaces.extend(
+                reservations
+                    .iter()
+                    .flat_map(DpuLoopbackReservation::interfaces),
+            );
+        }
         Ok(ExpectedMachine {
             id: row.try_get("id")?,
             bmc_mac_address: row.try_get("bmc_mac_address")?,
@@ -1093,6 +1223,7 @@ impl<'r> FromRow<'r, PgRow> for ExpectedMachine {
                 host_lifecycle_profile: row
                     .try_get::<sqlx::types::Json<HostLifecycleProfile>, _>("host_lifecycle_profile")
                     .map(|j| j.0)?,
+                replace_dpu_loopbacks: false,
             },
         })
     }
@@ -1409,6 +1540,32 @@ mod tests {
     }
 
     #[test]
+    fn loopback_gateway_accepts_only_absent_or_empty_values() {
+        scenarios!(
+            run = |gateway: Option<&str>| {
+                let mut json = serde_json::json!({
+                    "mac_address": "02:00:00:00:00:20",
+                    "role": "dpu_loopback",
+                    "fixed_ip": "198.51.100.20"
+                });
+                if let Some(gateway) = gateway {
+                    json["fixed_gateway"] = serde_json::json!(gateway);
+                }
+                serde_json::from_value::<ExpectedInterface>(json)
+                    .map(|interface| interface.fixed_gateway).map_err(drop)
+            };
+            "absent gateway" {
+                None => Yields(None),
+                Some("") => Yields(None),
+            }
+            "non-empty gateway" {
+                Some("198.51.100.1") => Fails,
+                Some("not-an-ip") => Fails,
+            }
+        );
+    }
+
+    #[test]
     fn expected_interface_drops_invalid_fixed_gateway_on_deserialize() {
         let json = r#"{
             "mac_address": "AA:BB:CC:DD:EE:FF",
@@ -1662,6 +1819,25 @@ mod tests {
                     expect: (ExpectedInterfaceIpAllocation::Retained, None),
                 },
                 Check {
+                    scenario: "preserved learns its address",
+                    input: Declaration {
+                        policy: Some(ExpectedInterfaceIpAllocation::Preserved),
+                        fixed_ip: None,
+                    },
+                    expect: (ExpectedInterfaceIpAllocation::Preserved, None),
+                },
+                Check {
+                    scenario: "preserved cannot also request a fixed address",
+                    input: Declaration {
+                        policy: Some(ExpectedInterfaceIpAllocation::Preserved),
+                        fixed_ip,
+                    },
+                    expect: (
+                        ExpectedInterfaceIpAllocation::Preserved,
+                        Some("ip_allocation=preserved cannot be combined with fixed_ip; use fixed"),
+                    ),
+                },
+                Check {
                     scenario: "explicit retained with fixed IP is rejected",
                     input: Declaration {
                         policy: Some(ExpectedInterfaceIpAllocation::Retained),
@@ -1694,6 +1870,37 @@ mod tests {
         assert_eq!(
             host_bmc.resolved_ip_allocation(),
             ExpectedInterfaceIpAllocation::Retained,
+        );
+    }
+
+    /// Preserved belongs to the physical address space. An explicit Tenant
+    /// guard must fail before allocation; an infrastructure guard remains valid.
+    #[test]
+    fn preserved_rejects_a_tenant_segment_guard() {
+        check_values(
+            [
+                Check {
+                    scenario: "infrastructure segment",
+                    input: NetworkSegmentType::HostInband,
+                    expect: None,
+                },
+                Check {
+                    scenario: "independent tenant address space",
+                    input: NetworkSegmentType::Tenant,
+                    expect: Some(
+                        "preserved allocation requires an Admin, Underlay or HostInband segment",
+                    ),
+                },
+            ],
+            |segment_type| {
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Preserved),
+                    network_segment_type: Some(segment_type),
+                    ..Default::default()
+                }
+                .validate_ip_allocation()
+                .err()
+            },
         );
     }
 
@@ -1759,6 +1966,11 @@ mod tests {
                     input: ExpectedInterfaceIpAllocation::Retained,
                     expect: r#""retained""#.to_string(),
                 },
+                Check {
+                    scenario: "preserved",
+                    input: ExpectedInterfaceIpAllocation::Preserved,
+                    expect: r#""preserved""#.to_string(),
+                },
             ],
             |policy| serde_json::to_string(&policy).unwrap(),
         );
@@ -1771,19 +1983,34 @@ mod tests {
 
         let hlp = HostLifecycleProfile {
             disable_lockdown: Some(true),
+            retain_hbn_config_on_boot: None,
         };
         assert!(!hlp.is_empty());
 
         let hlp = HostLifecycleProfile {
             disable_lockdown: Some(false),
+            retain_hbn_config_on_boot: None,
+        };
+        assert!(!hlp.is_empty());
+
+        // Either field alone must defeat `is_empty`, otherwise the UPDATE path
+        // sends SQL NULL and `COALESCE` silently drops the requested write.
+        let hlp = HostLifecycleProfile {
+            disable_lockdown: None,
+            retain_hbn_config_on_boot: Some(true),
+        };
+        assert!(!hlp.is_empty());
+
+        let hlp = HostLifecycleProfile {
+            disable_lockdown: None,
+            retain_hbn_config_on_boot: Some(false),
         };
         assert!(!hlp.is_empty());
     }
 
     /// `BmcIpAllocationType::validate` against whether a `bmc_ip_address` is
-    /// configured, exhaustively over the four variants x has_address. Only three
-    /// combinations are errors: `Fixed` without an address, and `Dynamic` /
-    /// `Retained` with an address. `Auto` is always valid.
+    /// configured. Fixed requires an address; policies that learn an address
+    /// reject one. Auto keeps its compatibility behavior in either case.
     #[test]
     fn bmc_ip_allocation_validate_covers_all_combinations() {
         struct Case {
@@ -1842,6 +2069,18 @@ mod tests {
                 has_address: true,
                 ok: false,
             },
+            Case {
+                name: "preserved without address is valid",
+                mode: BmcIpAllocationType::Preserved,
+                has_address: false,
+                ok: true,
+            },
+            Case {
+                name: "preserved with address is rejected",
+                mode: BmcIpAllocationType::Preserved,
+                has_address: true,
+                ok: false,
+            },
         ];
 
         for case in cases {
@@ -1854,8 +2093,8 @@ mod tests {
         }
     }
 
-    /// `BmcIpAllocationType::retains_dynamic_ip` exhaustively over the four
-    /// variants x has_address. `Retained` always retains; `Auto` retains only
+    /// `BmcIpAllocationType::retains_dynamic_ip` keeps learned management
+    /// addresses non-expiring. Retained and Preserved retain; Auto retains only
     /// when there's no configured address; `Dynamic` and `Fixed` never retain.
     #[test]
     fn bmc_ip_allocation_retains_dynamic_ip_covers_all_combinations() {
@@ -1906,6 +2145,12 @@ mod tests {
             Case {
                 name: "retained without address retains",
                 mode: BmcIpAllocationType::Retained,
+                has_address: false,
+                retains: true,
+            },
+            Case {
+                name: "preserved without address retains",
+                mode: BmcIpAllocationType::Preserved,
                 has_address: false,
                 retains: true,
             },
@@ -2118,6 +2363,45 @@ mod tests {
         let effective = replacement.effective_host_bmc();
         assert_eq!(effective.fixed_ip, Some(fixed_ip));
         assert_eq!(effective.network_segment_type, None);
+    }
+
+    /// A valid scalar policy must not swallow a failure of its merged nested
+    /// declaration. Otherwise PATCH can report success without applying the edit.
+    #[test]
+    fn normalize_host_bmc_rejects_preserved_on_a_stored_tenant_guard() {
+        let previous = ExpectedMachine {
+            id: None,
+            bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+            data: ExpectedMachineData {
+                interfaces: vec![ExpectedInterface {
+                    role: ExpectedInterfaceRole::HostBmc,
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
+                    network_segment_type: Some(NetworkSegmentType::Tenant),
+                    ..Default::default()
+                }],
+                bmc_ip_allocation: BmcIpAllocationType::Dynamic,
+                ..Default::default()
+            },
+        };
+        let mut replacement = previous.clone();
+        let error = replacement
+            .normalize_host_bmc_patch(
+                &previous,
+                LegacyHostBmcOverrides {
+                    ip_allocation: Some(BmcIpAllocationType::Preserved),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "preserved allocation requires an Admin, Underlay or HostInband segment"
+        );
+        assert_eq!(replacement.data.interfaces, previous.data.interfaces);
+        assert_eq!(
+            replacement.data.bmc_ip_allocation,
+            previous.data.bmc_ip_allocation
+        );
     }
 
     /// `declared_primary_mac` returns the MAC of the one NIC flagged
@@ -2464,6 +2748,177 @@ mod tests {
                 "{}",
                 case.name,
             );
+        }
+    }
+    #[test]
+    fn loopback_declarations_validate_and_group_by_mac_and_family() {
+        let declaration = ExpectedInterface {
+            mac_address: Some("02:00:00:00:00:20".parse().unwrap()),
+            role: ExpectedInterfaceRole::DpuLoopback,
+            fixed_ip: Some("198.51.100.20".parse().unwrap()),
+            ..Default::default()
+        };
+        let cases = [
+            ("fixed inferred", declaration.clone(), true),
+            (
+                "no MAC",
+                ExpectedInterface {
+                    mac_address: None,
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "no address",
+                ExpectedInterface {
+                    fixed_ip: None,
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "dynamic",
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Dynamic),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "retained",
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Retained),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "preserved does not apply to loopbacks",
+                ExpectedInterface {
+                    ip_allocation: Some(ExpectedInterfaceIpAllocation::Preserved),
+                    fixed_ip: None,
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "segment",
+                ExpectedInterface {
+                    network_segment_type: Some(NetworkSegmentType::Underlay),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "mask",
+                ExpectedInterface {
+                    fixed_mask: Some("32".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "gateway",
+                ExpectedInterface {
+                    fixed_gateway: Some("198.51.100.1".parse().unwrap()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "primary false",
+                ExpectedInterface {
+                    primary: Some(false),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "physical name",
+                ExpectedInterface {
+                    physical_ifname: Some("oob_net0".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "logical name",
+                ExpectedInterface {
+                    logical_ifname: Some("lo".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+            (
+                "legacy segment hint",
+                ExpectedInterface {
+                    nic_type: Some("oob".into()),
+                    ..declaration.clone()
+                },
+                false,
+            ),
+        ];
+        for (name, interface, valid) in cases {
+            assert_eq!(interface.validate_ip_allocation().is_ok(), valid, "{name}");
+        }
+        let mut data = ExpectedMachineData {
+            interfaces: vec![
+                declaration.clone(),
+                ExpectedInterface {
+                    fixed_ip: Some("2001:db8::20".parse().unwrap()),
+                    ..declaration.clone()
+                },
+            ],
+            ..Default::default()
+        };
+        let reservations = data.dpu_loopback_reservations().unwrap();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(
+            reservations[0].loopback_ipv4,
+            Some("198.51.100.20".parse().unwrap())
+        );
+        assert_eq!(
+            reservations[0].loopback_ipv6,
+            Some("2001:db8::20".parse().unwrap())
+        );
+        data.interfaces.push(declaration);
+        assert!(data.dpu_loopback_reservations().is_err());
+    }
+
+    #[test]
+    fn loopback_never_selects_a_dhcp_or_primary_interface() {
+        let mac = "02:00:00:00:00:20".parse().unwrap();
+        let loopback = ExpectedInterface {
+            mac_address: Some(mac),
+            role: ExpectedInterfaceRole::DpuLoopback,
+            fixed_ip: Some("198.51.100.20".parse().unwrap()),
+            ..Default::default()
+        };
+        let os = ExpectedInterface {
+            mac_address: Some(mac),
+            role: ExpectedInterfaceRole::DpuOs,
+            fixed_ip: Some("192.0.2.20".parse().unwrap()),
+            ..Default::default()
+        };
+        for interfaces in [
+            vec![loopback.clone(), os.clone()],
+            vec![os.clone(), loopback.clone()],
+            vec![loopback],
+        ] {
+            let has_os = interfaces.len() == 2;
+            let machine = ExpectedMachine {
+                id: None,
+                bmc_mac_address: "02:00:00:00:00:01".parse().unwrap(),
+                data: ExpectedMachineData {
+                    interfaces,
+                    ..Default::default()
+                },
+            };
+            assert_eq!(
+                machine.interface_for_initial_allocation(mac, IpAddressFamily::Ipv4),
+                has_os.then_some(os.clone())
+            );
+            assert_eq!(machine.data.declared_primary_mac(), None);
         }
     }
 }

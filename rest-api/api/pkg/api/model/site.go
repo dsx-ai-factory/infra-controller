@@ -15,7 +15,6 @@ import (
 
 var (
 	ErrMsgNotConfigurableByProvider = "value is not configurable by Provider"
-	ErrMsgNotConfigurableByTenant   = "value is not configurable by Tenant"
 
 	MachineStatsAllocatedInUse    = "allocatedInUse"
 	MachineStatsAllocatedNotInUse = "allocatedNotInUse"
@@ -54,6 +53,7 @@ func (ascr APISiteCreateRequest) Validate() error {
 }
 
 type APISiteCapabilitiesUpdateRequest struct {
+	TenantSitePrefix          *bool `json:"tenantSitePrefix"`
 	NativeNetworking          *bool `json:"nativeNetworking"`
 	NetworkSecurityGroup      *bool `json:"networkSecurityGroup"`
 	ImageBasedOperatingSystem *bool `json:"imageBasedOperatingSystem"`
@@ -69,6 +69,10 @@ func (ascur APISiteCapabilitiesUpdateRequest) ToSiteConfig(existing *cdbm.SiteCo
 	cfg := existing
 	if cfg == nil {
 		cfg = &cdbm.SiteConfig{}
+	}
+
+	if ascur.TenantSitePrefix != nil {
+		cfg.TenantSitePrefix = *ascur.TenantSitePrefix
 	}
 
 	if ascur.NativeNetworking != nil {
@@ -117,58 +121,30 @@ type APISiteUpdateRequest struct {
 }
 
 // Validate validates Site update request data
-func (asur APISiteUpdateRequest) Validate(isProvider bool, isTenant bool) error {
-	var err error
-
-	if isProvider {
-		// Validate fields that can only be set by Provider
-		err = validation.ValidateStruct(&asur,
-			validation.Field(&asur.Name,
-				validation.NilOrNotEmpty.Error(validationErrorStringLength),
-				validation.When(asur.Name != nil, validation.By(util.ValidateNameCharacters)),
-				validation.When(asur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
-			validation.Field(&asur.SerialConsoleHostname, validationis.Host.Error(validationErrorInvalidHostname)),
-			validation.Field(&asur.SerialConsoleIdleTimeout, validation.Min(1).Error("value must be greater than 0")),
-			validation.Field(&asur.SerialConsoleMaxSessionLength, validation.Min(1).Error("value must be greater than 0")),
-		)
-		if err == nil && asur.Capabilities != nil {
-			err = validation.ValidateStruct(asur.Capabilities,
-				validation.Field(&asur.Capabilities.Flow, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
-				validation.Field(&asur.Capabilities.VpcSlaac, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
-				validation.Field(&asur.Capabilities.NVLinkPartition, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
-			)
-		}
-	} else {
-		// Request is not from a user with Provider role, reject updates to fields that can only be set by Provider
-		err = validation.ValidateStruct(&asur,
-			validation.Field(&asur.Name, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.Description, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.RenewRegistrationToken, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.IsSerialConsoleEnabled, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.SerialConsoleHostname, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.SerialConsoleIdleTimeout, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.SerialConsoleMaxSessionLength, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-			validation.Field(&asur.Capabilities, validation.Nil.Error(ErrMsgNotConfigurableByTenant)),
-		)
-	}
-
+func (asur APISiteUpdateRequest) Validate() error {
+	err := validation.ValidateStruct(&asur,
+		validation.Field(&asur.Name,
+			validation.NilOrNotEmpty.Error(validationErrorStringLength),
+			validation.When(asur.Name != nil, validation.By(util.ValidateNameCharacters)),
+			validation.When(asur.Name != nil, validation.Length(2, 256).Error(validationErrorStringLength))),
+		validation.Field(&asur.SerialConsoleHostname, validationis.Host.Error(validationErrorInvalidHostname)),
+		validation.Field(&asur.SerialConsoleIdleTimeout, validation.Min(1).Error("value must be greater than 0")),
+		validation.Field(&asur.SerialConsoleMaxSessionLength, validation.Min(1).Error("value must be greater than 0")),
+		validation.Field(&asur.IsSerialConsoleSSHKeysEnabled, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
+	)
 	if err != nil {
 		return err
 	}
 
-	if isTenant {
-		// Validate fields that can only be set by Tenant
-		err = validation.ValidateStruct(&asur,
-			validation.Field(&asur.IsSerialConsoleSSHKeysEnabled, validation.Nil.Error("configuring this value is no longer supported, update SSH Key Groups to remove Site instead")),
-		)
-	} else {
-		// Request is not from a user with Tenant role, reject updates to fields that can only be set by Tenant
-		err = validation.ValidateStruct(&asur,
-			validation.Field(&asur.IsSerialConsoleSSHKeysEnabled, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
+	if asur.Capabilities != nil {
+		return validation.ValidateStruct(asur.Capabilities,
+			validation.Field(&asur.Capabilities.Flow, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
+			validation.Field(&asur.Capabilities.VpcSlaac, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
+			validation.Field(&asur.Capabilities.NVLinkPartition, validation.Nil.Error(ErrMsgNotConfigurableByProvider)),
 		)
 	}
 
-	return err
+	return nil
 }
 
 type APISiteMachineStats struct {
@@ -261,8 +237,10 @@ type APISiteContact struct {
 	Email string `json:"email"`
 }
 
-// NewAPISite creates and returns a new APISite object. If TenantSite is not nil, we skip settings attributes that Tenant does not have access to
-func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite) APISite {
+// NewAPISite creates and returns a new APISite object. If includeProviderSiteFields is true,
+// the site includes its registration token and expiration if available.
+// If ts is not nil, the site includes tenant-specific information.
+func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite, includeProviderSiteFields bool) APISite {
 	apiSite := APISite{
 		ID:                            dbs.ID.String(),
 		Name:                          dbs.Name,
@@ -296,11 +274,12 @@ func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite) A
 		}
 	}
 
-	if ts == nil {
+	if includeProviderSiteFields {
 		// Return Provider specific information
 		apiSite.RegistrationToken = dbs.RegistrationToken
 		apiSite.RegistrationTokenExpiration = dbs.RegistrationTokenExpiration
-	} else {
+	}
+	if ts != nil {
 		// Return Tenant specific information
 		apiSite.IsSerialConsoleSSHKeysEnabled = cutil.GetPtr(ts.EnableSerialConsole)
 	}
@@ -320,6 +299,7 @@ func NewAPISite(dbs cdbm.Site, dbsds []cdbm.StatusDetail, ts *cdbm.TenantSite) A
 
 // APISiteCapabilities holds the model of site capabilities
 type APISiteCapabilities struct {
+	TenantSitePrefix          bool `json:"tenantSitePrefix"`
 	NativeNetworking          bool `json:"nativeNetworking"`
 	NetworkSecurityGroup      bool `json:"networkSecurityGroup"`
 	NVLinkPartition           bool `json:"nvLinkPartition"`
@@ -333,6 +313,7 @@ func siteConfigToAPISiteCapabilities(cfg *cdbm.SiteConfig) *APISiteCapabilities 
 	apiCaps := &APISiteCapabilities{}
 
 	if cfg != nil {
+		apiCaps.TenantSitePrefix = cfg.TenantSitePrefix
 		apiCaps.NativeNetworking = cfg.NativeNetworking
 		apiCaps.NetworkSecurityGroup = cfg.NetworkSecurityGroup
 		apiCaps.NVLinkPartition = cfg.NVLinkPartition

@@ -96,6 +96,230 @@ env:
 
 Enable log collection only through the target site's deployment values.
 
+#### Configuration File
+
+The chart can provide hardware health settings as a TOML file instead of
+environment variables. Set `config` to the TOML text:
+
+```yaml
+nico-hardware-health:
+  config: |
+    [collectors.telemetry]
+    fetch_interval = "5m"
+
+    [sinks.otlp]
+    enabled = true
+
+    [[sinks.otlp.targets]]
+    endpoint = "http://<otlp-collector>:4317"
+    batch_size = 256
+    flush_interval = "2s"
+    queue_capacity = 2097152
+    max_concurrent_exports = 1024
+```
+
+With `--set-file`, Helm reads the text from a file instead:
+
+```bash
+helm upgrade <release> <chart> --reuse-values --set-file nico-hardware-health.config=hardware-health.toml
+```
+
+When `config` is not empty, the chart creates a ConfigMap named
+`<name>-config` from the text, mounts it at
+`/etc/nico-hardware-health/config.toml` in every pod, and passes that path to
+the service as its first argument. The pods restart when the text changes. An
+empty `config`, the default, creates no ConfigMap and passes no path. The chart
+rejects a value that is not a string, and it rejects an `extraVolumes` entry
+named `hardware-health-config`, the name of the volume it adds. A TOML syntax
+error or an invalid value stops the service at startup, and the pod log shows
+the error. A misspelled key can be ignored without an error, so confirm the
+effective settings in the `config` field of the `Started carbide-hw-health` log
+line.
+
+When you set `shutdown_timeout` in the file, set the chart's
+`terminationGracePeriodSeconds` to a larger value. For example, for
+`shutdown_timeout = "45s"`, set `terminationGracePeriodSeconds: 60`. Helm's
+render-time validation does not check the timeout in the TOML file.
+
+Environment variables override the file. The chart sets
+`NICO_HEALTH__COLLECTORS__LOGS__ENABLED` and
+`CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED` in `env` by default, so those two
+settings in the file have no effect until you remove the corresponding
+`env` keys. Set each key you want to remove to `null` in the site's Helm
+values.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__LOGS__ENABLED: null
+    CARBIDE_HEALTH__SINKS__PROMETHEUS__ENABLED: null
+```
+
+The chart sets the shard variables when `config` is set, so `shard` and
+`shards_count` in the file have no effect. With `shards` at `1`, the pod runs
+as shard `0` of `1`. The exception is an `env` that sets both a shard,
+`NICO_HEALTH__SHARD` or `CARBIDE_HEALTH__SHARD`, and a shard count,
+`NICO_HEALTH__SHARDS_COUNT` or `CARBIDE_HEALTH__SHARDS_COUNT`, in any letter
+case. The chart then adds no shard variables. Rendering fails when `env` sets
+only one of the two. A build without the `NICO_HEALTH__` prefix reads only the
+`CARBIDE_HEALTH__` names, so set both under that prefix for such a build. With
+`shards` above `1`, each pod gets its own shard. An environment variable for a
+list setting replaces the whole list in the file. For example, when `env` sets
+`CARBIDE_HEALTH__SINKS__OTLP__TARGETS`, the service ignores every
+`[[sinks.otlp.targets]]` table in the file. Remove that variable from `env`
+when you move the targets to the file. Refer to
+`crates/health/example/config.example.toml` for the available settings.
+
+#### Sensor Selection
+
+Set the sensor path list as a string in the site's Helm values. The same list
+applies to every BMC that the hardware health service monitors. Before rollout,
+verify the patterns against the sensor paths for each BMC type at the site.
+
+```yaml
+nico-hardware-health:
+  env:
+    NICO_HEALTH__COLLECTORS__SENSORS__INCLUDE_SENSOR_PATHS: '["/redfish/v1/Chassis/*/Sensors/*Power*"]'
+```
+
+Apply the values to roll out new hardware health pods. The `NICO_HEALTH__`
+value takes precedence over the equivalent `CARBIDE_HEALTH__` value and the
+TOML setting. When a nonempty list matches no sensors on a BMC, hw-health skips
+sensor reads on that BMC and logs the following warning when it enters that state.
+
+```text
+Sensor path patterns matched no sensors. Skipping sensor reads
+```
+
+Set the list to `'[]'` to restore full sensor polling. See
+[pattern matching and health-report behavior](../architecture/redfish_workflow.md#sensor-collection).
+
+#### Hardware Health Shards
+
+By default, one pod polls every BMC endpoint of the site. Run the service as
+shards on a site that has more endpoints than one pod can poll. Each shard pod
+then polls only its share of the endpoints.
+
+Set `shards` to the number of pods:
+
+```yaml
+nico-hardware-health:
+  shards: 3
+```
+
+Set `shards` to a whole number from `1` through `2147483647`. The chart also
+accepts a quoted decimal integer such as `"3"`. The default, a missing value,
+and `null` each select one shard.
+
+With `shards` at `1`, the chart renders a Deployment. With `shards` above `1`,
+the chart renders a StatefulSet with the same name in place of the Deployment:
+
+- The StatefulSet has one pod for each shard, uses the `nico-hardware-health`
+  Service as its `serviceName`, and sets `podManagementPolicy` to `Parallel`.
+- The chart sets `NICO_HEALTH__SHARDS_COUNT` and `CARBIDE_HEALTH__SHARDS_COUNT`
+  to the value of `shards`. Both names are set because builds without the
+  `NICO_HEALTH__` prefix, such as release 2.4, read only the `CARBIDE_HEALTH__`
+  names.
+- Each pod takes its shard number from the ordinal at the end of its pod name,
+  for example `2` for `nico-hardware-health-2`. The pod starts the service with
+  that number in `NICO_HEALTH__SHARD` and `CARBIDE_HEALTH__SHARD`. A pod whose
+  name does not end in a number exits with an error.
+
+Racks are the unit of placement. The service assigns every endpoint of a rack
+to the same pod. It assigns an endpoint without a rack ID individually.
+
+Rendering fails in the following cases:
+
+- `shards` is outside the supported range or fails integer validation.
+- `shards` is above `1` and `replicas` is not `1`. The chart runs one pod for
+  each shard, so `replicas` cannot add pods.
+- `shards` is above `1` and `env` sets `POD_NAME` or a chart-managed shard setting.
+  The service treats `NICO_HEALTH__SHARD`, `NICO_HEALTH__SHARDS_COUNT`,
+  `CARBIDE_HEALTH__SHARD`, and `CARBIDE_HEALTH__SHARDS_COUNT` case-insensitively.
+- `shards` is `1`, `config` is set, and `env` sets a shard without a shard
+  count or a shard count without a shard. Refer to
+  [Configuration File](#configuration-file).
+
+With `shards` at `1`, the chart applies neither the `replicas` check nor the
+check for `POD_NAME` and chart-managed shard settings.
+
+Change the number of shards only through the `shards` value. A change restarts
+every pod and moves racks between pods, because the service assigns a rack by a
+hash of its ID modulo the number of shards. The StatefulSet replaces its pods
+one at a time. Until the last pod has restarted, the pods run with different
+shard counts, and a rack can be polled by two pods or by none. A change between
+`1` and a larger number replaces the Deployment with the StatefulSet, or the
+StatefulSet with the Deployment. Do not use `kubectl scale` on the StatefulSet.
+It changes the number of pods without changing `NICO_HEALTH__SHARDS_COUNT`, so
+either some racks have no pod or a new pod fails to start.
+
+When a node becomes unreachable, Kubernetes can leave its StatefulSet pod in
+place. The old collector might still be polling and reporting. If you suspect
+a network partition, restore connectivity or wait for the node to reconnect.
+Before manually releasing the shard ordinal, confirm that the old collector
+has stopped or that the node is fenced from both the BMCs and the reporting
+service. Delete the Node object only after confirming the node is permanently
+out of service. Reserve force deletion of the pod for recovery after that
+safety check. With `shards` at `1`, the Deployment can start a replacement pod
+on another node.
+
+Shards divide the collection work, not endpoint discovery. Each shard fetches
+the full endpoint list from its configured discovery sources, including
+`nico-api` when enabled, and then selects its share for collection. Rate limits
+such as `CARBIDE_HEALTH__RATE_LIMIT__BUCKET_BURST` apply separately to each pod.
+
+Enable the operational `serviceMonitor` or configure an equivalent scrape of
+`/metrics` on every shard pod. Run the checks after the rollout has converged.
+Select one site and one Hardware Health deployment with one scrape observation
+per pod. The examples use `site-a` and the `nico-hardware-health` job. Replace
+those labels with the values from your targets. On a site-local Prometheus
+that lacks the external `forge_site` label, omit that matcher.
+
+Use these signals to check shard assignment and detect duplicate sensor collection.
+
+- At startup, each pod logs `Started carbide-hw-health`. Check `shard` and
+  `shards_count` in the `config` field. All pods must report the configured
+  `shards_count`, and every ordinal from `0` through `shards_count - 1` must
+  appear exactly once among the current pods.
+- In each discovery pass, a pod logs `Discovered and sharded BMC endpoints`
+  with `endpoint_count`, the number of endpoints that it keeps. A pod that
+  keeps no endpoint logs `No endpoints assigned to this shard` instead.
+- The gauge `carbide_hardware_health_discovery_endpoints` reports, for each
+  pod, the number of fetched endpoints with `status="discovered"` and the
+  number of kept endpoints with `status="sharded"`. After all shards
+  successfully discover the same endpoint list, compare the total assigned
+  count with the discovered count. The two counts should match. This aggregate
+  check can miss a duplicated endpoint offset by a missing one.
+
+  ```promql
+  sum(carbide_hardware_health_discovery_endpoints{forge_site="site-a", job="nico-hardware-health", status="sharded"})
+  ```
+
+  ```promql
+  max(carbide_hardware_health_discovery_endpoints{forge_site="site-a", job="nico-hardware-health", status="discovered"})
+  ```
+
+- Each sensor collector exports `carbide_hardware_health_monitored_entities`
+  with the label `endpoint_key`. With one observation per pod, the following
+  query lists endpoint keys that have a sensor collector on more than one pod.
+  An empty result is expected. This check covers only endpoints that run a
+  sensor collector.
+
+  ```promql
+  count by (endpoint_key) (
+    carbide_hardware_health_monitored_entities{forge_site="site-a", job="nico-hardware-health", collector_type="sensor_collector"}
+  ) > 1
+  ```
+
+These metric names use the default metric prefix `carbide_hardware_health`.
+
+With one site selected, the **active endpoints** series in the **Monitored
+endpoints and entities** panel shows the largest active-endpoint count reported
+by any shard pod. For the site total after rollout, sum
+`carbide_hardware_health_active_endpoints` across that deployment, selecting
+one observation per shard pod. Use the target labels your scrape path provides,
+such as `pod` or `instance`.
+
 ### Hardware Health Service Configuration
 
 The hardware health service config example,
@@ -177,12 +401,13 @@ Collector defaults from the example config:
 | Sensor collector | `sensor_fetch_interval` | `"1m"` | Sensor polling cadence. |
 | Sensor collector | `rediscover_interval` | `"5m"` | Sensor inventory rediscovery cadence. |
 | Sensor collector | `state_refresh_interval` | `"30m"` | Broader BMC state refresh cadence. |
-| Sensor collector | `include_sensor_thresholds` | `true` | Include BMC threshold data when available. |
+| Sensor collector | `include_sensor_thresholds` | `true` | Export critical-threshold metric attributes and reading-range series. |
+| Sensor collector | `include_sensor_paths` | `[]` | Select sensor paths to poll. See [Sensor Selection](#sensor-selection). |
 | Entity discovery | `refresh_interval` | `"5m"` | Redfish entity inventory rediscovery cadence. |
 | Entity discovery | `discovery_concurrency` | `1` | Concurrent endpoint identity resolutions. |
 | Entity metrics collector | `fetch_interval` | `"2m"` | Entity metrics polling cadence. |
 | Firmware collector | `firmware_refresh_interval` | `"30m"` | Firmware refresh cadence. |
-| Manager collector | `poll_interval` | `"5m"` | Power-shelf manager (PMC) status polling cadence. Power-shelf endpoints only. |
+| Manager collector | `poll_interval` | `"5m"` | Redfish Manager polling cadence. Runs for power-shelf endpoints and, when resource-status processing is enabled, generic Redfish endpoints. |
 | Logs collector | `mode` | `"sse"` | Preferred BMC log collection mode. |
 | NMX-C collector | `grpc_port` | `9370` | Switch-host NMX-C gRPC endpoint port. |
 | NMX-C collector | `heartbeat_rate` | `30` | Subscribe heartbeat for NMX-C `DomainStateInfo` updates. |
@@ -190,6 +415,7 @@ Collector defaults from the example config:
 | NMX-C collector | `rpc_timeout` | `"10s"` | Timeout for NMX-C Hello, Subscribe, and initial Subscribe acknowledgement. |
 | NMX-T collector | `scrape_interval` | `"1m"` | Switch telemetry scrape cadence. |
 | NVUE REST collector | `poll_interval` | `"1m"` | NVUE REST polling cadence. |
+| Leak detector collector | `aggregate_detector_ids` | `["leakage_aggr"]` | Exact Redfish IDs of aggregate leak detectors. Aggregates are ignored when their chassis exposes individual detectors. If the chassis exposes only aggregates, all are reported. `[]` reports every detector. |
 | Leak processor | `minimum_alerts_per_report` | `1` | Leak alert threshold for health reports. |
 | Rack leak processor | `leaking_tray_threshold` | `2` | Rack-level leak threshold. |
 | Metrics | `endpoint` | `"0.0.0.0:9009"` | Explicit IPv4 listener override. The binary default is `[::]:9009` (dual-stack with IPv4 fallback when IPv6 socket setup is unavailable). [NICo Metrics](../observability/metrics.md#metrics-services-and-ipv6) describes configuration precedence. |
@@ -267,9 +493,10 @@ What it collects, per entity type discovered on the BMC:
 | `DriveMetrics` | Correctable/uncorrectable read and write I/O errors, bad blocks, power-on hours, read/write volume. |
 | `PowerSupplyMetrics` | Input voltage/current/power, output power, energy, frequency, temperature, fan speed. |
 
-Sensor-backed values (carrying a Redfish `DataSourceUri`) are skipped:
-the sensor collector already publishes them as `hw_sensor` series, so nothing
-is double-reported.
+The entity metrics collector skips sensor-backed values that carry a Redfish
+`DataSourceUri`. The sensor collector exports valid readings as `hw_sensor`
+series. Sensors excluded by `include_sensor_paths` are absent from both
+collectors' outputs.
 
 The entity metrics collector exports gauges named
 `{prefix}_hw_metric_{metric_type}_{unit}`. With the default
@@ -481,6 +708,52 @@ Keep the following in mind when configuring health report records:
 
 - Probe IDs use health API names: for example, OOB GPU inventory alerts appear as `SkuValidation` to deduplicate with the in-band SKU alerts.
 
+### Redfish Resource Status OTLP Log Contract
+
+When `[processors.resource_status]` and `[sinks.otlp]` are enabled, NICo projects status observations from its existing source collectors into OTLP logs. Entity discovery supplies System and Chassis observations, the manager collector supplies Manager observations, and the firmware collector supplies UpdateService/FirmwareInventory observations. There is no separate status polling task: each resource type follows its source collector's cadence and reuses the Redfish response that collector already fetched. A resource is included in its type report even when its `Status` property is absent so missing status is distinguishable from healthy status.
+
+`[processors.resource_status]` is disabled by default. Enable it together with the source collectors whose status you need. The manager collector is enabled by default; firmware collection is
+opt-in:
+
+```toml
+[collectors.firmware]
+enabled = true
+firmware_refresh_interval = "30m"
+
+[processors.resource_status]
+enabled = true
+```
+
+Firmware collection continues to emit its existing version inventory records for resources that provide a version. Versionless FirmwareInventory resources are still included in the firmware resource-status report.
+
+NICo emits one resource-status record for each resource type observed in a source collector iteration. System and Chassis remain separate records even though entity discovery obtains both. Resource details are aggregated in the JSON log body, while low-cardinality attributes provide routing fields and the aggregate result.
+
+Resource-status records use `event.type = "redfish.resource_status"` and carry these structured attributes:
+
+| Attribute | OTLP type | Presence | Value |
+|---|---|---|---|
+| `redfish.resource_status.schema_version` | string | Always | `v2` for the contract documented here. |
+| `redfish.resource.type` | string | Always | `system`, `manager`, `chassis`, or `firmware`. |
+| `redfish.resource.count` | integer | Always | Number of resources observed in the source iteration, including any whose detail exceeds the body limit. |
+| `redfish.resource_status.aggregate_health` | string | Always | `Critical`, `Warning`, `Unknown`, or `OK` for the complete report. |
+
+The log body is a JSON object with `resources` and `resourcesDropped`. Each resource contains `id`, `name`, and `status`. Status contains the canonical Redfish `state`, `health`, `healthRollup`, and `conditions` fields. Each condition contains `timestamp`, `messageId`, `severity`, and `conditionType`; all except `messageId` can be `null`. A missing individual value is JSON `null`; if the resource omits the entire `Status` object, `status` is `null`. Redfish health values that nv-redfish does not recognize are discarded during decoding and are treated as missing.
+
+The body is limited to 1 MiB, or less when the OTLP target's request-size limit requires space for the surrounding OTLP envelope. Resources whose base detail fits are selected before conditions, so an omitted resource cannot consume a condition slot. At most 64 conditions from included resources are retained, prioritizing `Critical` conditions, then `Warning`, then all other or missing severities; a condition that does not fit in the remaining byte budget is skipped. Included resources and retained conditions preserve their source order. `conditionsDropped` gives the number omitted for each resource, or `0` when `conditions` is `null`. A resource whose base detail cannot fit is omitted, and `resourcesDropped` gives the number omitted. Aggregate health and `redfish.resource.count` still cover every observed resource, including omitted detail.
+
+Aggregate health uses the first matching result in this order:
+
+1. `Critical` when any resource reports a `Critical` health, health rollup, or condition severity.
+2. `Warning` when any resource reports a `Warning` health, health rollup, or condition severity.
+3. `Unknown` when any resource has no available health signal, including after an unsupported value is discarded.
+4. `OK` when every resource has an `OK` health signal.
+
+Record severity follows the aggregate result: `ERROR` for `Critical`, `WARN` for `Warning`, and `INFO` for `Unknown` or `OK`. Missing status remains missing rather than being reported as `OK`.
+
+Because the aggregate covers the complete current report, a platform with resources that never expose status can remain `Unknown` after a separate `Warning` resource recovers to `OK`.
+
+When `[sinks.tracing]` is enabled, each report is also logged as "Redfish resource status report" with `resource_type`, `resource_count`, aggregate health across the complete report, and up to 16 resource summaries containing ID, health, and health rollup. `resource_summaries_dropped` counts additional summaries omitted from the tracing event.
+
 ## DPU Health Checks
 
 `dpu-agent` runs on managed DPUs and reports DPU health to NICo. The BlueField
@@ -599,6 +872,14 @@ it appears in consecutive reports, check the DPU agent logs for repeated
 configuration applications.
 
 On DPF, `DhcpServer` and `Fmds` mean that the DPU agent could not reach or update the DHCP server or FMDS pod on that DPU, and the message contains the error. Both prevent allocations but not host state changes. Check whether that pod is running on the DPU.
+
+While its push to FMDS fails, the agent does not acknowledge an instance configuration that FMDS has not accepted from it. Until FMDS accepts the current instance configuration, the `nico-admin-cli instance show <instance-id>` output shows `CONFIGS SYNCED` as `Pending`. An instance that would otherwise be `Ready` shows `TENANT STATE` as `Configuring`. An instance still provisioning remains `Provisioning`.
+
+This happens when the instance configuration changes while pushes fail, and when FMDS has accepted nothing for the instance from the running agent, for example when the agent starts before its FMDS pod is reachable. An instance that the agent cannot parse is an exception: the agent can then report no version, which NICo reads as synchronized.
+
+While the instance is `Configuring`, NICo REST rejects a request to enter [online repair](../manuals/repair/online_repair.md) with HTTP 400 and keeps Ethernet interfaces that an instance update removed in `Deleting` status.
+
+A `Ready` instance does not prove that FMDS holds its metadata. The agent tracks what FMDS accepted from it, not what FMDS serves. If the FMDS pod restarts, it loses the metadata, and while later pushes fail the agent keeps acknowledging the version accepted before the restart. Use the `Fmds` alert, not the instance state, to detect the failure. Refer to [`Fmds`](../architecture/health/health_probe_ids.md#fmds) for each case.
 
 Refer to [DPU ToR Uplink Health](../dpu-management/dpu_configuration.md#dpu-tor-uplink-health)
 for the configuration values, classifications, and complete transport matrix.
@@ -886,8 +1167,9 @@ count(carbide_object_unhealthy_by_classification_count{object_type="machine",cla
 
 NICo can expose current state progress for individual machines, switches,
 power shelves, and racks (plus network segments, VPC prefixes, SPDM
-attestation, and IB partitions) from a dedicated Prometheus listener. This
-endpoint is disabled by default and uses a separate registry, so enabling it
+attestation, IB partitions, NVLink domains, and extension services) from a
+dedicated Prometheus listener. This endpoint is disabled by default and uses a
+separate registry, so enabling it
 does not add high-cardinality series to the existing `/metrics` endpoint.
 
 ```toml
@@ -895,7 +1177,8 @@ does not add high-cardinality series to the existing `/metrics` endpoint.
 enabled = true
 listen_address = "[::]:9091"
 # Defaults to all supported object types; also valid: "network_segment",
-# "vpc_prefix", "spdm_attestation", "ib_partition".
+# "vpc_prefix", "spdm_attestation", "ib_partition", "nvlink_domain",
+# "extension_service".
 object_types = ["machine", "switch", "power_shelf", "rack"]
 ```
 
@@ -933,7 +1216,7 @@ DPU metrics:
 
 | Metric | Use |
 |---|---|
-| `carbide_dpus_up_count` | DPUs with health reports newer than the DPU up threshold. |
+| `carbide_dpus_up_count` | DPUs with network status observations within the configured DPU up threshold. |
 | `carbide_dpus_healthy_count` | DPUs whose latest health report is healthy. |
 | `carbide_dpu_health_check_failed_count` | Failed DPU health checks by probe. |
 | `carbide_dpu_agent_version_count` | DPU-agent version distribution. |
