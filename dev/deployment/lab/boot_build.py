@@ -41,7 +41,9 @@ def stage_profile(repo, work, profile, ipv6_boot):
     if profile in ('scout-loader-aarch64', 'qcow-imager-aarch64'):
         hooks = destination / 'mkosi.postinst.d'
         hooks.mkdir(exist_ok=True)
-        shutil.copy2(Path(__file__).with_name('unwrap-arm64-kernel.sh'), hooks / 'unwrap-arm64-kernel')
+        hook = hooks / 'unwrap-arm64-kernel'
+        shutil.copy2(Path(__file__).with_name('unwrap-arm64-kernel.sh'), hook)
+        hook.chmod(0o755)
     extra = destination / 'mkosi.extra'
     # IPv6 boot uses DHCP DNS; the default profile needs .local routing.
     if not ipv6_boot:

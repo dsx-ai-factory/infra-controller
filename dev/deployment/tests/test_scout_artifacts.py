@@ -31,8 +31,11 @@ class ScoutArtifactsTest(unittest.TestCase):
                     staged = work / 'mkosi.profiles' / profile
                     self.assertEqual((staged / 'mkosi.extra/etc/systemd/resolved.conf.d/90-nico-lab.conf').read_text(),
                                      '[Resolve]\nDNS=10.96.0.10\nDomains=~cluster.local\n')
-                    self.assertEqual((staged / 'mkosi.postinst.d/unwrap-arm64-kernel').is_file(),
-                                     profile == 'scout-loader-aarch64')
+                    hook = staged / 'mkosi.postinst.d/unwrap-arm64-kernel'
+                    if profile == 'scout-loader-aarch64':
+                        self.assertEqual(hook.stat().st_mode & 0o777, 0o755)
+                    else:
+                        self.assertFalse(hook.exists())
                     lines = [line.strip() for line in (staged / 'mkosi.conf').read_text().splitlines()]
                     self.assertEqual([line for line in lines if line.startswith(('linux-image-', 'linux-nvidia-'))], ['linux-image-virtual'])
                     self.assertFalse(any(line.startswith(('linux-headers-', 'linux-modules-', 'linux-firmware')) for line in lines))

@@ -28,7 +28,8 @@ class ImagerArtifactsTest(unittest.TestCase):
                 if architecture == 'aarch64':
                     packages = [line.strip() for line in config.splitlines() if line.strip().startswith('linux-')]
                     self.assertEqual(packages, ['linux-image-virtual'])
-                    self.assertTrue((staged / 'mkosi.postinst.d/unwrap-arm64-kernel').is_file())
+                    hook = staged / 'mkosi.postinst.d/unwrap-arm64-kernel'
+                    self.assertEqual(hook.stat().st_mode & 0o777, 0o755)
                 else:
                     self.assertEqual(config, original.decode())
                     self.assertFalse((staged / 'mkosi.postinst.d/unwrap-arm64-kernel').exists())
