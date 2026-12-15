@@ -1223,279 +1223,285 @@ impl SiteExplorer {
             update_explored_endpoints_start.elapsed(),
         );
 
-        // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
-        // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
-        // 1) Pre-ingestion must have completed for a given endpoint
-        // 2a) If the endpoint is for a DPU: make sure that site explorer can retrieve the mac address of the pf0 interface that the DPU exposes to the host.
-        // If site explorer is unable to retrieve this mac address, there is no point in creating a managed host: we will not be able to configure the host appropriately.
-        // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
-        // once we create a managed host and add it to the state machine.
-        let identify_machines_to_ingest_start = Instant::now();
-        // Probing can finish preingestion after the earlier index was loaded.
-        // Share this fresh read with inventory creation instead of decoding the
-        // switch and power shelf reports again unless a periodic pass refreshes them.
-        let mut completed_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+        let result = async {
+            // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
+            // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
+            // 1) Pre-ingestion must have completed for a given endpoint
+            // 2a) If the endpoint is for a DPU: make sure that site explorer can retrieve the mac address of the pf0 interface that the DPU exposes to the host.
+            // If site explorer is unable to retrieve this mac address, there is no point in creating a managed host: we will not be able to configure the host appropriately.
+            // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
+            // once we create a managed host and add it to the state machine.
+            let identify_machines_to_ingest_start = Instant::now();
+            // Probing can finish preingestion after the earlier index was loaded.
+            // Share this fresh read with inventory creation instead of decoding the
+            // switch and power shelf reports again unless a periodic pass refreshes them.
+            let mut completed_endpoints =
+                db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+                    .await?;
+            let mut inventory_endpoints = Some(
+                completed_endpoints
+                    .extract_if(.., |endpoint| {
+                        endpoint.report.is_power_shelf() || endpoint.report.is_switch()
+                    })
+                    .filter(|endpoint| {
+                        endpoint.report.endpoint_type == EndpointType::Bmc
+                            && (expected_endpoint_index
+                                .matched_expected_power_shelf(&endpoint.address)
+                                .is_some()
+                                || expected_endpoint_index
+                                    .matched_expected_switch(&endpoint.address)
+                                    .is_some())
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let (explored_dpus, explored_hosts, already_ingested_bmc_ips) = self
+                .identify_machines_to_ingest(
+                    metrics,
+                    completed_endpoints,
+                    &expected_endpoint_index,
+                    suppressions.suppressed_bmc_macs(),
+                    &refreshed_this_run,
+                    &in_flight,
+                )
                 .await?;
-        let mut inventory_endpoints = Some(
-            completed_endpoints
-                .extract_if(.., |endpoint| {
-                    endpoint.report.is_power_shelf() || endpoint.report.is_switch()
-                })
-                .filter(|endpoint| {
-                    endpoint.report.endpoint_type == EndpointType::Bmc
-                        && (expected_endpoint_index
-                            .matched_expected_power_shelf(&endpoint.address)
-                            .is_some()
-                            || expected_endpoint_index
-                                .matched_expected_switch(&endpoint.address)
-                                .is_some())
-                })
-                .collect::<Vec<_>>(),
-        );
-        let (explored_dpus, explored_hosts, already_ingested_bmc_ips) = self
-            .identify_machines_to_ingest(
-                metrics,
-                completed_endpoints,
-                &expected_endpoint_index,
-                suppressions.suppressed_bmc_macs(),
-                &refreshed_this_run,
-                &in_flight,
-            )
-            .await?;
-        metrics.record_phase_latency(
-            "identify_machines_to_ingest",
-            identify_machines_to_ingest_start.elapsed(),
-        );
-
-        // Note/TODO:
-        // Since we generate the managed-host pair in a different transaction than endpoint discovery,
-        // the generation of both reports is not necessarily atomic.
-        // This is improvable
-        // However since host information rarely changes (we never reassign MachineInterfaces),
-        // this should be ok. The most noticeable effect is that ManagedHost population might be delayed a bit.
-        let identify_managed_hosts_start = Instant::now();
-        let nic_boot_interfaces = NicBootInterfaces::new(&explored_hosts);
-        // Per-host DPU policy resolution. Precedence:
-        //   1. Per-host `ExpectedMachine.dpu_policy` (`Nic` / `Ignore` wins).
-        //   2. Site-wide `SiteExplorerConfig.dpu_policy` setting.
-        //   3. Otherwise: `HostDpuPolicy::Manage` (the absolute default).
-        let site_dpu_policy = self.config.dpu_policy;
-        // Match HOST and DPU using the serial Redfish reports for the same
-        // physical card. BF4 does not expose that serial on the DPU system
-        // object, so this uses `EndpointExplorationReport::dpu_pairing_serial_number`
-        // rather than reading `systems[0].serial_number` directly.
-        let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
-
-        let mut candidates = Vec::with_capacity(explored_hosts.len());
-        for (_, ep) in explored_hosts {
-            let expected_machine = expected_endpoint_index.matched_expected_machine(&ep.address);
-
-            // Resolve the operator-declared DPU policy for this host once;
-            // it drives both auto-correction (`update_dpu_mode`
-            // below -- operator override wins over BF3 part-number heuristics)
-            // and the post-match attach decision (`Nic` / `Ignore` policies
-            // emit a bare managed host regardless of what matched).
-            let host_dpu_policy = HostDpuPolicy::resolve(
-                expected_machine.map(|expected| expected.data.dpu_policy),
-                site_dpu_policy,
+            metrics.record_phase_latency(
+                "identify_machines_to_ingest",
+                identify_machines_to_ingest_start.elapsed(),
             );
 
-            // A declared `ExpectedInterface.primary` (when the matched expected
-            // machine sets one) wins over the automatic DPU-PF pick, so the
-            // explored default names the same NIC the managed store will.
-            let declared_primary =
-                expected_machine.and_then(|expected| expected.data.declared_primary_mac());
+            // Note/TODO:
+            // Since we generate the managed-host pair in a different transaction than endpoint discovery,
+            // the generation of both reports is not necessarily atomic.
+            // This is improvable
+            // However since host information rarely changes (we never reassign MachineInterfaces),
+            // this should be ok. The most noticeable effect is that ManagedHost population might be delayed a bit.
+            let identify_managed_hosts_start = Instant::now();
+            let nic_boot_interfaces = NicBootInterfaces::new(&explored_hosts);
+            // Per-host DPU policy resolution. Precedence:
+            //   1. Per-host `ExpectedMachine.dpu_policy` (`Nic` / `Ignore` wins).
+            //   2. Site-wide `SiteExplorerConfig.dpu_policy` setting.
+            //   3. Otherwise: `HostDpuPolicy::Manage` (the absolute default).
+            let site_dpu_policy = self.config.dpu_policy;
+            // Match HOST and DPU using the serial Redfish reports for the same
+            // physical card. BF4 does not expose that serial on the DPU system
+            // object, so this uses `EndpointExplorationReport::dpu_pairing_serial_number`
+            // rather than reading `systems[0].serial_number` directly.
+            let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
 
-            let dpu_matches = match host_dpu_policy {
-                HostDpuPolicy::Ignore => None,
-                HostDpuPolicy::Manage | HostDpuPolicy::Nic => Some(HostDpuMatches::new(
-                    &ep,
-                    &dpu_sn_to_endpoint,
-                    expected_machine,
+            let mut candidates = Vec::with_capacity(explored_hosts.len());
+            for (_, ep) in explored_hosts {
+                let expected_machine = expected_endpoint_index.matched_expected_machine(&ep.address);
+
+                // Resolve the operator-declared DPU policy for this host once;
+                // it drives both auto-correction (`update_dpu_mode`
+                // below -- operator override wins over BF3 part-number heuristics)
+                // and the post-match attach decision (`Nic` / `Ignore` policies
+                // emit a bare managed host regardless of what matched).
+                let host_dpu_policy = HostDpuPolicy::resolve(
+                    expected_machine.map(|expected| expected.data.dpu_policy),
+                    site_dpu_policy,
+                );
+
+                // A declared `ExpectedInterface.primary` (when the matched expected
+                // machine sets one) wins over the automatic DPU-PF pick, so the
+                // explored default names the same NIC the managed store will.
+                let declared_primary =
+                    expected_machine.and_then(|expected| expected.data.declared_primary_mac());
+
+                let dpu_matches = match host_dpu_policy {
+                    HostDpuPolicy::Ignore => None,
+                    HostDpuPolicy::Manage | HostDpuPolicy::Nic => Some(HostDpuMatches::new(
+                        &ep,
+                        &dpu_sn_to_endpoint,
+                        expected_machine,
+                        host_dpu_policy,
+                        &self.config.host_bluefield_rules,
+                    )),
+                };
+                candidates.push(IngestionCandidate {
+                    endpoint: ep,
+                    dpu_matches,
                     host_dpu_policy,
-                    &self.config.host_bluefield_rules,
-                )),
-            };
-            candidates.push(IngestionCandidate {
-                endpoint: ep,
-                dpu_matches,
-                host_dpu_policy,
-                declared_primary,
-            });
-        }
+                    declared_primary,
+                });
+            }
 
-        let mut configured_candidates = Vec::with_capacity(candidates.len());
-        // Retain fresh observations even when creation policy rejects their
-        // matching, so existing-host reconciliation can select its own work.
-        let mut unmatched_host_reports = Vec::new();
-        for candidate in candidates {
-            let dpus = match candidate.dpu_matches {
-                Some(dpu_matches)
-                    if dpu_matches
-                        .matched_dpus
-                        .iter()
-                        .any(|dpu| in_flight.contains(&dpu.endpoint.address)) =>
-                {
-                    unmatched_host_reports.push(candidate.endpoint);
-                    continue;
-                }
-                Some(dpu_matches) => {
-                    let Some(dpus) = self
-                        .configure_host_dpus(
-                            &candidate.endpoint,
-                            dpu_matches,
-                            candidate.host_dpu_policy,
-                            metrics,
-                        )
-                        .await
-                    else {
+            let mut configured_candidates = Vec::with_capacity(candidates.len());
+            // Retain fresh observations even when creation policy rejects their
+            // matching, so existing-host reconciliation can select its own work.
+            let mut unmatched_host_reports = Vec::new();
+            for candidate in candidates {
+                let dpus = match candidate.dpu_matches {
+                    Some(dpu_matches)
+                        if dpu_matches
+                            .matched_dpus
+                            .iter()
+                            .any(|dpu| in_flight.contains(&dpu.endpoint.address)) =>
+                    {
                         unmatched_host_reports.push(candidate.endpoint);
                         continue;
-                    };
-                    dpus
-                }
-                // Ignore permits hosts whose installed DPUs cannot be discovered.
-                None => Vec::new(),
-            };
-            configured_candidates.push(ConfiguredIngestionCandidate {
-                endpoint: candidate.endpoint,
-                dpus,
-                host_dpu_policy: candidate.host_dpu_policy,
-                declared_primary: candidate.declared_primary,
-            });
-        }
+                    }
+                    Some(dpu_matches) => {
+                        let Some(dpus) = self
+                            .configure_host_dpus(
+                                &candidate.endpoint,
+                                dpu_matches,
+                                candidate.host_dpu_policy,
+                                metrics,
+                            )
+                            .await
+                        else {
+                            unmatched_host_reports.push(candidate.endpoint);
+                            continue;
+                        };
+                        dpus
+                    }
+                    // Ignore permits hosts whose installed DPUs cannot be discovered.
+                    None => Vec::new(),
+                };
+                configured_candidates.push(ConfiguredIngestionCandidate {
+                    endpoint: candidate.endpoint,
+                    dpus,
+                    host_dpu_policy: candidate.host_dpu_policy,
+                    declared_primary: candidate.declared_primary,
+                });
+            }
 
-        let (mut identified_hosts, boot_interfaces, unmatched_reports) =
-            MachineCreator::identify_managed_hosts(
-                configured_candidates,
-                metrics,
-                &self.instrumentation,
-            );
+            let (mut identified_hosts, boot_interfaces, unmatched_reports) =
+                MachineCreator::identify_managed_hosts(
+                    configured_candidates,
+                    metrics,
+                    &self.instrumentation,
+                );
 
-        unmatched_host_reports.extend(unmatched_reports);
+            unmatched_host_reports.extend(unmatched_reports);
 
-        let mut txn = self.txn_begin().await?;
-        boot_interfaces.persist(&mut txn).await?;
-        nic_boot_interfaces.persist(&mut txn).await?;
-        txn.commit().await?;
-
-        metrics.record_phase_latency(
-            "identify_managed_hosts",
-            identify_managed_hosts_start.elapsed(),
-        );
-
-        self.inventory_creator
-            .create_hosts(
-                metrics,
-                &mut identified_hosts,
-                &expected_endpoint_index,
-                &already_ingested_bmc_ips,
-                suppressions.suppressed_bmc_macs(),
-                &mut inventory_endpoints,
-            )
-            .await;
-
-        let reconcile_hosts_start = Instant::now();
-        let reconcile_hosts_res = self
-            .host_reconciler
-            .run_single_iteration(
-                identified_hosts.iter().map(|host| &host.explored_host),
-                identified_hosts
-                    .iter()
-                    .map(|host| (host.explored_host.host_bmc_ip, &host.report))
-                    .chain(
-                        unmatched_host_reports
-                            .iter()
-                            .map(|endpoint| (endpoint.address, &endpoint.report)),
-                    ),
-                &expected_endpoint_index,
-                &already_ingested_bmc_ips,
-                &explored_this_run,
-            )
-            .await;
-        metrics.record_phase_latency("reconcile_hosts", reconcile_hosts_start.elapsed());
-        if let Err(error) = reconcile_hosts_res {
-            tracing::warn!(
-                %error,
-                "Desired boot-interface reconciliation pass failed; a later Site Explorer run will retry"
-            );
-        }
-        // Rejected reports are only retained for reconciliation; release them
-        // before audit loads the full endpoint set for health reporting.
-        drop(unmatched_host_reports);
-
-        self.inventory_creator
-            .create_switches_and_power_shelves(
-                metrics,
-                &expected_endpoint_index,
-                suppressions.suppressed_bmc_macs(),
-                inventory_endpoints.as_deref(),
-            )
-            .await?;
-        drop(inventory_endpoints);
-
-        // Audit after everything has been explored, identified, and created.
-        let audit_exploration_results_start = Instant::now();
-        self.audit_exploration_results(
-            metrics,
-            &expected_endpoint_index,
-            identified_hosts.iter().map(|host| &host.explored_host),
-        )
-        .await?;
-        metrics.record_phase_latency(
-            "audit_exploration_results",
-            audit_exploration_results_start.elapsed(),
-        );
-
-        // Retained boot interface records that aged out of the configured
-        // window are already ignored at read time; sweep them once per pass
-        // so MACs that never return don't occupy table rows indefinitely.
-        // (A no-op without a window: records wait for their machine.)
-        if self.config.retained_boot_interface_window.is_some() {
-            let mut txn = self.database_connection.txn_begin().await?;
-            let swept = db::retained_boot_interface::delete_expired(
-                &mut txn,
-                self.config.retained_boot_interface_window,
-            )
-            .await?;
+            let mut txn = self.txn_begin().await?;
+            boot_interfaces.persist(&mut txn).await?;
+            nic_boot_interfaces.persist(&mut txn).await?;
             txn.commit().await?;
-            if swept > 0 {
-                tracing::info!(
-                    removed_retained_boot_interface_count = swept,
-                    "Removed expired retained boot interface records"
+
+            metrics.record_phase_latency(
+                "identify_managed_hosts",
+                identify_managed_hosts_start.elapsed(),
+            );
+
+            self.inventory_creator
+                .create_hosts(
+                    metrics,
+                    &mut identified_hosts,
+                    &expected_endpoint_index,
+                    &already_ingested_bmc_ips,
+                    suppressions.suppressed_bmc_macs(),
+                    &mut inventory_endpoints,
+                )
+                .await;
+
+            let reconcile_hosts_start = Instant::now();
+            let reconcile_hosts_res = self
+                .host_reconciler
+                .run_single_iteration(
+                    identified_hosts.iter().map(|host| &host.explored_host),
+                    identified_hosts
+                        .iter()
+                        .map(|host| (host.explored_host.host_bmc_ip, &host.report))
+                        .chain(
+                            unmatched_host_reports
+                                .iter()
+                                .map(|endpoint| (endpoint.address, &endpoint.report)),
+                        ),
+                    &expected_endpoint_index,
+                    &already_ingested_bmc_ips,
+                    &explored_this_run,
+                )
+                .await;
+            metrics.record_phase_latency("reconcile_hosts", reconcile_hosts_start.elapsed());
+            if let Err(error) = reconcile_hosts_res {
+                tracing::warn!(
+                    %error,
+                    "Desired boot-interface reconciliation pass failed; a later Site Explorer run will retry"
                 );
             }
-        }
+            // Rejected reports are only retained for reconciliation; release them
+            // before audit loads the full endpoint set for health reporting.
+            drop(unmatched_host_reports);
 
-        let reconcile_machine_locations_start = Instant::now();
-        let host_bmc_ips = identified_hosts
-            .iter()
-            .map(|identified| identified.explored_host.host_bmc_ip)
-            .collect::<Vec<_>>();
-        if let Err(error) = self
-            .machine_location_reconciler
-            .reconcile_machine_locations(&host_bmc_ips)
-            .await
-        {
-            tracing::warn!(
-                %error,
-                "Machine RMS location reconciliation failed; a later Site Explorer run will retry"
+            self.inventory_creator
+                .create_switches_and_power_shelves(
+                    metrics,
+                    &expected_endpoint_index,
+                    suppressions.suppressed_bmc_macs(),
+                    inventory_endpoints.as_deref(),
+                )
+                .await?;
+            drop(inventory_endpoints);
+
+            // Audit after everything has been explored, identified, and created.
+            let audit_exploration_results_start = Instant::now();
+            self.audit_exploration_results(
+                metrics,
+                &expected_endpoint_index,
+                identified_hosts.iter().map(|host| &host.explored_host),
+            )
+            .await?;
+            metrics.record_phase_latency(
+                "audit_exploration_results",
+                audit_exploration_results_start.elapsed(),
             );
-        }
-        metrics.record_phase_latency(
-            "reconcile_machine_locations",
-            reconcile_machine_locations_start.elapsed(),
-        );
 
+            // Retained boot interface records that aged out of the configured
+            // window are already ignored at read time; sweep them once per pass
+            // so MACs that never return don't occupy table rows indefinitely.
+            // (A no-op without a window: records wait for their machine.)
+            if self.config.retained_boot_interface_window.is_some() {
+                let mut txn = self.database_connection.txn_begin().await?;
+                let swept = db::retained_boot_interface::delete_expired(
+                    &mut txn,
+                    self.config.retained_boot_interface_window,
+                )
+                .await?;
+                txn.commit().await?;
+                if swept > 0 {
+                    tracing::info!(
+                        removed_retained_boot_interface_count = swept,
+                        "Removed expired retained boot interface records"
+                    );
+                }
+            }
+
+            let reconcile_machine_locations_start = Instant::now();
+            let host_bmc_ips = identified_hosts
+                .iter()
+                .map(|identified| identified.explored_host.host_bmc_ip)
+                .collect::<Vec<_>>();
+            if let Err(error) = self
+                .machine_location_reconciler
+                .reconcile_machine_locations(&host_bmc_ips)
+                .await
+            {
+                tracing::warn!(
+                    %error,
+                    "Machine RMS location reconciliation failed; a later Site Explorer run will retry"
+                );
+            }
+            metrics.record_phase_latency(
+                "reconcile_machine_locations",
+                reconcile_machine_locations_start.elapsed(),
+            );
+
+            Ok(identified_hosts
+                .into_iter()
+                .map(|identified| (identified.explored_host, identified.report))
+                .collect())
+        }
+        .await;
+
+        // Submit the planned batch after downstream processing, even on error.
         explorer.configure(
             next_probes.map(|endpoints| ProbeBatch::new(endpoints, sitewide_bmc_password)),
         );
 
-        Ok(identified_hosts
-            .into_iter()
-            .map(|identified| (identified.explored_host, identified.report))
-            .collect())
+        result
     }
 
     /// Identifies machines from the completed reports read after probing,

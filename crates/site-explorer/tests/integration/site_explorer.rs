@@ -124,6 +124,77 @@ async fn background_explorer_persists_fast_probe_while_slow_probe_runs(
 }
 
 #[sqlx_test]
+async fn background_explorer_schedules_probes_after_processing_error(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut machine = env.new_machine("02:00:00:00:10:01", "Vendor");
+    machine.discover_dhcp(env.api()).await?;
+    let address = machine.ip.parse()?;
+
+    // Fail the final sweep after probe planning, even if there are no expired rows.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_retained_boot_interface_sweep() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected retained boot interface sweep failure'; END;
+         $$;
+         CREATE TRIGGER fail_retained_boot_interface_sweep
+         BEFORE DELETE ON retained_boot_interfaces FOR EACH STATEMENT
+         EXECUTE FUNCTION fail_retained_boot_interface_sweep();",
+    )
+    .execute(&env.pool)
+    .await?;
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        // Keep the first iteration's schedule in place throughout the test.
+        run_interval: Duration::from_secs(60),
+        retained_boot_interface_window: Some(chrono::Duration::hours(1)),
+        ..Default::default()
+    });
+    explorer.insert_endpoints(vec![(
+        address,
+        EndpointExplorationReport {
+            endpoint_type: EndpointType::Bmc,
+            ..Default::default()
+        },
+    )]);
+    let endpoint_explorer = explorer.endpoint_explorer().clone();
+    let blocker = endpoint_explorer.block_next_exploration();
+    let mut tasks = JoinSet::new();
+    let cancel = CancellationToken::new();
+    explorer.start(&mut tasks, cancel.clone())?;
+
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(run) = db::site_explorer_run_status::fetch(&env.pool).await? {
+                return Ok::<_, db::DatabaseError>(run);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(!run.success);
+    assert!(
+        run.error
+            .as_deref()
+            .is_some_and(|error| error.contains("injected retained boot interface sweep failure")),
+        "expected the sweep failure, got {:?}",
+        run.error,
+    );
+    blocker.wait_until_started().await;
+    assert_eq!(
+        endpoint_explorer.explore_endpoint_calls.lock().unwrap()[0].ip_address,
+        address,
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), tasks.join_next())
+        .await?
+        .expect("Site Explorer task did not start")?;
+    Ok(())
+}
+
+#[sqlx_test]
 async fn background_explorer_keeps_work_lock_between_iterations(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
