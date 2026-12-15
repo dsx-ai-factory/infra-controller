@@ -276,9 +276,16 @@ assert_parsed_argument \
 	'https://cloud.example/data?token=c=d'
 for argument in \
 	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
-	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;' \
+	'ds=nocloud-net;seedfrom=https://cloud.example/seed/?token=a=b;h=qa-node' \
+	'ds=nocloud;h=qa-node;i=qa-instance;s=https://cloud.example/seed/?token=a=b'; do
 	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
 done
+cloud_init_url=unchanged-seed
+if parse_kernel_cmdline_argument 'ds=nocloud;h=qa-node;i=qa-instance'; then
+	fail "NoCloud argument without a seed URL was accepted"
+fi
+assert_eq "NoCloud argument without a seed URL leaves cloud_init_url unchanged" "unchanged-seed" "$cloud_init_url"
 
 forge_test_user=
 forge_test_pass=
