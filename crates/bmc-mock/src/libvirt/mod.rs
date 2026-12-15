@@ -188,9 +188,9 @@ pub struct Config {
     /// Answer `InsertMedia` and `EjectMedia` once the change is queued, as a BMC that attaches
     /// a remote image at once, instead of once the backend has applied it. The drive reports
     /// the requested contents at once; the actor applies the change in order, so a later
-    /// power command runs after it, and reports an empty drive if the change fails. For a
-    /// connection that imports the whole image when it is inserted, where a large image takes
-    /// longer than a Redfish client waits.
+    /// power command runs after it. A failed insert triggers an eject. If an eject fails,
+    /// the drive reports its last confirmed contents. Use this for a connection that imports
+    /// the whole image and can take longer than a Redfish client waits.
     pub virtual_media_returns_when_queued: bool,
     /// Fetch inserted HTTP(S) media from their URLs again whenever a power command starts the
     /// guest, as a BMC that streams remote media while its host boots. Before each `start`,
@@ -856,7 +856,20 @@ impl ActorCallbacks<LibvirtMessage> for LibvirtBackend {
                     // The drive reported the contents when the change was queued.
                     Err(error) if self.config.virtual_media_returns_when_queued => {
                         tracing::warn!(device = %update.device_id, %error, "queued virtual media change failed");
-                        update.fail();
+                        // A failed insert can leave the previous image attached. Do not
+                        // report an empty drive until the backend confirms the eject.
+                        if matches!(update.contents, VirtualMediaContents::Inserted { .. }) {
+                            match media
+                                .apply(&update.device_id, &VirtualMediaContents::Empty)
+                                .await
+                            {
+                                Ok(()) => update.fail(),
+                                Err(error) => tracing::warn!(
+                                    device = %update.device_id, %error,
+                                    "could not eject previous virtual media after failed insert"
+                                ),
+                            }
+                        }
                     }
                     Err(_) => {}
                 }

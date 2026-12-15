@@ -793,116 +793,91 @@ async fn a_media_change_runs_under_the_virtual_media_deadline() {
     virsh.execute(media()).await.unwrap();
 }
 
-/// With `virtual_media_returns_when_queued`, `InsertMedia` answers while the import still runs,
-/// as a BMC that attaches a remote image at once, and a change that then fails leaves the drive
-/// empty.
+/// The drive reports the queued image while its import is held. A failed replacement
+/// must eject the old image before a later power command can boot from it.
 #[tokio::test]
-async fn a_queued_media_change_reports_at_once_and_clears_the_drive_when_it_fails() {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path();
-    std::fs::write(path.join("exit-code"), "0").unwrap();
-    std::fs::write(path.join("release"), "").unwrap();
-    std::fs::write(path.join("hold-media"), "").unwrap();
-    let stop = CancellationToken::new();
-    let (actor, callbacks) = LibvirtActor::new(
-        Config {
-            state_file: None,
-            virsh_path: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("src/libvirt/testdata/fake-virsh"),
-            uri: format!("test://{}", path.display()),
-            domain: "test-domain".into(),
-            virtual_media_targets: [("Cd".to_owned(), "sdb".to_owned())].into(),
-            restart_loads_persistent_definition: false,
-            virtual_media_timeout: None,
-            virtual_media_returns_when_queued: true,
-            reinsert_virtual_media_on_start: false,
-        },
-        stop.clone().drop_guard(),
-    );
-    let callbacks = Arc::new(callbacks);
-    let (router, state) = crate::machine_router(
-        &host_info(HardwareType::GenericAmi),
-        callbacks.clone(),
-        "test".into(),
-        false,
-        MachineRouterOptions {
-            virtual_media_devices: Some(vec![crate::VirtualMediaDeviceConfig {
-                id: "Cd".into(),
-                name: "Virtual CD".into(),
-                media_types: vec!["CD".into()],
-            }]),
-            ..Default::default()
-        },
-    );
-    let state = Arc::new(state);
-    let mut tasks = JoinSet::new();
-    actor.run(&state, &mut tasks, stop.clone()).await.unwrap();
-    let system = state.system_state.primary_system_odata_id().unwrap();
-    let drive = format!("{system}/VirtualMedia/Cd");
-    let insert = format!("{drive}/Actions/VirtualMedia.InsertMedia");
-    let send = |method: &'static str, uri: String, body: &'static str| {
-        let router = router.clone();
-        async move {
-            let response = router
-                .oneshot(
-                    Request::builder()
-                        .method(method)
-                        .uri(uri)
-                        .header("content-type", "application/json")
-                        .body(Body::from(body))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let status = response.status();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            (
-                status,
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default(),
-            )
-        }
-    };
-
-    // The import is held, yet InsertMedia answers and the drive reports the image.
-    let (status, _) = tokio::time::timeout(
+async fn a_queued_replacement_that_fails_ejects_the_previous_image_before_reset() {
+    let domain = StubDomain::start_with_media_options(true, false).await;
+    let hold = domain.directory.path().join("hold-media");
+    std::fs::write(&hold, "").unwrap();
+    let drive = domain.drive("Cd");
+    tokio::time::timeout(
         Duration::from_secs(5),
-        send("POST", insert.clone(), r#"{"Image": "http://iso/os.iso"}"#),
+        domain.insert("Cd", "http://iso/os.iso"),
     )
     .await
     .expect("InsertMedia waited for the queued import");
-    assert!(status.is_success(), "{status}");
-    let (_, body) = send("GET", drive.clone(), "").await;
+    domain.commands_after(0, "media ").await;
+    let (_, body) = domain.request("GET", &drive, "").await;
     assert_eq!(body["Inserted"], true);
     assert_eq!(body["Image"], "http://iso/os.iso");
+    std::fs::remove_file(hold).unwrap();
 
-    // A queued change that fails leaves the drive empty. The second insert waits for the first
-    // change, which holds the drive, before it is queued.
-    std::fs::remove_file(path.join("hold-media")).unwrap();
-    let (status, _) = send(
-        "POST",
-        insert.clone(),
-        r#"{"Image": "http://iso/fail.iso"}"#,
-    )
-    .await;
-    assert!(status.is_success(), "{status}");
-    let mut body = serde_json::Value::Null;
-    for _ in 0..500 {
-        body = send("GET", drive.clone(), "").await.1;
-        if body["Inserted"] == false {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    domain.insert("Cd", "http://iso/fail.iso").await;
+    domain.reset("ForceRestart", "reset test-domain").await;
+    let log = domain.log();
+    assert_eq!(
+        media_changes(&log[..position(&log, "reset")]),
+        ["os.iso", "fail.iso", ""],
+    );
+    let (_, body) = domain.request("GET", &drive, "").await;
     assert_eq!(body["Inserted"], false, "{body}");
-    stop.cancel();
-    tasks.shutdown().await;
+    domain.stop().await;
+}
+
+/// If the backend rejects an eject, a queued replacement or explicit eject must
+/// preserve the last confirmed image and its write policy.
+#[tokio::test]
+async fn a_failed_queued_eject_restores_the_last_confirmed_contents() {
+    let domain = StubDomain::start_with_media_options(true, false).await;
+    let drive = domain.drive("Cd");
+    let (status, _) = domain
+        .request(
+            "POST",
+            &format!("{drive}/Actions/VirtualMedia.InsertMedia"),
+            r#"{"Image":"http://iso/os.iso","WriteProtected":false}"#,
+        )
+        .await;
+    assert!(status.is_success(), "{status}");
+    drop(domain.callbacks.session().await.unwrap());
+    std::fs::write(domain.directory.path().join("fail-eject"), "").unwrap();
+
+    for (action, body, changes) in [
+        (
+            "InsertMedia",
+            r#"{"Image":"http://iso/fail.iso"}"#,
+            &["fail.iso", ""][..],
+        ),
+        ("EjectMedia", "{}", &[""][..]),
+    ] {
+        let before = domain.log().len();
+        let (status, _) = domain
+            .request(
+                "POST",
+                &format!("{drive}/Actions/VirtualMedia.{action}"),
+                body,
+            )
+            .await;
+        assert!(status.is_success(), "{status}");
+        drop(domain.callbacks.session().await.unwrap());
+        assert_eq!(media_changes(&domain.log()[before..]), changes, "{action}");
+        let (_, body) = domain.request("GET", &drive, "").await;
+        assert_eq!(body["Image"], "http://iso/os.iso", "{action}");
+        assert_eq!(body["WriteProtected"], false, "{action}");
+    }
+    domain.stop().await;
 }
 
 impl StubDomain {
     /// A stub domain with the backend's two virtual media drives, `Cd` and `ConfigCd`.
     async fn start_with_media(reinsert_virtual_media_on_start: bool) -> Self {
+        Self::start_with_media_options(false, reinsert_virtual_media_on_start).await
+    }
+
+    async fn start_with_media_options(
+        virtual_media_returns_when_queued: bool,
+        reinsert_virtual_media_on_start: bool,
+    ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         for (file, contents) in [("exit-code", "0"), ("release", ""), ("media-devices", "")] {
             std::fs::write(directory.path().join(file), contents).unwrap();
@@ -922,7 +897,7 @@ impl StubDomain {
                 .into(),
                 restart_loads_persistent_definition: true,
                 virtual_media_timeout: None,
-                virtual_media_returns_when_queued: false,
+                virtual_media_returns_when_queued,
                 reinsert_virtual_media_on_start,
             },
             stop.clone().drop_guard(),

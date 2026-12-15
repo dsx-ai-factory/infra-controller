@@ -24,8 +24,11 @@ case "$1" in
     while [ -e "$directory/hold-media" ]; do sleep 0.01; done
     # An image named *fail* cannot be read, as an import of a missing image fails.
     case "$xml" in *fail*) exit 1 ;; esac
-    # With fail-media, no image can be read, but a drive can still be emptied.
-    case "$xml" in *'<source'*) [ ! -e "$directory/fail-media" ] || exit 1 ;; esac
+    # Fail imports and ejects independently.
+    case "$xml" in
+      *'<source'*) [ ! -e "$directory/fail-media" ] || exit 1 ;;
+      *) [ ! -e "$directory/fail-eject" ] || exit 1 ;;
+    esac
     ;;
   dumpxml)
     # With media-devices, the domain has the backend's virtual media CD-ROMs.
