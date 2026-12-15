@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
+use std::str::FromStr;
 
 use ::rpc::forge as rpc;
 use carbide_network::ip::prefix::IpNet;
@@ -39,6 +40,26 @@ const TMPL_FNN: &str = include_str!("../templates/nvue_startup_fnn.conf");
 
 const TMPL_ETV_WITH_NVUE_HBN4: &str = include_str!("../templates/hbn-4/nvue_startup_etv.conf");
 const TMPL_FNN_HBN4: &str = include_str!("../templates/hbn-4/nvue_startup_fnn.conf");
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum NvueVersion {
+    Hbn2,
+    Hbn3,
+    Hbn4,
+}
+
+impl FromStr for NvueVersion {
+    type Err = eyre::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            v if v.starts_with("4.") => Ok(NvueVersion::Hbn4),
+            v if v.starts_with("3.") => Ok(NvueVersion::Hbn3),
+            v if v.starts_with("2.") => Ok(NvueVersion::Hbn2),
+            unknown => Err(eyre::eyre!("unknown NVUE version string: {unknown}")),
+        }
+    }
+}
 
 /// Returns the NVUE template for the given virtualization type.
 pub fn template_for(vtype: VpcVirtualizationType) -> eyre::Result<&'static str> {
