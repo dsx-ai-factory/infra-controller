@@ -1068,10 +1068,15 @@ rest_image(
         'cert-manager',
     ],
 )
-rest_image(
-    'nico-rest-site-manager',
-    'Dockerfile.nico-rest-site-manager',
-    ['site-manager', 'cert-manager', 'common'],
+# Site Manager is a Rust crate, so it builds from the repository root rather
+# than through rest_image, which assumes the Go module in rest-api/. The whole
+# cargo workspace is in context because the crate depends on sibling crates.
+docker_build(
+    'localhost/nico-rest-site-manager',
+    repo_root,
+    dockerfile=os.path.join(repo_root, 'crates/rest-api-site-manager/Dockerfile'),
+    platform=build_platform,
+    only=['crates', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'],
 )
 rest_image(
     'nico-rest-site-agent',
