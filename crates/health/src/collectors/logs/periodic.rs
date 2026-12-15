@@ -170,13 +170,54 @@ impl PageMember for ReferenceLeaf {
     }
 }
 
-impl PageMember for LogEntry {
+/// A member of a page read with entries expanded. Redfish allows a page to mix
+/// expanded entries with bare references.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListedMember {
+    Entry(Box<LogEntry>),
+    Reference(ReferenceLeaf),
+}
+
+impl PageMember for ListedMember {
     fn member_id(&self) -> &ODataId {
-        self.odata_id()
+        match self {
+            Self::Entry(entry) => entry.odata_id(),
+            Self::Reference(reference) => &reference.odata_id,
+        }
     }
 }
 
-type ListedEntry = (Arc<LogEntryPage<LogEntry>>, usize);
+type ListedEntry = (Arc<LogEntryPage<ListedMember>>, usize);
+
+/// Fields that tell two entries read from one URI apart after a log reset.
+struct Occurrence {
+    id: String,
+    timestamp: Option<String>,
+}
+
+impl Occurrence {
+    fn of(entry: &LogEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            timestamp: entry
+                .event_timestamp
+                .as_ref()
+                .or(entry.created.as_ref())
+                .map(ToString::to_string),
+        }
+    }
+
+    /// A timestamp missing from either read cannot show a difference.
+    fn matches(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self
+                .timestamp
+                .as_ref()
+                .zip(other.timestamp.as_ref())
+                .is_none_or(|(a, b)| a == b)
+    }
+}
 
 /// Cached URIs for a log service and its entries collection, plus its SDK quirk flags.
 #[derive(Clone)]
@@ -544,7 +585,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         &self,
         service: &ServiceRef,
         uri: &ODataId,
-    ) -> Result<(Option<LogAnchor>, Box<LogRecord>), HealthError> {
+    ) -> Result<(Option<LogAnchor>, Box<LogRecord>, Occurrence), HealthError> {
         self.read_limiter.acquire().await;
 
         let entry = self
@@ -564,7 +605,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             Err(_) => None,
         };
 
-        Ok((anchor, record))
+        Ok((anchor, record, Occurrence::of(&entry)))
     }
 
     fn map_entry(
@@ -593,7 +634,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         service: &ServiceRef,
         anchor: &LogAnchor,
     ) -> Result<(), HealthError> {
-        let (current, _) = self.read_entry(service, &anchor.uri).await?;
+        let (current, _, _) = self.read_entry(service, &anchor.uri).await?;
 
         if current.as_ref() != Some(anchor) {
             return Err(HealthError::GenericError(format!(
@@ -723,7 +764,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             let saved_uri = resolve_log_uri(&base, "/", &anchor.uri.to_string())?;
 
             match self.read_entry(service, &saved_uri).await {
-                Ok((Some(current), _)) if current == *anchor => original = Some(anchor),
+                Ok((Some(current), _, _)) if current == *anchor => original = Some(anchor),
                 Ok(_) => {}
                 Err(error) if log_response_status(&error) == Some(http::StatusCode::NOT_FOUND) => {}
                 Err(error) => return Err(error),
@@ -735,7 +776,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
         let members: Vec<(ODataId, Option<ListedEntry>)> =
             if service.single_entry_reads_are_incomplete {
-                self.collect_entry_uris::<LogEntry>(&base, service, cursor, filter_disabled)
+                self.collect_entry_uris::<ListedMember>(&base, service, cursor, filter_disabled)
                     .await?
                     .into_iter()
                     .map(|(uri, page, index)| (uri, Some((page, index))))
@@ -757,10 +798,20 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         let mut entry_ids = HashSet::new();
 
         for (member_uri, listed) in members {
-            let (anchor, mut record) = self.read_entry(service, &member_uri).await?;
+            let (anchor, mut record, occurrence) = self.read_entry(service, &member_uri).await?;
 
-            if let Some((page, index)) = &listed {
-                record = self.map_entry(service, &page.members[*index])?;
+            // A bare reference keeps the record from its own read.
+            if let Some((page, index)) = &listed
+                && let ListedMember::Entry(listed_entry) = &page.members[*index]
+            {
+                // A log reset between the two reads can reuse the URI for another event.
+                if !Occurrence::of(listed_entry).matches(&occurrence) {
+                    return Err(HealthError::GenericError(format!(
+                        "log entry {member_uri} changed between the collection and its own read"
+                    )));
+                }
+
+                record = self.map_entry(service, listed_entry)?;
             }
 
             if let Some(anchor) = &anchor
@@ -1091,6 +1142,7 @@ mod tests {
         reset_on_read: Option<(String, usize, Vec<Value>)>,
         reset_before_read: bool,
         inline_members: bool,
+        reference_ids: Vec<&'static str>,
         strip_single_reads: bool,
     }
 
@@ -1144,7 +1196,9 @@ mod tests {
             .skip(skip)
             .take(page_size)
             .map(|e| {
-                if source.inline_members {
+                if source.inline_members
+                    && !source.reference_ids.contains(&e["Id"].as_str().unwrap())
+                {
                     (*e).clone()
                 } else {
                     json!({"@odata.id":format!("/entries/{}", e["Id"].as_str().unwrap())})
@@ -1654,6 +1708,72 @@ mod tests {
 
         rig.collect(&entries, Some(2), &["psu5 off"]).await;
         rig.collect(&entries, Some(2), &[]).await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_single_entry_reads_accept_pages_mixing_entries_and_references() {
+        let mut rig = Rig::new(false);
+
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.vendor = Some("LITE-ON TECHNOLOGY CORP.");
+            source.inline_members = true;
+            source.reference_ids = vec!["2"];
+            source.strip_single_reads = true;
+        }
+
+        // The reference member keeps the record from its own read.
+        rig.collect(
+            &[(1, "psu4 off"), (2, "psu5 off")],
+            Some(2),
+            &["psu4 off", "stripped"],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_single_entry_reads_retry_when_a_reset_reuses_an_entry_uri() {
+        let mut rig = Rig::new(false);
+
+        let timed = |id: i32, body: &str, created: &str| {
+            let mut value = entry(id, body);
+            value["Created"] = json!(created);
+            value
+        };
+
+        let first = timed(1, "psu1 off", "2026-12-01T00:00:00+00:00");
+        let old = timed(4, "old PSU 4 off", "2026-12-02T00:00:00+00:00");
+        let replacement = timed(4, "new PSU 5 off", "2026-12-03T00:00:00+00:00");
+
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.vendor = Some("LITE-ON TECHNOLOGY CORP.");
+            source.inline_members = true;
+            source.entries = vec![first.clone()];
+        }
+
+        rig.collector.run_iteration().await.unwrap();
+
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.entries = vec![first.clone(), old];
+
+            // The log resets after the collection page is served.
+            source.reset_on_read = Some((
+                "/entries".to_string(),
+                1,
+                vec![first.clone(), replacement.clone()],
+            ));
+        }
+
+        rig.fail_scan("reset reused an entry URI").await;
+
+        assert_eq!(*rig.sink.0.lock().unwrap(), ["psu1 off"]);
+
+        let result = rig.collector.run_iteration().await.unwrap();
+        assert_eq!(result.fetch_failures, 0);
+
+        assert_eq!(*rig.sink.0.lock().unwrap(), ["psu1 off", "new PSU 5 off"]);
     }
 
     #[tokio::test]
