@@ -97,9 +97,10 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 			t.Cleanup(func() { log.Logger = previousLogger })
 
 			var workflowID, runID string
+			var attempt int32
 			runProxy := func(ctx context.Context) error {
-				execution := sdkactivity.GetInfo(ctx).WorkflowExecution
-				workflowID, runID = execution.ID, execution.RunID
+				info := sdkactivity.GetInfo(ctx)
+				workflowID, runID, attempt = info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.Attempt
 				if tc.spanContext.IsValid() {
 					ctx = trace.ContextWithSpanContext(ctx, tc.spanContext)
 				}
@@ -118,6 +119,7 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 			}
 			require.NotEmpty(t, workflowID)
 			require.NotEmpty(t, runID)
+			require.Positive(t, attempt)
 
 			decoder := json.NewDecoder(&logs)
 			for _, want := range []struct{ msg, level string }{
@@ -132,6 +134,7 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 				assert.Equal(t, method, entry["Method"])
 				assert.Equal(t, workflowID, entry["WorkflowID"])
 				assert.Equal(t, runID, entry["RunID"])
+				assert.EqualValues(t, attempt, entry["Attempt"])
 				if tc.spanContext.IsValid() {
 					assert.Equal(t, tc.spanContext.TraceID().String(), entry["trace_id"])
 				} else {

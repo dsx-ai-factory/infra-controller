@@ -10,12 +10,17 @@ import (
 	"go.temporal.io/sdk/activity"
 )
 
-// LoggerWithActivityExecution adds the owning Temporal workflow execution to
-// a logger. Callers outside a Temporal activity keep the original logger.
+// LoggerWithActivityExecution adds the owning Temporal workflow execution and
+// the activity attempt to a logger, so each retry of an activity can be told
+// apart. Callers outside a Temporal activity keep the original logger.
 func LoggerWithActivityExecution(ctx context.Context, logger zerolog.Logger) zerolog.Logger {
 	if !activity.IsActivity(ctx) {
 		return logger
 	}
-	execution := activity.GetInfo(ctx).WorkflowExecution
-	return logger.With().Str("WorkflowID", execution.ID).Str("RunID", execution.RunID).Logger()
+	info := activity.GetInfo(ctx)
+	return logger.With().
+		Str("WorkflowID", info.WorkflowExecution.ID).
+		Str("RunID", info.WorkflowExecution.RunID).
+		Int32("Attempt", info.Attempt).
+		Logger()
 }
