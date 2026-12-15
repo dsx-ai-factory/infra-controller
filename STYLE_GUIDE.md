@@ -656,14 +656,24 @@ Treat a production lint finding as a design problem: finish the transaction befo
 that work outside the transaction. Do not add `#[allow(txn_held_across_await)]` merely to silence the lint.
 
 Test code is an exception to this rule, and so we allow these lints for test builds, since we don't have to worry about
-connection build-up like we do in production. Do not allow the lints individually for each test method and helper,
-instead allow the lints globally for test configurations, at the top of a crate's `lib.rs` or `main.rs`. For example:
+connection build-up like we do in production. Do not allow the lints individually for each test method and helper.
+Instead, allow the lints globally for unit tests at the top of a crate's `lib.rs` or `main.rs`. For the `test-support`
+feature, put the `#[allow(...)]` on `pub mod test_support;` so that `cargo carbide-lints --all-features` still checks
+production code.
+
+Outside the crate root, include a non-blank `reason = "..."` when you use `#[allow(...)]` for `txn_held_across_await`
+or `txn_without_commit`.
 
 ```rust
-#![cfg_attr(
-    any(test, feature = "test-support"),
-    allow(txn_held_across_await, txn_without_commit)
+#![cfg_attr(test, allow(txn_held_across_await, txn_without_commit))]
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    txn_held_across_await,
+    txn_without_commit,
+    reason = "test-support fixtures may hold or drop transactions across awaits"
 )]
+pub mod test_support;
 ```
 
 ### Concurrent updates

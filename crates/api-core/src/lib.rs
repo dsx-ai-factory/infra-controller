@@ -85,7 +85,11 @@ mod vpc_peering_controller;
 
 #[cfg(any(test, feature = "test-support"))]
 // Dependents compile these fixtures with the `test-support` feature in ordinary library builds.
-#[allow(txn_held_across_await, txn_without_commit)]
+#[allow(
+    txn_held_across_await,
+    txn_without_commit,
+    reason = "test-support fixtures may hold or drop transactions across awaits"
+)]
 pub mod test_support;
 
 #[cfg(test)]
