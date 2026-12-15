@@ -41,14 +41,16 @@ use nv_redfish::core::query::{ExpandQuery, FilterQuery};
 use nv_redfish::core::repair::decode;
 use nv_redfish::core::upload::{HttpPushUriUpdateRequest, MultipartUpdateRequest, UploadReader};
 use nv_redfish::core::{
-    Action, Bmc, BoxTryStream, EntityTypeRef, Expandable, ModificationResponse, ODataETag, ODataId,
-    Raw, Repair, RepairError, SessionCreateResponse, StreamEvent,
+    Action, Bmc, BmcError as _, BmcErrorClass, BoxTryStream, EntityTypeRef, Expandable,
+    ModificationResponse, ODataETag, ODataId, Raw, Repair, RepairError, SessionCreateResponse,
+    StreamEvent,
 };
 use nv_redfish::schema::sensor::Sensor;
 use nv_telemetry_redfish::TransportFault;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use tokio::sync::{Mutex, OnceCell, RwLock, Semaphore};
+use tokio::time::Instant as TokioInstant;
 use url::Url;
 
 use crate::HealthError;
@@ -630,6 +632,57 @@ impl BmcClient {
             })
             .await?;
         Ok(())
+    }
+
+    /// Checks a subscription within the deadline, including request admission.
+    /// Uses installed credentials and leaves recovery to ordinary requests.
+    pub(crate) async fn is_sse_subscription_missing(
+        &self,
+        id: &ODataId,
+        deadline: TokioInstant,
+    ) -> bool {
+        let check = async {
+            let _slot = self
+                .request_slots
+                .acquire()
+                .await
+                .expect("request semaphore is never closed");
+            let _credentials = self.credential_use.read().await;
+
+            if self.init.get().is_none()
+                || self.collector_sweep() != CollectorSweep::Full
+                || TokioInstant::now() >= deadline
+            {
+                return Ok(());
+            }
+
+            // HttpBmc sends a GET even when it has a cached representation.
+            self.inner.get::<Raw>(id).await.map(drop)
+        };
+
+        match tokio::time::timeout_at(deadline, check)
+            .await
+            .ok()
+            .filter(|_| TokioInstant::now() < deadline)
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => match error.error_class() {
+                BmcErrorClass::HttpResponse { status }
+                    if status == http::StatusCode::NOT_FOUND
+                        || status == http::StatusCode::GONE =>
+                {
+                    return true;
+                }
+                error => {
+                    tracing::warn!(endpoint_address = ?self.addr, odata_id = %id, ?error, "SSE subscription verification failed")
+                }
+            },
+            None => {
+                tracing::warn!(endpoint_address = ?self.addr, odata_id = %id, "SSE subscription verification timed out")
+            }
+        }
+
+        false
     }
 
     pub fn credential_provider(&self) -> Arc<dyn CredentialProvider> {
@@ -3647,6 +3700,7 @@ mod tests {
                     202 => "Accepted",
                     401 => "Unauthorized",
                     403 => "Forbidden",
+                    410 => "Gone",
                     500 => "Internal Server Error",
                     503 => "Service Unavailable",
                     _ => panic!("unsupported test response status {status}"),
@@ -3664,6 +3718,54 @@ mod tests {
 
     fn client_against(base_url: Url) -> (BmcClient, Arc<AtomicUsize>) {
         client_against_with_metrics(base_url, None)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sse_verification_deadline_includes_request_admission() {
+        let client = test_client();
+        let id = ODataId::from("/redfish/v1/EventService/Subscriptions/1".to_string());
+
+        client.ensure_credentials().await.unwrap();
+
+        let _slot = client.request_slots.acquire().await.unwrap();
+        let deadline = TokioInstant::now() + Duration::from_secs(5);
+        let check = client.is_sse_subscription_missing(&id, deadline);
+
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(6), check)
+                .await
+                .unwrap()
+        );
+        assert!(TokioInstant::now() >= deadline);
+    }
+
+    #[tokio::test]
+    async fn sse_verification_requires_an_absence_response() {
+        let (base_url, requests, server) = spawn_scripted_http_server(vec![
+            (
+                200,
+                r#"{"@odata.id":"/redfish/v1/EventService/Subscriptions/1"}"#,
+            ),
+            (401, "{}"),
+            (410, "{}"),
+        ]);
+        let (client, provider_calls) = client_against(base_url);
+        let id = ODataId::from("/redfish/v1/EventService/Subscriptions/1".to_string());
+
+        client.ensure_credentials().await.unwrap();
+
+        for (response, missing) in [("present", false), ("unauthorized", false), ("gone", true)] {
+            let deadline = TokioInstant::now() + Duration::from_secs(2);
+            assert_eq!(
+                client.is_sse_subscription_missing(&id, deadline).await,
+                missing,
+                "{response}"
+            );
+        }
+
+        assert_eq!(requests.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(provider_calls.load(AtomicOrdering::SeqCst), 1);
+        server.join().unwrap();
     }
 
     fn client_against_with_metrics(
