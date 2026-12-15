@@ -251,7 +251,7 @@ For `acme-office`:
 - Every DPU that carries `prod`, for an instance or for a service in a service-VPC slot, imports `64512:4100012` into prod's VRF.
 - The attachment VNI goes back to the pool only after the provider no longer lists the attachment and no DPU reports the import (section 3.8).
 
-Core refuses to start if `interconnect-vni` overlaps a VPC VNI pool. An overlap would let an attachment target equal some VPC's native target. `find_integer_overlap` already compares integer pools, but Core runs it only when a VPC's routing changes, so the check at startup is new. Core also refuses to start if `link_prefix` holds fewer /31s than the link pool has numbers, or overlaps the site's fabric prefixes or, where the public IP design is configured, its pools and link plan.
+Core refuses to start if `interconnect-vni` overlaps a VPC VNI pool. An overlap would let an attachment target equal some VPC's native target. `find_integer_overlap` already compares integer pools, but Core runs it only when a VPC's routing changes, so the check at startup is new. Core also refuses to start if any number in the link pool maps outside `link_prefix`, since link n is the /31 at offset 2n, or if `link_prefix` overlaps the site's fabric prefixes or, where the public IP design is configured, its pools and link plan.
 
 Route targets can also be written out literally: in routing profiles, in the site's `additional_route_target_imports` and `common_internal_route_target`, and in a VPC's routing overrides. Today Core checks those only for their format. It refuses to start if any of them names `<datacenter_asn>:<vni>` with a VNI in `interconnect-vni`, and refuses a VPC routing override that names one. Such a target would import an attachment's routes into another VPC.
 
@@ -427,11 +427,11 @@ stateDiagram-v2
     Deleting --> [*]: provider no longer lists it, no DPU reports the import, VNI and link numbers released
 ```
 
-Deletion copies `vpc_peering_controller`. The delete request advances the same hosts' network config versions and records a deletion version, in one transaction. The provider removes the VRF from both border routers and the DPUs drop the import, in parallel. The controller deletes the row and releases the VNI and the link numbers only when both are done. Releasing on either alone is unsafe. If a DPU still imported `64512:4100012` when the VNI went to another tenant's attachment, prod would learn that tenant's routes. If the provider still held the old VRF, it would keep exporting under a target that now belongs to someone else.
+Deletion copies `vpc_peering_controller`. The delete request advances the same hosts' network config versions and records a deletion version, in one transaction. The provider removes the VRF from both border routers and the DPUs drop the import, in parallel. The controller deletes the row and releases the VNI and the link numbers only when both are done, and the provider has accepted the delete at the deletion's generation. An empty listing isn't enough: an `EnsureAttachment` delayed on its way would find no fence and could bring the VRF back after the VNI moved on. A delete for an attachment the provider never saw is accepted and remembered like any other. Releasing on either alone is unsafe. If a DPU still imported `64512:4100012` when the VNI went to another tenant's attachment, prod would learn that tenant's routes. If the provider still held the old VRF, it would keep exporting under a target that now belongs to someone else.
 
 A host whose agent sends no `edge_import_observation` counts as clear once it reports the deletion's version, because an agent that does not send it never rendered the import. A VPC cannot be deleted while it has attachments.
 
-A force-deleted host never goes through release, and its DPU keeps its saved HBN configuration, imports included. Core keeps the VNIs that host last reported as imported out of the pool until the host is ingested again and reports them gone, or a provider admin confirms its DPU was reimaged or its ports shut.
+A force-deleted host never goes through release, and its DPU keeps its saved HBN configuration, imports included. Core keeps out of the pool every VNI whose import it rendered for that host and the host hasn't reported gone, including imports the host applied but never got to report, until the host is ingested again and reports them gone, or a provider admin confirms its DPU was reimaged or its ports shut.
 
 ### 3.9 Redundancy and Failure
 
