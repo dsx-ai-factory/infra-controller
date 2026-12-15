@@ -5705,6 +5705,12 @@ paths:
       description: |-
         Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
 
+        To reuse Site inventory, wait for inventory synchronization after the last write and collect every page for the same `siteId`. Keep each machine's synchronized `bmcIpAllocation` and `bmcIpAddress`. An export cannot reproduce a Site policy that REST does not recognize.
+
+        GET omits `defaultBmcUsername` and `defaultBmcPassword`. Supply any BMC credential defaults you want to keep from a protected source. REST replacement resets Core's `default_pause_ingestion_and_poweron` to false. Use Core for replacement if any machine must keep that pause enabled.
+
+        Submit the complete set in one request of at most 100 machines. For larger sets, use incremental changes. Splitting the set across replacement requests deletes the machines omitted from each request.
+
         For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
         Every entry must use the top-level `siteId`. BMC MAC addresses and chassis serial numbers must be unique within the replacement set. Referenced SKUs must exist at the Site.
@@ -37997,9 +38003,9 @@ components:
 
             An explicit `Fixed`, `Retained`, or `Dynamic` policy releases a family's reservation only with a successful new infrastructure allocation for that family. Omitting the policy, sending `Unspecified`, or allocating in a Tenant segment leaves the infrastructure reservation in place.
 
-            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A MAC is needed to apply the policy; a declaration identified only by Astra names remains inventory until a MAC is supplied, except for the stricter `retainHbnConfigOnBoot` requirements. `HostBmc` uses `bmcMacAddress`.
+            `Preserved` applies to `Host`, `DpuOs`, `DpuBmc`, and `HostBmc` on `Admin`, `Underlay`, or `HostInband` segments. A host admin link served by a DPU cannot use it, because the address can move to another MAC during DPU failover. Core checks the segment and topology. A `HostBmc` identified only by Astra names uses the machine's `bmcMacAddress`; no MAC is needed on the interface itself. For other roles, an Astra-only declaration remains inventory until a MAC is supplied. The stricter `retainHbnConfigOnBoot` requirements still apply.
 
-            For `HostBmc`, a nonempty top-level `bmcIpAddress` selects automatic inference and overrides the nested policy. On full replacement, Core can ignore an unchanged scalar copied from its previous record. To select `Preserved`, omit `bmcIpAddress` on create or replacement; when changing an addressed BMC by PATCH, send `bmcIpAddress: ""` together with the nested policy so REST also clears its stored address.
+            To select `Preserved` through a `HostBmc` declaration on create or full replacement, omit both top-level fields, `bmcIpAddress` and `bmcIpAllocation`. For PATCH, send `bmcIpAddress: ""` with the nested policy when switching from a configured BMC address.
     ExpectedMachineInterfaceIdentifier:
       title: ExpectedMachineInterfaceIdentifier
       type: object
@@ -38056,6 +38062,7 @@ components:
           siteId: f97df110-f4de-492e-8849-4a6af68026b0
           bmcMacAddress: '00:1A:2B:3C:4D:5E'
           bmcIpAddress: '192.168.1.100'
+          bmcIpAllocation: Fixed
           chassisSerialNumber: CHASSIS-12345
           fallbackDPUSerialNumbers:
             - DPU-001
@@ -38177,6 +38184,13 @@ components:
             - string
             - 'null'
           description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC.
+        bmcIpAllocation:
+          type: [string, 'null']
+          enum: [Auto, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            Host BMC address policy stored by REST, including for machines without a `HostBmc` interface. Before inventory synchronization, this value can differ from the policy the Site selected.
+
+            If the Site omits the policy, REST returns null. The Site normally omits `Auto`, even when explicitly requested. REST returns `Auto` if the Site reports it explicitly. A policy name that REST does not recognize is treated as omitted. If REST receives an unknown numeric policy, it keeps the stored policy and address for an existing machine. A newly imported machine has no stored policy in that case.
         name:
           type:
             - string
@@ -38273,6 +38287,7 @@ components:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           bmcMacAddress: '00:1A:2B:3C:4D:5E'
           bmcIpAddress: '192.168.1.100'
+          bmcIpAllocation: Fixed
           defaultBmcUsername: admin
           defaultBmcPassword: password123
           chassisSerialNumber: CHASSIS-12345
@@ -38360,6 +38375,17 @@ components:
             - string
             - 'null'
           description: Optional BMC IP address (IPv4 or IPv6). When set, pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast.
+        bmcIpAllocation:
+          type: [string, 'null']
+          enum: [Auto, Dynamic, Fixed, Retained, Preserved, null]
+          description: |-
+            Sets the Host BMC policy on create or full replacement, even without a `HostBmc` interface. A top-level policy overrides the nested `HostBmc.ipAllocation`. With no top-level policy, a supplied `bmcIpAddress` selects `Auto`.
+
+            `Auto` uses the configured address or retains a DHCP address for the lifetime of the interface. `Fixed` requires `bmcIpAddress` or a nested `HostBmc.fixedIp`. `Dynamic`, `Retained`, and `Preserved` use DHCP. They discard a nested `fixedIp` and do not accept a nonempty `bmcIpAddress`. `Preserved` reserves the learned address for the BMC MAC after interface deletion.
+
+            Omission or null sends no top-level policy. On full replacement with a `HostBmc` declaration, Core ignores top-level BMC values copied from its previous record if neither supplied value changed. This lets you edit the nested address or policy. If either top-level value changes, the supplied top-level values take precedence. With no `HostBmc` declaration, omitting the policy resets it to `Auto`.
+
+            You can keep a `Host` that shares the BMC MAC only if the destination Site already has that same `Host` declaration and you leave it unchanged.
         name:
           type:
             - string
@@ -38579,7 +38605,9 @@ components:
             - string
             - 'null'
           description: |-
-            Optional BMC IP address (IPv4 or IPv6). A non-empty address sets the value and pre-allocates a reserved IP for the BMC. It must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the value. Omission or null preserves the current value.
+            A nonempty IPv4 or IPv6 address selects `Auto` and preallocates that address for the BMC. The address must not be unspecified, multicast, or IPv4 limited broadcast. An empty string clears the address only if the resulting policy allows DHCP. Omission or null leaves the top-level address out of the update.
+
+            Single and batch PATCH requests return HTTP 400 if a machine includes a top-level `bmcIpAllocation`, even if its value is null. To set the policy, use `ipAllocation` on the `HostBmc` entry in `interfaces`.
         name:
           type:
             - string
