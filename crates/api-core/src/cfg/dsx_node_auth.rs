@@ -15,11 +15,12 @@
  * limitations under the License.
  */
 
-use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use carbide_authn::spiffe_id::{SpiffeId, SpiffeIdError};
+use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -101,7 +102,7 @@ impl DsxNodeAuthConfig {
     /// section may be incomplete, so a site can stage its values before
     /// turning the feature on, but a `jwks_url` that is set is checked either
     /// way.
-    pub fn validate(&self) -> eyre::Result<()> {
+    pub(super) fn validate(&self) -> eyre::Result<()> {
         if let Some(jwks_url) = &self.jwks_url {
             // The keys decide which tokens are trusted, so they must arrive
             // over an authenticated channel.
@@ -138,8 +139,7 @@ impl DsxNodeAuthConfig {
                 "[node_auth.dsx] subjects must list at least one subject when enabled = true"
             ));
         }
-        let mut seen = HashSet::new();
-        if let Some(duplicate) = self.subjects.iter().find(|subject| !seen.insert(*subject)) {
+        if let Some(duplicate) = self.subjects.iter().duplicates().next() {
             return Err(eyre::eyre!(
                 "[node_auth.dsx] subjects lists {duplicate} more than once"
             ));
@@ -207,10 +207,10 @@ pub enum DsxSubjectTemplateError {
     NotSpiffeId(SpiffeIdError),
 }
 
-impl TryFrom<String> for DsxSubjectTemplate {
-    type Error = DsxSubjectTemplateError;
+impl FromStr for DsxSubjectTemplate {
+    type Err = DsxSubjectTemplateError;
 
-    fn try_from(template: String) -> Result<Self, Self::Error> {
+    fn from_str(template: &str) -> Result<Self, Self::Err> {
         let mut parts = template.split(SERIAL_PLACEHOLDER);
         let (Some(prefix), Some(suffix), None) = (parts.next(), parts.next(), parts.next()) else {
             return Err(DsxSubjectTemplateError::PlaceholderCount);
@@ -232,6 +232,14 @@ impl TryFrom<String> for DsxSubjectTemplate {
             prefix: prefix.to_string(),
             suffix: suffix.to_string(),
         })
+    }
+}
+
+impl TryFrom<String> for DsxSubjectTemplate {
+    type Error = DsxSubjectTemplateError;
+
+    fn try_from(template: String) -> Result<Self, Self::Error> {
+        template.parse()
     }
 }
 
@@ -314,13 +322,14 @@ mod tests {
     const DSX_SUBJECT: &str = "spiffe://operator-1.ds9.dsx.nvid.id/dpu/{serial}/dpuservice/nico-dpu-agent/namespace/dpf-operator-system";
 
     fn template(template: &str) -> DsxSubjectTemplate {
-        DsxSubjectTemplate::try_from(template.to_string()).expect("test template parses")
+        template.parse().expect("test template parses")
     }
 
     #[test]
     fn subject_template_parsing() {
         scenarios!(
-            run = |input: &str| DsxSubjectTemplate::try_from(input.to_string())
+            run = |input: &str| input
+                .parse::<DsxSubjectTemplate>()
                 .map(|template| template.to_string());
 
             "accepted layouts round-trip" {

@@ -31,6 +31,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use carbide_instrument::Instrumentation;
 use carbide_utils::reloading::{ReloadSchedule, Reloading};
 use eyre::WrapErr;
+use itertools::Itertools;
 use jsonwebtoken::jwk::{AlgorithmParameters, EllipticCurve, Jwk, KeyOperations, PublicKeyUse};
 use jsonwebtoken::{Algorithm, DecodingKey};
 use tokio::sync::Notify;
@@ -366,15 +367,13 @@ fn usable_keys(document: &[u8]) -> Result<PublishedKeys, JwksError> {
 
     let document: Document = serde_json::from_slice(document)?;
     let key_count = document.keys.len();
-    let mut keys = PublishedKeys::new();
-    for jwk in document.keys {
-        let Ok(jwk) = serde_json::from_value::<Jwk>(jwk) else {
-            continue;
-        };
-        if let Some((kid, key)) = verification_key(&jwk) {
-            keys.entry(kid).or_default().push(Arc::new(key));
-        }
-    }
+    let keys: PublishedKeys = document
+        .keys
+        .into_iter()
+        .filter_map(|jwk| serde_json::from_value::<Jwk>(jwk).ok())
+        .filter_map(|jwk| verification_key(&jwk))
+        .map(|(kid, key)| (kid, Arc::new(key)))
+        .into_group_map();
     if keys.is_empty() {
         // An issuer always has a signing key, so a document without one is a
         // fault, not an instruction to stop trusting the cached keys.
@@ -552,6 +551,7 @@ mod tests {
     use carbide_instrument::testing::MetricsCapture;
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{scenarios, value_scenarios};
+    use futures::FutureExt as _;
 
     use super::test_support::IssuerKey;
     use super::*;
@@ -730,10 +730,8 @@ mod tests {
     fn a_lookup_the_cache_cannot_serve_requests_an_early_refresh() {
         let key = IssuerKey::generate("known");
         let cache = JwksCache::holding(&[&key]);
-        let mut refresh_requested = std::pin::pin!(cache.refresh_requested.notified());
-        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-        let mut requested =
-            || std::future::Future::poll(refresh_requested.as_mut(), &mut context).is_ready();
+        // A request leaves one permit, which the next `notified` takes.
+        let requested = || cache.refresh_requested.notified().now_or_never().is_some();
 
         assert!(cache.key("known", Algorithm::ES256).is_ok());
         assert!(!requested(), "a served lookup needs no refresh");
@@ -744,13 +742,11 @@ mod tests {
         );
         assert!(requested());
 
-        // `Notified` completes once; a second miss needs a new future.
-        let mut refresh_requested = std::pin::pin!(cache.refresh_requested.notified());
         assert_eq!(
             cache.key("known", Algorithm::ES384).err(),
             Some(KeyError::AlgorithmNotPermitted)
         );
-        assert!(std::future::Future::poll(refresh_requested.as_mut(), &mut context).is_ready());
+        assert!(requested());
     }
 
     /// The task reads on its schedule, and sooner when a lookup asks. A caller

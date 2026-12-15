@@ -18,13 +18,13 @@
 //! Which DPU each DPU serial belongs to, mirrored from inventory so that
 //! validating a token never waits on the database.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use carbide_uuid::machine::DpuMachineId;
+use itertools::{Either, Itertools};
 use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 
@@ -55,17 +55,12 @@ enum LoadError {
 ///
 /// Empty until the first successful read, so every token is rejected until
 /// then. A failed read keeps the result of the last successful one.
+#[derive(Default)]
 pub(super) struct DpuSerialDirectory {
     machines: ArcSwap<HashMap<NormalizedDpuSerial, DpuMachineId>>,
 }
 
 impl DpuSerialDirectory {
-    pub(super) fn new() -> Self {
-        Self {
-            machines: ArcSwap::default(),
-        }
-    }
-
     /// Returns the one DPU registered under `serial`.
     pub(super) fn machine(&self, serial: &NormalizedDpuSerial) -> Option<DpuMachineId> {
         self.machines.load().get(serial).copied()
@@ -126,24 +121,20 @@ impl DpuSerialDirectory {
     /// it. A serial recorded for more than one DPU resolves to none of them,
     /// because a token carrying it does not say which DPU is calling.
     fn replace(&self, inventory: Vec<(DpuMachineId, String)>) -> BTreeSet<NormalizedDpuSerial> {
-        let mut machines = HashMap::with_capacity(inventory.len());
-        let mut ambiguous = BTreeSet::new();
-        for (machine_id, recorded_serial) in inventory {
-            let Some(serial) = NormalizedDpuSerial::from_inventory(&recorded_serial) else {
-                continue;
-            };
-            if ambiguous.contains(&serial) {
-                continue;
-            }
-            match machines.entry(serial) {
-                Entry::Vacant(entry) => {
-                    entry.insert(machine_id);
-                }
-                Entry::Occupied(entry) => {
-                    ambiguous.insert(entry.remove_entry().0);
-                }
-            }
-        }
+        let (machines, ambiguous): (HashMap<_, _>, BTreeSet<_>) = inventory
+            .into_iter()
+            .filter_map(|(machine_id, recorded_serial)| {
+                Some((
+                    NormalizedDpuSerial::from_inventory(&recorded_serial)?,
+                    machine_id,
+                ))
+            })
+            .into_group_map()
+            .into_iter()
+            .partition_map(|(serial, machine_ids)| match machine_ids.as_slice() {
+                &[machine_id] => Either::Left((serial, machine_id)),
+                _ => Either::Right(serial),
+            });
         self.machines.store(Arc::new(machines));
         ambiguous
     }
@@ -158,11 +149,7 @@ fn report_ambiguous_serials(ambiguous: &BTreeSet<NormalizedDpuSerial>) {
         );
         return;
     }
-    let serials = ambiguous
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
+    let serials = ambiguous.iter().join(",");
     tracing::warn!(
         target: "node_auth",
         ambiguous_serial_count = ambiguous.len(),
@@ -178,7 +165,7 @@ pub(super) mod test_support {
     impl DpuSerialDirectory {
         /// A directory holding `inventory` that never reads the database.
         pub(in crate::dsx_node_auth) fn holding(inventory: &[(DpuMachineId, &str)]) -> Self {
-            let directory = Self::new();
+            let directory = Self::default();
             directory.replace(
                 inventory
                     .iter()
@@ -214,7 +201,7 @@ mod tests {
 
     #[test]
     fn serials_resolve_to_exactly_one_dpu_or_none() {
-        let directory = DpuSerialDirectory::new();
+        let directory = DpuSerialDirectory::default();
         let ambiguous = directory.replace(vec![
             (dpu(1), "MT2440600YYW".to_string()),
             (dpu(2), " mt2440600zzz ".to_string()),
@@ -293,7 +280,7 @@ mod tests {
             .await
             .expect("the topology is recorded");
         drop(connection);
-        let directory = DpuSerialDirectory::new();
+        let directory = DpuSerialDirectory::default();
 
         let ambiguous = directory.load(&pool).await.expect("inventory is read");
         assert!(ambiguous.is_empty());

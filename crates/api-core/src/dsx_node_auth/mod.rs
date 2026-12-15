@@ -227,7 +227,7 @@ impl DsxJwtValidator {
             config.required_jwks_url()?.clone(),
             config.jwks_root_ca.clone(),
         )?);
-        let directory = Arc::new(DpuSerialDirectory::new());
+        let directory = Arc::<DpuSerialDirectory>::default();
         let validator = Self::new(
             config,
             trust,
@@ -291,16 +291,14 @@ impl DsxJwtValidator {
         if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
             return Err(Rejection::Algorithm(header.alg));
         }
-        let kid = header.kid.as_deref().ok_or(Rejection::NoKeyId)?;
+        let kid = header.kid.ok_or(Rejection::NoKeyId)?;
         let key = self
             .jwks
-            .key(kid, header.alg)
+            .key(&kid, header.alg)
             .map_err(|error| match error {
-                KeyError::Unknown => Rejection::UnknownKey {
-                    kid: kid.to_string(),
-                },
+                KeyError::Unknown => Rejection::UnknownKey { kid },
                 KeyError::AlgorithmNotPermitted => Rejection::KeyAlgorithm {
-                    kid: kid.to_string(),
+                    kid,
                     algorithm: header.alg,
                 },
             })?;
@@ -336,16 +334,12 @@ impl DsxJwtValidator {
             .subjects
             .iter()
             .filter_map(|subject| subject.serial(&claims.sub));
-        let first = serials.next();
-        let conflicting = first
-            .as_ref()
-            .is_some_and(|serial| serials.any(|other| other != *serial));
-        let Some(serial) = first else {
+        let Some(serial) = serials.next() else {
             return Err(Rejection::Subject {
                 subject: claims.sub,
             });
         };
-        if conflicting {
+        if serials.any(|other| other != serial) {
             return Err(Rejection::ConflictingSubjects {
                 subject: claims.sub,
             });
@@ -428,7 +422,7 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn subject(template: &str) -> DsxSubjectTemplate {
-        DsxSubjectTemplate::try_from(template.to_string()).expect("test subject parses")
+        template.parse().expect("test subject parses")
     }
 
     /// An enabled section that trusts [`ISSUER`] for [`SUBJECT_TEMPLATE`].
@@ -549,18 +543,22 @@ mod tests {
         Fixture::build(key, config, dpu(), &trust(), Instrumentation::noop())
     }
 
-    /// `claims` with `field` replaced, or removed when `value` is null.
+    /// `claims` with `field` replaced.
     fn with(
         mut claims: serde_json::Value,
         field: &str,
         value: serde_json::Value,
     ) -> serde_json::Value {
-        let object = claims.as_object_mut().expect("claims are an object");
-        if value.is_null() {
-            object.remove(field);
-        } else {
-            object.insert(field.to_string(), value);
-        }
+        claims[field] = value;
+        claims
+    }
+
+    /// `claims` with `field` removed.
+    fn without(mut claims: serde_json::Value, field: &str) -> serde_json::Value {
+        claims
+            .as_object_mut()
+            .expect("claims are an object")
+            .remove(field);
         claims
     }
 
@@ -656,7 +654,7 @@ mod tests {
                 },
                 Check {
                     scenario: "no issuer",
-                    input: claims("iss", serde_json::Value::Null),
+                    input: without(valid.clone(), "iss"),
                     expect: Some(RejectReason::Claims),
                 },
                 Check {
@@ -685,7 +683,7 @@ mod tests {
                 },
                 Check {
                     scenario: "no issue time",
-                    input: claims("iat", serde_json::Value::Null),
+                    input: without(valid.clone(), "iat"),
                     expect: Some(RejectReason::Claims),
                 },
                 Check {
