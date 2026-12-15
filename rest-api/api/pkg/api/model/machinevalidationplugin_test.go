@@ -4,6 +4,8 @@
 package model
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	validation "github.com/go-ozzo/ozzo-validation/v4"
@@ -14,6 +16,8 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
+const testMachineValidationPluginImage = "nvcr.io/nvidia/dcgm:4.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 func TestAPIMachineValidationPlugin_Validate(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -22,7 +26,7 @@ func TestAPIMachineValidationPlugin_Validate(t *testing.T) {
 	}{
 		{
 			name:   "image and entrypoint accepted",
-			plugin: APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
+			plugin: APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
 		},
 		{
 			name:      "missing image rejected",
@@ -31,13 +35,46 @@ func TestAPIMachineValidationPlugin_Validate(t *testing.T) {
 		},
 		{
 			name:      "missing entrypoint rejected",
-			plugin:    APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3"},
+			plugin:    APIMachineValidationPlugin{Image: testMachineValidationPluginImage},
 			wantField: "entrypoint",
 		},
 		{
 			name:      "empty entrypoint item rejected",
-			plugin:    APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi", ""}},
+			plugin:    APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", ""}},
 			wantField: "entrypoint",
+		},
+		{
+			name:      "image without a digest rejected",
+			plugin:    APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}},
+			wantField: "image",
+		},
+		{
+			name:      "image with a short digest rejected",
+			plugin:    APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm@sha256:abab", Entrypoint: []string{"/usr/bin/dcgmi"}},
+			wantField: "image",
+		},
+		{
+			name:      "image without a registry host rejected",
+			plugin:    APIMachineValidationPlugin{Image: "nvidia/dcgm@sha256:" + strings.Repeat("ab", 32), Entrypoint: []string{"/usr/bin/dcgmi"}},
+			wantField: "image",
+		},
+		{
+			name:      "image with two digests rejected",
+			plugin:    APIMachineValidationPlugin{Image: testMachineValidationPluginImage + "@sha256:" + strings.Repeat("ab", 32), Entrypoint: []string{"/usr/bin/dcgmi"}},
+			wantField: "image",
+		},
+		{
+			name:   "image on a registry with a port accepted",
+			plugin: APIMachineValidationPlugin{Image: "registry:5000/dcgm@sha256:" + strings.Repeat("ab", 32), Entrypoint: []string{"/usr/bin/dcgmi"}},
+		},
+		{
+			name:      "full host access without privileged rejected",
+			plugin:    APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}, HostAccessFull: true},
+			wantField: "privileged",
+		},
+		{
+			name:   "privileged full host access accepted",
+			plugin: APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}, Privileged: true, HostAccessFull: true},
 		},
 	}
 	for _, tc := range tests {
@@ -65,27 +102,27 @@ func TestAPIMachineValidationPlugin_ToProto(t *testing.T) {
 		},
 		{
 			name:   "nil parameters map to empty parameters JSON",
-			plugin: &APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}},
-			want:   &corev1.MachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}},
+			plugin: &APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}},
+			want:   &corev1.MachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}},
 		},
 		{
 			name:   "empty parameters map to an empty JSON object",
-			plugin: &APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}, Parameters: map[string]interface{}{}},
-			want:   &corev1.MachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}, ParametersJson: "{}"},
+			plugin: &APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}, Parameters: map[string]json.RawMessage{}},
+			want:   &corev1.MachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}, ParametersJson: "{}"},
 		},
 		{
 			name: "all fields mapped",
 			plugin: &APIMachineValidationPlugin{
-				Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+				Image:          testMachineValidationPluginImage,
 				Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
-				Parameters:     map[string]interface{}{"level": float64(3), "gpus": []interface{}{"0", "1"}},
+				Parameters:     map[string]json.RawMessage{"level": json.RawMessage("3"), "serial": json.RawMessage("9007199254740993"), "gpus": json.RawMessage(`["0","1"]`)},
 				Privileged:     true,
 				HostAccessFull: true,
 			},
 			want: &corev1.MachineValidationPlugin{
-				Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+				Image:          testMachineValidationPluginImage,
 				Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
-				ParametersJson: `{"gpus":["0","1"],"level":3}`,
+				ParametersJson: `{"gpus":["0","1"],"level":3,"serial":9007199254740993}`,
 				Privileged:     true,
 				HostAccessFull: true,
 			},
@@ -110,28 +147,28 @@ func TestNewAPIMachineValidationPlugin(t *testing.T) {
 		},
 		{
 			name:  "empty parameters JSON maps to nil parameters",
-			proto: &corev1.MachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}},
-			want:  &APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}},
+			proto: &corev1.MachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}},
+			want:  &APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}},
 		},
 		{
 			name:  "invalid parameters JSON maps to nil parameters",
-			proto: &corev1.MachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}, ParametersJson: "["},
-			want:  &APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi"}},
+			proto: &corev1.MachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}, ParametersJson: "["},
+			want:  &APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi"}},
 		},
 		{
 			name: "all fields mapped",
 			proto: &corev1.MachineValidationPlugin{
-				Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+				Image:          testMachineValidationPluginImage,
 				Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
-				ParametersJson: `{"level":3,"gpus":["0","1"]}`,
+				ParametersJson: `{"level":3,"serial":9007199254740993,"gpus":["0","1"]}`,
 				Privileged:     true,
 				HostAccessFull: true,
 				Type:           "container",
 			},
 			want: &APIMachineValidationPlugin{
-				Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+				Image:          testMachineValidationPluginImage,
 				Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
-				Parameters:     map[string]interface{}{"level": float64(3), "gpus": []interface{}{"0", "1"}},
+				Parameters:     map[string]json.RawMessage{"level": json.RawMessage("3"), "serial": json.RawMessage("9007199254740993"), "gpus": json.RawMessage(`["0","1"]`)},
 				Privileged:     true,
 				HostAccessFull: true,
 			},

@@ -24254,13 +24254,13 @@ components:
       title: MachineValidationPlugin
       description: Container plugin that runs a Machine validation test revision
       examples:
-        - image: nvcr.io/nvidia/dcgm:4.2.3
+        - image: nvcr.io/nvidia/dcgm:4.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
           entrypoint:
             - /usr/bin/dcgmi
             - diag
           parameters:
             level: 3
-          privileged: false
+          privileged: true
           hostAccessFull: true
       required:
         - image
@@ -24269,7 +24269,7 @@ components:
         image:
           type: string
           minLength: 1
-          description: Container image reference with an explicit registry hostname. Site policy must approve the registry.
+          description: Container image reference with an explicit registry hostname and a `@sha256:` digest. Site policy must approve the registry.
         entrypoint:
           type: array
           minItems: 1
@@ -24290,7 +24290,7 @@ components:
         hostAccessFull:
           type: boolean
           default: false
-          description: Whether the plugin requests full host access. A revision with full host access needs full host approval before it can be enabled.
+          description: Whether the plugin requests full host access, which requires `privileged` to be true. A revision with full host access needs full host approval before it can be enabled.
     MachineValidationTestCreateRequest:
       type: object
       title: MachineValidationTestCreateRequest
@@ -24302,13 +24302,13 @@ components:
             - OnDemand
           timeout: 1800
           plugin:
-            image: nvcr.io/nvidia/dcgm:4.2.3
+            image: nvcr.io/nvidia/dcgm:4.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
             entrypoint:
               - /usr/bin/dcgmi
               - diag
             parameters:
               level: 3
-            privileged: false
+            privileged: true
             hostAccessFull: true
           siteId: 60189e9c-7d12-438c-b9ca-6998d9c364b1
       required:
@@ -24331,7 +24331,9 @@ components:
           type: string
           description: Arguments supplied to the command. Required without `plugin` and must be omitted with it.
         description:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Description of the validation test.
         contexts:
           type: array
@@ -24339,29 +24341,45 @@ components:
           items:
             type: string
         containerImgName:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Container image for a test without a plugin. Must be omitted with `plugin`.
         isExecuteInHost:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: Whether a containerized test without a plugin runs its command in the host. Must be omitted with `plugin`.
         containerArgs:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Container arguments for a test without a plugin. Must be omitted with `plugin`.
         extraErrFile:
-          type: string
+          type:
+            - string
+            - 'null'
           description: File that receives additional error output from the test.
         externalConfigFile:
-          type: string
+          type:
+            - string
+            - 'null'
           description: External configuration file used by the test.
         preCondition:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Precondition checked before the test runs.
         timeout:
-          type: integer
+          type:
+            - integer
+            - 'null'
           format: int64
-          description: Test timeout in seconds. Defaults to 7200.
+          description: Test timeout in seconds. Defaults to 7200. With `plugin`, it must be between 1 and 86400.
         extraOutputFile:
-          type: string
+          type:
+            - string
+            - 'null'
           description: File that receives additional standard output from the test.
         supportedPlatforms:
           type: array
@@ -24369,7 +24387,9 @@ components:
           items:
             type: string
         isReadOnly:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: Whether the validation test is read-only.
         customTags:
           type: array
@@ -24382,10 +24402,14 @@ components:
           items:
             type: string
         isEnabled:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: Whether a test without a plugin is enabled. Must be omitted with `plugin`; enable a plugin revision after it is verified.
         plugin:
-          $ref: '#/components/schemas/MachineValidationPlugin'
+          oneOf:
+            - $ref: '#/components/schemas/MachineValidationPlugin'
+            - type: 'null'
     MachineValidationTestUpdateRequest:
       type: object
       title: MachineValidationTestUpdateRequest
@@ -24401,16 +24425,24 @@ components:
           format: uuid
           description: ID of the Site that runs the validation test.
         name:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Name of the validation test.
         command:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Command run by a test without a plugin.
         args:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Arguments supplied to the command.
         description:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Description of the validation test.
         contexts:
           type: array
@@ -24418,29 +24450,45 @@ components:
           items:
             type: string
         containerImgName:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Container image for a test without a plugin.
         isExecuteInHost:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: Whether a containerized test without a plugin runs its command in the host.
         containerArgs:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Container arguments for a test without a plugin.
         extraErrFile:
-          type: string
+          type:
+            - string
+            - 'null'
           description: File that receives additional error output from the test.
         externalConfigFile:
-          type: string
+          type:
+            - string
+            - 'null'
           description: External configuration file used by the test.
         preCondition:
-          type: string
+          type:
+            - string
+            - 'null'
           description: Precondition checked before the test runs.
         timeout:
-          type: integer
+          type:
+            - integer
+            - 'null'
           format: int64
           description: Test timeout in seconds.
         extraOutputFile:
-          type: string
+          type:
+            - string
+            - 'null'
           description: File that receives additional standard output from the test.
         supportedPlatforms:
           type: array
@@ -24448,7 +24496,9 @@ components:
           items:
             type: string
         isVerified:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: Whether the revision is verified.
         customTags:
           type: array
@@ -24461,7 +24511,9 @@ components:
           items:
             type: string
         isEnabled:
-          type: boolean
+          type:
+            - boolean
+            - 'null'
           description: Whether the revision is enabled.
     MachineValidationTestRevisionRequest:
       type: object
@@ -24506,13 +24558,13 @@ components:
           lastModifiedAt: '2026-12-01 00:00:00 UTC'
           isEnabled: true
           plugin:
-            image: nvcr.io/nvidia/dcgm:4.2.3
+            image: nvcr.io/nvidia/dcgm:4.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
             entrypoint:
               - /usr/bin/dcgmi
               - diag
             parameters:
               level: 3
-            privileged: false
+            privileged: true
             hostAccessFull: true
           fullHostApproved: true
       required:

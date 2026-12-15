@@ -15,6 +15,8 @@ import (
 const (
 	validationErrorMachineValidationPluginLegacyField = "must not be set when plugin is specified"
 	validationErrorMachineValidationPluginEnablement  = "must not be set when plugin is specified; enable the test revision after it is verified"
+	validationErrorMachineValidationPluginTimeout     = "must be between 1 and 86400 seconds when plugin is specified"
+	machineValidationPluginTimeoutMax                 = int64(24 * 60 * 60)
 )
 
 // APIMachineValidationTest data structure to capture MachineValidation test
@@ -167,6 +169,11 @@ func (req APIMachineValidationTestCreateRequest) Validate() error {
 			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginLegacyField))),
 		validation.Field(&req.ContainerArgs,
 			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginLegacyField))),
+		validation.Field(&req.Timeout,
+			validation.When(isPlugin,
+				validation.NilOrNotEmpty.Error(validationErrorMachineValidationPluginTimeout),
+				validation.Min(int64(1)).Error(validationErrorMachineValidationPluginTimeout),
+				validation.Max(machineValidationPluginTimeoutMax).Error(validationErrorMachineValidationPluginTimeout))),
 		validation.Field(&req.IsEnabled,
 			validation.When(isPlugin, validation.Nil.Error(validationErrorMachineValidationPluginEnablement))),
 		validation.Field(&req.Plugin),

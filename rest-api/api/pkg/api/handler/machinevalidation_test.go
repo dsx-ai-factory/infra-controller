@@ -239,7 +239,7 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
 				Name:    testName,
 				Command: testCommand,
-				Plugin:  &model.APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
+				Plugin:  &model.APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
 			},
 			user:           pvu,
 			expectedErr:    true,
@@ -251,13 +251,13 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			reqOrgName: ipOrg1,
 			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
 				Name:   testName,
-				Plugin: &model.APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
+				Plugin: &model.APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
 			},
 			user:           pvu,
 			expectedErr:    false,
 			expectedStatus: http.StatusCreated,
 			scpClient:      scpClient,
-			wantCorePlugin: &corev1.MachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
+			wantCorePlugin: &corev1.MachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}},
 		},
 	}
 	for _, tc := range tests {

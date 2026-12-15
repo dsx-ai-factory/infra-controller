@@ -4,6 +4,7 @@
 package model
 
 import (
+	"encoding/json"
 	"fmt"
 	"testing"
 
@@ -17,7 +18,7 @@ import (
 
 func TestAPIMachineValidationTestCreateRequest_Validate(t *testing.T) {
 	plugin := func() *APIMachineValidationPlugin {
-		return &APIMachineValidationPlugin{Image: "nvcr.io/nvidia/dcgm:4.2.3", Entrypoint: []string{"/usr/bin/dcgmi", "diag"}}
+		return &APIMachineValidationPlugin{Image: testMachineValidationPluginImage, Entrypoint: []string{"/usr/bin/dcgmi", "diag"}}
 	}
 	tests := []struct {
 		desc                    string
@@ -53,9 +54,9 @@ func TestAPIMachineValidationTestCreateRequest_Validate(t *testing.T) {
 				Description: cutil.GetPtr("DCGM diagnostics"),
 				Timeout:     cutil.GetPtr(int64(1800)),
 				Plugin: &APIMachineValidationPlugin{
-					Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+					Image:          testMachineValidationPluginImage,
 					Entrypoint:     []string{"/usr/bin/dcgmi", "diag", "-r", "3"},
-					Parameters:     map[string]interface{}{"level": float64(3)},
+					Parameters:     map[string]json.RawMessage{"level": json.RawMessage("3")},
 					Privileged:     true,
 					HostAccessFull: true,
 				},
@@ -116,6 +117,24 @@ func TestAPIMachineValidationTestCreateRequest_Validate(t *testing.T) {
 			expectedValidationField: "isEnabled",
 			expectedValidationError: validationErrorMachineValidationPluginEnablement,
 		},
+		{
+			desc:                    "error plugin with zero timeout",
+			obj:                     APIMachineValidationTestCreateRequest{Name: "dcgm-diag", Timeout: cutil.GetPtr(int64(0)), Plugin: plugin()},
+			expectErr:               true,
+			expectedValidationField: "timeout",
+			expectedValidationError: validationErrorMachineValidationPluginTimeout,
+		},
+		{
+			desc:                    "error plugin with too long timeout",
+			obj:                     APIMachineValidationTestCreateRequest{Name: "dcgm-diag", Timeout: cutil.GetPtr(int64(86401)), Plugin: plugin()},
+			expectErr:               true,
+			expectedValidationField: "timeout",
+			expectedValidationError: validationErrorMachineValidationPluginTimeout,
+		},
+		{
+			desc: "no error for plugin with the longest timeout",
+			obj:  APIMachineValidationTestCreateRequest{Name: "dcgm-diag", Timeout: cutil.GetPtr(int64(86400)), Plugin: plugin()},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.desc, func(t *testing.T) {
@@ -153,9 +172,9 @@ func TestAPIMachineValidationTestCreateRequest_ToProto(t *testing.T) {
 				Name:    "dcgm-diag",
 				Timeout: cutil.GetPtr(int64(1800)),
 				Plugin: &APIMachineValidationPlugin{
-					Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+					Image:          testMachineValidationPluginImage,
 					Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
-					Parameters:     map[string]interface{}{"level": float64(3)},
+					Parameters:     map[string]json.RawMessage{"level": json.RawMessage("3")},
 					Privileged:     true,
 					HostAccessFull: true,
 				},
@@ -164,7 +183,7 @@ func TestAPIMachineValidationTestCreateRequest_ToProto(t *testing.T) {
 				Name:    "dcgm-diag",
 				Timeout: cutil.GetPtr(int64(1800)),
 				Plugin: &corev1.MachineValidationPlugin{
-					Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+					Image:          testMachineValidationPluginImage,
 					Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
 					ParametersJson: `{"level":3}`,
 					Privileged:     true,
@@ -219,7 +238,7 @@ func TestNewAPIMachineValidationTest(t *testing.T) {
 				Version:          "V2-T1764547200000000",
 				FullHostApproved: true,
 				Plugin: &corev1.MachineValidationPlugin{
-					Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+					Image:          testMachineValidationPluginImage,
 					Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
 					ParametersJson: `{"level":3}`,
 					Privileged:     true,
@@ -227,9 +246,9 @@ func TestNewAPIMachineValidationTest(t *testing.T) {
 				},
 			},
 			wantPlugin: &APIMachineValidationPlugin{
-				Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+				Image:          testMachineValidationPluginImage,
 				Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
-				Parameters:     map[string]interface{}{"level": float64(3)},
+				Parameters:     map[string]json.RawMessage{"level": json.RawMessage("3")},
 				Privileged:     true,
 				HostAccessFull: true,
 			},

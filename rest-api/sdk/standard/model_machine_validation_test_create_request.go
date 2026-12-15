@@ -33,36 +33,36 @@ type MachineValidationTestCreateRequest struct {
 	// Arguments supplied to the command. Required without `plugin` and must be omitted with it.
 	Args *string `json:"args,omitempty"`
 	// Description of the validation test.
-	Description *string `json:"description,omitempty"`
+	Description NullableString `json:"description,omitempty"`
 	// Contexts in which the validation test runs.
 	Contexts []string `json:"contexts,omitempty"`
 	// Container image for a test without a plugin. Must be omitted with `plugin`.
-	ContainerImgName *string `json:"containerImgName,omitempty"`
+	ContainerImgName NullableString `json:"containerImgName,omitempty"`
 	// Whether a containerized test without a plugin runs its command in the host. Must be omitted with `plugin`.
-	IsExecuteInHost *bool `json:"isExecuteInHost,omitempty"`
+	IsExecuteInHost NullableBool `json:"isExecuteInHost,omitempty"`
 	// Container arguments for a test without a plugin. Must be omitted with `plugin`.
-	ContainerArgs *string `json:"containerArgs,omitempty"`
+	ContainerArgs NullableString `json:"containerArgs,omitempty"`
 	// File that receives additional error output from the test.
-	ExtraErrFile *string `json:"extraErrFile,omitempty"`
+	ExtraErrFile NullableString `json:"extraErrFile,omitempty"`
 	// External configuration file used by the test.
-	ExternalConfigFile *string `json:"externalConfigFile,omitempty"`
+	ExternalConfigFile NullableString `json:"externalConfigFile,omitempty"`
 	// Precondition checked before the test runs.
-	PreCondition *string `json:"preCondition,omitempty"`
-	// Test timeout in seconds. Defaults to 7200.
-	Timeout *int64 `json:"timeout,omitempty"`
+	PreCondition NullableString `json:"preCondition,omitempty"`
+	// Test timeout in seconds. Defaults to 7200. With `plugin`, it must be between 1 and 86400.
+	Timeout NullableInt64 `json:"timeout,omitempty"`
 	// File that receives additional standard output from the test.
-	ExtraOutputFile *string `json:"extraOutputFile,omitempty"`
+	ExtraOutputFile NullableString `json:"extraOutputFile,omitempty"`
 	// Platforms that support the validation test.
 	SupportedPlatforms []string `json:"supportedPlatforms,omitempty"`
 	// Whether the validation test is read-only.
-	IsReadOnly *bool `json:"isReadOnly,omitempty"`
+	IsReadOnly NullableBool `json:"isReadOnly,omitempty"`
 	// Custom tags used to select the validation test.
 	CustomTags []string `json:"customTags,omitempty"`
 	// System components exercised by the validation test.
 	Components []string `json:"components,omitempty"`
 	// Whether a test without a plugin is enabled. Must be omitted with `plugin`; enable a plugin revision after it is verified.
-	IsEnabled *bool                    `json:"isEnabled,omitempty"`
-	Plugin    *MachineValidationPlugin `json:"plugin,omitempty"`
+	IsEnabled NullableBool                    `json:"isEnabled,omitempty"`
+	Plugin    NullableMachineValidationPlugin `json:"plugin,omitempty"`
 }
 
 type _MachineValidationTestCreateRequest MachineValidationTestCreateRequest
@@ -198,36 +198,47 @@ func (o *MachineValidationTestCreateRequest) SetArgs(v string) {
 	o.Args = &v
 }
 
-// GetDescription returns the Description field value if set, zero value otherwise.
+// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetDescription() string {
-	if o == nil || IsNil(o.Description) {
+	if o == nil || IsNil(o.Description.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.Description
+	return *o.Description.Get()
 }
 
 // GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetDescriptionOk() (*string, bool) {
-	if o == nil || IsNil(o.Description) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Description, true
+	return o.Description.Get(), o.Description.IsSet()
 }
 
 // HasDescription returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasDescription() bool {
-	if o != nil && !IsNil(o.Description) {
+	if o != nil && o.Description.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetDescription gets a reference to the given string and assigns it to the Description field.
+// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
 func (o *MachineValidationTestCreateRequest) SetDescription(v string) {
-	o.Description = &v
+	o.Description.Set(&v)
+}
+
+// SetDescriptionNil sets the value for Description to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetDescriptionNil() {
+	o.Description.Set(nil)
+}
+
+// UnsetDescription ensures that no value is present for Description, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetDescription() {
+	o.Description.Unset()
 }
 
 // GetContexts returns the Contexts field value if set, zero value otherwise.
@@ -262,260 +273,348 @@ func (o *MachineValidationTestCreateRequest) SetContexts(v []string) {
 	o.Contexts = v
 }
 
-// GetContainerImgName returns the ContainerImgName field value if set, zero value otherwise.
+// GetContainerImgName returns the ContainerImgName field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetContainerImgName() string {
-	if o == nil || IsNil(o.ContainerImgName) {
+	if o == nil || IsNil(o.ContainerImgName.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.ContainerImgName
+	return *o.ContainerImgName.Get()
 }
 
 // GetContainerImgNameOk returns a tuple with the ContainerImgName field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetContainerImgNameOk() (*string, bool) {
-	if o == nil || IsNil(o.ContainerImgName) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ContainerImgName, true
+	return o.ContainerImgName.Get(), o.ContainerImgName.IsSet()
 }
 
 // HasContainerImgName returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasContainerImgName() bool {
-	if o != nil && !IsNil(o.ContainerImgName) {
+	if o != nil && o.ContainerImgName.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetContainerImgName gets a reference to the given string and assigns it to the ContainerImgName field.
+// SetContainerImgName gets a reference to the given NullableString and assigns it to the ContainerImgName field.
 func (o *MachineValidationTestCreateRequest) SetContainerImgName(v string) {
-	o.ContainerImgName = &v
+	o.ContainerImgName.Set(&v)
 }
 
-// GetIsExecuteInHost returns the IsExecuteInHost field value if set, zero value otherwise.
+// SetContainerImgNameNil sets the value for ContainerImgName to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetContainerImgNameNil() {
+	o.ContainerImgName.Set(nil)
+}
+
+// UnsetContainerImgName ensures that no value is present for ContainerImgName, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetContainerImgName() {
+	o.ContainerImgName.Unset()
+}
+
+// GetIsExecuteInHost returns the IsExecuteInHost field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetIsExecuteInHost() bool {
-	if o == nil || IsNil(o.IsExecuteInHost) {
+	if o == nil || IsNil(o.IsExecuteInHost.Get()) {
 		var ret bool
 		return ret
 	}
-	return *o.IsExecuteInHost
+	return *o.IsExecuteInHost.Get()
 }
 
 // GetIsExecuteInHostOk returns a tuple with the IsExecuteInHost field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetIsExecuteInHostOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsExecuteInHost) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsExecuteInHost, true
+	return o.IsExecuteInHost.Get(), o.IsExecuteInHost.IsSet()
 }
 
 // HasIsExecuteInHost returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasIsExecuteInHost() bool {
-	if o != nil && !IsNil(o.IsExecuteInHost) {
+	if o != nil && o.IsExecuteInHost.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetIsExecuteInHost gets a reference to the given bool and assigns it to the IsExecuteInHost field.
+// SetIsExecuteInHost gets a reference to the given NullableBool and assigns it to the IsExecuteInHost field.
 func (o *MachineValidationTestCreateRequest) SetIsExecuteInHost(v bool) {
-	o.IsExecuteInHost = &v
+	o.IsExecuteInHost.Set(&v)
 }
 
-// GetContainerArgs returns the ContainerArgs field value if set, zero value otherwise.
+// SetIsExecuteInHostNil sets the value for IsExecuteInHost to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetIsExecuteInHostNil() {
+	o.IsExecuteInHost.Set(nil)
+}
+
+// UnsetIsExecuteInHost ensures that no value is present for IsExecuteInHost, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetIsExecuteInHost() {
+	o.IsExecuteInHost.Unset()
+}
+
+// GetContainerArgs returns the ContainerArgs field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetContainerArgs() string {
-	if o == nil || IsNil(o.ContainerArgs) {
+	if o == nil || IsNil(o.ContainerArgs.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.ContainerArgs
+	return *o.ContainerArgs.Get()
 }
 
 // GetContainerArgsOk returns a tuple with the ContainerArgs field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetContainerArgsOk() (*string, bool) {
-	if o == nil || IsNil(o.ContainerArgs) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ContainerArgs, true
+	return o.ContainerArgs.Get(), o.ContainerArgs.IsSet()
 }
 
 // HasContainerArgs returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasContainerArgs() bool {
-	if o != nil && !IsNil(o.ContainerArgs) {
+	if o != nil && o.ContainerArgs.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetContainerArgs gets a reference to the given string and assigns it to the ContainerArgs field.
+// SetContainerArgs gets a reference to the given NullableString and assigns it to the ContainerArgs field.
 func (o *MachineValidationTestCreateRequest) SetContainerArgs(v string) {
-	o.ContainerArgs = &v
+	o.ContainerArgs.Set(&v)
 }
 
-// GetExtraErrFile returns the ExtraErrFile field value if set, zero value otherwise.
+// SetContainerArgsNil sets the value for ContainerArgs to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetContainerArgsNil() {
+	o.ContainerArgs.Set(nil)
+}
+
+// UnsetContainerArgs ensures that no value is present for ContainerArgs, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetContainerArgs() {
+	o.ContainerArgs.Unset()
+}
+
+// GetExtraErrFile returns the ExtraErrFile field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetExtraErrFile() string {
-	if o == nil || IsNil(o.ExtraErrFile) {
+	if o == nil || IsNil(o.ExtraErrFile.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.ExtraErrFile
+	return *o.ExtraErrFile.Get()
 }
 
 // GetExtraErrFileOk returns a tuple with the ExtraErrFile field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetExtraErrFileOk() (*string, bool) {
-	if o == nil || IsNil(o.ExtraErrFile) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ExtraErrFile, true
+	return o.ExtraErrFile.Get(), o.ExtraErrFile.IsSet()
 }
 
 // HasExtraErrFile returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasExtraErrFile() bool {
-	if o != nil && !IsNil(o.ExtraErrFile) {
+	if o != nil && o.ExtraErrFile.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetExtraErrFile gets a reference to the given string and assigns it to the ExtraErrFile field.
+// SetExtraErrFile gets a reference to the given NullableString and assigns it to the ExtraErrFile field.
 func (o *MachineValidationTestCreateRequest) SetExtraErrFile(v string) {
-	o.ExtraErrFile = &v
+	o.ExtraErrFile.Set(&v)
 }
 
-// GetExternalConfigFile returns the ExternalConfigFile field value if set, zero value otherwise.
+// SetExtraErrFileNil sets the value for ExtraErrFile to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetExtraErrFileNil() {
+	o.ExtraErrFile.Set(nil)
+}
+
+// UnsetExtraErrFile ensures that no value is present for ExtraErrFile, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetExtraErrFile() {
+	o.ExtraErrFile.Unset()
+}
+
+// GetExternalConfigFile returns the ExternalConfigFile field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetExternalConfigFile() string {
-	if o == nil || IsNil(o.ExternalConfigFile) {
+	if o == nil || IsNil(o.ExternalConfigFile.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.ExternalConfigFile
+	return *o.ExternalConfigFile.Get()
 }
 
 // GetExternalConfigFileOk returns a tuple with the ExternalConfigFile field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetExternalConfigFileOk() (*string, bool) {
-	if o == nil || IsNil(o.ExternalConfigFile) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ExternalConfigFile, true
+	return o.ExternalConfigFile.Get(), o.ExternalConfigFile.IsSet()
 }
 
 // HasExternalConfigFile returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasExternalConfigFile() bool {
-	if o != nil && !IsNil(o.ExternalConfigFile) {
+	if o != nil && o.ExternalConfigFile.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetExternalConfigFile gets a reference to the given string and assigns it to the ExternalConfigFile field.
+// SetExternalConfigFile gets a reference to the given NullableString and assigns it to the ExternalConfigFile field.
 func (o *MachineValidationTestCreateRequest) SetExternalConfigFile(v string) {
-	o.ExternalConfigFile = &v
+	o.ExternalConfigFile.Set(&v)
 }
 
-// GetPreCondition returns the PreCondition field value if set, zero value otherwise.
+// SetExternalConfigFileNil sets the value for ExternalConfigFile to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetExternalConfigFileNil() {
+	o.ExternalConfigFile.Set(nil)
+}
+
+// UnsetExternalConfigFile ensures that no value is present for ExternalConfigFile, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetExternalConfigFile() {
+	o.ExternalConfigFile.Unset()
+}
+
+// GetPreCondition returns the PreCondition field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetPreCondition() string {
-	if o == nil || IsNil(o.PreCondition) {
+	if o == nil || IsNil(o.PreCondition.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.PreCondition
+	return *o.PreCondition.Get()
 }
 
 // GetPreConditionOk returns a tuple with the PreCondition field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetPreConditionOk() (*string, bool) {
-	if o == nil || IsNil(o.PreCondition) {
+	if o == nil {
 		return nil, false
 	}
-	return o.PreCondition, true
+	return o.PreCondition.Get(), o.PreCondition.IsSet()
 }
 
 // HasPreCondition returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasPreCondition() bool {
-	if o != nil && !IsNil(o.PreCondition) {
+	if o != nil && o.PreCondition.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetPreCondition gets a reference to the given string and assigns it to the PreCondition field.
+// SetPreCondition gets a reference to the given NullableString and assigns it to the PreCondition field.
 func (o *MachineValidationTestCreateRequest) SetPreCondition(v string) {
-	o.PreCondition = &v
+	o.PreCondition.Set(&v)
 }
 
-// GetTimeout returns the Timeout field value if set, zero value otherwise.
+// SetPreConditionNil sets the value for PreCondition to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetPreConditionNil() {
+	o.PreCondition.Set(nil)
+}
+
+// UnsetPreCondition ensures that no value is present for PreCondition, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetPreCondition() {
+	o.PreCondition.Unset()
+}
+
+// GetTimeout returns the Timeout field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetTimeout() int64 {
-	if o == nil || IsNil(o.Timeout) {
+	if o == nil || IsNil(o.Timeout.Get()) {
 		var ret int64
 		return ret
 	}
-	return *o.Timeout
+	return *o.Timeout.Get()
 }
 
 // GetTimeoutOk returns a tuple with the Timeout field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetTimeoutOk() (*int64, bool) {
-	if o == nil || IsNil(o.Timeout) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Timeout, true
+	return o.Timeout.Get(), o.Timeout.IsSet()
 }
 
 // HasTimeout returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasTimeout() bool {
-	if o != nil && !IsNil(o.Timeout) {
+	if o != nil && o.Timeout.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetTimeout gets a reference to the given int64 and assigns it to the Timeout field.
+// SetTimeout gets a reference to the given NullableInt64 and assigns it to the Timeout field.
 func (o *MachineValidationTestCreateRequest) SetTimeout(v int64) {
-	o.Timeout = &v
+	o.Timeout.Set(&v)
 }
 
-// GetExtraOutputFile returns the ExtraOutputFile field value if set, zero value otherwise.
+// SetTimeoutNil sets the value for Timeout to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetTimeoutNil() {
+	o.Timeout.Set(nil)
+}
+
+// UnsetTimeout ensures that no value is present for Timeout, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetTimeout() {
+	o.Timeout.Unset()
+}
+
+// GetExtraOutputFile returns the ExtraOutputFile field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetExtraOutputFile() string {
-	if o == nil || IsNil(o.ExtraOutputFile) {
+	if o == nil || IsNil(o.ExtraOutputFile.Get()) {
 		var ret string
 		return ret
 	}
-	return *o.ExtraOutputFile
+	return *o.ExtraOutputFile.Get()
 }
 
 // GetExtraOutputFileOk returns a tuple with the ExtraOutputFile field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetExtraOutputFileOk() (*string, bool) {
-	if o == nil || IsNil(o.ExtraOutputFile) {
+	if o == nil {
 		return nil, false
 	}
-	return o.ExtraOutputFile, true
+	return o.ExtraOutputFile.Get(), o.ExtraOutputFile.IsSet()
 }
 
 // HasExtraOutputFile returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasExtraOutputFile() bool {
-	if o != nil && !IsNil(o.ExtraOutputFile) {
+	if o != nil && o.ExtraOutputFile.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetExtraOutputFile gets a reference to the given string and assigns it to the ExtraOutputFile field.
+// SetExtraOutputFile gets a reference to the given NullableString and assigns it to the ExtraOutputFile field.
 func (o *MachineValidationTestCreateRequest) SetExtraOutputFile(v string) {
-	o.ExtraOutputFile = &v
+	o.ExtraOutputFile.Set(&v)
+}
+
+// SetExtraOutputFileNil sets the value for ExtraOutputFile to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetExtraOutputFileNil() {
+	o.ExtraOutputFile.Set(nil)
+}
+
+// UnsetExtraOutputFile ensures that no value is present for ExtraOutputFile, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetExtraOutputFile() {
+	o.ExtraOutputFile.Unset()
 }
 
 // GetSupportedPlatforms returns the SupportedPlatforms field value if set, zero value otherwise.
@@ -550,36 +649,47 @@ func (o *MachineValidationTestCreateRequest) SetSupportedPlatforms(v []string) {
 	o.SupportedPlatforms = v
 }
 
-// GetIsReadOnly returns the IsReadOnly field value if set, zero value otherwise.
+// GetIsReadOnly returns the IsReadOnly field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetIsReadOnly() bool {
-	if o == nil || IsNil(o.IsReadOnly) {
+	if o == nil || IsNil(o.IsReadOnly.Get()) {
 		var ret bool
 		return ret
 	}
-	return *o.IsReadOnly
+	return *o.IsReadOnly.Get()
 }
 
 // GetIsReadOnlyOk returns a tuple with the IsReadOnly field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetIsReadOnlyOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsReadOnly) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsReadOnly, true
+	return o.IsReadOnly.Get(), o.IsReadOnly.IsSet()
 }
 
 // HasIsReadOnly returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasIsReadOnly() bool {
-	if o != nil && !IsNil(o.IsReadOnly) {
+	if o != nil && o.IsReadOnly.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetIsReadOnly gets a reference to the given bool and assigns it to the IsReadOnly field.
+// SetIsReadOnly gets a reference to the given NullableBool and assigns it to the IsReadOnly field.
 func (o *MachineValidationTestCreateRequest) SetIsReadOnly(v bool) {
-	o.IsReadOnly = &v
+	o.IsReadOnly.Set(&v)
+}
+
+// SetIsReadOnlyNil sets the value for IsReadOnly to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetIsReadOnlyNil() {
+	o.IsReadOnly.Set(nil)
+}
+
+// UnsetIsReadOnly ensures that no value is present for IsReadOnly, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetIsReadOnly() {
+	o.IsReadOnly.Unset()
 }
 
 // GetCustomTags returns the CustomTags field value if set, zero value otherwise.
@@ -646,68 +756,90 @@ func (o *MachineValidationTestCreateRequest) SetComponents(v []string) {
 	o.Components = v
 }
 
-// GetIsEnabled returns the IsEnabled field value if set, zero value otherwise.
+// GetIsEnabled returns the IsEnabled field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetIsEnabled() bool {
-	if o == nil || IsNil(o.IsEnabled) {
+	if o == nil || IsNil(o.IsEnabled.Get()) {
 		var ret bool
 		return ret
 	}
-	return *o.IsEnabled
+	return *o.IsEnabled.Get()
 }
 
 // GetIsEnabledOk returns a tuple with the IsEnabled field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetIsEnabledOk() (*bool, bool) {
-	if o == nil || IsNil(o.IsEnabled) {
+	if o == nil {
 		return nil, false
 	}
-	return o.IsEnabled, true
+	return o.IsEnabled.Get(), o.IsEnabled.IsSet()
 }
 
 // HasIsEnabled returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasIsEnabled() bool {
-	if o != nil && !IsNil(o.IsEnabled) {
+	if o != nil && o.IsEnabled.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetIsEnabled gets a reference to the given bool and assigns it to the IsEnabled field.
+// SetIsEnabled gets a reference to the given NullableBool and assigns it to the IsEnabled field.
 func (o *MachineValidationTestCreateRequest) SetIsEnabled(v bool) {
-	o.IsEnabled = &v
+	o.IsEnabled.Set(&v)
 }
 
-// GetPlugin returns the Plugin field value if set, zero value otherwise.
+// SetIsEnabledNil sets the value for IsEnabled to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetIsEnabledNil() {
+	o.IsEnabled.Set(nil)
+}
+
+// UnsetIsEnabled ensures that no value is present for IsEnabled, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetIsEnabled() {
+	o.IsEnabled.Unset()
+}
+
+// GetPlugin returns the Plugin field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *MachineValidationTestCreateRequest) GetPlugin() MachineValidationPlugin {
-	if o == nil || IsNil(o.Plugin) {
+	if o == nil || IsNil(o.Plugin.Get()) {
 		var ret MachineValidationPlugin
 		return ret
 	}
-	return *o.Plugin
+	return *o.Plugin.Get()
 }
 
 // GetPluginOk returns a tuple with the Plugin field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineValidationTestCreateRequest) GetPluginOk() (*MachineValidationPlugin, bool) {
-	if o == nil || IsNil(o.Plugin) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Plugin, true
+	return o.Plugin.Get(), o.Plugin.IsSet()
 }
 
 // HasPlugin returns a boolean if a field has been set.
 func (o *MachineValidationTestCreateRequest) HasPlugin() bool {
-	if o != nil && !IsNil(o.Plugin) {
+	if o != nil && o.Plugin.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetPlugin gets a reference to the given MachineValidationPlugin and assigns it to the Plugin field.
+// SetPlugin gets a reference to the given NullableMachineValidationPlugin and assigns it to the Plugin field.
 func (o *MachineValidationTestCreateRequest) SetPlugin(v MachineValidationPlugin) {
-	o.Plugin = &v
+	o.Plugin.Set(&v)
+}
+
+// SetPluginNil sets the value for Plugin to be an explicit nil
+func (o *MachineValidationTestCreateRequest) SetPluginNil() {
+	o.Plugin.Set(nil)
+}
+
+// UnsetPlugin ensures that no value is present for Plugin, not even an explicit nil
+func (o *MachineValidationTestCreateRequest) UnsetPlugin() {
+	o.Plugin.Unset()
 }
 
 func (o MachineValidationTestCreateRequest) MarshalJSON() ([]byte, error) {
@@ -728,41 +860,41 @@ func (o MachineValidationTestCreateRequest) ToMap() (map[string]interface{}, err
 	if !IsNil(o.Args) {
 		toSerialize["args"] = o.Args
 	}
-	if !IsNil(o.Description) {
-		toSerialize["description"] = o.Description
+	if o.Description.IsSet() {
+		toSerialize["description"] = o.Description.Get()
 	}
 	if !IsNil(o.Contexts) {
 		toSerialize["contexts"] = o.Contexts
 	}
-	if !IsNil(o.ContainerImgName) {
-		toSerialize["containerImgName"] = o.ContainerImgName
+	if o.ContainerImgName.IsSet() {
+		toSerialize["containerImgName"] = o.ContainerImgName.Get()
 	}
-	if !IsNil(o.IsExecuteInHost) {
-		toSerialize["isExecuteInHost"] = o.IsExecuteInHost
+	if o.IsExecuteInHost.IsSet() {
+		toSerialize["isExecuteInHost"] = o.IsExecuteInHost.Get()
 	}
-	if !IsNil(o.ContainerArgs) {
-		toSerialize["containerArgs"] = o.ContainerArgs
+	if o.ContainerArgs.IsSet() {
+		toSerialize["containerArgs"] = o.ContainerArgs.Get()
 	}
-	if !IsNil(o.ExtraErrFile) {
-		toSerialize["extraErrFile"] = o.ExtraErrFile
+	if o.ExtraErrFile.IsSet() {
+		toSerialize["extraErrFile"] = o.ExtraErrFile.Get()
 	}
-	if !IsNil(o.ExternalConfigFile) {
-		toSerialize["externalConfigFile"] = o.ExternalConfigFile
+	if o.ExternalConfigFile.IsSet() {
+		toSerialize["externalConfigFile"] = o.ExternalConfigFile.Get()
 	}
-	if !IsNil(o.PreCondition) {
-		toSerialize["preCondition"] = o.PreCondition
+	if o.PreCondition.IsSet() {
+		toSerialize["preCondition"] = o.PreCondition.Get()
 	}
-	if !IsNil(o.Timeout) {
-		toSerialize["timeout"] = o.Timeout
+	if o.Timeout.IsSet() {
+		toSerialize["timeout"] = o.Timeout.Get()
 	}
-	if !IsNil(o.ExtraOutputFile) {
-		toSerialize["extraOutputFile"] = o.ExtraOutputFile
+	if o.ExtraOutputFile.IsSet() {
+		toSerialize["extraOutputFile"] = o.ExtraOutputFile.Get()
 	}
 	if !IsNil(o.SupportedPlatforms) {
 		toSerialize["supportedPlatforms"] = o.SupportedPlatforms
 	}
-	if !IsNil(o.IsReadOnly) {
-		toSerialize["isReadOnly"] = o.IsReadOnly
+	if o.IsReadOnly.IsSet() {
+		toSerialize["isReadOnly"] = o.IsReadOnly.Get()
 	}
 	if !IsNil(o.CustomTags) {
 		toSerialize["customTags"] = o.CustomTags
@@ -770,11 +902,11 @@ func (o MachineValidationTestCreateRequest) ToMap() (map[string]interface{}, err
 	if !IsNil(o.Components) {
 		toSerialize["components"] = o.Components
 	}
-	if !IsNil(o.IsEnabled) {
-		toSerialize["isEnabled"] = o.IsEnabled
+	if o.IsEnabled.IsSet() {
+		toSerialize["isEnabled"] = o.IsEnabled.Get()
 	}
-	if !IsNil(o.Plugin) {
-		toSerialize["plugin"] = o.Plugin
+	if o.Plugin.IsSet() {
+		toSerialize["plugin"] = o.Plugin.Get()
 	}
 	return toSerialize, nil
 }

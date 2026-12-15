@@ -5,18 +5,26 @@ package model
 
 import (
 	"encoding/json"
+	"regexp"
 
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	validation "github.com/go-ozzo/ozzo-validation/v4"
 )
 
+const (
+	validationErrorMachineValidationPluginImage      = "must name a registry host and end in a digest, such as nvcr.io/nvidia/dcgm@sha256:<64 hex digits>"
+	validationErrorMachineValidationPluginPrivileged = "must be true when hostAccessFull is true"
+)
+
+var machineValidationPluginImagePattern = regexp.MustCompile(`^(localhost|[^/@]*[.:][^/@]*)/[^@]*@sha256:[0-9a-fA-F]{64}$`)
+
 // APIMachineValidationPlugin is the container plugin that runs a Machine validation test revision.
 type APIMachineValidationPlugin struct {
-	Image          string                 `json:"image"`
-	Entrypoint     []string               `json:"entrypoint"`
-	Parameters     map[string]interface{} `json:"parameters"`
-	Privileged     bool                   `json:"privileged"`
-	HostAccessFull bool                   `json:"hostAccessFull"`
+	Image          string                     `json:"image"`
+	Entrypoint     []string                   `json:"entrypoint"`
+	Parameters     map[string]json.RawMessage `json:"parameters"`
+	Privileged     bool                       `json:"privileged"`
+	HostAccessFull bool                       `json:"hostAccessFull"`
 }
 
 // NewAPIMachineValidationPlugin returns the API plugin for a Core plugin, or nil when there is none.
@@ -29,14 +37,17 @@ func NewAPIMachineValidationPlugin(proto *corev1.MachineValidationPlugin) *APIMa
 	return plugin
 }
 
-// Validate checks that the plugin names an image and a non-empty entrypoint.
+// Validate checks the pinned image, the entrypoint and that full host access is privileged.
 func (p *APIMachineValidationPlugin) Validate() error {
 	return validation.ValidateStruct(p,
 		validation.Field(&p.Image,
-			validation.Required.Error(validationErrorValueRequired)),
+			validation.Required.Error(validationErrorValueRequired),
+			validation.Match(machineValidationPluginImagePattern).Error(validationErrorMachineValidationPluginImage)),
 		validation.Field(&p.Entrypoint,
 			validation.Required.Error(validationErrorValueRequired),
 			validation.Each(validation.Required.Error(validationErrorValueRequired))),
+		validation.Field(&p.Privileged,
+			validation.When(p.HostAccessFull, validation.Required.Error(validationErrorMachineValidationPluginPrivileged))),
 	)
 }
 
@@ -71,7 +82,7 @@ func (p *APIMachineValidationPlugin) FromProto(proto *corev1.MachineValidationPl
 	if parametersJSON == "" {
 		return
 	}
-	var parameters map[string]interface{}
+	var parameters map[string]json.RawMessage
 	err := json.Unmarshal([]byte(parametersJSON), &parameters)
 	if err != nil {
 		return

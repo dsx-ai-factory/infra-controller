@@ -24,7 +24,7 @@ var _ MappedNullable = &MachineValidationPlugin{}
 
 // MachineValidationPlugin Container plugin that runs a Machine validation test revision
 type MachineValidationPlugin struct {
-	// Container image reference with an explicit registry hostname. Site policy must approve the registry.
+	// Container image reference with an explicit registry hostname and a `@sha256:` digest. Site policy must approve the registry.
 	Image string `json:"image"`
 	// Command vector run without a shell. It is appended to the image ENTRYPOINT, or used as the command when the image has no ENTRYPOINT.
 	Entrypoint []string `json:"entrypoint"`
@@ -32,7 +32,7 @@ type MachineValidationPlugin struct {
 	Parameters map[string]interface{} `json:"parameters,omitempty"`
 	// Whether the plugin container runs privileged. Site policy must allow privileged plugins.
 	Privileged *bool `json:"privileged,omitempty"`
-	// Whether the plugin requests full host access. A revision with full host access needs full host approval before it can be enabled.
+	// Whether the plugin requests full host access, which requires `privileged` to be true. A revision with full host access needs full host approval before it can be enabled.
 	HostAccessFull *bool `json:"hostAccessFull,omitempty"`
 }
 

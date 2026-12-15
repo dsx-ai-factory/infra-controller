@@ -34,6 +34,7 @@ import (
 const (
 	testMachineValidationPluginTestID  = "forge_dcgm-diag"
 	testMachineValidationPluginVersion = "V2-T1764547200000000"
+	testMachineValidationPluginImage   = "nvcr.io/nvidia/dcgm:4.2.3@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 )
 
 type machineValidationTestRevisionFixture struct {
@@ -144,7 +145,7 @@ func runMachineValidationTestRevisionAction(t *testing.T, newHandler func(*cdb.S
 		IsEnabled:        true,
 		FullHostApproved: true,
 		Plugin: &corev1.MachineValidationPlugin{
-			Image:          "nvcr.io/nvidia/dcgm:4.2.3",
+			Image:          testMachineValidationPluginImage,
 			Entrypoint:     []string{"/usr/bin/dcgmi", "diag"},
 			ParametersJson: `{"level":3}`,
 			HostAccessFull: true,
@@ -217,9 +218,9 @@ func runMachineValidationTestRevisionAction(t *testing.T, newHandler func(*cdb.S
 			assert.True(t, apiResponse.IsEnabled)
 			assert.True(t, apiResponse.FullHostApproved)
 			require.NotNil(t, apiResponse.Plugin)
-			assert.Equal(t, "nvcr.io/nvidia/dcgm:4.2.3", apiResponse.Plugin.Image)
+			assert.Equal(t, testMachineValidationPluginImage, apiResponse.Plugin.Image)
 			assert.Equal(t, []string{"/usr/bin/dcgmi", "diag"}, apiResponse.Plugin.Entrypoint)
-			assert.Equal(t, map[string]interface{}{"level": float64(3)}, apiResponse.Plugin.Parameters)
+			assert.Equal(t, map[string]json.RawMessage{"level": json.RawMessage("3")}, apiResponse.Plugin.Parameters)
 			assert.True(t, apiResponse.Plugin.HostAccessFull)
 		})
 	}
