@@ -4,6 +4,16 @@ NICo uses [DMTF Redfish](https://www.dmtf.org/standards/redfish) to discover, pr
 
 For the overall NICo architecture and component responsibilities, refer to [Overview and components](overview.md). Site Explorer is a primary consumer of Redfish APIs.
 
+<Warning title="libredfish deprecation">
+
+NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+
+Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../development/new_hardware_support.md).
+
+</Warning>
+
+For migration steps, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md).
+
 ## Workflow Summary
 
 ```text
@@ -14,12 +24,12 @@ DHCP Request (BMC)
         → Authenticates, collects inventory
           → Pairs DPUs to hosts by matching serial numbers
             → Provisioning:
-               1. Set one-time DPU boot to UEFI HTTP
-               2. Restart the DPU
-               3. DPU PXE boots nico.efi
-               4. BIOS config (SR-IOV, etc.)
+               1. Install DPU OS (DPF, direct Redfish BFB, or iPXE boot of carbide.efi)
+               2. Restart the DPU (ForceRestart or On)
+               3. Start dpu-agent on the DPU
+               4. Apply host BIOS settings
                5. Put the selected boot interface first
-               6. Restart the host
+               6. Restart the host (ForceRestart or On)
             → Ongoing monitoring:
                - Firmware inventory (periodic)
                - Sensor collection (60s interval)
@@ -91,8 +101,8 @@ for selectors, precedence, and rollout.
 
 **Key files:**
 
-- `crates/site-explorer/src/redfish.rs` — `RedfishClient::probe_bmc_vendor()` and `RedfishClient::nv_generate_exploration_report()`
-- `crates/site-explorer/src/bmc_endpoint_explorer.rs` — `BmcEndpointExplorer` orchestrates credential lookup and exploration
+- `crates/site-explorer/src/redfish.rs` — `RedfishClient::anonymous_service_root()` and `RedfishClient::nv_generate_exploration_report()` for automatic discovery, and `RedfishClient::probe_bmc_vendor()` for the standalone authenticated admin call
+- `crates/site-explorer/src/bmc_endpoint_explorer.rs` — `BmcEndpointExplorer` (`resolve_redfish_vendor()` for automatic discovery, plus credential lookup and exploration)
 - `crates/api-model/src/bmc_info.rs` — `BmcInfo` model (IP, port, MAC, firmware version)
 
 ## 3. DPU-Host Pairing
@@ -141,28 +151,28 @@ After pairing, NICo provisions managed DPUs with the software they need to serve
 
 ### Boot Configuration
 
-NICo requests a one-time UEFI HTTP boot for the DPU. The PXE server selects boot instructions based on machine type and architecture:
+For the iPXE installation path, NICo requests a one-time UEFI HTTP boot for the DPU. DPF-managed ingestion delegates installation to DPF. For other hosts, NICo uses direct Redfish BFB installation when Secure Boot is enabled and every DPU supports that path. For the iPXE path, the PXE server selects boot instructions based on machine type and architecture:
 
-- **ARM (BlueField DPUs)**: `nico.efi` with cloud-init user-data containing `machine_id` and `server_uri`
+- **ARM (BlueField DPUs)**: `carbide.efi` and `carbide.root` with `machine_id` and `server_uri` as kernel arguments
 - **x86 (Hosts)**: `scout.efi` with machine discovery parameters (`cli_cmd=auto-detect`)
 
 ### Power Cycle
 
-NICo restarts the DPU to trigger network boot. A standard Redfish restart looks like this:
+NICo restarts the DPU to trigger network boot. It requests `ForceRestart` for an `On` or `Paused` DPU and `On` for an `Off` DPU. A standard Redfish restart looks like this:
 
 ```http
 POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset
-Body: {"ResetType": "GracefulRestart"}
+Body: {"ResetType": "ForceRestart"}
 ```
 
 The power control operation supports multiple reset types: `On`, `ForceOff`, `GracefulShutdown`, `GracefulRestart`, `ForceRestart`, `ACPowercycle`, `PowerCycle`.
 
 ### Installation
 
-After PXE boot, the DPU:
+On the iPXE path, after UEFI HTTP boot, the DPU:
 
-1. Fetches `nico.efi` from the NICo PXE server over HTTP
-2. Receives cloud-init configuration with its `machine_id` and NICo API endpoint
+1. Fetches `carbide.efi` and `carbide.root` from the NICo PXE server over HTTP
+2. Boots with `machine_id` and `server_uri` kernel arguments and its DPU cloud-init user-data URL
 3. Installs and starts the DPU agent (`dpu-agent`), which connects back to NICo Core over gRPC
 
 **Key files:**
@@ -192,14 +202,9 @@ NICo puts the selected interface's HTTP boot option first in the persistent UEFI
 
 ### Host Reboot
 
-The controller waits for pending configuration work before restarting the host. A standard Redfish restart looks like this:
+After submitting the boot-order change, the controller waits for any vendor job to reach `AwaitingReset`. If the job completes before a restart is needed, or the boot order already matches, the controller proceeds directly to verification. Otherwise, it restarts the host, waits for any pending vendor job to complete, and verifies the boot order.
 
-```http
-POST /redfish/v1/Systems/{system_id}/Actions/ComputerSystem.Reset
-Body: {"ResetType": "GracefulRestart"}
-```
-
-On systems where a Redfish restart cuts DPU power, the `redfish_restart_cuts_dpu_power` quirk directs the standard power driver to restart the host over IPMI.
+NICo requests `ForceRestart` for a running host and `On` for an off host. On systems where a Redfish restart cuts DPU power, the `redfish_restart_cuts_dpu_power` quirk directs the standard power driver to restart the host over IPMI.
 
 **Key files:**
 
@@ -326,7 +331,7 @@ Sensor measurements are exported as Prometheus metrics on `/telemetry` on port 9
 
 NICo uses the [BMC Driver Platform](redfish/bmc_driver_platform.md) for all new hardware support. Its drivers use [nv-redfish](https://github.com/dsx-ai-factory/nv-redfish) for Redfish access. Site Explorer and hardware health collectors also use `nv-redfish` for inventory.
 
-The deprecated [libredfish](https://github.com/dsx-ai-factory/libredfish) backend remains the supported default for backward compatibility during migration. Some calls still use `libredfish` even when `bmc_backend = "drivers"`. For rollout instructions, refer to [BMC Drivers Configuration](../configuration/bmc-drivers.md).
+The deprecated [libredfish](https://github.com/dsx-ai-factory/libredfish) backend remains the supported default for backward compatibility during migration. Some calls still use `libredfish` even when `bmc_backend = "drivers"`. For rollout instructions, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md).
 
 If a firmware update changes the Redfish behavior a deployment needs, check the dependencies in the deployed NICo tag. Refer to [Getting Redfish Library Fixes into NICo](../development/new_hardware_support.md#getting-redfish-library-fixes-into-nico) for version checks, backports, and site-owned builds.
 

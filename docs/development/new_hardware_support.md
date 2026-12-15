@@ -1,10 +1,10 @@
 # Adding Support for New Hardware
 
-This guide explains how to qualify new BMC and server hardware against NVIDIA Infra Controller (NICo), implement capability drivers, rules, or quirks in the BMC Driver Platform (`crates/bmc-drivers/` over `nv-redfish`), and prove the platform is ready for ingestion with `bmc-validate`.
+This guide explains how to qualify new BMC and server hardware against NVIDIA Infra Controller (NICo), implement capability drivers, rules, or quirks in the BMC Driver Platform (`crates/bmc-drivers/` over `nv-redfish`), and qualify standalone drivers against a live BMC with `bmc-validate`.
 
 Changes for new hardware must not break existing platforms. Guard deviations behind declarative identity matchers, capability drivers, or firmware quirks instead of changing a shared path for every BMC. Do not add new platform support to the deprecated `libredfish` library; refer to [Legacy `libredfish` Path (Deprecated)](#legacy-libredfish-path-deprecated) only when maintaining existing `libredfish` behavior.
 
-For the full crate architecture and capability table, refer to [BMC Driver Platform](../architecture/redfish/bmc_driver_platform.md). For site-local TOML overrides (`[[bmc_driver_rules]]`) and enabling `bmc_backend = "drivers"`, refer to [BMC Drivers Configuration](../configuration/bmc-drivers.md). For end-to-end Redfish usage, refer to [Redfish Workflow](../architecture/redfish_workflow.md). For supported hardware, refer to the [Hardware Compatibility List](../hcl.md).
+For the full crate architecture and capability table, refer to [BMC Driver Platform](../architecture/redfish/bmc_driver_platform.md). For site-local TOML overrides (`[[bmc_driver_rules]]`) and enabling `bmc_backend = "drivers"`, refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md). For end-to-end Redfish usage, refer to [Redfish Workflow](../architecture/redfish_workflow.md). For supported hardware, refer to the [Hardware Compatibility List](../hcl.md).
 
 ## How the Driver Platform Works
 
@@ -12,7 +12,7 @@ If you are new to NICo's BMC drivers, start with this mental model:
 
 1. **Identity:** NICo projects a BMC's Redfish service root, primary `ComputerSystem`, `Manager`, `Chassis`, and non-drive `FirmwareInventory` into a structured `PlatformIdentity`.
 1. **Selection:** Compiled rules in `crates/bmc-drivers/src/rules.rs` match fields of that `PlatformIdentity` to pick one driver for each of the 13 independent capabilities (such as `power`, `bios`, `boot_order`, `lockdown`, `accounts`, and `console`) plus any additive `Quirk` flags. Eight capabilities default to a compiled `standard` Redfish driver when no rule matches; five (`lockdown`, `storage`, `dpu`, `console`, and `super_nic`) have no standard Redfish form and default to `unsupported` until a rule selects a driver. Refer to [Capabilities](../architecture/redfish/bmc_driver_platform.md#capabilities).
-1. **Qualification:** `bmc-validate --validate` runs through `bmc-runtime` to take a test BMC from factory state to `nico-ready` in production order. Passing `--validate` with every required capability covered proves the drivers are ready for NICo ingestion.
+1. **Qualification:** `bmc-validate --validate` runs a host or DPU setup sequence in production order through `bmc-runtime`, followed by read checks. Review `Skipped` and `Unsupported` results even on exit `0`, then test operations outside the validator (such as firmware flashing and host Secure Boot disablement) in a NICo deployment before qualifying the hardware for ingestion.
 
 ## Before You Start
 
@@ -64,23 +64,30 @@ Never run mutating modes against a production host or a machine carrying tenant 
 
 </Warning>
 
-### Full Lifecycle Validation (`--validate`)
+### Full Lifecycle Validation
 
-**`--validate` (with default `--end-state nico-ready`) is the primary qualification command.** It drives a test BMC from factory state through every capability its resolved selection supports in production order, followed by all read checks. When `--validate` passes to `nico-ready` (exit code `0`) with every required capability covered (review `Skipped` and `Unsupported` lines before accepting the result), the platform's drivers are ready for NICo ingestion.
+**Use `--validate` with the default `--end-state nico-ready` to qualify the standalone drivers.** The validator runs a host or DPU setup sequence in production order, followed by read checks. Review `Skipped` and `Unsupported` results even when the run exits `0`, and confirm that every required check ran. Test affected operations outside the validator, such as firmware flashing and host Secure Boot disablement, in a NICo deployment before qualifying the hardware for ingestion.
 
-Pass credentials through environment variables (`BMC_PASSWORD` for the current or factory password, `BMC_NEW_PASSWORD` for the replacement password, `BMC_UEFI_PASSWORD` / `BMC_CURRENT_UEFI_PASSWORD` for UEFI setup passwords, and `BMC_HOST_PASSWORD` for DPU host BMCs) rather than CLI flags so they do not appear in process listings; `bmc-validate` redacts supplied passwords from its output. Running inside parentheses `( ... )` keeps exported credentials scoped to a subshell.
+Pass credentials through environment variables (`BMC_PASSWORD` for the current or factory password, `BMC_NEW_PASSWORD` for the replacement password, `BMC_UEFI_PASSWORD` / `BMC_CURRENT_UEFI_PASSWORD` for UEFI setup passwords, and `BMC_HOST_PASSWORD` for DPU host BMCs) to keep credentials out of command arguments; `bmc-validate` redacts supplied passwords from its output. Running inside parentheses `( ... )` keeps exported credentials scoped to a subshell.
 
 #### Host Validation
 
-Preview the full lifecycle with `--plan` first, verify the driver map and planned steps, then re-run without `--plan`:
+Run `--plan` first and verify the driver map and planned steps. Planning requires credentials that can read BMC inventory. If a factory BMC blocks inventory reads until the password changes, use an isolated test BMC with credentials that already permit discovery. Run validation without `--plan` only after the plan confirms the expected drivers and steps:
 
 ```bash
 (
   set -e
   unset BMC_HOST_PASSWORD BMC_CURRENT_UEFI_PASSWORD
-  read -rs -p 'Factory BMC password: ' BMC_PASSWORD && printf '\n'
-  read -rs -p 'New BMC password: ' BMC_NEW_PASSWORD && printf '\n'
-  read -rs -p 'UEFI setup password: ' BMC_UEFI_PASSWORD && printf '\n'
+  read -rs -p 'Factory BMC password: ' BMC_PASSWORD
+  printf '\n'
+  read -rs -p 'New BMC password: ' BMC_NEW_PASSWORD
+  printf '\n'
+  if [[ -z "$BMC_NEW_PASSWORD" ]]; then
+    printf 'The new BMC password must not be empty.\n' >&2
+    exit 1
+  fi
+  read -rs -p 'UEFI setup password: ' BMC_UEFI_PASSWORD
+  printf '\n'
   export BMC_PASSWORD BMC_NEW_PASSWORD BMC_UEFI_PASSWORD
 
   cargo run -q -p bmc-driver-validator -- \
@@ -97,15 +104,22 @@ Preview the full lifecycle with `--plan` first, verify the driver map and planne
 
 #### DPU Validation
 
-When validating a DPU BMC, supply `--host-bmc`, `--host-username`, and `BMC_HOST_PASSWORD` so `dpu.nic_mode` can power-cycle the host on each NIC/DPU mode transition. Optionally pass `--pk-pem` to also test Secure Boot platform key enrollment (when omitted, `secure_boot.enable` still enables Secure Boot without enrolling a key). Preview with `--plan` first, then re-run without `--plan`:
+When validating a DPU BMC, supply `--host-bmc`, `--host-username`, and `BMC_HOST_PASSWORD` so `dpu.nic_mode` can power-cycle the host on each NIC/DPU mode transition. Run `--plan` first and verify the driver map and planned steps (planning requires credentials that can read BMC inventory; if a factory BMC blocks inventory reads until the password changes, use an isolated test BMC with credentials that already permit discovery). Run validation without `--plan` only after the plan confirms the expected drivers and steps:
 
 ```bash
 (
   set -e
   unset BMC_UEFI_PASSWORD BMC_CURRENT_UEFI_PASSWORD
-  read -rs -p 'Factory DPU BMC password: ' BMC_PASSWORD && printf '\n'
-  read -rs -p 'New DPU BMC password: ' BMC_NEW_PASSWORD && printf '\n'
-  read -rs -p 'Host BMC password: ' BMC_HOST_PASSWORD && printf '\n'
+  read -rs -p 'Factory DPU BMC password: ' BMC_PASSWORD
+  printf '\n'
+  read -rs -p 'New DPU BMC password: ' BMC_NEW_PASSWORD
+  printf '\n'
+  if [[ -z "$BMC_NEW_PASSWORD" ]]; then
+    printf 'The new DPU BMC password must not be empty.\n' >&2
+    exit 1
+  fi
+  read -rs -p 'Host BMC password: ' BMC_HOST_PASSWORD
+  printf '\n'
   export BMC_PASSWORD BMC_NEW_PASSWORD BMC_HOST_PASSWORD
 
   cargo run -q -p bmc-driver-validator -- \
@@ -115,38 +129,44 @@ When validating a DPU BMC, supply `--host-bmc`, `--host-username`, and `BMC_HOST
     --end-state nico-ready \
     --host-bmc 192.0.2.20 \
     --host-username admin \
-    --pk-pem ./platform-key.pem \
     --verbose \
     192.0.2.10
 )
 ```
 
-#### Key `--validate` Options
+To also test Secure Boot platform key enrollment on a DPU, add `--pk-pem /path/to/platform-key.pem` to the command above. When `--pk-pem` is omitted, `secure_boot.enable` still enables Secure Boot without enrolling a key.
 
-| Option | Purpose |
-| --- | --- |
-| `--end-state <nico-ready\|factory>` | Final state after validation (`nico-ready` default: configured and locked down; `factory`: lifts lockdown, clears UEFI password if this run's change passed or returned `Unconfirmed`, resets BIOS, and factory-resets the BMC back to `BMC_PASSWORD`). Requires `--validate`. |
-| `--factory-reset-first` | Before starting `--validate`, lifts lockdown, clears an existing UEFI password, resets BIOS, and factory-resets the BMC, then takes ownership again from `BMC_PASSWORD`. To clear a UEFI password left by an earlier run, supply it as `BMC_UEFI_PASSWORD` / `--uefi-password` (**not** `BMC_CURRENT_UEFI_PASSWORD`); without it, the password-clear step skips and a BIOS reset can leave the host at a password prompt. Requires `--validate`. |
-| `--boot-mac <MAC>` | MAC address of the host interface boot order should put first (required for boot-order checks). |
-| `--port <PORT>` | BMC Redfish HTTPS port (default `443`). |
-| `--bios-profile <PATH>` | Path to a JSON object of additional BIOS attributes to apply and verify on top of platform defaults. |
-| `--ntp-server <SERVER>` | Repeatable NTP server address for `bmc_control.ntp`. |
-| `--super-nics <COUNT>` | Number of ConnectX-9 SuperNICs expected on the host for `super_nic.*` checks (`super_nic.enable_east_west` can apply changes without `--allow-ac-cycle`). |
-| `--host-bmc <IP[:PORT]>` | Host BMC address for DPU NIC-mode power cycles (requires `--host-username` and `--host-password` / `BMC_HOST_PASSWORD`; port defaults to `443`). |
-| `--pk-pem <PATH>` | Optional PEM file of the platform key for Secure Boot enrollment on a DPU. |
-| `--allow-ac-cycle` | Permits `power.ac_cycle` to cut and restore host AC power (and lets `super_nic.east_west_in_effect` poll after the cycle). |
-| `--allow-storage-erase` | Permits `storage.decommission_controller` and `storage.create_volume` to wipe the boot controller and recreate the boot volume (skipped if no boot controller or zero drives are reported). |
+#### Key Validation Options
+
+| Option                              | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--end-state <nico-ready\|factory>` | Final state after validation (`nico-ready` default: configured and locked down; `factory`: lifts lockdown, clears UEFI password if this run's change passed or returned `Unconfirmed`, resets BIOS, and factory-resets the BMC back to `BMC_PASSWORD`). Requires `--validate`.                                                                                                                                                                                      |
+| `--factory-reset-first`             | Before `--validate`, lifts lockdown, clears the UEFI password when supplied, resets BIOS, and factory-resets the BMC. For a BMC left configured by an earlier run, set `BMC_PASSWORD` to the factory password and `BMC_NEW_PASSWORD` to the replacement password already active on the BMC. If the earlier run set a UEFI password, pass it as `BMC_UEFI_PASSWORD` or `--uefi-password` to clear it. If omitted, the clear step skips and the BIOS reset can leave the host at a password prompt. Requires `--validate`. |
+| `--boot-mac <MAC>`                  | MAC address of the host interface boot order should put first (required for boot-order checks).                                                                                                                                                                                                                                                                                                                                                                        |
+| `--port <PORT>`                     | BMC Redfish HTTPS port (default `443`).                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `--bios-profile <PATH>`             | Path to a JSON object of additional BIOS attributes to apply and verify on top of platform defaults.                                                                                                                                                                                                                                                                                                                                                                   |
+| `--ntp-server <SERVER>`             | Repeatable NTP server address for `bmc_control.ntp`.                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `--super-nics <COUNT>`              | Number of ConnectX-9 SuperNICs expected on the host for `super_nic.*` checks (`super_nic.enable_east_west` can apply changes without `--allow-ac-cycle`).                                                                                                                                                                                                                                                                                                              |
+| `--host-bmc <HOST_BMC>`             | Host BMC address for DPU NIC-mode power cycles as `IP`, `IP:PORT`, or `[IPv6]:PORT` when an IPv6 address includes a port (requires `--host-username` and `--host-password` / `BMC_HOST_PASSWORD`; port defaults to `443`).                                                                                                                                                                                                                                             |
+| `--pk-pem <PATH>`                   | Optional PEM file of the platform key for Secure Boot enrollment on a DPU.                                                                                                                                                                                                                                                                                                                                                                                             |
+| `--allow-ac-cycle`                  | Permits `power.ac_cycle` to cut and restore host AC power (and lets `super_nic.east_west_in_effect` poll after the cycle).                                                                                                                                                                                                                                                                                                                                             |
+| `--allow-storage-erase`             | Permits `storage.decommission_controller` and `storage.create_volume` to wipe the boot controller and recreate the boot volume (skipped if no boot controller or zero drives are reported).                                                                                                                                                                                                                                                                            |
 
 ### Iterative Debugging Modes
 
-While developing drivers or isolating a failure before re-running `--validate`, `bmc-validate` provides targeted helper modes. Prompt for `BMC_PASSWORD` and ensure `BMC_NEW_PASSWORD` is unset before read-only runs:
+While developing drivers or isolating a failure before re-running `--validate`, `bmc-validate` provides targeted helper modes. Prompt for `BMC_PASSWORD` (verifying that `read` succeeded) and ensure `BMC_NEW_PASSWORD` is unset before read-only runs:
 
 ```bash
-read -rs -p 'BMC password: ' BMC_PASSWORD && printf '\n' && export BMC_PASSWORD
 unset BMC_NEW_PASSWORD
+if read -rs -p 'BMC password: ' BMC_PASSWORD; then
+  printf '\n'
+  export BMC_PASSWORD
+else
+  printf 'Failed to read BMC password.\n' >&2
+fi
 ```
 
-- **Preview plan (`--plan`):** Discovers the BMC, prints its projected `service_root`, `system`, `manager`, and `chassis` identity, resolved `DriverMap`, active quirks, and planned check IDs without executing checks or changing passwords:
+- **Preview plan (`--plan`):** Discovers the BMC, prints its projected `service_root`, `system`, `manager`, and `chassis` identity, resolved `DriverMap`, active quirks, and planned check IDs without executing checks or changing passwords. Planning requires credentials that can read BMC inventory; if a factory BMC blocks inventory reads until the password changes, use an isolated test BMC with credentials that already permit discovery. To inspect manager MAC addresses (which `--plan` omits), check the `identity` output of `nico-admin-cli site-explorer drivers <BMC_IP>`.
 
   ```bash
   cargo run -q -p bmc-driver-validator -- \
@@ -180,12 +200,12 @@ unset BMC_NEW_PASSWORD
 - Pass `-v` / `--verbose` to stream each step of apply checks (driver calls, job/task polling, restarts, and status readbacks) to `stderr`.
 - Set `RUST_LOG=warn` (or `RUST_LOG=debug`) to also log failed Redfish request URLs and HTTP status codes to `stderr`.
 
-| Exit Code | Meaning |
-| --- | --- |
-| `0` | All executed checks passed (or `--plan` succeeded) with no unrestored changes. Review `Skipped` and `Unsupported` lines before accepting readiness. |
-| `1` | One or more checks ended in `Fail`, `Unconfirmed`, or `Unreachable`. |
-| `2` | Invalid arguments, input file error, ownership failure, discovery/selection failure, or connection error. If `BMC_NEW_PASSWORD` or `--factory-reset-first` was set, verify the BMC's current password before retrying. |
-| `3` | A mutating check could not confirm restoration (takes precedence over `1`). Inspect the unrestored summary and verify power, NIC mode, and settings before returning the machine to service. |
+| Exit Code | Meaning                                                                                                                                                                                |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | All executed checks passed (or `--plan` succeeded) with no unrestored changes. Review `Skipped` and `Unsupported` lines before accepting readiness.                                    |
+| `1`       | One or more checks ended in `Fail`, `Unconfirmed`, or `Unreachable`.                                                                                                                   |
+| `2`       | Invalid arguments, input file error, ownership failure, discovery/selection failure, or connection error. If `BMC_NEW_PASSWORD` or `--factory-reset-first` was set, verify the BMC's current password before retrying. |
+| `3`       | A mutating check could not confirm restoration (takes precedence over `1`). Inspect the unrestored summary and verify power, NIC mode, and settings before returning the machine to service. |
 
 ## Implementing Drivers, Rules, and Quirks
 
@@ -193,11 +213,11 @@ unset BMC_NEW_PASSWORD
 
 Start with `bmc-validate --plan` and read-only checks with `RUST_LOG=warn` to see which drivers NICo already selects and where the BMC deviates:
 
-- To inspect `firmware_inventory` entries (which `--plan` omits), check `nico-admin-cli site-explorer drivers <BMC_IP>` (default, JSON, or YAML; CSV omits identity fields) or the non-drive `FirmwareInventory` entries in `bmc-explorer-cli` output (`bmc-validate --only firmware` shows raw driver inventory, which can differ from normalized exploration versions).
+- To inspect `firmware_inventory` entries or manager MAC addresses (which `--plan` omits), check `nico-admin-cli site-explorer drivers <BMC_IP>` (default, JSON, or YAML; CSV omits identity fields) or the non-drive `FirmwareInventory` entries in `bmc-explorer-cli` output (`bmc-validate --only firmware` shows raw driver inventory, which can differ from normalized exploration versions).
 - To inspect raw Redfish responses for a failing endpoint (`curl` prompts for the password when you omit it after `--user`):
 
   ```bash
-  curl --insecure --user '<user>' https://<bmc-ip>/redfish/v1/<resource>
+  curl --insecure --user admin 'https://192.0.2.10/redfish/v1/Systems'
   ```
 
 ### Step 2: Choose the Narrowest Extension Point
@@ -211,18 +231,18 @@ Prefer the smallest change that isolates your hardware's deviation:
    - Register the driver in `drivers!` in `crates/bmc-drivers/src/drivers.rs` with a unique kebab-case wire ID (`<vendor>-<family>-<capability>`).
    - Select the driver in a rule in `crates/bmc-drivers/src/rules.rs`.
 
-For urgent site workarounds before a NICo release, operators can layer a site-local `[[bmc_driver_rules]]` override in site TOML. Refer to [BMC Drivers Configuration](../configuration/bmc-drivers.md#overriding-driver-selection-bmc_driver_rules).
+For urgent site workarounds before a NICo release, operators can layer a site-local `[[bmc_driver_rules]]` override in site TOML. Refer to [Configuring BMC Drivers](../configuration/bmc-drivers.md#overriding-driver-selection).
 
 ### Compiled Rule Matchers and Precedence
 
 Rules in `crates/bmc-drivers/src/rules.rs` do not declare manual priority numbers. `derived_precedence()` computes a rule's tier from the most specific `IdentityField` in its matchers:
 
-| Rank (lowest to highest) | Precedence Tier | `IdentityField` Values Producing This Tier |
-| --- | --- | --- |
-| 1 | `StandardDefault` | Empty matcher list (catch-all) or only version matchers |
-| 2 | `VendorManufacturer` | `ServiceRootVendor`, `ServiceRootOemKey`, `SystemManufacturer`, `ChassisManufacturer` |
-| 3 | `BmcProductManager` | `ServiceRootProduct`, `ManagerModel` |
-| 4 | `ExactSystemIdentity` | `SystemId`, `ManagerId`, `SystemModel`, `SystemSku`, `SystemPartNumber`, `ChassisId`, `ChassisModel`, `ChassisPartNumber` |
+| Rank (lowest to highest) | Precedence Tier       | `IdentityField` Values Producing This Tier                                                                                  |
+| ------------------------ | --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| 1                        | `StandardDefault`     | Empty matcher list (catch-all) or only version matchers                                                                     |
+| 2                        | `VendorManufacturer`  | `ServiceRootVendor`, `ServiceRootOemKey`, `SystemManufacturer`, `ChassisManufacturer`                                       |
+| 3                        | `BmcProductManager`   | `ServiceRootProduct`, `ManagerModel`                                                                                        |
+| 4                        | `ExactSystemIdentity` | `SystemId`, `ManagerId`, `SystemModel`, `SystemSku`, `SystemPartNumber`, `ChassisId`, `ChassisModel`, `ChassisPartNumber`   |
 
 - **Version matchers (`ManagerFirmware`, `SystemBiosVersion`, `FirmwareInventory(id)`)** do not raise a rule's precedence tier on their own, but they add to its matcher count. Version comparisons use `version-compare` (not SemVer).
 - **Tie-breaking:** For each capability independently, the highest precedence tier wins; within the same tier, the rule with the most matchers wins. Two matching rules tied on both tier and matcher count for the same capability fail selection with `SelectionError::Ambiguous`, so ensure narrower rules either match a higher-tier field or carry more matchers.
@@ -314,8 +334,8 @@ Follow these conventions from `crates/bmc-drivers/` and `crates/bmc-platform/` w
 
 - **Delegate to `standard()` and override only deviations.** For capabilities with a compiled standard driver (refer to [Capabilities](../architecture/redfish/bmc_driver_platform.md#capabilities)), implement `fn standard(&self)` and override only the methods where the vendor deviates instead of duplicating standard Redfish logic.
 - **Keep drivers stateless and put shared helpers in the right layer.** Model each driver as a unit struct (`pub(crate) struct ...;`) that receives transport, identity, and quirks through `OpCx`. Place pure no-I/O helpers beside their callers, cross-capability Redfish helpers on `resources::RedfishResourcesExt`, single-capability workflows on `Redfish<Capability>Ext` in `<capability>/support.rs`, and vendor-wide mechanics (such as job creation or staging) in `crates/bmc-drivers/src/<vendor>.rs`.
-- **Use typed `nv-redfish` wrappers and advertised actions.** Navigate resources through `OpCx::service_root()`, `OpCx::system()`, `OpCx::manager()`, and `OpCx::action()` instead of raw `GET`/`POST`/`PATCH` calls or hardcoded URIs. Isolate any firmware-specific URI workaround when firmware refuses discovery reads. If a standard or OEM schema, property, or action is missing, add typed support upstream in `nv-redfish` first (refer to [Upstream `nv-redfish` Changes](#upstream-nv-redfish-changes)).
-- **Make writes idempotent and skip absent optional BIOS attributes.** Check current and pending values before writing (for example, `cx.unstaged_bios_attributes()`) and return `DriverOutcome::complete()` when nothing needs to change. Use `BiosAttribute` optional definitions unless an attribute is required on every target SKU so BMCs that reject unknown attributes do not fail the whole PATCH. Use `cx.fresh()` when a single operation must re-read a resource whose state or ETag changed after a write.
+- **Use typed `nv-redfish` wrappers and advertised actions.** Navigate resources through `OpCx::service_root()`, `OpCx::system()`, `OpCx::manager()`, and `OpCx::action()` instead of raw `GET`/`POST`/`PATCH` calls or hardcoded URIs. Isolate any firmware-specific URI workaround when firmware refuses discovery reads. If a standard or OEM schema, property, or action is missing, add typed support upstream in `nv-redfish` first (refer to [Upstream Redfish Library Changes](#upstream-redfish-library-changes)).
+- **Make writes idempotent and skip absent optional BIOS attributes.** Check current and pending values before writing (for example, `cx.unstaged_bios_attributes(&attributes)`) and return `DriverOutcome::complete()` when nothing needs to change. Use `BiosAttribute` optional definitions unless an attribute is required on every target SKU so BMCs that reject unknown attributes do not fail the whole PATCH. Use `cx.fresh()` when a single operation must re-read a resource whose state or ETag changed after a write.
 - **Declare `reserved_bios_attributes()`.** Every `bios`, `lockdown`, `console`, `boot_order`, or `power` driver that writes BIOS attributes must return those attribute names or patterns from `reserved_bios_attributes()` so user BIOS profiles do not overwrite driver-managed settings.
 - **Return accurate `DriverOutcome` references and leave restarts to callers.** Return `DriverOutcome::complete()` for inline changes or `DriverOutcome::accepted(reference)` wrapping an `OperationReference` (`RedfishTask` or `VendorJob`) for asynchronous work, combining composed writes with `.merge()`. Do not block inside a driver waiting for a host reboot—return the outcome and implement accurate status reads (`status()`, `lockdown`, `console`, `bios`, `boot_order`) so controllers and `bmc-validate` can poll and restart cleanly.
 - **Preserve `PlatformError` contracts.**
@@ -324,13 +344,13 @@ Follow these conventions from `crates/bmc-drivers/` and `crates/bmc-platform/` w
   - Return `PlatformError::LockedDown` when lockdown blocks a write, and `PlatformError::Unsupported` when a sub-operation is unavailable on the platform.
 - **Prefer `Quirk` flags over duplicating drivers.** Express model- or firmware-version deviations as `Quirk` variants in `crates/bmc-platform/src/quirk.rs` checked with `cx.has_quirk(...)` rather than cloning an entire driver.
 
-## Upstream `nv-redfish` Changes
+## Upstream Redfish Library Changes
 
 [nv-redfish](https://github.com/dsx-ai-factory/nv-redfish) is a separate upstream repository that powers Site Explorer reports, hardware health monitoring (`nico-hw-health`), and the BMC Driver Platform transport. Submit typed schema, OEM feature, or quirk changes upstream first and link those pull requests to your NICo hardware-support issue:
 
 1. **Add missing typed resources, actions, or OEM extensions** in `nv-redfish` (gated behind Cargo features such as `oem-ami`, `oem-dell-attributes`, `oem-hpe`, `oem-lenovo`, `oem-nvidia`, and `oem-supermicro` in `nv-redfish/redfish/Cargo.toml`), then enable the feature in `crates/bmc-drivers/Cargo.toml` (and `crates/bmc-platform/Cargo.toml` if exposed in a capability trait).
 1. **Add malformed-document quirks** in the upstream `nv-redfish-quirks` crate (`BmcQuirks::classify()` matches `RootEvidence` against rules in `quirks/src/platform.rs`, with repairs registered in `quirks/src/rules.rs`) and test both affected and unaffected responses.
-1. **Update NICo after the upstream release.** Once upstream publishes the `nv-redfish` release, update `nv-redfish` in the workspace `Cargo.toml` and `Cargo.lock` in the same NICo pull request as your driver, exploration, and test changes.
+1. **Update NICo after the upstream release.** Once upstream publishes the `nv-redfish` release, update `nv-redfish` in the workspace `Cargo.toml` and `Cargo.lock`. If combining the dependency update (`Cargo.toml` / `Cargo.lock`, which counts toward the CI and build toolchain domain) with driver and controller changes would exceed two review domains, land the dependency update in a standalone or stacked pull request first.
 
 <Warning title="No local paths">
 
@@ -348,20 +368,21 @@ Check the deployed NICo tag's `Cargo.toml` and `Cargo.lock` for the exact `libre
 
 Beyond `crates/bmc-drivers/`, check whether the new hardware requires exploration, vendor-classification, or mock updates:
 
-### `BMCVendor`, `HwType`, and State Controllers
+### Vendor Classification, Hardware Types, and State Controllers
 
 - **`BMCVendor` (`crates/bmc-vendor/src/lib.rs`):** For a new vendor, add a variant to `BMCVendor` and extend `From<&str>` and `from_udev_dmi()` as applicable (and `bmc_vendor()` in `crates/redfish/src/libredfish/conv.rs` if any legacy `libredfish` path still touches it).
 - **`HwType` (`crates/bmc-explorer/src/hw/mod.rs`):** For a hardware type with distinct exploration behavior, add a `HwType` variant mapping to `BMCVendor` through `bmc_vendor()` and add a matching module under `crates/bmc-explorer/src/hw/`.
 - **State controllers (`crates/machine-controller/src/handler.rs`):** Prefer expressing hardware deviations through capability traits and `Quirk` flags in `crates/bmc-drivers/` rather than adding new `bmc_vendor().is_*()` branches in state controllers.
 
-### Testing Site Explorer with `bmc-explorer-cli`
+### Testing Site Explorer with the BMC Explorer CLI
 
-Use `bmc-explorer-cli` to exercise the same `BmcEndpointExplorer` report-generation code as Site Explorer against a live BMC without a running NICo deployment or database. **The report writes as JSON to `stdout`**, and diagnostic logs write to `stderr`. Because `bmc-explorer-cli` takes `--password` as an argument, run it only on a trusted test machine:
+Use `bmc-explorer-cli` to exercise the same `BmcEndpointExplorer` report-generation code as Site Explorer against a live BMC without a running NICo deployment or database. **The report writes as JSON to `stdout`**, and diagnostic logs write to `stderr`. Because `bmc-explorer-cli` takes `--password` as a command argument—which other local users may see in process listings—run it only on a trusted test machine:
 
 ```bash
 (
   set -e
-  read -rs -p 'BMC password: ' BMC_PASSWORD && printf '\n'
+  read -rs -p 'BMC password: ' BMC_PASSWORD
+  printf '\n'
   cargo build -p bmc-explorer-cli
   cargo run -q -p bmc-explorer-cli -- \
     --username admin \
@@ -389,7 +410,7 @@ A BMC mock is optional but strongly recommended for a new vendor or a platform w
 
 1. Pass `bmc-validate --validate` to `nico-ready` (exit code `0`) without `--driver` pins, review any `Skipped`/`Unsupported` checks, and confirm `bmc-explorer-cli` produces the expected `EndpointExplorationReport`.
 1. When possible, validate affected lifecycle transitions through a running NICo deployment with `bmc_backend = "drivers"`—including paths the standalone validator does not exercise, such as firmware flashing and host Secure Boot disablement—along with ingestion, boot order, SOL, lockdown, credential rotation, instance lifecycle, and reprovisioning. Refer to [Quick Start Guide](../getting-started/quick-start.md), [Ingesting Hosts](../provisioning/ingesting-hosts.md), [Managed Host State Diagrams](../architecture/state_machines/managedhost.md), [DPU Lifecycle Management](../dpu-management/dpu-lifecycle-management.md), and [Firmware Updates](../operations/firmware-updates.md).
-1. Follow the [contribution process](https://github.com/dsx-ai-factory/infra-controller/blob/main/CONTRIBUTING.md) and [pull request scope](https://github.com/dsx-ai-factory/infra-controller/blob/main/AGENTS.md#pull-request-scope): keep each code pull request within two review domains, put the [Hardware Compatibility List](../hcl.md) update and other documentation in a separate pull request, link related pull requests, the agreed issue, and upstream `nv-redfish` releases, and sign off and cryptographically sign every commit.
+1. Follow the [contribution process](https://github.com/dsx-ai-factory/infra-controller/blob/main/CONTRIBUTING.md) and [pull request scope](https://github.com/dsx-ai-factory/infra-controller/blob/main/AGENTS.md#pull-request-scope): keep each code pull request within two review domains (use a standalone or stacked pull request when dependency updates and code changes span more than two domains), put the [Hardware Compatibility List](../hcl.md) update and other documentation in a separate pull request, link related pull requests, the agreed issue, and upstream `nv-redfish` releases, and sign off and cryptographically sign every commit.
 
 Include the following evidence in the pull request:
 
@@ -433,7 +454,7 @@ crates/
 
 </Warning>
 
-### Legacy `libredfish` Structure
+### Legacy Client Structure
 
 In the legacy [libredfish](https://github.com/dsx-ai-factory/libredfish) repository:
 
@@ -442,14 +463,15 @@ In the legacy [libredfish](https://github.com/dsx-ai-factory/libredfish) reposit
 - `libredfish/src/<vendor>.rs` implements the monolithic `Redfish` trait per vendor (`machine_setup`, `lockdown`, `set_boot_order_dpu_first`, `setup_serial_console`, `change_password`, and polling methods).
 - `crates/redfish/src/libredfish/conv.rs` maps `RedfishVendor` to NICo's `BMCVendor` enum.
 
-### Debugging Legacy `libredfish` Operations with `nico-admin-cli redfish`
+### Debugging Legacy Operations with the Admin CLI
 
-To exercise a legacy `libredfish` operation directly against a BMC on a trusted test machine (for example, when comparing behavior against `bmc-validate`):
+To exercise a legacy `libredfish` operation directly against a BMC (for example, when comparing behavior against `bmc-validate`), run `nico-admin-cli redfish` only on a trusted test machine—it passes `--password` as a command argument that other local users may see in process listings:
 
 ```bash
 (
   set -e
-  read -rs -p 'BMC password: ' BMC_PASSWORD && printf '\n'
+  read -rs -p 'BMC password: ' BMC_PASSWORD
+  printf '\n'
   cargo build -p nico-admin-cli
 
   # Example direct Redfish calls through nico-admin-cli (legacy libredfish client)

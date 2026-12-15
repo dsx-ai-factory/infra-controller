@@ -11,17 +11,21 @@ Field importance levels:
 
 > For vendor coverage and response payload examples, refer to the [DSX OEM Redfish APIs spreadsheet](https://docs.google.com/spreadsheets/d/1iUz1mDv3pcylVgiawx8VBx9G-9vVKAzkMyeQAeGbc0U/edit?gid=0#gid=0).
 
-<Note>
+<Warning title="libredfish deprecation">
 
-References to `libredfish` describe NICo's deprecated compatibility backend. For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For backend configuration, refer to [BMC Drivers Configuration](../../configuration/bmc-drivers.md).
+NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the BMC Driver Platform. Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
 
-</Note>
+Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. For hardware qualification, refer to [Adding Support for New Hardware](../../development/new_hardware_support.md).
+
+</Warning>
+
+For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For migration steps, refer to [Configuring BMC Drivers](../../configuration/bmc-drivers.md).
 
 ---
 
 ## Service Root
 
-**Code**: `get_service_root()` in `libredfish`; `anonymous_service_root()` and `probe_bmc_vendor()` in `crates/site-explorer/src/redfish.rs`
+**Code**: `get_service_root()` in `libredfish`; `anonymous_service_root()` in `crates/site-explorer/src/redfish.rs` and `resolve_redfish_vendor()` in `crates/site-explorer/src/bmc_endpoint_explorer.rs` for automatic discovery; `probe_bmc_vendor()` for the standalone authenticated admin call
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
@@ -31,7 +35,9 @@ References to `libredfish` describe NICo's deprecated compatibility backend. For
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `Vendor` | Required | Vendor detection — determines all vendor-specific behavior |
+| `Vendor` | Optional | Vendor detection and rule matching when present; supported power shelves can omit `Vendor` and `Product` |
+| `Product` | Optional | Platform and product identification (for example, BlueField and NVIDIA OpenBMC systems) |
+| `Oem` | Optional | Recognized OEM keys (for example, `Ami`, `Dell`, `Nvidia`) used for vendor detection and driver selection |
 | `Systems` | Required | Link to systems collection |
 | `Managers` | Required | Link to managers collection |
 | `Chassis` | Required | Link to chassis collection |
@@ -54,7 +60,7 @@ References to `libredfish` describe NICo's deprecated compatibility backend. For
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `SerialNumber` | **Critical** | Machine ID generation using the DMI hash. Pairing fails without it. |
+| `SerialNumber` | **Critical** | Used for machine identity and DPU-host pairing when present. NICo can use a recognized DPU product chassis serial when the system serial is unavailable. |
 | `Id` | Required | DPU detection (checks for "bluefield" substring) |
 | `PowerState` | Required | Health reporting, preingestion state validation. Values: On, Off, PoweringOn, PoweringOff, Paused, Reset |
 | `Boot.BootOrder` | Required | Boot order reporting and verification |
@@ -127,7 +133,7 @@ References to `libredfish` describe NICo's deprecated compatibility backend. For
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `Id` | **Critical** | System classification: "Card1"=DPU, "powershelf"=power shelf, "mgx_nvswitch_0"=NVSwitch, "Chassis_0"=GB200 |
-| `SerialNumber` | **Critical** | Fallback for system serial (DPU uses Chassis/Card1 serial). Power shelf/switch IDs. Whitespace trimmed. |
+| `SerialNumber` | **Critical** | Fallback for system serial (including DPU `Card1` and recognized BlueField-4 product chassis serials when the primary system serial is unavailable). Power shelf/switch IDs. Whitespace trimmed. |
 | `PartNumber` | Required | BlueField DPU identification by part number (for example, `900-9d3b6` or `SN37B36732`) |
 | `NetworkAdapters` | Required | Link to network adapters collection for DPU identification |
 | `Model` | Recommended | Model identification. GB200: Assembly checked for "GB200 NVL" model. |

@@ -98,4 +98,4 @@ NICo uses Redfish to manage host and DPU BMCs. Some platforms also require direc
 
 For a complete list of Redfish endpoints and required response fields, refer to the [Redfish Endpoints Reference](../../architecture/redfish/endpoints_reference.md) page.
 
-To test compiled drivers on isolated hardware, refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate). To verify site rules, credentials, and proxy routing before rollout, refer to [BMC Drivers Configuration](../../configuration/bmc-drivers.md).
+To test compiled drivers on isolated hardware, refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate). To verify site rules, credentials, and proxy routing before rollout, refer to [Configuring BMC Drivers](../../configuration/bmc-drivers.md).

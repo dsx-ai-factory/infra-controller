@@ -196,7 +196,7 @@ navigation:
           slug: flow-component-managers
         - page: RMS Configuration
           path: configuration/rms.md
-        - page: BMC Drivers Configuration
+        - page: BMC Drivers
           path: configuration/bmc-drivers.md
 
     - section: Operations (Day 2)
