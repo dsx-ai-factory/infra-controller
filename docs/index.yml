@@ -267,6 +267,9 @@ navigation:
               path: decommissioning/power-shelves.md
         - page: Network Isolation
           path: manuals/network_isolation.md
+        - page: IPv6 Customer Guide
+          path: manuals/networking/ipv6.md
+          slug: ipv6-customer-guide
         - page: Network Security Groups
           path: manuals/networking/network_security_groups.md
         - page: Machine Identity KEK Rotation
