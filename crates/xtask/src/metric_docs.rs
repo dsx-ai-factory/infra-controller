@@ -43,12 +43,11 @@
 //! match is not meaningful. Cataloguing those precisely wants the events
 //! registry from #3221; until then they stay documented by scrape-and-retain.
 //!
-//! Observable gauges registered directly on a meter
-//! (`meter.u64_observable_gauge("carbide_...").with_description("...")`) are
-//! checked the same way, because a gauge exports its name and description
-//! verbatim. A gauge whose name is built at runtime (`format!(...)`, a variable)
-//! cannot be read from source and stays documented by scrape-and-retain; a
-//! `carbide_` gauge without a string-literal `with_description` is an error.
+//! Observable gauges registered directly on a meter with a literal `carbide_`
+//! name are checked the same way. The same builder chain needs a string literal
+//! in `with_description`. A unit adds a suffix to the exported name that this
+//! gate does not derive, so a gauge that sets `with_unit` is an error. Gauges
+//! with runtime-built names (`format!(...)`, a variable) use scrape-and-retain.
 
 use std::path::{Path, PathBuf};
 
@@ -201,7 +200,7 @@ fn collect(dir: &Path, repo_root: &Path, out: &mut Vec<DeclaredMetric>) -> eyre:
         // crates lives in neither), so `#[metric(` is a trigger of its own.
         if !src.contains("#[event(")
             && !src.contains("#[metric(")
-            && !src.contains("_observable_gauge(")
+            && !src.contains("_observable_gauge")
         {
             continue;
         }
@@ -253,6 +252,13 @@ impl GaugeVisitor<'_> {
         let Some(name) = str_arg(chain[pos]).filter(|name| name.starts_with("carbide_")) else {
             return Ok(());
         };
+        if chain[..pos].iter().any(|call| call.method == "with_unit") {
+            bail!(
+                "{}: observable gauge `{name}` sets `with_unit(...)`, which adds a suffix to its \
+                 exported name that the metric-docs gate does not derive",
+                self.source.display(),
+            );
+        }
         let Some(describe) = chain[..pos]
             .iter()
             .find(|call| call.method == "with_description")
@@ -264,6 +270,16 @@ impl GaugeVisitor<'_> {
                 self.source.display(),
             );
         };
+        if let Some(previous) = self.out.iter().find(|metric| metric.name == name) {
+            if previous.kind == "gauge" && previous.describe.as_deref() == Some(describe.as_str()) {
+                return Ok(());
+            }
+            bail!(
+                "conflicting declarations for metric `{name}` in {} and {}",
+                previous.source.display(),
+                self.source.display(),
+            );
+        }
         self.out.push(DeclaredMetric {
             name,
             kind: "gauge",
@@ -282,7 +298,13 @@ impl<'ast> Visit<'ast> for GaugeVisitor<'_> {
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        if !has_cfg_test(&item.attrs) {
+        let is_test = item.attrs.iter().any(|attr| {
+            attr.path()
+                .segments
+                .last()
+                .is_some_and(|segment| segment.ident == "test")
+        });
+        if !has_cfg_test(&item.attrs) && !is_test {
             syn::visit::visit_item_fn(self, item);
         }
     }
@@ -871,9 +893,10 @@ mod tests {
     }
 
     /// Directly registered `carbide_` gauges are collected with their
-    /// `with_description`, whether registered in a free fn or an impl method.
-    /// Runtime-built names cannot be read from source and are left to
-    /// scrape-and-retain, and `#[cfg(test)]` registrations are fixtures.
+    /// `with_description`, whether registered in a free fn or an impl method,
+    /// and a gauge registered twice yields one row. Runtime-built names cannot
+    /// be read from source and are left to scrape-and-retain, and `#[cfg(test)]`
+    /// and `#[test]` registrations are fixtures.
     #[test]
     fn observable_gauges_are_collected() {
         let metrics = gauges(
@@ -885,8 +908,20 @@ mod tests {
                     .with_callback(|_| {})
                     .build();
                 meter
+                    .u64_observable_gauge("carbide_free_fn_count")
+                    .with_description("Number of free fn things")
+                    .build();
+                meter
                     .u64_observable_gauge(format!("{prefix}_runtime_count"))
                     .with_description("Number of runtime things")
+                    .build();
+            }
+
+            #[test]
+            fn standalone_fixture(meter: Meter) {
+                meter
+                    .u64_observable_gauge("carbide_standalone_fixture_count")
+                    .with_description("Number of standalone fixtures")
                     .build();
             }
 
@@ -930,8 +965,9 @@ mod tests {
         );
     }
 
-    /// A `carbide_` gauge whose description cannot be read is an error, not a
-    /// row with an empty Description column.
+    /// A `carbide_` gauge is an error rather than a wrong row when its
+    /// description cannot be read, when a unit suffixes its exported name, or
+    /// when two registrations of the name disagree on the description.
     #[test]
     fn observable_gauge_without_literal_description_fails_closed() {
         for src in [
@@ -940,6 +976,23 @@ mod tests {
                 meter
                     .u64_observable_gauge("carbide_dynamic_count")
                     .with_description(format!("Number of {kind}"))
+                    .build();
+            }"#,
+            r#"fn f(meter: Meter) {
+                meter
+                    .f64_observable_gauge("carbide_wait")
+                    .with_description("Wait time")
+                    .with_unit("s")
+                    .build();
+            }"#,
+            r#"fn f(meter: Meter) {
+                meter
+                    .u64_observable_gauge("carbide_twice_count")
+                    .with_description("Number of things")
+                    .build();
+                meter
+                    .u64_observable_gauge("carbide_twice_count")
+                    .with_description("Number of other things")
                     .build();
             }"#,
         ] {
@@ -959,7 +1012,7 @@ mod tests {
             r#"
             fn register(meter: Meter) {
                 meter
-                    .u64_observable_gauge("carbide_gauge_only_count")
+                    .u64_observable_gauge /* current count */ ("carbide_gauge_only_count")
                     .with_description("Number of gauge-only things")
                     .build();
             }
