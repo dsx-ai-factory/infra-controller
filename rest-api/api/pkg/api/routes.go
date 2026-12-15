@@ -1253,6 +1253,12 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewDeleteSkuHandler(dbSession, scp),
 		},
 		{
+			// Rack ID `task` would otherwise match `/rack/task/:id`.
+			Path:    apiPathPrefix + "/rack/task/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackFirmwareStateHandler(dbSession, scp).ForRack("task"),
+		},
+		{
 			// `/rack/task/power` preserves the inventory rack ID `task` before
 			// `/rack/task/:id` and `/rack/:id/power` can capture it. `power`
 			// is not a task UUID, so valid task lookups still use their route.
@@ -1483,6 +1489,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/rack/:id/power",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateRackPowerStateHandler(dbSession, tc, scp, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/rack/:id/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetRackFirmwareStateHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/rack/:id/firmware",

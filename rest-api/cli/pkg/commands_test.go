@@ -2629,30 +2629,47 @@ func testNewAppArrayEnumHelp(t *testing.T) {
 	}
 }
 
-// testNewAppFirmwareCommands proves the generated getter is executable and
-// renders nested firmware evidence, without changing the existing update command.
+// testNewAppFirmwareCommands proves the generated getters render nested
+// firmware evidence while the existing update commands still send PATCH.
 func testNewAppFirmwareCommands(t *testing.T) {
 	const siteID = "550e8400-e29b-41d4-a716-446655440000"
 	for _, tc := range []struct {
-		name                          string
+		name, id, wantPath            string
 		command, flags                []string
 		method, query, body, response string
 	}{
 		{
 			// The default output must retain populated nested firmware evidence.
 			name: "read populated firmware", command: []string{"tray", "firmware-state", "get"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
 			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
 			response: `{"id":"tray-01","type":"Compute","rackId":"rack-01","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}`,
 		},
 		{
 			// Empty lists and their availability errors must survive CLI output.
 			name: "read empty firmware", command: []string{"tray", "firmware-state", "get"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
 			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodGet, query: "siteId=" + siteID,
 			response: `{"id":null,"type":"NVSwitch","rackId":null,"actual":{"source":null,"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":"NotLinked"}}`,
 		},
 		{
 			// The existing update alias still dispatches PATCH with a body at the same URL.
 			name: "update firmware", command: []string{"tray", "firmware"},
+			id: "tray-01", wantPath: "/v2/org/test-org/nico/tray/tray-01/firmware",
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
+			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
+		},
+		{
+			// Opaque rack IDs and nested firmware must survive the generated command unchanged.
+			name: "read populated rack firmware", command: []string{"rack", "firmware-state", "get"},
+			id: "Rack/A%2F+", wantPath: "/v2/org/test-org/nico/rack/Rack%2FA%252F+/firmware",
+			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":"Rack/A%2F+","actual":{"total":1,"reporting":1,"unsupported":0,"unavailable":0},"desired":{"total":1,"reporting":0,"unsupported":1,"unavailable":0},"operations":{"tasks":[],"tasksError":null},"components":[{"id":"tray-01","type":"Compute","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}]}`,
+		},
+		{
+			// Adding the rack getter must not replace the existing firmware update alias.
+			name: "update rack firmware", command: []string{"rack", "firmware"},
+			id: "rack-01", wantPath: "/v2/org/test-org/nico/rack/rack-01/firmware",
 			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
 			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
 		},
@@ -2662,8 +2679,9 @@ func testNewAppFirmwareCommands(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				assert.Equal(t, tc.method, r.Method)
-				assert.Equal(t, "/v2/org/test-org/nico/tray/tray-01/firmware", r.URL.Path)
+				assert.Equal(t, tc.wantPath, r.URL.EscapedPath())
 				assert.Equal(t, tc.query, r.URL.RawQuery)
+				assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
 				body, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
 				if tc.body == "" {
@@ -2695,7 +2713,7 @@ func testNewAppFirmwareCommands(t *testing.T) {
 			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token"}
 			args = append(args, tc.command...)
 			args = append(args, tc.flags...)
-			args = append(args, "tray-01")
+			args = append(args, tc.id)
 
 			output := captureStdout(t, func() { err = app.Run(args) })
 
