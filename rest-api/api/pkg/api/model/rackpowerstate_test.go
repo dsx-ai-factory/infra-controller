@@ -165,9 +165,9 @@ func TestAPIRackPowerState_FromProto(t *testing.T) {
 				assert.Equal(t, []string{firstTaskID, secondTaskID, unreferencedTaskID},
 					[]string{got.Operations.Tasks[0].ID, got.Operations.Tasks[1].ID, got.Operations.Tasks[2].ID})
 				assert.Equal(t, cutil.GetPtr(rackID), got.Operations.Tasks[1].RackID)
-				assert.Equal(t, []APIPowerTaskTargetGroup{{Type: "PowerShelf", ComponentIDs: []string{"recorded-shelf"}}}, got.Operations.Tasks[1].Targets)
+				assert.Equal(t, []APITaskTargetGroup{{Type: "PowerShelf", ComponentIDs: []string{"recorded-shelf"}}}, got.Operations.Tasks[1].Targets)
 				assert.Nil(t, got.Operations.Tasks[1].TargetsError)
-				assert.Equal(t, []APIPowerTaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"removed-member"}}}, got.Operations.Tasks[2].Targets)
+				assert.Equal(t, []APITaskTargetGroup{{Type: "Compute", ComponentIDs: []string{"removed-member"}}}, got.Operations.Tasks[2].Targets)
 				task := got.Operations.Tasks[0]
 				assert.Equal(t, APIPowerTaskRelevance("Unknown"), task.Relevance)
 				assert.Equal(t, "Pending", task.Status)

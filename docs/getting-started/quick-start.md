@@ -581,8 +581,7 @@ DPF stack                  (default; --skip-dpf to opt out: argo-cd, kamaji, NFD
                             NICO_DPF_SRC override installs an operator-managed
                             checkout instead - see docs/manuals/dpf.md)
 rack-manager (RMS)         (default; --skip-rms to opt out - pinned nv-rms submodule, mTLS
-                            via vault-nico-issuer, or site-issuer with --skip-vault,
-                            rms database on nico-pg-cluster)
+                            via site-issuer, rms database on nico-pg-cluster)
 nico-prereqs               (this Helm chart - nico-system namespace)
 NICo Core                  (../helm - nico-core.yaml values)
 NICo REST                  (../helm/rest/nico-rest)

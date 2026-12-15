@@ -596,7 +596,59 @@ paths:
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/GenericHttpError'
         '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+    patch:
+      summary: Update current Tenant default routing profile
+      operationId: update-current-tenant-routing-profile
+      tags:
+        - Tenant
+      description: |-
+        Change the current Tenant's default VPC routing profile at one Site. Requires `TENANT_ADMIN` authorization and effective TargetedInstanceCreation for this Tenant at the requested Site.
+
+        A Tenant can select only a profile whose access tier is numerically greater than or equal to that of its current default routing profile; otherwise, the request fails with 403. Unset tiers count as zero. After a Tenant moves to a numerically higher tier (lower access level), it cannot select broader profiles (those with lower numeric access tiers) for its default or for new VPCs. Only the Provider can restore a broader default.
+
+        The Tenant must have no active FNN VPCs when changing the profile.
+
+        If Core accepts the update but the permitted profiles cannot then be retrieved, the request fails with the retrieval error, and its message states that the default was updated.
+
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantRoutingProfileUpdateRequest'
+      responses:
+        '200':
+          description: Updated default and permitted routing profiles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantRoutingProfile'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The Tenant has active FNN VPCs or changed concurrently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          description: The request failed or Core returned an invalid acknowledgement. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: Core or the Site Agent is unavailable. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: The request exceeded its time budget. A submitted update may still commit; retrieve the Tenant routing profile before another request.
           $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/tenant/account':
     parameters:
@@ -782,6 +834,105 @@ paths:
                   tenantOrg: rf43bbtnb9c5
       tags:
         - Tenant Account
+  '/v2/org/{org}/nico/tenant/{tenantId}/routing-profile':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the caller's Org
+        schema:
+          type: string
+      - name: tenantId
+        in: path
+        required: true
+        description: ID of the Tenant
+        schema:
+          type: string
+          format: uuid
+    get:
+      summary: Retrieve VPC routing profiles for a Tenant
+      operationId: get-tenant-routing-profile
+      description: |-
+        Retrieve a Tenant's default and permitted VPC routing profiles at a registered Site with native networking enabled.
+        A `TENANT_ADMIN` can read its own Tenant's profile at a Site the Tenant can access. A `PROVIDER_ADMIN` or `PROVIDER_VIEWER` can read a Tenant's profile when the Provider owns the Site and the Tenant has a Ready account with that Provider. When a user with `TENANT_ADMIN` and a Provider role reads the org's own Tenant, the Provider rule applies if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the `TENANT_ADMIN` rule applies.
+        The result includes alternatives only when the Tenant has effective TargetedInstanceCreation at the Site.
+      tags:
+        - Tenant
+      parameters:
+        - schema:
+            type: string
+            format: uuid
+          name: siteId
+          in: query
+          required: true
+          description: ID of the Site whose routing profiles to retrieve
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantRoutingProfile'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+    patch:
+      summary: Update Tenant default routing profile
+      operationId: update-tenant-routing-profile
+      tags:
+        - Tenant
+      description: |-
+        Change the Tenant's default VPC routing profile at one Site.
+
+        The Tenant must have no active FNN VPCs when changing the profile.
+
+        If the Tenant has effective TargetedInstanceCreation at the Site, the response lists its permitted profiles, which are retrieved after the update. If Core accepts the update but they cannot be retrieved, the request fails with the retrieval error, and its message states that the default was updated. Otherwise, the response lists only the new default.
+
+        A `TENANT_ADMIN` can update its own Tenant by UUID under the same privilege and profile restrictions as [the current Tenant endpoint](#tag/Tenant/operation/update-current-tenant-routing-profile).
+        A `PROVIDER_ADMIN` can update a Tenant with a Ready account linked to the Provider that owns the Site. When a user with both `TENANT_ADMIN` and `PROVIDER_ADMIN` updates the org's own Tenant, the `PROVIDER_ADMIN` rule applies if the Provider owns the Site and has a Ready account with that Tenant; otherwise, the `TENANT_ADMIN` restrictions apply. The Site must be Registered with native networking enabled.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TenantRoutingProfileUpdateRequest'
+      responses:
+        '200':
+          description: Updated default and permitted routing profiles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TenantRoutingProfile'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '412':
+          description: The Tenant has active FNN VPCs or changed concurrently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          description: The request failed or Core returned an invalid acknowledgement. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: Core or the Site Agent is unavailable. If the update was submitted, it may have committed; retrieve the Tenant routing profile before another request.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: The request exceeded its time budget. A submitted update may still commit; retrieve the Tenant routing profile before another request.
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/tenant/account/{accountId}':
     parameters:
       - schema:
@@ -4106,6 +4257,156 @@ paths:
           in: query
           name: orderBy
           description: Ordering for pagination query; defaults to `CREATED_ASC`
+  '/v2/org/{org}/nico/site/routing-profile':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the caller organization
+        schema:
+          type: string
+    get:
+      summary: List named VPC routing profiles
+      operationId: get-all-site-routing-profile-definition
+      tags:
+        - Site
+      description: |-
+        Retrieve all configured routing profiles at the Site specified by `siteId` that the caller is eligible to view.
+
+        Org must have an Infrastructure Provider or Tenant entity. Providers require `PROVIDER_ADMIN` or `PROVIDER_VIEWER` authorization and must own the selected Site.
+        Tenants must have effective TargetedInstanceCreation at that Site and a Tenant Account with the Infrastructure Provider owning the selected Site. Tenant users must have authorization role with TENANT_ADMIN suffix.
+
+        Tenant access is bounded by the access tier of their own default routing profile on the selected Site. An unset access tier is treated as zero for authorization.
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of Site
+          schema:
+            type: string
+            format: uuid
+        - name: internal
+          in: query
+          description: True selects internal profiles; false selects external profiles. Omission includes both. An unset configured value is treated as false.
+          schema:
+            type: boolean
+        - name: minimumAccessTier
+          in: query
+          description: Inclusive minimum access tier. Lower numbers confer broader access. An unset configured tier is zero; tenants cannot query below their default tier.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            maximum: 4294967295
+        - name: pageNumber
+          in: query
+          description: One-indexed page number
+          schema:
+            $ref: '#/components/schemas/PageNumber'
+            default: 1
+        - name: pageSize
+          in: query
+          description: Number of profiles per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: orderBy
+          in: query
+          description: Sort profiles by their exact configured name before pagination
+          schema:
+            type: string
+            enum:
+              - NAME_ASC
+              - NAME_DESC
+            default: NAME_ASC
+      responses:
+        '200':
+          description: Full configured routing profile definitions
+          headers:
+            X-Pagination:
+              description: JSON pagination metadata including pageNumber, pageSize, total, and orderBy
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SiteRoutingProfileDefinition'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '409':
+          description: The Site's routing profiles changed during the query. Retry the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/site/routing-profile/{profileName}':
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: Name of the caller organization
+        schema:
+          type: string
+      - name: profileName
+        in: path
+        required: true
+        description: Lowercase REST name for a built-in profile or the exact configured name for a custom profile.
+        schema:
+          type: string
+          minLength: 1
+    get:
+      summary: Retrieve a named VPC routing profile
+      operationId: get-site-routing-profile-definition
+      tags:
+        - Site
+      description: |-
+        Retrieve a full configured routing profile by name. URL-encode reserved characters in `profileName` when building the request path.
+
+        Org must have an Infrastructure Provider or Tenant entity. Providers require `PROVIDER_ADMIN` or `PROVIDER_VIEWER` authorization and must own the selected Site. Tenants must have effective TargetedInstanceCreation at that Site and a Tenant Account with the Infrastructure Provider
+        owning the selected Site. Tenant users must have authorization role with `TENANT_ADMIN` suffix.
+
+        Tenant access is bounded by the access tier of the Tenant's default routing profile on the selected Site. A Tenant cannot retrieve a profile whose access tier is numerically lower than that of its default profile. An unset access tier is treated as zero for authorization.
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of Site
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Full configured routing profile definition
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SiteRoutingProfileDefinition'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/vpc/{vpcId}/routing-profile':
     parameters:
       - schema:
@@ -5402,13 +5703,24 @@ paths:
       summary: Replace all Expected Machines
       operationId: replace-all-expected-machine
       description: |-
-        Replace the complete Expected Machine set for one Site. Entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
+        Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
 
         For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
         Every entry must use the top-level `siteId`. BMC MAC addresses and chassis serial numbers must be unique within the replacement set. Referenced SKUs must exist at the Site.
 
         Org must have an Infrastructure Provider entity and the caller must have Provider Admin access, or the caller must be a Tenant Admin with effective `TargetedInstanceCreation` access to the Site.
+      parameters:
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       requestBody:
         required: true
         content:
@@ -5425,12 +5737,24 @@ paths:
                 items:
                   $ref: '#/components/schemas/ExpectedMachine'
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete replacement is rejected before mutation because it would also replace pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: >-
+            The entire replacement is rejected without changing the expected inventory.
+            When the removal guard applies, an omitted BMC MAC can block removal if a machine
+            owns an interface with that MAC or an explored endpoint exists at an address
+            currently assigned to such an interface.
+            In that case the response lists up to 10 blocking BMC MACs and gives the total count
+            if there are more. Other failed preconditions, such as a DPU loopback reservation
+            conflict, also reject the entire replacement.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
     delete:
@@ -5450,16 +5774,35 @@ paths:
           in: query
           required: true
           description: ID of the Site whose Expected Machines should be deleted
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       responses:
         '204':
           description: All Expected Machines deleted successfully
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete deletion is rejected before mutation because it would also delete pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: >-
+            No expected machines are deleted. When the removal guard applies, a BMC MAC
+            blocks removal if a machine owns an interface with that MAC or an explored
+            endpoint exists at an address currently assigned to such an interface.
+            The response lists up to 10 blocking BMC MACs and gives the total count if there are more.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
   '/v2/org/{org}/nico/expected-machine/label/key':
@@ -5748,19 +6091,38 @@ paths:
         Infrastructure Provider must own the Expected Machine.
 
         Alternatively, Tenant Admins with `TargetedInstanceCreation` capability can also delete Expected Machines if they have an account with the Site's Infrastructure Provider.
-      parameters: []
+      parameters:
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       responses:
         '204':
           description: Expected Machine deleted successfully
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
           description: An Expected Inventory mutation requiring exclusive access is already in progress for the same Site. This Expected Machine deletion is rejected before data is mutated and can be retried. Exclusive access is required for complete inventory replacements or deletions, batch Expected Machine creation, and batch Expected Machine updates that set chassis serial numbers. An earlier unconfirmed batch creation also blocks deletion of its reserved machine IDs. Wait for batch reconciliation before retrying those IDs.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: >-
+            The expected machine is not deleted. When the removal guard applies, removal is
+            blocked if a machine owns an interface with its BMC MAC or an explored endpoint
+            exists at an address currently assigned to such an interface.
+            The response lists the blocking BMC MAC.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
   '/v2/org/{org}/nico/expected-machine/batch':
@@ -18656,6 +19018,71 @@ paths:
         in: path
         required: true
         description: Component ID or component MAC address
+    get:
+      summary: Get Tray firmware state
+      operationId: get-tray-firmware-state
+      description: |-
+        Read live installed firmware, effective expected firmware, recorded Core actions, and outstanding Flow firmware tasks for a compute tray, NVLink switch, or power shelf. Accepts the same component ID or BMC/PMC MAC selector as tray inventory. This request does not start an update.
+
+        Org must have an Infrastructure Provider entity. User must have the Provider Admin role in that Org. The Site must belong to that Provider and have the `flow` capability enabled.
+
+        Each section is collected independently. Installed versions, effective expectations, saved requests, backend jobs, and task status can describe different instants. They do not establish whole-update completion, which image is active or staged, or a universal compliance verdict. A `Running` Flow task does not prove hardware dispatch or correlate to a Core action. A failed Core RPC makes all three Core sections unavailable, while Flow tasks remain independently available.
+
+        All response fields are present. Null indicates unavailable or inapplicable information as documented on each field. Successful empty collections are arrays; unavailable evidence has an explicit read error. An unimplemented Core read or absent evidence reports `Unsupported` in the affected sections. Core read timeouts report `DeadlineExceeded`. Other Core read failures, including permission denials and unavailable dependencies, report `ReadFailed`; a permission denial alone does not identify an older Core. A wrong component identity or entry count in Core's top-level reply reports `InvalidResponse`. An explicit unimplemented-method response from Flow or the site-agent proxy returns HTTP 501; a site worker that cannot execute the proxy workflow can instead time out.
+
+        Component and rack IDs are external inventory identifiers. A tray can be read by MAC before it has a managed component ID. Task targets use retained inventory, including soft-deleted rows, at read time; they are not historical copies saved with the task. Internal hardware UUIDs are never substituted for external IDs. Unavailable target identities set the task's `rackId` and `targets` to null with a `targetsError`, while preserving the task's other fields.
+
+        Tray tasks include only recorded membership within the tray's current rack; firmware work on a shelf does not imply work on other rack members. After a successful task-store read, more than 256 outstanding firmware tasks across that rack makes `operations.tasks` unavailable with `tasksError: LimitExceeded`, before filtering for this tray. For selected tasks waiting for admission, the separate waiting-context limit is 256 nonterminal tasks of all types across the rack; exceeding it sets `waitingContext.error: LimitExceeded` while retaining the firmware tasks.
+
+        Flow limits the encoded proxy response to 1,991,680 bytes, independently of HTTP response size. On overflow, it first removes populated waiting references, then successful external target identities, then the complete task section, reporting `LimitExceeded` at each affected section. Existing errors in retained sections are preserved and target selections are never truncated. If the remaining response still exceeds the allowance, the request fails with HTTP 429.
+      parameters:
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site that owns the tray.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Tray firmware state, including independently unavailable sections.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TrayFirmwareState'
+        '400':
+          description: The Org has no Infrastructure Provider, the site selector is invalid, missing, or names a site that does not exist, the component selector is empty or malformed, or the selected component type does not support firmware state reads.
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: No tray matches the component ID or MAC address.
+          $ref: '#/components/responses/GenericHttpError'
+        '412':
+          description: Flow is disabled for the Site, or the selector matches multiple trays.
+          $ref: '#/components/responses/GenericHttpError'
+        '429':
+          description: Request throttling, or the encoded Flow response still exceeds its allowance after the task section is removed. Retrying may resolve throttling, but an unchanged oversized response requires reducing the returned data.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Internal or dependency failure.
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: Flow or the site-agent proxy explicitly reports that the firmware state method is unimplemented.
+          $ref: '#/components/responses/GenericHttpError'
+        '502':
+          description: Flow returned a response without tray firmware state.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: Flow or inventory reports an Unavailable status. Other connection failures can return HTTP 500.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: The Flow inventory read or proxy execution reached its deadline, or the REST caller stopped waiting. A deadline in an independently collected section can instead appear as a read error in an HTTP 200 response.
+          $ref: '#/components/responses/GatewayTimeoutError'
+      tags:
+        - Tray
     patch:
       summary: Firmware update a Tray
       operationId: firmware-update-tray
@@ -23908,10 +24335,29 @@ components:
           deprecated: true
           readOnly: true
           description: Deprecated in favor of TenantAccount.siteCapabilities. On GET `/tenant/current`, the property is present and true only when every Ready Tenant Account enables TargetedInstanceCreation and no Tenant Site explicitly disables it; otherwise it is omitted. It is also omitted from embedded TenantSummary objects.
+    TenantRoutingProfileUpdateRequest:
+      title: TenantRoutingProfileUpdateRequest
+      type: object
+      description: Change a Tenant's default VPC routing profile at one Site
+      properties:
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site at which to change the Tenant's default routing profile. Must be a Registered Site with native networking enabled, owned by the Infrastructure Provider of the Tenant Account.
+        defaultRoutingProfile:
+          type: string
+          minLength: 1
+          description: Site-configured profile name, such as a `name` returned by GET `/site/routing-profile`. The values `external`, `internal`, and `privileged-internal` map to the Site profiles `EXTERNAL`, `INTERNAL`, and `PRIVILEGED_INTERNAL`, and the response returns those profiles in the lowercase REST spelling. Cannot be cleared.
+      required:
+        - siteId
+        - defaultRoutingProfile
+      example:
+        siteId: 497f6eca-6276-4993-bfeb-53cbbbba6f08
+        defaultRoutingProfile: internal
     TenantRoutingProfile:
       title: TenantRoutingProfile
       type: object
-      description: Site-scoped VPC routing profiles available to the current Tenant
+      description: Site-scoped VPC routing profiles available to a Tenant
       properties:
         defaultRoutingProfile:
           type: string
@@ -25574,6 +26020,7 @@ components:
           minimum: 0
           maximum: 4294967295
           description: Operator-controlled access tier inherited from the named profile.
+          example: 1
       required:
         - routeTargetImports
         - routeTargetsOnExports
@@ -25740,6 +26187,98 @@ components:
         labels:
           $ref: '#/components/schemas/Labels'
           description: 'Update labels of the VPC. Up to 10 key-value pairs can be specified. The labels will be replaced with the labels sent in the request. Any labels not included in the request will be removed. To retain existing labels, fetch them first and include them in this request.'
+    SiteRoutingProfileDefinition:
+      title: SiteRoutingProfileDefinition
+      type: object
+      description: Full named base definition from the selected Site, before VPC overrides or effective defaults.
+      examples:
+        - name: tenant-edge
+          config:
+            routeTargetImports:
+              - asn: 64512
+                vni: 10100
+                vniSelf: false
+            routeTargetsOnExports:
+              - asn: 64513
+                vni: 10200
+                vniSelf: false
+            leakDefaultRouteFromUnderlay: false
+            leakTenantHostRoutesToUnderlay: true
+            tenantLeakCommunitiesAccepted: false
+            acceptedLeaksFromUnderlay:
+              - 192.0.2.0/24
+            allowedAnycastPrefixes:
+              - 198.51.100.0/24
+            internal: false
+            accessTier: 2
+            tenantPrefixOverlapEligible: false
+        - name: tenant-default
+          config:
+            routeTargetImports: null
+            routeTargetsOnExports: []
+            leakDefaultRouteFromUnderlay: false
+            leakTenantHostRoutesToUnderlay: null
+            tenantLeakCommunitiesAccepted: null
+            acceptedLeaksFromUnderlay: []
+            allowedAnycastPrefixes: null
+            internal: null
+            accessTier: 1
+            tenantPrefixOverlapEligible: false
+      required:
+        - name
+        - config
+      properties:
+        name:
+          type: string
+          description: Built-in profile names use the lowercase REST spelling. Custom names retain their configured case.
+        config:
+          $ref: '#/components/schemas/SiteRoutingProfileDefinitionConfig'
+    SiteRoutingProfileDefinitionConfig:
+      title: SiteRoutingProfileDefinitionConfig
+      description: Configured properties of a named profile. Null means unset; explicit false, zero, and empty arrays are preserved.
+      examples:
+        - internal: null
+          accessTier: null
+          tenantPrefixOverlapEligible: false
+        - internal: false
+          accessTier: 0
+          tenantPrefixOverlapEligible: false
+          routeTargetImports:
+            - asn: 64512
+              vni: 0
+              vniSelf: false
+          routeTargetsOnExports: []
+          leakDefaultRouteFromUnderlay: false
+          acceptedLeaksFromUnderlay: []
+          allowedAnycastPrefixes: []
+      x-go-has-nullable-required-properties: true
+      x-go-nullable-required-properties:
+        - internal
+        - accessTier
+      allOf:
+        - $ref: '#/components/schemas/VpcRoutingProfileOverrides'
+        - type: object
+          required:
+            - internal
+            - accessTier
+            - tenantPrefixOverlapEligible
+          properties:
+            internal:
+              type:
+                - boolean
+                - 'null'
+              description: Whether this is an internal profile. Null is treated as false for filtering.
+            accessTier:
+              type:
+                - integer
+                - 'null'
+              format: int64
+              minimum: 0
+              maximum: 4294967295
+              description: Lower numbers permit broader access. Null is treated as zero for filtering and authorization.
+            tenantPrefixOverlapEligible:
+              type: boolean
+              description: Profile opt-in to tenant prefix reuse; this alone does not establish eligibility.
     VpcRoutingProfileUpdateRequest:
       title: VpcRoutingProfileUpdateRequest
       type: object
@@ -31883,19 +32422,75 @@ components:
           actionsError: NotLinked
           tasks: []
           tasksError: null
+    TrayFirmwareState:
+      title: TrayFirmwareState
+      type: object
+      description: Firmware information for one tray, using external inventory identifiers. Readable by MAC before a managed
+        component ID exists; unavailable IDs are null without an internal UUID or MAC fallback.
+      required:
+        - id
+        - type
+        - rackId
+        - actual
+        - desired
+        - operations
+      properties:
+        id:
+          type:
+          - string
+          - 'null'
+          description: External inventory component ID, matching the tray's ID. Null until the inventory member has a
+            managed Core identity or when the service or proxy does not supply the ID.
+        type:
+          type: string
+          description: Tray type; `Unknown` is reserved for an unrecognized service value.
+          enum:
+          - Compute
+          - NVSwitch
+          - PowerShelf
+          - Unknown
+        rackId:
+          type:
+          - string
+          - 'null'
+          description: External inventory ID of the tray's assigned rack, including a retained soft-deleted rack.
+            Null without rack assignment, when its external identity cannot be read, or when the service or proxy
+            does not supply the ID.
+        actual:
+          $ref: '#/components/schemas/FirmwareObservation'
+        desired:
+          $ref: '#/components/schemas/ExpectedFirmware'
+        operations:
+          $ref: '#/components/schemas/FirmwareOperations'
+      example:
+        id: null
+        type: NVSwitch
+        rackId: rack-01
+        actual:
+          observed: null
+          entries: []
+          error: NotLinked
+        desired:
+          observed: null
+          host: null
+          comparisons: null
+          error: NotLinked
+        operations:
+          actions: []
+          actionsError:
+            read: NotLinked
+            stored: null
+            rackContext: null
+            backend: null
+          tasks: []
+          tasksError: null
     FirmwareObservation:
       title: FirmwareObservation
       type: object
       description: Live firmware inventory. Individual member failures remain alongside healthy members.
         Reported versions do not establish active or staged image choice, or update completion.
-      required: [source, observed, entries, error]
+      required: [observed, entries, error]
       properties:
-        source:
-          oneOf:
-            - $ref: '#/components/schemas/FirmwareSource'
-            - type: 'null'
-          description: Selected `Redfish` or `RMS` reader, including after a read failure.
-            Null if selection did not complete or the source is unavailable or unrecognized.
         observed:
           type: [string, 'null']
           format: date-time
@@ -31912,7 +32507,6 @@ components:
             - type: 'null'
           description: Collection read failure, or null on success. Individual member failures remain in entries.
       example:
-        source: Redfish
         observed: '2026-11-30T18:00:02Z'
         entries:
           - inventoryId: BMC_Firmware
@@ -31965,16 +32559,10 @@ components:
     ExpectedFirmware:
       title: ExpectedFirmware
       type: object
-      description: Effective configured host defaults or logical RMS comparisons, independent of an operation's requested firmware.
+      description: Effective configured host defaults or logical firmware comparisons, independent of an operation's requested firmware.
         Exactly one of `host` or `comparisons` is populated on success. Both are null when `error` is set.
-      required: [source, observed, host, comparisons, error]
+      required: [observed, host, comparisons, error]
       properties:
-        source:
-          oneOf:
-            - $ref: '#/components/schemas/FirmwareSource'
-            - type: 'null'
-          description: Selected `EffectiveHostConfiguration` or `RMS` source, including after a read failure.
-            Null if selection did not complete or the source is unavailable or unrecognized.
         observed:
           type: [string, 'null']
           format: date-time
@@ -31986,7 +32574,7 @@ components:
           description: Matched effective host configuration, or null for comparisons or an unavailable result.
         comparisons:
           type: [array, 'null']
-          description: Logical RMS comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result;
+          description: Logical firmware comparison rows in backend order, including duplicates. Null for host defaults or an unavailable result;
             an available empty comparison is an empty array. Rows do not identify physical inventory instances or prove complete manifest compliance.
           items:
             $ref: '#/components/schemas/FirmwareComparison'
@@ -31996,7 +32584,6 @@ components:
             - type: 'null'
           description: Expectation read failure, or null on success. A failure leaves host and comparisons null.
       example:
-        source: EffectiveHostConfiguration
         observed: null
         host:
           vendor: dell
@@ -32048,7 +32635,7 @@ components:
     FirmwareComparison:
       title: FirmwareComparison
       type: object
-      description: A logical RMS component and SKU comparison. Classifications come from RMS;
+      description: A logical component and SKU comparison. Classifications come from the firmware provider;
         they are not calculated from installed inventory.
       required: [componentName, proposedVersion, sku, status]
       properties:
@@ -32060,7 +32647,7 @@ components:
           description: Proposed manifest version, or null when unavailable. Does not fall back to installed firmware.
         sku:
           type: [string, 'null']
-          description: RMS SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
+          description: Firmware SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
         status:
           type: string
           description: Reported logical classification. `Unspecified` means no classification was supplied;
@@ -32071,13 +32658,6 @@ components:
         proposedVersion: '24.10.01'
         sku: null
         status: Mismatched
-    FirmwareSource:
-      title: FirmwareSource
-      type: string
-      description: Selected reader or effective configuration source, retained after a read failure.
-        Null when selection did not complete or the source is unavailable or unrecognized.
-      enum: [Redfish, RMS, EffectiveHostConfiguration]
-      example: RMS
     FirmwareReadError:
       title: FirmwareReadError
       type: string
@@ -32087,7 +32667,7 @@ components:
         `Disabled` means component management is not configured. `EndpointUnavailable` and `CredentialsUnavailable` describe management access failures.
         `ConfigurationUnavailable` and `ManifestUnavailable` describe missing or unreadable expectation sources.
         `DeadlineExceeded` and `LimitExceeded` describe read limits. `ReadFailed` includes failed reads or inconsistent results reported by a firmware reader.
-        `TrackingReadFailed`, `JobNotFound`, `PollFailed` and `StatusUnavailable` describe unavailable operation evidence.
+        `ReadFailed` also covers unavailable job records or failed status reads; `StatusUnavailable` means no usable job status was returned.
         `InvalidResponse` includes provider replies whose component identities or result counts do not match the request,
         and unrecognized or unspecified error categories.
         Dependency diagnostics, credentials and manifest URLs are excluded.
@@ -32106,9 +32686,6 @@ components:
         - CredentialsUnavailable
         - ConfigurationUnavailable
         - ManifestUnavailable
-        - TrackingReadFailed
-        - JobNotFound
-        - PollFailed
         - StatusUnavailable
       example: Unsupported
     FirmwareOperations:
@@ -32124,7 +32701,7 @@ components:
       properties:
         actions:
           type: array
-          description: Current work, requests, backend jobs, unresolved references, then a local stage. Service order is
+          description: Current work, requests, jobs, then unresolved references. Service order is
             preserved within each category. Usable rows remain visible beside independent read failures.
           items:
             $ref: '#/components/schemas/FirmwareAction'
@@ -32145,11 +32722,14 @@ components:
           - $ref: '#/components/schemas/FirmwareReadError'
           - type: 'null'
           description: Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means
-            the tray has no linked rack; `LimitExceeded` means the list exceeded a service bound. Other read failures retain
+            the tray has no linked rack. `LimitExceeded` means more than 256 outstanding firmware tasks exist across the rack
+            (before tray filtering), or the encoded Flow response still exceeds its size allowance after optional data
+            is removed. Other read failures retain
             their reported category. This does not describe the result of executing a task.
       example:
         actions:
-        - current:
+        - kind: Current
+          current:
             target:
               host:
                 type: BMC
@@ -32159,11 +32739,9 @@ components:
               nvos: null
             jobId: firmware-job-7
             started: '2026-12-03T18:00:01Z'
-            passwordRecoveryJobId: null
           request: null
           job: null
           unresolved: null
-          localStage: null
         actionsError: null
         tasks:
         - id: bbbbbbbb-2222-4222-8222-222222222222
@@ -32187,8 +32765,8 @@ components:
           - BMC
           overrideReadinessCheck: false
           overrideVersionCheck: false
-          startTime: null
-          endTime: null
+          requestedWindowStart: null
+          requestedWindowEnd: null
           waitingContext:
             activeConflicts:
             - id: aaaaaaaa-1111-4111-8111-111111111111
@@ -32229,44 +32807,93 @@ components:
           - $ref: '#/components/schemas/FirmwareReadError'
           - type: 'null'
           description: Backend evidence read failure, including disabled or unavailable access. `Unsupported` means the section
-            was omitted or the backend reader does not support this component. A completed tracking reply can retain a local stage after a tracking failure.
+            was omitted or the backend reader does not support this component.
       example:
         read: null
         stored: null
         rackContext: NotFound
         backend: null
+    FirmwareActionKind:
+      title: FirmwareActionKind
+      type: string
+      description: Identifies the single populated firmware action payload.
+      enum: [Current, Request, Job, Unresolved]
+      example: Current
+    TaskStatus:
+      title: TaskStatus
+      type: string
+      description: Public task status. Waiting and admitted pending tasks both report `Pending`;
+        `Running` does not prove hardware dispatch. `Unknown` includes unrecognized service values.
+      enum: [Pending, Running, Unknown, Succeeded, Failed, Terminated]
+      example: Pending
     FirmwareAction:
       title: FirmwareAction
       type: object
       description: One independent firmware work record. Exactly one payload is populated. Records have no synthetic action
         ID and are not correlated into a whole-update history.
       required:
+      - kind
       - current
       - request
       - job
       - unresolved
-      - localStage
-      # A conditional enforces one populated payload without changing SDK field types.
+      # Match the kind to exactly one payload without changing SDK field types.
       if:
         oneOf:
-        - properties:
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Current
             current:
               type: object
-        - properties:
+            request:
+              type: 'null'
+            job:
+              type: 'null'
+            unresolved:
+              type: 'null'
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Request
+            current:
+              type: 'null'
             request:
               type: object
-        - properties:
+            job:
+              type: 'null'
+            unresolved:
+              type: 'null'
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Job
+            current:
+              type: 'null'
+            request:
+              type: 'null'
             job:
               type: object
-        - properties:
             unresolved:
-              type: object
-        - properties:
-            localStage:
+              type: 'null'
+        - required: [kind, current, request, job, unresolved]
+          properties:
+            kind:
+              const: Unresolved
+            current:
+              type: 'null'
+            request:
+              type: 'null'
+            job:
+              type: 'null'
+            unresolved:
               type: object
       else:
         not: {}
       properties:
+        kind:
+          $ref: '#/components/schemas/FirmwareActionKind'
+          description: Identifies the single populated payload.
         current:
           oneOf:
           - $ref: '#/components/schemas/FirmwareCurrentWork'
@@ -32287,12 +32914,8 @@ components:
           - $ref: '#/components/schemas/FirmwareUnresolvedReference'
           - type: 'null'
           description: Retained job reference with unknown state; null for other record kinds.
-        localStage:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareLocalStage'
-          - type: 'null'
-          description: Process-local submission stage; null for other record kinds.
       example:
+        kind: Current
         current:
           target:
             host:
@@ -32303,11 +32926,9 @@ components:
             nvos: null
           jobId: firmware-job-7
           started: '2026-12-03T18:00:01Z'
-          passwordRecoveryJobId: null
         request: null
         job: null
         unresolved: null
-        localStage: null
     FirmwareCurrentWork:
       title: FirmwareCurrentWork
       type: object
@@ -32317,7 +32938,6 @@ components:
       - target
       - jobId
       - started
-      - passwordRecoveryJobId
       properties:
         target:
           oneOf:
@@ -32335,11 +32955,6 @@ components:
           - 'null'
           description: Recorded start time, or null without a usable timestamp. Poll times do not substitute for the start.
           format: date-time
-        passwordRecoveryJobId:
-          type:
-          - string
-          - 'null'
-          description: Separate recorded password-recovery job handle, or null when unknown.
       example:
         target:
           host:
@@ -32350,7 +32965,6 @@ components:
           nvos: null
         jobId: firmware-job-7
         started: '2026-12-03T18:00:01Z'
-        passwordRecoveryJobId: null
     FirmwareRequest:
       title: FirmwareRequest
       type: object
@@ -32513,7 +33127,6 @@ components:
       - kind
       - jobId
       - state
-      - source
       - observed
       properties:
         kind:
@@ -32525,11 +33138,6 @@ components:
         state:
           $ref: '#/components/schemas/FirmwareJobState'
           description: Reported nonterminal state. `Unknown` means the service value is unrecognized.
-        source:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareSource'
-          - type: 'null'
-          description: Selected reader, or null when absent or unrecognized.
         observed:
           type:
           - string
@@ -32540,7 +33148,6 @@ components:
         kind: FirmwareObject
         jobId: firmware-job-7
         state: InProgress
-        source: RMS
         observed: '2026-12-03T18:00:05Z'
     FirmwareUnresolvedReference:
       title: FirmwareUnresolvedReference
@@ -32551,7 +33158,6 @@ components:
       - kind
       - jobId
       - error
-      - source
       - observed
       properties:
         kind:
@@ -32563,11 +33169,6 @@ components:
         error:
           $ref: '#/components/schemas/FirmwareReadError'
           description: Reason the job state could not be established; always non-null for this record.
-        source:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareSource'
-          - type: 'null'
-          description: Selected reader, or null when absent or unrecognized.
         observed:
           type:
           - string
@@ -32577,41 +33178,7 @@ components:
       example:
         kind: SwitchSystemImage
         jobId: image-job-4
-        error: JobNotFound
-        source: RMS
-        observed: '2026-12-03T18:00:05Z'
-    FirmwareLocalStage:
-      title: FirmwareLocalStage
-      type: object
-      description: A firmware-object phase sampled in one updater process. It can change before the reply, differ between
-        replicas, or disappear on restart. No durable admission is implied.
-      required:
-      - state
-      - systemImageJobId
-      - source
-      - observed
-      properties:
-        state:
-          $ref: '#/components/schemas/FirmwareLocalStageState'
-          description: "`Queued` or `Submitting`; neither proves backend acceptance. `Unknown` means an unrecognized service value."
-        systemImageJobId:
-          type: string
-          description: Preceding system-image handle, not a whole-update identity.
-        source:
-          oneOf:
-          - $ref: '#/components/schemas/FirmwareSource'
-          - type: 'null'
-          description: Selected reader, or null when absent or unrecognized.
-        observed:
-          type:
-          - string
-          - 'null'
-          description: NICo backend reply receipt time, not the time of the local-stage sample; null without a usable receipt.
-          format: date-time
-      example:
-        state: Queued
-        systemImageJobId: image-job-4
-        source: RMS
+        error: ReadFailed
         observed: '2026-12-03T18:00:05Z'
     FirmwareTask:
       title: FirmwareTask
@@ -32632,8 +33199,8 @@ components:
       - subTargets
       - overrideReadinessCheck
       - overrideVersionCheck
-      - startTime
-      - endTime
+      - requestedWindowStart
+      - requestedWindowEnd
       - waitingContext
       properties:
         id:
@@ -32665,16 +33232,8 @@ components:
             retained inventory could not resolve the selection. Other read failures retain their reported category.
             No internal UUID substitutes for missing inventory identity.
         status:
-          type: string
-          description: Public task status. `Waiting` and admitted `Pending` both report `Pending`; `Running` does not prove hardware
-            dispatch.
-          enum:
-          - Pending
-          - Running
-          - Unknown
-          - Succeeded
-          - Failed
-          - Terminated
+          $ref: '#/components/schemas/TaskStatus'
+          description: Public task status; waiting for admission and admitted pending work both report Pending.
         created:
           type:
           - string
@@ -32709,14 +33268,14 @@ components:
         overrideVersionCheck:
           type: boolean
           description: Whether the request asked to bypass the updater version check. The effect depends on backend support.
-        startTime:
+        requestedWindowStart:
           type:
           - integer
           - 'null'
           description: Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null;
             the requested window does not establish whether the selected backend enforces it.
           format: int64
-        endTime:
+        requestedWindowEnd:
           type:
           - integer
           - 'null'
@@ -32751,8 +33310,8 @@ components:
         - BMC
         overrideReadinessCheck: false
         overrideVersionCheck: false
-        startTime: null
-        endTime: null
+        requestedWindowStart: null
+        requestedWindowEnd: null
         waitingContext:
           activeConflicts:
           - id: aaaaaaaa-1111-4111-8111-111111111111
@@ -32781,7 +33340,7 @@ components:
           - CDU
         componentIds:
           type: array
-          description: External inventory component IDs in recorded selection order.
+          description: External inventory component IDs in ascending lexical order within each component type.
           items:
             type: string
       example:
@@ -32935,16 +33494,6 @@ components:
       - Queued
       - InProgress
       - Verifying
-      - Unknown
-      example: Queued
-    FirmwareLocalStageState:
-      title: FirmwareLocalStageState
-      type: string
-      description: Process-local submission phase. `Queued` can persist after the preceding image completes; `Submitting` does
-        not prove acceptance.
-      enum:
-      - Queued
-      - Submitting
       - Unknown
       example: Queued
     FirmwareTaskOperation:
@@ -37515,7 +38064,7 @@ components:
     ExpectedMachineList:
       title: ExpectedMachineList
       type: object
-      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`; omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
+      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedMachines:

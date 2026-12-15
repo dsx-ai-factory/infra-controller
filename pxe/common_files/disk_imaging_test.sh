@@ -276,9 +276,16 @@ assert_parsed_argument \
 	'https://cloud.example/data?token=c=d'
 for argument in \
 	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
-	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;' \
+	'ds=nocloud-net;seedfrom=https://cloud.example/seed/?token=a=b;h=qa-node' \
+	'ds=nocloud;h=qa-node;i=qa-instance;s=https://cloud.example/seed/?token=a=b'; do
 	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
 done
+cloud_init_url=unchanged-seed
+if parse_kernel_cmdline_argument 'ds=nocloud;h=qa-node;i=qa-instance'; then
+	fail "NoCloud argument without a seed URL was accepted"
+fi
+assert_eq "NoCloud argument without a seed URL leaves cloud_init_url unchanged" "unchanged-seed" "$cloud_init_url"
 
 forge_test_user=
 forge_test_pass=
@@ -863,6 +870,34 @@ run_partition_table_tests() (
 	done
 )
 run_partition_table_tests || exit $?
+
+echo "root filesystem mount failure stops imaging before the image is changed"
+run_root_mount_failure_test() (
+	local result
+	local calls="$temp_dir/root-mount-calls"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			update_grub_template=yes update_grub_cfg=no)
+	}
+	mount() { echo "mount $*" >>"$calls"; return 32; }
+	modify_grub_template() { echo grub-template >>"$calls"; }
+	add_testing_user() { echo test-user >>"$calls"; }
+	umount() { echo "umount $*" >>"$calls"; }
+	expand_root_fs() { echo expand >>"$calls"; }
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	: >"$log_output"
+	: >"$calls"
+	(main) >/dev/null 2>&1
+	result=$?
+	assert_eq "root mount failure main status" 1 "$result"
+	assert_eq "root mount failure provisioning steps" "mount /dev/test1 /mnt" "$(paste -sd, "$calls")"
+	assert_log_contains "Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)"
+)
+run_root_mount_failure_test || exit $?
 
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"

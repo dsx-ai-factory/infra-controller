@@ -22,7 +22,7 @@ import (
 // checks if the TenantRoutingProfile type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &TenantRoutingProfile{}
 
-// TenantRoutingProfile Site-scoped VPC routing profiles available to the current Tenant
+// TenantRoutingProfile Site-scoped VPC routing profiles available to a Tenant
 type TenantRoutingProfile struct {
 	// Routing profile applied by Core when a VPC omits routingProfile
 	DefaultRoutingProfile string `json:"defaultRoutingProfile"`

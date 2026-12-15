@@ -15,6 +15,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/stretchr/testify/assert"
 
 	temporalClient "go.temporal.io/sdk/client"
@@ -44,9 +45,9 @@ func TestNewAPIRoutes(t *testing.T) {
 		"site-explorer":             2,
 		"service-account":           1,
 		"infrastructure-provider":   4,
-		"tenant":                    5,
+		"tenant":                    8,
 		"tenant-account":            5,
-		"site":                      6,
+		"site":                      8,
 		"vpc":                       10,
 		"vpcpeering":                4,
 		"vpcprefix":                 5,
@@ -85,7 +86,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"run":                       8,
 		"domain":                    12,
 		"rack":                      18,
-		"tray":                      15,
+		"tray":                      16,
 		"stats":                     4,
 		"identity-config":           3,
 		"identity-token-delegation": 3,
@@ -185,6 +186,13 @@ func TestNewAPIRoutes(t *testing.T) {
 			// Exercise Echo's selection among the actual routes. An inventory ID
 			// may equal the static task prefix; ordinary task UUIDs must still work.
 			router := echo.New()
+			router.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+				return func(c echo.Context) error {
+					// An authenticated non-member must reach the handler and stop before DB use.
+					c.Set("user", &cdbm.User{})
+					return next(c)
+				}
+			})
 			for _, route := range got {
 				router.Add(route.Method, route.Path, route.Handler.Handle)
 			}
@@ -194,6 +202,13 @@ func TestNewAPIRoutes(t *testing.T) {
 				path   string
 				want   RequestHandler
 			}{
+				{"current tenant routing profile", http.MethodGet, "/tenant/current/routing-profile", apiHandler.NewGetTenantRoutingProfileHandler(tt.args.dbSession, scp)},
+				{"tenant routing profile by ID", http.MethodGet, "/tenant/00000000-0000-4000-8000-000000000001/routing-profile", apiHandler.NewGetTenantRoutingProfileHandler(tt.args.dbSession, scp)},
+				// GET and PATCH must select their respective firmware handlers.
+				{"tray firmware", http.MethodGet, "/tray/tray-01/firmware", apiHandler.NewGetTrayFirmwareStateHandler(tt.args.dbSession, scp)},
+				{"tray firmware update", http.MethodPatch, "/tray/tray-01/firmware", apiHandler.NewUpdateTrayFirmwareHandler(tt.args.dbSession, tc, scp, cfg)},
+				// A static-looking inventory ID remains a tray selector on the new route.
+				{"tray named firmware", http.MethodGet, "/tray/firmware/firmware", apiHandler.NewGetTrayFirmwareStateHandler(tt.args.dbSession, scp)},
 				// A normal external ID follows the new parameterized power route.
 				{"rack power", http.MethodGet, "/rack/rack-01/power", apiHandler.NewGetRackPowerStateHandler(tt.args.dbSession, scp)},
 				// The existing task route must not capture a valid rack inventory ID.
@@ -216,6 +231,12 @@ func TestNewAPIRoutes(t *testing.T) {
 						}
 					}
 					assert.Equal(t, selection.want, selected)
+					if _, isFirmwareRead := selection.want.(apiHandler.GetTrayFirmwareStateHandler); isFirmwareRead {
+						response := httptest.NewRecorder()
+						router.ServeHTTP(response, request)
+						assert.Equal(t, http.StatusForbidden, response.Code)
+						assert.Contains(t, response.Body.String(), "Failed to validate membership for org")
+					}
 				})
 			}
 			trayPowerPath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/power"
@@ -229,6 +250,9 @@ func TestNewAPIRoutes(t *testing.T) {
 					assert.IsType(t, apiHandler.GetTrayPowerStateHandler{}, route.Handler)
 				}
 			}
+			trayFirmwarePath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/firmware"
+			assertRouteExists(t, got, http.MethodGet, trayFirmwarePath)
+			assertRouteExists(t, got, http.MethodPatch, trayFirmwarePath)
 			trayHealthReportPath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/health-report"
 			assertRouteExists(t, got, http.MethodGet, trayHealthReportPath)
 			assertRouteExists(t, got, http.MethodPut, trayHealthReportPath)
@@ -261,6 +285,26 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteBefore(t, got, http.MethodGet, taskPath, http.MethodGet, taskPath+"/:id")
 			tenantPath := "/org/:orgName/" + cfg.GetAPIName() + "/tenant"
 			assertRouteExists(t, got, http.MethodGet, tenantPath+"/current/routing-profile")
+			assertRouteExists(t, got, http.MethodGet, tenantPath+"/:id/routing-profile")
+			assertRouteBefore(t, got, http.MethodGet, tenantPath+"/current/routing-profile", http.MethodGet, tenantPath+"/:id/routing-profile")
+			assertRouteExists(t, got, http.MethodPatch, tenantPath+"/current/routing-profile")
+			assertRouteExists(t, got, http.MethodPatch, tenantPath+"/:id/routing-profile")
+			assertRouteBefore(t, got, http.MethodPatch, tenantPath+"/current/routing-profile", http.MethodPatch, tenantPath+"/:id/routing-profile")
+			profileDefinitionsPath := "/org/:orgName/" + cfg.GetAPIName() + "/site/routing-profile"
+			assertRouteExists(t, got, http.MethodGet, profileDefinitionsPath)
+			assertRouteExists(t, got, http.MethodGet, profileDefinitionsPath+"/:profileName")
+			for _, route := range got {
+				if route.Method != http.MethodGet {
+					continue
+				}
+				switch route.Path {
+				case profileDefinitionsPath:
+					assert.IsType(t, apiHandler.GetAllSiteRoutingProfileDefinitionHandler{}, route.Handler)
+				case profileDefinitionsPath + "/:profileName":
+					assert.IsType(t, apiHandler.GetSiteRoutingProfileDefinitionHandler{}, route.Handler)
+				}
+			}
+			assertRouteBefore(t, got, http.MethodGet, profileDefinitionsPath, http.MethodGet, "/org/:orgName/"+cfg.GetAPIName()+"/site/:id")
 			vpcRoutingProfilePath := "/org/:orgName/" + cfg.GetAPIName() + "/vpc/:id/routing-profile"
 			assertRouteExists(t, got, http.MethodGet, vpcRoutingProfilePath)
 			assertRouteExists(t, got, http.MethodPatch, vpcRoutingProfilePath)

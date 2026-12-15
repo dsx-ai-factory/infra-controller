@@ -673,6 +673,13 @@ a pod preserves the index only if the trailing number stays the same or the
 explicit override is retained; the rename also changes its Kubernetes resource
 names.
 
+Each Deployment's `checksum/config` annotation hashes only the data of that
+pod's own ConfigMap. Adding or removing a pod leaves the other pods unchanged,
+and editing one pod's entry restarts only that pod. A change to a value that
+every pod renders, such as a `machineATron` setting, restarts all pods. The
+first upgrade from a chart version that hashed all ConfigMaps together also
+restarts every pod once.
+
 See [issue #3814](https://github.com/dsx-ai-factory/infra-controller/issues/3814).
 
 ### Persistence

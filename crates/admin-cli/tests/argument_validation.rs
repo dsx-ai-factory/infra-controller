@@ -238,6 +238,17 @@ async fn rejected_arguments_exit_before_contacting_core() {
             diagnostic: "--confirm is required to erase all expected machines",
             usage: "Usage: nico-admin-cli expected-machine erase",
         },
+        // The actual-inventory override cannot authorize unconfirmed erase or send an RPC.
+        Case {
+            scenario: "machine erase override still requires confirmation",
+            args: &[
+                "expected-machine",
+                "erase",
+                "--allow-delete-with-actual-inventory",
+            ],
+            diagnostic: "--confirm is required to erase all expected machines",
+            usage: "Usage: nico-admin-cli expected-machine erase",
+        },
         Case {
             scenario: "unconfirmed switch erase fails the command",
             args: &["expected-switch", "erase"],

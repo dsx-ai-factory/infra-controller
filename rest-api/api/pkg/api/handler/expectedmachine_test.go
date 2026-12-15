@@ -2619,6 +2619,7 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 		id             string
 		setupContext   func(c echo.Context)
 		expectedStatus int
+		run            func(*testing.T)
 	}{
 		{
 			name: "successful delete",
@@ -2640,12 +2641,22 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 			},
 			expectedStatus: http.StatusForbidden,
 		},
+		{
+			name: "actual inventory guard and override",
+			run: func(t *testing.T) {
+				testExpectedMachineRemovalOptions(t, "single delete", http.StatusNoContent)
+			},
+		},
 	}
 
 	_ = infraProv // Ensure infraProv is used to avoid compiler warning
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.run != nil {
+				tt.run(t)
+				return
+			}
 			url := "/v2/org/" + org + "/nico/expected-machine/" + tt.id
 			req := httptest.NewRequest(http.MethodDelete, url, nil)
 			req = req.WithContext(context.Background())
