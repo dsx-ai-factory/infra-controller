@@ -48,8 +48,8 @@ Out of scope for v1: internal VIPs (host BGP anycast), UDP listeners (open quest
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
 - The public IP design: pools, `PublicIp`, `PublicIpBinding`, the internet link, the EVPN exclusion and the reuse invariant.
-- HBN one-to-one translation with port rewrite, stateless and offloaded. HBN does not undo a destination translation from connection state, so each listener needs an explicit reply rule. When the backend also has an egress binding, HBN's port translation puts the link in dynamic mode, and whether listener flows then take connection-tracking entries is check V4 of the public IP design.
-- For the optional NAT gateway only: the interconnect design's `edge_import_vnis` field and its observation, which take the gateway's route target to the VPC's DPUs.
+- HBN one-to-one translation with port rewrite, offloaded to hardware. HBN does not undo a destination translation from connection state, so each listener needs an explicit reply rule. When the backend also has an egress binding, HBN's port translation puts the link in dynamic mode, and whether listener flows then take connection-tracking entries is check V4 of the public IP design.
+- For the optional NAT gateway only: the interconnect design's `edge_import_vnis` field and its observation, which take the gateway's route target to the VPC's DPUs. HBN's translation is not VRF-aware, so the VPCs whose gateways share an edge pair need prefixes that don't overlap (section 3.9).
 - The leaf's internet VRF does ECMP across tray ports with enough paths for the largest backend set, and has resilient hashing configured at commissioning (section 3.4).
 
 ## 2. System Architecture
@@ -173,7 +173,7 @@ A `healthCheck` makes the binding `whileHealthy`. Without one, the DPU announces
 
 ### 3.2 Translation on Each Backend's DPU
 
-Each listener becomes two stateless rules on the backend's internet link. On web-2's DPU:
+Each listener becomes two rules on the backend's internet link. On web-2's DPU:
 
 | Direction | Match | Rewrite to |
 |---|---|---|
@@ -182,7 +182,7 @@ Each listener becomes two stateless rules on the backend's internet link. On web
 | Out | source 10.20.1.12, TCP source port 8443 | 203.0.113.40, port 443 |
 | Out | source 10.20.1.12, TCP source port 8080 | 203.0.113.40, port 80 |
 
-The reply rules exist because HBN's one-to-one translation is stateless: a reply from 8443 would otherwise leave untranslated. They match on the backend's port, so the backend's own outbound connections from other ports are not rewritten to the VIP. Those use the host's egress binding, if it has one. Reply rules are one-to-one rules, which HBN evaluates before the egress binding's port translation.
+The reply rules exist because HBN does not undo a destination translation from connection state: a reply from 8443 would otherwise leave untranslated. They match on the backend's port, so the backend's own outbound connections from other ports are not rewritten to the VIP. Those use the host's egress binding, if it has one. Reply rules are one-to-one rules, which HBN evaluates before the egress binding's port translation.
 
 Rendered through NVUE, next to the host's other bindings on the same link:
 
@@ -219,7 +219,7 @@ sequenceDiagram
     L->>C: SYN-ACK
 ```
 
-Every packet of a flow goes through the same DPU in both directions, so the path is symmetric by construction. The rules are the same for every packet, so nothing is remembered per connection.
+Every packet of a flow goes through the same DPU in both directions, so the path is symmetric by construction. A flow needs no state from any other DPU.
 
 ### 3.3 Health Checks and Announcement
 
@@ -360,7 +360,7 @@ POST /v2/org/acme/nico/nat-gateway
 { "name": "acme-egress", "vpcId": "9b1d2f6e-4c1a-4d58-9d0e-3f2a7c5b8e10" }
 ```
 
-Core refuses a gateway on a VPC that couldn't hold bindings (public IP design, section 3.3). Otherwise it reserves a public IP for the gateway from the public pool, visible to the tenant like any other, renders the gateway on both edges of an edge pair, and sets the VPC's `internetEgress` to `Gateway`. Hosts without a binding then get no egress binding and leave through the gateway. A host with any binding in the VPC has an internet link, and the link's default, at local preference 200, beats the gateway's default learned over EVPN. So Core gives that host's addresses without a one-to-one binding a source-translation binding from the egress pool, and the host leaves as its own addresses. The gateway serves the hosts without bindings. A tenant who allow-lists the gateway address gives hosts with bindings a `sourceTranslation` binding of a public IP it reserved, and adds that address to the list too.
+Core refuses a gateway on a VPC that couldn't hold bindings (public IP design, section 3.3). It also refuses one when the VPC's prefixes overlap those of another VPC with a gateway on the same edge pair, and a new VPC prefix that would create such an overlap, because HBN's translation doesn't separate VRFs. A site with overlapping VPCs gives their gateways different edge pairs. Otherwise it reserves a public IP for the gateway from the public pool, visible to the tenant like any other, renders the gateway on both edges of an edge pair, and sets the VPC's `internetEgress` to `Gateway`. Hosts without a binding then get no egress binding and leave through the gateway. A host with any binding in the VPC has an internet link, and the link's default, at local preference 200, beats the gateway's default learned over EVPN. So Core gives that host's addresses without a one-to-one binding a source-translation binding from the egress pool, and the host leaves as its own addresses. The gateway serves the hosts without bindings. A tenant who allow-lists the gateway address gives hosts with bindings a `sourceTranslation` binding of a public IP it reserved, and adds that address to the list too.
 
 ### 3.10 On the Edges
 
@@ -392,7 +392,7 @@ This is the one place where an internet default enters a VPC's EVPN routes. The 
 
 Edge 1 is active. Edge 2 renders the same configuration and prepends its AS path on the default it exports into EVPN and on the /32 it announces to the leaf. The VPC's DPUs and the leaf both prefer edge 1, so outbound traffic and its replies meet the same connection table. The VPC's VRFs render `multipath aspath-ignore`, which governs ECMP, so check V7 confirms that the prepend still selects edge 1 on the VPC's DPUs. If edge 1 fails, its routes disappear in both directions and edge 2's take over. No controller is in that path. Core only picks which edge is active and changes it when an edge is replaced.
 
-Flows reset on failover, because NVIDIA documents no NAT state synchronization between DPUs. A second address per edge, active/active, would avoid the reset but break the one property the gateway exists for, so it is not offered.
+Flows reset on failover, because HBN has no NAT state synchronization between DPUs. A second address per edge, active/active, would avoid the reset but break the one property the gateway exists for, so it is not offered.
 
 | Event | Effect |
 |---|---|
@@ -465,7 +465,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 - **A failing or hostile backend keeps attracting traffic.** The DPU announces the VIP and the host does not. Core refuses a public pool that overlaps any routing profile's allowed anycast prefixes, the site's anycast prefixes or a VPC override's (public IP design, section 3.1), so no host can announce a VIP. A host that hangs while its DPU runs fails its check and is withdrawn, when the binding has a `healthCheck`. Without one, the VIP stays announced until the binding is removed (section 3.1).
 - **A tenant adds another tenant's instance as a backend.** Core checks the organization of the public IP and the instance on every binding.
 - **The health check as a probe.** It targets only the bound private address and port, from a fixed source the tenant can see and allow.
-- **A flood against a VIP.** It is spread across the announcing backends, and listener rules are stateless. If a backend also has an egress binding and check V4 of the public IP design shows that listener flows then take connection-tracking entries, a flood can fill that backend DPU's table. The connection-tracking budget in the public IP design covers that case.
+- **A flood against a VIP.** It is spread across the announcing backends. If check V4 of the public IP design shows that listener flows take connection-tracking entries, a flood can fill that backend DPU's hardware table, and HBN forwards the flows beyond it in software. The connection-tracking budget in the public IP design covers that case.
 - **Edge hosts.** Never allocated to tenants. A gateway VRF on an edge learns only its VPC's routes, under route targets NICo allocates.
 
 ### 4.2 Observability
@@ -476,7 +476,7 @@ Per binding: health, last check result and latency, and whether the VIP is annou
 
 - Backends per VIP are bounded by the leaf's ECMP width for one prefix, and leaves per VIP by the border's.
 - A listener binding adds a few rules to one DPU and nothing anywhere else, so capacity grows with the backends.
-- A NAT gateway's throughput and sessions are those of one DPU. Each gateway needs an internet link on each edge uplink, so an edge pair carries as many gateways as the site's link VLAN list has entries, four in the public IP design's example. Sites that want more give edge ports a longer list.
+- A NAT gateway's throughput and sessions are those of one DPU. Each gateway needs an internet link on each edge uplink, so an edge pair carries as many gateways as the site's link VLAN list has entries, four in the public IP design's example, and their VPCs' prefixes can't overlap (section 3.9). Sites that want more give edge ports a longer list.
 
 ### 4.4 Acceptance Criteria
 
