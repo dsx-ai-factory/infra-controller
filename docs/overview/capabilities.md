@@ -58,7 +58,7 @@ NICo maintains a consistent hardware baseline across the fleet on an ongoing bas
 - **Any OS**: Supports any operating system installable via iPXE; NICo imposes no OS requirements.
 - **BYO monitoring**: Provides Prometheus metrics export, which integrates with Grafana, Loki, and OpenTelemetry-compatible stacks.
 - **Kubernetes-native**: Deploys on any conformant Kubernetes v1.30+ environment
-- **Broad hardware support**: Supports NVIDIA L40/L40S PCIe, HGX/DGX A100/H100/B200, GB200 NVL72, CPU-only x86, and Grace systems. See the [Hardware Compatibility List](../hcl.md) for supported hardware.
+- **Broad hardware support**: Supports NVIDIA L40/L40S PCIe, HGX/DGX A100/H100/B200, GB200 NVL72, CPU-only x86, and Grace systems. Refer to the [Hardware Compatibility List](../hcl.md) for supported hardware.
 
 <a id="gb200-nvl72-and-rack-scale-capabilities"></a>
 
@@ -72,4 +72,4 @@ For supported NVLink systems, NICo extends lifecycle management to the rack leve
 
 **Leakage Detection** integrates BMS and tray sensor signals and applies configurable, policy-based responses: graceful shutdown of affected trays, gravity-aware handling of trays below a leak source, and rack-level isolation decisions. Critical safety actions remain with BMS; NICo handles orchestration and automation for non-critical conditions.
 
-**Domain Power Provisioning** requires the site's `dpsPowerManagement` capability to set a nonempty instance power profile. When DPS integration is enabled, the VPC must have a power resource group to set or clear an instance power profile. When DPS integration is enabled, NICo checks the profile against the DPS catalog. Max-P and Max-Q are examples when available. To clear an existing profile, set it to an empty string. Clearing it requires neither the site capability nor a catalog check. NICo coordinates with the external power engine before and after lifecycle events (power-on, firmware updates, maintenance) to prevent unsafe power states and enable optimal power utilization across racks.
+**Domain Power Provisioning** requires the site's `dpsPowerManagement` capability to set a nonempty instance power profile. With DPS integration enabled, setting or clearing a profile requires a VPC power resource group, and NICo checks nonempty profiles against the DPS catalog. Max-P and Max-Q are examples when available. To clear an existing profile, set it to an empty string. Clearing it requires neither the site capability nor a catalog check. NICo coordinates with the external power engine before and after lifecycle events (power-on, firmware updates, maintenance) to prevent unsafe power states and enable optimal power utilization across racks.
