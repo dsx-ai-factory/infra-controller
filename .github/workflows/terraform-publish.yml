@@ -1,0 +1,192 @@
+#
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+name: Publish Terraform Provider
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+permissions:
+  contents: read
+
+# Keep in sync with the Go version used by the REST lane and with the
+# contrib/terraform/go.mod minimum.
+env:
+  GO_VERSION: "1.27.3"
+
+jobs:
+  generate-and-pr:
+    name: Generate Terraform provider Go files and open PR
+    runs-on: linux-amd64-cpu4
+    # NICo tags pre-release builds with suffixes (v2.4.0-rc.1, v2.5.0-pr).
+    # Only final vX.Y.Z tags sync the provider; pre-release tags skip this job.
+    if: ${{ !contains(github.ref_name, '-') }}
+    # Job-level (not workflow-level) so a prerelease skipped by the job
+    # condition cannot replace a pending final release in the queue: the
+    # generated PR branch is reset to main on each run, so overlapping
+    # final releases must serialize. A cancelled middle run is recoverable
+    # by rerunning it for the surviving tag.
+    concurrency:
+      group: terraform-provider-publish
+      cancel-in-progress: false
+    steps:
+      - name: Checkout infra-controller
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install generator dependencies
+        run: pip install pyyaml
+
+      - name: Resolve and validate version from tag
+        id: version
+        run: |
+          TAG="${GITHUB_REF#refs/tags/v}"
+          if ! printf '%s\n' "$TAG" | grep -qE '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            echo "::error::Ref '${GITHUB_REF}' does not produce a valid semver version ('${TAG}'). Aborting."
+            exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Generating provider for version $TAG"
+
+      - name: Checkout terraform-provider-nvidia-infra-controller
+        uses: actions/checkout@v4
+        with:
+          repository: dsx-ai-factory/terraform-provider-nvidia-infra-controller
+          path: provider-repo
+          token: ${{ secrets.PROVIDER_REPO_TOKEN }}
+          # The generator runs after this checkout; it must not execute
+          # with the write token available. Later steps authenticate
+          # explicitly through the token-wired remote URL and GH_TOKEN.
+          persist-credentials: false
+
+      - name: Generate Terraform provider Go files
+        # `make terraform` regenerates the provider under contrib/terraform
+        # (including gofmt), exactly as CI validates it; the sync step then
+        # copies the result into the provider repository so both sides see
+        # byte-identical files.
+        run: make terraform
+
+      - name: Create or reset the publication branch
+        working-directory: provider-repo
+        env:
+          PROVIDER_REPO_TOKEN: ${{ secrets.PROVIDER_REPO_TOKEN }}
+          # Each Actions run step uses a separate shell; the later PR
+          # step's assignment is not visible here.
+          BRANCH: generated/v${{ steps.version.outputs.version }}
+        # Runs before the sync step: writing generated files into the
+        # checkout first would make git checkout refuse to overwrite
+        # uncommitted changes when main advanced past the initial checkout.
+        # The initial checkout fetched only the default branch, so fetch
+        # main and the target branch explicitly: `git checkout` of an
+        # existing branch fails without its remote-tracking ref, and
+        # --force-with-lease needs it to detect concurrent updates. A
+        # re-run for an already-pushed tag resets the branch to main.
+        run: |
+          # Authentication stays in the environment: a process-scoped
+          # credential helper reads PROVIDER_REPO_TOKEN at run time, so the
+          # token appears in no git argument, remote URL, or config file.
+          git -c credential.helper='!f() { echo username=x-access-token; echo password=$PROVIDER_REPO_TOKEN; }; f' \
+            fetch --no-tags --depth=1 origin main
+          git checkout -B "$BRANCH" FETCH_HEAD
+          EXPECTED_SHA=""
+          if git -c credential.helper='!f() { echo username=x-access-token; echo password=$PROVIDER_REPO_TOKEN; }; f' \
+            fetch --no-tags --depth=1 origin "$BRANCH"; then
+            # The lease expects the tip observed at fetch time: a URL push
+            # reads no remote-tracking refs, so the SHA is passed
+            # explicitly. A branch created after this fetch is still
+            # creatable; one that advanced is rejected.
+            EXPECTED_SHA=$(git rev-parse FETCH_HEAD)
+          else
+            echo "branch ${BRANCH} does not exist yet; creating it"
+          fi
+          echo "EXPECTED_SHA=${EXPECTED_SHA}" >> "$GITHUB_ENV"
+
+      - name: Sync generated files to the provider repository
+        run: |
+          set -euo pipefail
+          # Remove stale generated files first: a resource removed from the
+          # spec (or renamed through TAG_TO_RESOURCE) must not survive as
+          # unregistered dead code in the provider repository — the copy
+          # below only adds or overwrites.
+          rm -f provider-repo/internal/provider/resource_*.go \
+                provider-repo/internal/provider/data_source_*.go \
+                provider-repo/internal/provider/resources_registry.go
+          # Generated provider files and the committed scaffolding. Release
+          # engineering (GoReleaser config, workflows, docs, examples) stays
+          # owned by the provider repository.
+          cp contrib/terraform/main.go provider-repo/main.go
+          cp contrib/terraform/go.mod contrib/terraform/go.sum provider-repo/
+          cp contrib/terraform/internal/provider/*.go provider-repo/internal/provider/
+
+      - name: Open or update PR in provider repo
+        working-directory: provider-repo
+        env:
+          GH_TOKEN: ${{ secrets.PROVIDER_REPO_TOKEN }}
+          PROVIDER_REPO_TOKEN: ${{ secrets.PROVIDER_REPO_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          BRANCH="generated/v${VERSION}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add -A
+          git diff --cached --quiet && echo "No changes to generated files." && exit 0
+
+          git commit -s \
+            -m "chore: regenerate provider Go files for NICo v${VERSION}" \
+            -m "Generated from dsx-ai-factory/infra-controller@${COMMIT_SHA} using contrib/tools/generate/generate.py --backend terraform."
+
+          if [ -n "$EXPECTED_SHA" ]; then
+            git -c credential.helper='!f() { echo username=x-access-token; echo password=$PROVIDER_REPO_TOKEN; }; f' \
+              push --force-with-lease="refs/heads/$BRANCH:$EXPECTED_SHA" \
+              origin "HEAD:refs/heads/$BRANCH"
+          else
+            git -c credential.helper='!f() { echo username=x-access-token; echo password=$PROVIDER_REPO_TOKEN; }; f' \
+              push origin "HEAD:refs/heads/$BRANCH"
+          fi
+
+          # Create PR if none exists for this branch, otherwise update the existing one
+          EXISTING_PR=$(gh pr list \
+            --repo dsx-ai-factory/terraform-provider-nvidia-infra-controller \
+            --head "$BRANCH" --json number -q '.[0].number' 2>/dev/null || true)
+
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Updating existing PR #${EXISTING_PR}"
+          else
+            gh pr create \
+              --repo dsx-ai-factory/terraform-provider-nvidia-infra-controller \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore: regenerate provider Go files for NICo v${VERSION}" \
+              --body "Automated regeneration from [\`infra-controller@${COMMIT_SHA}\`](https://github.com/dsx-ai-factory/infra-controller/commit/${COMMIT_SHA}) triggered by release tag \`v${VERSION}\`."
+          fi
