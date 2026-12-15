@@ -100,6 +100,7 @@ async fn stores_successful_result(pool: PgPool) {
         .report_scout_firmware_upgrade_status(Request::new(
             rpc::forge::ScoutFirmwareUpgradeStatusRequest {
                 stdout: "upgrade complete".to_string(),
+                error: "cleanup unconfirmed; inspect retained staging".into(),
                 ..status_request(&mh, UPGRADE_TASK_ID)
             },
         ))
@@ -126,6 +127,10 @@ async fn stores_successful_result(pool: PgPool) {
     assert!(result.success);
     assert_eq!(result.exit_code, 0);
     assert_eq!(result.stdout, "upgrade complete");
+    assert_eq!(
+        result.error,
+        "cleanup unconfirmed; inspect retained staging"
+    );
 }
 
 #[sqlx_test]

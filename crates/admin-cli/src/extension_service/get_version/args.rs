@@ -21,12 +21,12 @@ use clap::Parser;
 #[command(after_long_help = "\
 EXAMPLES:
 
-Get version info for all versions of a service:
+Get version info for all non-deleted versions of a service:
     $ nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567
 
-Get version info for specific versions:
+Get version info for selected KubernetesPod versions (substitute returned version strings):
     $ nico-admin-cli extension-service get-version --service-id 12345678-1234-5678-90ab-cdef01234567 \
-    --versions 1.0,1.1
+    --versions V1-T1761856992374052,V2-T1761856992374053
 
 ")]
 pub(crate) struct Args {
@@ -36,7 +36,7 @@ pub(crate) struct Args {
     #[clap(
         short = 'v',
         long,
-        help = "Version strings to get (optional, leave empty to get all versions)",
+        help = "Version strings to get (optional, omit --versions to get all non-deleted versions)",
         value_delimiter = ','
     )]
     versions: Vec<String>,

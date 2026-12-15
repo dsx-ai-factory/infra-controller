@@ -132,6 +132,7 @@ pub struct NewVpc {
     pub network_virtualization_type: VpcVirtualizationType,
     pub metadata: Metadata,
     pub network_security_group_id: Option<NetworkSecurityGroupId>,
+    pub default_nvlink_logical_partition_id: Option<NvLinkLogicalPartitionId>,
     pub routing_profile_type: Option<String>,
     pub routing_profile_overrides: Option<VpcRoutingProfileOverrides>,
     pub power_resource_group: Option<String>,
@@ -144,6 +145,7 @@ pub struct NewVpc {
 pub struct UpdateVpc {
     pub id: VpcId,
     pub network_security_group_id: Option<NetworkSecurityGroupId>,
+    pub default_nvlink_logical_partition_id: Option<NvLinkLogicalPartitionId>,
     pub routing_profile_overrides: Option<VpcRoutingProfileOverrides>,
     pub power_resource_group: Option<PowerResourceGroupUpdate>,
     pub if_version_match: Option<ConfigVersion>,
@@ -195,6 +197,7 @@ impl DbTable for Vpc {
             "version",
             "organization_id",
             "network_security_group_id",
+            "default_nvlink_logical_partition_id",
             "network_virtualization_type",
             "routing_profile_type",
             "routing_profile_overrides",
@@ -221,6 +224,7 @@ impl DbTable for Vpc {
             "v.version",
             "v.organization_id",
             "v.network_security_group_id",
+            "v.default_nvlink_logical_partition_id",
             "v.network_virtualization_type",
             "v.routing_profile_type",
             "v.routing_profile_overrides",
@@ -267,7 +271,8 @@ impl<'r> sqlx::FromRow<'r, PgRow> for Vpc {
                 power_resource_group: row.try_get("power_resource_group")?,
                 slaac_enabled: row.try_get("slaac_enabled")?,
                 vni: row.try_get("vni")?,
-                default_nvlink_logical_partition_id: None,
+                default_nvlink_logical_partition_id: row
+                    .try_get("default_nvlink_logical_partition_id")?,
             },
             status: status.0,
             created: row.try_get("created")?,
@@ -278,7 +283,7 @@ impl<'r> sqlx::FromRow<'r, PgRow> for Vpc {
     }
 }
 
-#[derive(Clone, Debug, FromRow, carbide_macros::DbTable)]
+#[derive(Clone, Debug, PartialEq, Eq, FromRow, carbide_macros::DbTable)]
 #[db_table(name = "vpc_dpu_loopbacks")]
 pub struct VpcDpuLoopback {
     pub dpu_id: DpuMachineId,
@@ -287,6 +292,11 @@ pub struct VpcDpuLoopback {
 }
 
 impl VpcDpuLoopback {
+    /// Allocation and release use this same slot to find the saved grant for a DPU and VPC.
+    pub fn allocation_slot(vpc_id: &VpcId) -> String {
+        format!("vpc-loopback-{vpc_id}")
+    }
+
     pub fn new(dpu_id: DpuMachineId, vpc_id: VpcId, loopback_ip: IpAddr) -> Self {
         Self {
             dpu_id,

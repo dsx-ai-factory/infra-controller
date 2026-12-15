@@ -95,7 +95,7 @@ pub const DEFAULT_DPU_NUM_OF_VFS: u32 = 16;
 /// BF3 GB200 uses this pool for validation but emits fixed `PF_TOTAL_SF=128`; Astra derives its
 /// capacity from managed endpoints and fixed allocations instead.
 pub const DEFAULT_PF_TOTAL_SF_RESERVED: u32 = 30;
-/// Default operator-declared SF ceiling per parent PF for BF3 and generic BF4.
+/// Default operator-declared SF ceiling per parent PF for BF3, generic BF4, and Astra.
 pub const DEFAULT_MAX_SF_PER_PF: u32 = 126;
 // Keep direct SDK validation aligned with api-core's general BlueField provisioning bound without
 // coupling this lightweight crate to the complete API configuration model.
@@ -135,9 +135,10 @@ pub struct InitDpfResourcesConfig {
     pub(crate) flavor_name: String,
     /// Service templates and configs for M4 DPUDeployment.
     /// When empty, `default_services()` is used automatically.
-    /// BF4 Astra rejects consumers of SF NADs declared in these services when
-    /// absent from the effective service chains. Namespace-qualified local
-    /// references are checked during SDK initialization.
+    /// Direct consumers of SF NADs declared in these services add one SF each when
+    /// absent from the effective service chains. Fixed service-VPC DHCP listeners
+    /// are included in slot demand.
+    /// Namespace-qualified local references are counted during SDK initialization.
     pub(crate) services: Vec<ServiceDefinition>,
 
     /// Number of hardware VFs provisioned per DPU PF for BF3 and generic BF4.
@@ -154,7 +155,8 @@ pub struct InitDpfResourcesConfig {
     pub(crate) pf_total_sf_reserved: u32,
     /// Managed SF capacity not represented in [`interfaces`](Self::interfaces).
     /// Added to calculated BF3/generic-BF4 capacity when intercept bridging is configured;
-    /// otherwise it consumes the unchanged legacy pool. BF4 Astra rejects a non-zero value.
+    /// otherwise it consumes the unchanged legacy pool. BF4 Astra adds it to its calculated
+    /// commitment and validates that total against `max_sf_per_pf`.
     pub(crate) additional_managed_sf: u32,
     /// NICo-managed service-VPC slots wired from HBN to dedicated OVS bridges.
     pub(crate) service_vpc_slots: crate::ServiceVpcSlots,
@@ -163,7 +165,9 @@ pub struct InitDpfResourcesConfig {
     pub(crate) max_active_service_vpc_interfaces_per_dpu: u32,
     /// Operator-declared SF ceiling per parent PF (default 126, positive when slots are enabled).
     /// BF3/generic BF4 ignore it with zero slots; GB200 retains its fixed 128-SF ceiling.
-    /// Astra does not use this field; a ceiling does not establish physical BAR qualification.
+    /// Astra applies it when slots, independent headroom, or direct local SF demand are nonzero,
+    /// at 16 MiB per SF per PF.
+    /// A ceiling does not establish physical BAR qualification.
     pub(crate) max_sf_per_pf: u32,
     /// Enables deployment-scoped DPUServiceInterface names and node selectors.
     /// False preserves the legacy global resource naming and selector mode for
@@ -333,6 +337,39 @@ pub struct DpuMismatch {
     /// `<namespace>-bf-bundle-<sha256>.bfb`); for a BlueFieldSoftware-based one
     /// it is the expected BlueFieldSoftware CR name.
     pub target_source: String,
+    /// Observed BFB basename or BlueFieldSoftware CR name; `None` means absent.
+    pub(crate) current_source: Option<String>,
+    /// Expected concrete flavor; templates have no directly comparable flavor.
+    pub(crate) target_flavor: Option<String>,
+    /// Flavor recorded in the DPU's creation spec.
+    pub(crate) current_flavor: String,
+}
+
+impl std::fmt::Display for DpuMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source_mismatch = self.current_source.as_deref() != Some(&self.target_source);
+        if source_mismatch {
+            write!(
+                f,
+                "expected provisioning source {}, found {}",
+                self.target_source,
+                self.current_source.as_deref().unwrap_or("<missing>")
+            )?;
+        }
+        if let Some(expected) = &self.target_flavor
+            && *expected != self.current_flavor
+        {
+            if source_mismatch {
+                write!(f, "; ")?;
+            }
+            write!(
+                f,
+                "expected dpuFlavor {expected}, found {}",
+                self.current_flavor
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Service type for configPorts (DPUServiceConfiguration).
@@ -1236,10 +1273,24 @@ pub struct DpuNodeInfo {
     pub node_id: String,
     /// BMC IP of the host.
     pub host_bmc_ip: IpAddr,
+    /// Caller-defined identifier for the host machine.
+    /// Passed through to the labeler for resource labels.
+    pub host_machine_id: String,
     /// Identifiers of each device attached to this node.
     pub device_ids: Vec<String>,
     /// Deployment type for the DPUs on this node — used to look up deployment-specific labels.
     pub deployment_type: DpuDeploymentType,
+}
+
+/// The entry of `status.conditions` whose status changed most recently, whatever that status is,
+/// or `None` when DPF has set no condition.
+pub(crate) fn latest_condition(status: &DpuStatus) -> Option<Condition> {
+    status
+        .conditions
+        .iter()
+        .flatten()
+        .max_by_key(|condition| &condition.last_transition_time)
+        .cloned()
 }
 
 /// A lifecycle phase and any terminal failure details from the same DPU CR observation.
@@ -1247,6 +1298,8 @@ pub struct DpuNodeInfo {
 pub struct DpuPhaseObservation {
     /// Actionable lifecycle phase; a deletion timestamp overrides the reported status.
     pub phase: DpuPhase,
+    /// The condition DPF changed last, or `None` for a DPU that has none or is being deleted.
+    pub latest_condition: Option<Condition>,
     /// Diagnostic context present only for a non-terminating DPU in the `Error` phase.
     pub failure: Option<DpuFailureObservation>,
 }
@@ -1364,12 +1417,21 @@ impl From<DpuStatusPhase> for DpuPhase {
 pub struct DpuEvent {
     /// Name of the DPU resource.
     pub dpu_name: String,
+    /// Kubernetes UID of the DPU resource, which tells it from a replacement with the same name.
+    pub uid: Option<String>,
     /// DPU device name (DPUDevice CR name; matches operator label dpudevice-name).
     pub device_name: String,
     /// Name of the DPUNode containing this DPU.
     pub node_name: String,
     /// Observed phase.
     pub phase: DpuPhase,
+    /// DPF's own `status.phase`, which `phase` folds into fewer values.
+    pub status_phase: DpuStatusPhase,
+    /// Labels of the DPU resource.
+    pub labels: BTreeMap<String, String>,
+    /// The entry of `status.conditions` whose status changed most recently, whatever that
+    /// status is, or `None` when DPF has set no condition.
+    pub latest_condition: Option<Condition>,
 }
 
 /// Event emitted when a DPU is in the Rebooting phase.

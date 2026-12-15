@@ -447,6 +447,13 @@ impl WorkLock {
         }
     }
 
+    /// Confirm ownership and renew the lease before starting another unit of work.
+    pub async fn renew(&self) -> Result<(), KeepAliveError> {
+        self.manager
+            .keep_lock_alive(self.work_key.clone(), self.worker_id)
+            .await
+    }
+
     /// Release this lock and wait until the manager processes the database
     /// deletion.
     ///

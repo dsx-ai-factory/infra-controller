@@ -691,7 +691,30 @@ async fn run_integration() -> eyre::Result<()> {
         )
         .await?;
     }
+    for name in [
+        "carbide_site_explorer_create_power_shelves_latency_seconds",
+        "carbide_site_explorer_create_switches_latency_seconds",
+    ] {
+        metrics::wait_for_metric_line(
+            &test_env.carbide_metrics_addrs,
+            &format!("# TYPE {name} histogram\n"),
+        )
+        .await?;
+    }
     let mut metric_infos = metrics::collect_metric_infos(&test_env.carbide_metrics_addrs)?;
+    for name in [
+        "carbide_site_explorer_create_power_shelves_latency_seconds",
+        "carbide_site_explorer_create_switches_latency_seconds",
+        "site_explorer_create_power_shelves_latency_seconds",
+        "site_explorer_create_switches_latency_seconds",
+    ] {
+        assert!(
+            metric_infos
+                .iter()
+                .any(|metric| metric.name == name && metric.ty == "histogram"),
+            "creation histogram {name} must come from the live API scrape",
+        );
+    }
     metric_infos.push(collect_ssh_console_metric_info().await?);
     metric_infos.extend(collect_dhcp_metric_infos().await?);
     metric_infos.extend(metrics::parse_metric_infos(

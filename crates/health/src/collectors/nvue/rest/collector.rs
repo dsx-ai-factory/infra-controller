@@ -18,12 +18,17 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use chrono::{DateTime, SecondsFormat, Utc};
+use chrono_tz::Tz;
+
 use super::client::{
-    LeakageEnvironmentResponse, LeakageSensorData, OptionalNvueResponse, RebootReasonResponse,
-    RestClient, UsernamePassword,
+    LeakageEnvironmentResponse, LeakageSensorData, LocalTime, OptionalNvueResponse,
+    RebootReasonResponse, RestClient, SystemResponse, TimezoneError, UsernamePassword,
 };
 use crate::HealthError;
-use crate::bmc::{CREDENTIAL_REFRESH_TIMEOUT, CredentialProvider, is_auth_error};
+use crate::bmc::{
+    CREDENTIAL_REFRESH_TIMEOUT, CredentialProvider, is_auth_error, is_credential_rejection,
+};
 use crate::collectors::{IterationResult, PeriodicCollector};
 use crate::config::NvueRestConfig;
 use crate::endpoint::{BmcAddr, BmcCredentials, BmcEndpoint};
@@ -210,6 +215,49 @@ fn fan_led_to_state(state: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// Why a reboot reason `gentime` names no instant.
+#[derive(thiserror::Error, Debug)]
+enum GentimeError {
+    #[error("gentime is not an NVUE local time")]
+    Malformed(#[from] chrono::ParseError),
+
+    #[error(transparent)]
+    Timezone(#[from] TimezoneError),
+
+    #[error("gentime is ambiguous or skipped in the switch time zone")]
+    NotSingleInstant,
+}
+
+/// A reboot reason `gentime` and the instant it names.
+struct RebootGentime {
+    /// NVUE's local time string, which identifies the reboot.
+    reported: String,
+
+    /// `reported` read in the switch time zone.
+    instant: Result<DateTime<Utc>, GentimeError>,
+}
+
+impl RebootGentime {
+    /// Reads `reported` in the time zone `system` reports. That is the zone
+    /// in effect when `system` was read; a zone changed since the reboot
+    /// skews the instant by the offset difference.
+    fn new(reported: &str, system: SystemResponse) -> Self {
+        let instant = Tz::try_from(system)
+            .map_err(GentimeError::from)
+            .and_then(|zone| {
+                reported
+                    .parse::<LocalTime>()?
+                    .in_zone(zone)
+                    .ok_or(GentimeError::NotSingleInstant)
+            });
+
+        Self {
+            reported: reported.to_string(),
+            instant,
+        }
+    }
+}
+
 pub struct NvueRestCollectorConfig {
     /// User-facing NVUE REST collector settings from the health service configuration.
     pub rest_config: NvueRestConfig,
@@ -235,6 +283,10 @@ pub struct NvueRestCollector {
     log_event_sink_enabled: bool,
     addr: BmcAddr,
     provider: Arc<dyn CredentialProvider>,
+
+    /// The last reboot reason `gentime` the collector read, so the switch
+    /// time zone is read once per reboot rather than on every poll.
+    reboot_gentime: Option<RebootGentime>,
 }
 
 impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
@@ -269,6 +321,7 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
             log_event_sink_enabled: config.log_event_sink_enabled,
             addr: endpoint.addr.clone(),
             provider: config.credential_provider,
+            reboot_gentime: None,
         })
     }
 
@@ -317,7 +370,32 @@ impl PeriodicCollector<crate::bmc::BmcClient> for NvueRestCollector {
 
         match self.client.get_system_reboot_reason().await {
             Ok(OptionalNvueResponse::Present(reason)) => {
-                self.emit_reboot_reason_data(&reason);
+                // Only the log record carries `gentime`, so read its instant
+                // only when a log sink will receive it.
+                let mut rebooted_at = None;
+                if self.log_event_sink_enabled
+                    && let Some(gentime) = reason.gentime.as_deref()
+                {
+                    match self.reboot_instant(gentime).await {
+                        Ok(instant) => rebooted_at = instant,
+                        Err(e) => {
+                            fetch_failures += 1;
+                            // `/nvue_v1/system` has no path flag, so a 403
+                            // there must not discard credentials the
+                            // monitored paths accept.
+                            saw_auth_failure |= is_credential_rejection(&e);
+                            tracing::warn!(
+                                error = %e,
+                                switch_id = %self.switch_id,
+                                rack_id = self.event_context.rack_id().map(tracing::field::display),
+                                gentime,
+                                "nvue_rest: failed to collect system time zone"
+                            );
+                        }
+                    }
+                }
+
+                self.emit_reboot_reason_data(&reason, rebooted_at);
 
                 entity_count += 1;
             }
@@ -658,11 +736,21 @@ impl NvueRestCollector {
     /// from metric labels because they churn per event and can expose operator
     /// data, but remain available as structured log attributes. `switch_id`
     /// remains a log attribute so every sink can correlate the event.
-    fn emit_reboot_reason_data(&self, reason: &RebootReasonResponse) {
+    ///
+    /// The `gentime` attribute is `rebooted_at` as RFC 3339 in UTC, or
+    /// `unknown` without one: NVUE's local `gentime` is never passed through.
+    fn emit_reboot_reason_data(
+        &self,
+        reason: &RebootReasonResponse,
+        rebooted_at: Option<DateTime<Utc>>,
+    ) {
         let reason_text = reason.reason.as_deref().unwrap_or("unknown");
 
         if self.log_event_sink_enabled {
-            let gentime = reason.gentime.as_deref().unwrap_or("unknown");
+            let gentime = rebooted_at.map_or_else(
+                || "unknown".to_string(),
+                |instant| instant.to_rfc3339_opts(SecondsFormat::Secs, true),
+            );
             let user = reason.user.as_deref().unwrap_or("unknown");
 
             self.emit_event(CollectorEvent::Log(Box::new(LogRecord {
@@ -675,7 +763,7 @@ impl NvueRestCollector {
                     ),
                     (Cow::Borrowed("switch_id"), self.switch_id.clone()),
                     (Cow::Borrowed("reason"), reason_text.to_string()),
-                    (Cow::Borrowed("gentime"), gentime.to_string()),
+                    (Cow::Borrowed("gentime"), gentime),
                     (Cow::Borrowed("user"), user.to_string()),
                 ],
                 diagnostic_record: None,
@@ -689,6 +777,37 @@ impl NvueRestCollector {
             "info",
             vec![(Cow::Borrowed("reason"), reason_text.to_string())],
         );
+    }
+
+    /// The instant the reboot reason `gentime` names, or `None` when it names
+    /// none. `/nvue_v1/system` is read once per distinct `gentime`.
+    ///
+    /// A failed read records nothing, so the next poll reads again. A
+    /// `gentime` that names no instant is logged and recorded, so it is not
+    /// read again.
+    async fn reboot_instant(
+        &mut self,
+        gentime: &str,
+    ) -> Result<Option<DateTime<Utc>>, HealthError> {
+        let known = match &self.reboot_gentime {
+            Some(known) if known.reported == gentime => known,
+            _ => {
+                let read = RebootGentime::new(gentime, self.client.get_system().await?);
+                if let Err(error) = &read.instant {
+                    tracing::warn!(
+                        error = %error,
+                        switch_id = %self.switch_id,
+                        rack_id = self.event_context.rack_id().map(tracing::field::display),
+                        gentime,
+                        "nvue_rest: reboot reason gentime names no instant"
+                    );
+                }
+
+                self.reboot_gentime.insert(read)
+            }
+        };
+
+        Ok(known.instant.as_ref().ok().copied())
     }
 
     fn emit_leakage_data(&self, leakage: &LeakageEnvironmentResponse) -> usize {
@@ -883,7 +1002,7 @@ mod tests {
     use super::*;
     use crate::bmc::BoxFuture;
     use crate::config::NvueRestPaths;
-    use crate::endpoint::EndpointMetadata;
+    use crate::endpoint::{EndpointMetadata, SwitchLogCheckpointIdentity};
 
     /// Assert StateSet semantics: one 0/1 series per state (current => 1.0),
     /// each with unit "state" and a `state` label. `entity` (if set) is present
@@ -1175,7 +1294,9 @@ mod tests {
         );
 
         endpoint.metadata = Some(EndpointMetadata::Switch(crate::endpoint::SwitchData {
-            log_checkpoint_identity: Some("test-switch".to_string()),
+            log_checkpoint_identity: Some(SwitchLogCheckpointIdentity::ApiName(
+                "test-switch".to_string(),
+            )),
             id: None,
             serial: Some("MT2515600ZYB".to_string()),
             slot_number: None,
@@ -1206,7 +1327,9 @@ mod tests {
             user: Some("admin".to_string()),
         };
 
-        collector.emit_reboot_reason_data(&reason);
+        let rebooted_at = "2026-07-05T16:34:56Z".parse().ok();
+
+        collector.emit_reboot_reason_data(&reason, rebooted_at);
 
         let samples = sink.samples.lock().unwrap();
         let reports = sink.reports.lock().unwrap();
@@ -1232,7 +1355,7 @@ mod tests {
                 ),
                 (Cow::Borrowed("switch_id"), "test-switch".to_string()),
                 (Cow::Borrowed("reason"), "package upgrade".to_string()),
-                (Cow::Borrowed("gentime"), "2026-07-05 12:34:56".to_string()),
+                (Cow::Borrowed("gentime"), "2026-07-05T16:34:56Z".to_string()),
                 (Cow::Borrowed("user"), "admin".to_string()),
             ]
         );
@@ -1265,7 +1388,7 @@ mod tests {
             user: Some("admin".to_string()),
         };
 
-        collector.emit_reboot_reason_data(&reason);
+        collector.emit_reboot_reason_data(&reason, None);
 
         let samples = sink.samples.lock().unwrap();
         let logs = sink.logs.lock().unwrap();
@@ -1454,6 +1577,7 @@ mod tests {
             log_event_sink_enabled: false,
             addr,
             provider,
+            reboot_gentime: None,
         }
     }
 
@@ -1572,18 +1696,17 @@ mod tests {
         (base_url, handle)
     }
 
-    fn collector_with_json_response(
-        endpoint: IterationEndpoint,
-        status: u16,
-        body: &'static str,
-    ) -> (NvueRestCollector, Arc<CapturingSink>, JoinHandle<()>) {
-        let (base_url, server) = spawn_json_response_server(endpoint, status, body);
-
+    /// A collector with credentials polling `paths` at `base_url`, and the
+    /// sink capturing what it emits.
+    fn collector_at(
+        base_url: url::Url,
+        paths: NvueRestPaths,
+    ) -> (NvueRestCollector, Arc<CapturingSink>) {
         let client = RestClient::new_with_base_url_for_test(
             "test-switch".to_string(),
             base_url,
             Duration::from_secs(1),
-            endpoint.paths(),
+            paths,
         )
         .expect("test rest client builds");
 
@@ -1597,7 +1720,159 @@ mod tests {
         collector.client = client;
         collector.data_sink = Some(sink.clone());
 
-        (collector, sink, server)
+        (collector, sink)
+    }
+
+    #[tokio::test]
+    async fn reboot_gentime_is_read_once_per_reboot() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+
+        /// A switch whose reboot reason `gentime` and `/nvue_v1/system`
+        /// answer change between polls, counting the `/nvue_v1/system` reads.
+        #[derive(Default)]
+        struct ScriptedSwitch {
+            gentime: StdMutex<&'static str>,
+            system: StdMutex<(u16, &'static str)>,
+            system_reads: AtomicUsize,
+        }
+
+        /// One poll: what the switch answers, and the totals and `gentime`
+        /// the poll should leave.
+        struct GentimePoll {
+            scenario: &'static str,
+            gentime: &'static str,
+            system: (u16, &'static str),
+            fetch_failures: usize,
+            system_reads: usize,
+            logged_gentime: &'static str,
+        }
+
+        const REBOOT: &str = "2026-11-26 23:57:24";
+        // Repeated by a daylight-saving change in America/New_York.
+        const AMBIGUOUS_REBOOT: &str = "2026-11-01 01:30:00";
+        const NEW_YORK: &str =
+            r#"{"timezone":"America/New_York","date-time":"2026-11-27 14:42:34"}"#;
+        // Polls that must not read `/nvue_v1/system` script a failure, so a
+        // stray read also shows as a fetch failure.
+        const UNREACHABLE: (u16, &str) = (500, "{}");
+
+        let switch = Arc::new(ScriptedSwitch::default());
+        let app = axum::Router::new()
+            .route(
+                "/nvue_v1/system/reboot/reason",
+                axum::routing::get(|State(switch): State<Arc<ScriptedSwitch>>| async move {
+                    let gentime = *switch.gentime.lock().unwrap();
+                    format!(r#"{{"reason":"Power Cycle","gentime":"{gentime}","user":"admin"}}"#)
+                }),
+            )
+            .route(
+                "/nvue_v1/system",
+                axum::routing::get(|State(switch): State<Arc<ScriptedSwitch>>| async move {
+                    switch.system_reads.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = *switch.system.lock().unwrap();
+                    (
+                        StatusCode::from_u16(status).expect("test status is valid"),
+                        body,
+                    )
+                }),
+            )
+            .with_state(switch.clone());
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("test server binds local port");
+        let base_url = url::Url::parse(&format!(
+            "http://{}",
+            listener.local_addr().expect("test server local addr")
+        ))
+        .expect("test server url parses");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let (mut collector, sink) = collector_at(base_url, IterationEndpoint::RebootReason.paths());
+        collector.log_event_sink_enabled = true;
+
+        let polls = [
+            GentimePoll {
+                scenario: "failed system read leaves gentime unknown",
+                gentime: REBOOT,
+                system: UNREACHABLE,
+                fetch_failures: 1,
+                system_reads: 1,
+                logged_gentime: "unknown",
+            },
+            GentimePoll {
+                scenario: "next poll reads the time zone again and converts",
+                gentime: REBOOT,
+                system: (200, NEW_YORK),
+                fetch_failures: 0,
+                system_reads: 2,
+                logged_gentime: "2026-11-27T04:57:24Z",
+            },
+            GentimePoll {
+                scenario: "same reboot reuses the conversion",
+                gentime: REBOOT,
+                system: UNREACHABLE,
+                fetch_failures: 0,
+                system_reads: 2,
+                logged_gentime: "2026-11-27T04:57:24Z",
+            },
+            GentimePoll {
+                scenario: "new reboot reads the time zone again",
+                gentime: AMBIGUOUS_REBOOT,
+                system: (200, NEW_YORK),
+                fetch_failures: 0,
+                system_reads: 3,
+                logged_gentime: "unknown",
+            },
+            GentimePoll {
+                scenario: "unconvertible reboot is not read again",
+                gentime: AMBIGUOUS_REBOOT,
+                system: UNREACHABLE,
+                fetch_failures: 0,
+                system_reads: 3,
+                logged_gentime: "unknown",
+            },
+        ];
+
+        for poll in polls {
+            *switch.gentime.lock().unwrap() = poll.gentime;
+            *switch.system.lock().unwrap() = poll.system;
+
+            let result = collector
+                .run_iteration()
+                .await
+                .expect("reboot reason iteration succeeds");
+
+            let logs = std::mem::take(&mut *sink.logs.lock().unwrap());
+            let [log] = logs.as_slice() else {
+                panic!(
+                    "{}: expected one reboot reason log, got {}",
+                    poll.scenario,
+                    logs.len()
+                );
+            };
+            let logged_gentime = log
+                .attributes
+                .iter()
+                .find_map(|(key, value)| (key == "gentime").then_some(value.as_str()));
+
+            assert_eq!(
+                (
+                    result.fetch_failures,
+                    switch.system_reads.load(Ordering::SeqCst),
+                    logged_gentime,
+                ),
+                (
+                    poll.fetch_failures,
+                    poll.system_reads,
+                    Some(poll.logged_gentime)
+                ),
+                "{}",
+                poll.scenario,
+            );
+        }
+
+        server.abort();
     }
 
     async fn collect_response(
@@ -1605,7 +1880,8 @@ mod tests {
         status: u16,
         body: &'static str,
     ) -> (IterationResult, bool, Vec<MetricSample>, Vec<HealthReport>) {
-        let (mut collector, sink, server) = collector_with_json_response(endpoint, status, body);
+        let (base_url, server) = spawn_json_response_server(endpoint, status, body);
+        let (mut collector, sink) = collector_at(base_url, endpoint.paths());
 
         let result = collector
             .run_iteration()

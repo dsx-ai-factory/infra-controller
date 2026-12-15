@@ -50,10 +50,9 @@ pub(crate) async fn decommission_managed_host(
         id: machine_id.to_string(),
     })?;
 
-    if !matches!(machine.current_state(), ManagedHostState::Ready) {
+    if matches!(machine.current_state(), ManagedHostState::ForceDeletion) {
         return Err(CarbideError::FailedPrecondition(format!(
-            "managed host {machine_id} must be in the ready state to be decommissioned (current state: {})",
-            machine.current_state()
+            "managed host {machine_id} is being force deleted"
         ))
         .into());
     }
@@ -68,6 +67,13 @@ pub(crate) async fn decommission_managed_host(
             "managed host {machine_id} cannot be decommissioned while instance {instance_id} exists"
         ))
         .into());
+    }
+
+    if matches!(
+        machine.current_state(),
+        ManagedHostState::Decommissioning { .. }
+    ) {
+        return Ok(Response::new(rpc::DecommissionManagedHostResponse {}));
     }
 
     let dpus = db::machine::find_dpus_by_host_machine_id(&mut txn, &machine_id).await?;

@@ -4,6 +4,10 @@ description: Helm chart for the NICo API component
 type: application
 version: 0.1.1
 appVersion: "latest"
+dependencies:
+  - name: nico-helm-common
+    version: "0.1.0"
+    repository: "file://../nico-helm-common"
 keywords:
   - nico
   - api

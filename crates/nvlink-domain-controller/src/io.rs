@@ -59,7 +59,7 @@ impl StateControllerIO for NvLinkDomainStateControllerIO {
 
     async fn persist_controller_state(
         &self,
-        txn: &mut PgConnection,
+        txn: &mut db::Transaction<'_>,
         id: &Uuid,
         old_version: ConfigVersion,
         new_version: ConfigVersion,

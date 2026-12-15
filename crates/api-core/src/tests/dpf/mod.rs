@@ -113,6 +113,7 @@ async fn assert_provisioning_suppressed(env: &TestEnv, mh: &TestManagedHost, exp
 pub(super) fn phase_observation(phase: DpuPhase) -> DpuPhaseObservation {
     DpuPhaseObservation {
         phase,
+        latest_condition: None,
         failure: None,
     }
 }

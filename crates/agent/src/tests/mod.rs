@@ -21,6 +21,7 @@ mod full;
 mod lldp_collector;
 mod metrics;
 mod polling;
+mod service_vpc_ipam;
 mod test_network_monitor;
 mod upgrade;
 

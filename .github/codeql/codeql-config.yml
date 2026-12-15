@@ -1,0 +1,4 @@
+paths-ignore:
+  - '**/tests/**/*.rs'
+  - '**/test/**/*.rs'
+  - '**/*_test.rs'

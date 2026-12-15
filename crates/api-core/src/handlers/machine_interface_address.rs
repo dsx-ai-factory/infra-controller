@@ -194,6 +194,25 @@ async fn remove_static_address_inner(
     )
     .await?;
 
+    // The deletion holds the interface lock even when its marker prevented a
+    // write. Diagnose that exact Static row without racing marking or teardown;
+    // a DHCP row still has the ordinary NotFound result for this RPC.
+    if !deleted
+        && let Some(reserved) = db::machine_interface_address::find_active_reserved(
+            &mut txn,
+            interface_id,
+            ip_address.address_family(),
+        )
+        .await?
+        && reserved.address == ip_address
+        && reserved.allocation_type == AllocationType::Static
+    {
+        return Err(CarbideError::FailedPrecondition(format!(
+            "address {ip_address} is preserved for MAC {}; delete the owning interface to park the address, then release it with AdminReleaseReservedAddresses",
+            reserved.reserved_by_mac,
+        )));
+    }
+
     // Re-derive the interface's hostname/domain now that its address is gone,
     // matching the DHCP lease-expiry path. Without this the interface keeps a
     // hostname pinned to the removed IP.

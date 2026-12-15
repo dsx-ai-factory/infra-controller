@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	otrace "go.opentelemetry.io/otel/trace"
+	"google.golang.org/protobuf/encoding/protojson"
 
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -36,7 +37,7 @@ func TestInfiniBandPartition_ToProto(t *testing.T) {
 		require.NotNil(t, got.Id)
 		assert.Equal(t, id.String(), got.Id.Value)
 		require.NotNil(t, got.Config)
-		assert.Equal(t, "ibp-a", got.Config.Name)
+		assert.Equal(t, "ibp-a", got.Config.Name) //nolint:staticcheck // Site requests retain the legacy config name for compatibility.
 		assert.Equal(t, "org-1", got.Config.TenantOrganizationId)
 		require.NotNil(t, got.Metadata)
 		assert.Equal(t, "ibp-a", got.Metadata.Name)
@@ -69,10 +70,9 @@ func TestInfiniBandPartition_FromProto(t *testing.T) {
 
 	t.Run("invalid id leaves ibp.ID unchanged", func(t *testing.T) {
 		ibp := &InfiniBandPartition{ID: id}
-		ibp.FromProto(&corev1.IBPartition{
-			Id:     &corev1.IBPartitionId{Value: "not-a-uuid"},
-			Config: &corev1.IBPartitionConfig{Name: "ibp-a", TenantOrganizationId: "org-1"},
-		})
+		var partition corev1.IBPartition
+		require.NoError(t, protojson.Unmarshal([]byte(`{"id":{"value":"not-a-uuid"},"config":{"name":"ibp-a","tenantOrganizationId":"org-1"}}`), &partition))
+		ibp.FromProto(&partition)
 		assert.Equal(t, id, ibp.ID)
 		assert.Equal(t, "ibp-a", ibp.Name)
 		assert.Equal(t, "org-1", ibp.Org)
@@ -82,7 +82,7 @@ func TestInfiniBandPartition_FromProto(t *testing.T) {
 		ibp := &InfiniBandPartition{}
 		ibp.FromProto(&corev1.IBPartition{
 			Id:     &corev1.IBPartitionId{Value: id.String()},
-			Config: &corev1.IBPartitionConfig{Name: "ibp-a", TenantOrganizationId: "org-1"},
+			Config: &corev1.IBPartitionConfig{TenantOrganizationId: "org-1"},
 			Metadata: &corev1.Metadata{
 				Name:        "ibp-a",
 				Description: "primary",
@@ -108,7 +108,7 @@ func TestInfiniBandPartition_FromProto(t *testing.T) {
 		}
 		ibp.FromProto(&corev1.IBPartition{
 			Id:     &corev1.IBPartitionId{Value: id.String()},
-			Config: &corev1.IBPartitionConfig{Name: "ibp-a", TenantOrganizationId: "org-1"},
+			Config: &corev1.IBPartitionConfig{TenantOrganizationId: "org-1"},
 		})
 		assert.Nil(t, ibp.Description)
 		assert.Nil(t, ibp.Labels)
@@ -116,21 +116,17 @@ func TestInfiniBandPartition_FromProto(t *testing.T) {
 
 	t.Run("prefers Metadata.Name over the Config.Name field", func(t *testing.T) {
 		ibp := &InfiniBandPartition{}
-		ibp.FromProto(&corev1.IBPartition{
-			Id:       &corev1.IBPartitionId{Value: id.String()},
-			Config:   &corev1.IBPartitionConfig{Name: "config-name", TenantOrganizationId: "org-1"},
-			Metadata: &corev1.Metadata{Name: "metadata-name"},
-		})
+		var partition corev1.IBPartition
+		require.NoError(t, protojson.Unmarshal([]byte(`{"config":{"name":"config-name"},"metadata":{"name":"metadata-name"}}`), &partition))
+		ibp.FromProto(&partition)
 		assert.Equal(t, "metadata-name", ibp.Name)
 	})
 
 	t.Run("falls back to Config.Name when Metadata.Name is empty", func(t *testing.T) {
 		ibp := &InfiniBandPartition{}
-		ibp.FromProto(&corev1.IBPartition{
-			Id:       &corev1.IBPartitionId{Value: id.String()},
-			Config:   &corev1.IBPartitionConfig{Name: "config-fallback", TenantOrganizationId: "org-1"},
-			Metadata: &corev1.Metadata{Name: ""},
-		})
+		var partition corev1.IBPartition
+		require.NoError(t, protojson.Unmarshal([]byte(`{"config":{"name":"config-fallback"},"metadata":{}}`), &partition))
+		ibp.FromProto(&partition)
 		assert.Equal(t, "config-fallback", ibp.Name)
 	})
 }
@@ -339,6 +335,7 @@ func TestInfiniBandPartition_GetAll(t *testing.T) {
 		ctx            context.Context
 		names          []string
 		ids            []uuid.UUID
+		controllerIDs  []uuid.UUID
 		tenantIDs      []uuid.UUID
 		siteIDs        []uuid.UUID
 		orgs           []string
@@ -740,6 +737,33 @@ func TestInfiniBandPartition_GetAll(t *testing.T) {
 			wantTotalCount: totalCount / 2,
 			wantErr:        false,
 		},
+		{
+			name: "get all InfiniBandPartitions with Controller IB Partition ID filter returns success",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:           context.Background(),
+				controllerIDs: []uuid.UUID{*InfiniBandPartitions[3].ControllerIBPartitionID},
+			},
+			wantCount:      1,
+			wantTotalCount: 1,
+			wantFirstEntry: &InfiniBandPartitions[3],
+			wantErr:        false,
+		},
+		{
+			name: "get all InfiniBandPartitions with unknown Controller IB Partition ID filter returns none",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				ctx:           context.Background(),
+				controllerIDs: []uuid.UUID{uuid.New()},
+			},
+			wantCount:      0,
+			wantTotalCount: 0,
+			wantErr:        false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -751,13 +775,14 @@ func TestInfiniBandPartition_GetAll(t *testing.T) {
 				tt.args.ctx,
 				nil,
 				InfiniBandPartitionFilterInput{
-					Names:                  tt.args.names,
-					SiteIDs:                tt.args.siteIDs,
-					TenantOrgs:             tt.args.orgs,
-					TenantIDs:              tt.args.tenantIDs,
-					Statuses:               tt.args.statuses,
-					InfiniBandPartitionIDs: tt.args.ids,
-					SearchQuery:            tt.args.searchQuery,
+					Names:                    tt.args.names,
+					SiteIDs:                  tt.args.siteIDs,
+					TenantOrgs:               tt.args.orgs,
+					TenantIDs:                tt.args.tenantIDs,
+					Statuses:                 tt.args.statuses,
+					InfiniBandPartitionIDs:   tt.args.ids,
+					ControllerIBPartitionIDs: tt.args.controllerIDs,
+					SearchQuery:              tt.args.searchQuery,
 				},
 				paginator.PageInput{
 					Offset:  tt.args.offset,

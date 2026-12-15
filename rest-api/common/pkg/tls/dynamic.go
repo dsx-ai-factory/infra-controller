@@ -49,6 +49,9 @@ type DynTLSCfg struct {
 // NewDynTLSCfg returns a DynTLSCfg. An optional logger receives startup and
 // renewal diagnostics without being reconfigured. Omitted or nil uses a private
 // text logger. At most one logger may be supplied.
+//
+// An empty cacertPath leaves the trust pool unset, applicable when client
+// identity is disabled, or performed elsewhere.
 func NewDynTLSCfg(keyPath, certPath, cacertPath string, loggers ...*logrus.Logger) (*DynTLSCfg, error) {
 	if len(loggers) > 1 {
 		return nil, fmt.Errorf("at most one TLS logger may be supplied")
@@ -75,16 +78,18 @@ func NewDynTLSCfg(keyPath, certPath, cacertPath string, loggers ...*logrus.Logge
 		logger:     logger,
 	}
 
-	caCert, err := os.ReadFile(cacertPath)
-	if err != nil {
-		return nil, err
+	if cacertPath != "" {
+		caCert, err := os.ReadFile(cacertPath)
+		if err != nil {
+			return nil, err
+		}
+		d.caCertPool, err = parseCABundle(caCert, d.logger.WithField("path", cacertPath))
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse CA certificate %s: %w", cacertPath, err)
+		}
+		d.cachedCa = caCert
+		d.observedCa = caCert
 	}
-	d.caCertPool, err = parseCABundle(caCert, d.logger.WithField("path", cacertPath))
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse CA certificate %s: %w", cacertPath, err)
-	}
-	d.cachedCa = caCert
-	d.observedCa = caCert
 	cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		return nil, err
@@ -169,7 +174,10 @@ func (d *DynTLSCfg) ClientCfg() *tls.Config {
 	defer d.Unlock()
 	d.isClient = true
 
-	d.tlsCfg.RootCAs = d.caCertPool
+	// Without a bundle the config keeps whatever roots the caller supplied.
+	if d.caCertPool != nil {
+		d.tlsCfg.RootCAs = d.caCertPool
+	}
 	d.tlsCfg.Certificates = []tls.Certificate(nil)
 	d.tlsCfg.GetClientCertificate = func(_ *tls.CertificateRequestInfo) (*tls.Certificate, error) {
 		d.Lock()
@@ -191,8 +199,13 @@ func (d *DynTLSCfg) ServerCfg() *tls.Config {
 		if d.cachedCfg == nil || d.cacheUpdated {
 			d.cachedCfg = d.tlsCfg.Clone()
 			d.cachedCfg.Certificates = []tls.Certificate{*d.cachedCert}
-			d.cachedCfg.RootCAs = d.caCertPool
-			d.cachedCfg.ClientCAs = d.caCertPool
+			// Without a bundle the config keeps whatever pools the caller
+			// supplied, and an unset ClientCAs is enough for a listener that
+			// only requests client certificates.
+			if d.caCertPool != nil {
+				d.cachedCfg.RootCAs = d.caCertPool
+				d.cachedCfg.ClientCAs = d.caCertPool
+			}
 			d.cacheUpdated = false
 		}
 
@@ -219,27 +232,29 @@ func (d *DynTLSCfg) refresh() {
 
 	// Keep the last valid trust pool on CA refresh failures. They must not
 	// prevent identity renewal or poison otherwise usable handshake configs.
-	caCert, err := os.ReadFile(d.cacertPath)
-	if err != nil {
-		d.logger.Errorf("Failed to read CA certificate from %s - %v", d.cacertPath, err)
-	} else if d.isClient {
-		if !bytes.Equal(caCert, d.observedCa) {
-			if bytes.Equal(caCert, d.cachedCa) {
-				d.logger.Info("CA file matches the installed client trust pool again")
-			} else {
-				d.logger.Warn("CA has changed, clients will likely not work without restart")
-			}
-			d.observedCa = caCert
-		}
-	} else if !bytes.Equal(caCert, d.cachedCa) {
-		caCertPool, err := parseCABundle(caCert, d.logger.WithField("path", d.cacertPath))
+	if d.cacertPath != "" {
+		caCert, err := os.ReadFile(d.cacertPath)
 		if err != nil {
-			d.logger.Errorf("Failed to parse CA certificate %s - %v", d.cacertPath, err)
-		} else {
-			d.caCertPool = caCertPool
-			d.cachedCa = caCert
-			d.cacheUpdated = true
-			d.logger.Info("Updated server CA certificate")
+			d.logger.Errorf("Failed to read CA certificate from %s - %v", d.cacertPath, err)
+		} else if d.isClient {
+			if !bytes.Equal(caCert, d.observedCa) {
+				if bytes.Equal(caCert, d.cachedCa) {
+					d.logger.Info("CA file matches the installed client trust pool again")
+				} else {
+					d.logger.Warn("CA has changed, clients will likely not work without restart")
+				}
+				d.observedCa = caCert
+			}
+		} else if !bytes.Equal(caCert, d.cachedCa) {
+			caCertPool, err := parseCABundle(caCert, d.logger.WithField("path", d.cacertPath))
+			if err != nil {
+				d.logger.Errorf("Failed to parse CA certificate %s - %v", d.cacertPath, err)
+			} else {
+				d.caCertPool = caCertPool
+				d.cachedCa = caCert
+				d.cacheUpdated = true
+				d.logger.Info("Updated server CA certificate")
+			}
 		}
 	}
 

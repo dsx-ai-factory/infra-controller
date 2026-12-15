@@ -2669,3 +2669,105 @@ async fn attached_owner_slot_rejects_duplicates_and_ignores_integrated(
     }
     Ok(())
 }
+
+/// Probe only eligible work in the requested pool, keeping current ownership,
+/// definite failures and controller-owned pending work out of startup retries.
+#[crate::sqlx_test]
+async fn cleanup_capacity_probe_distinguishes_pending_work(pool: PgPool) -> eyre::Result<()> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Work {
+        Foreground,
+        Controller,
+        Cancel,
+        Release,
+        Rejected,
+        CurrentOwner,
+        SameIdOtherKind,
+    }
+    check_cases_async(
+        [
+            ("foreground", Work::Foreground, true),
+            ("controller", Work::Controller, false),
+            ("cancel", Work::Cancel, true),
+            ("release", Work::Release, true),
+            ("rejected", Work::Rejected, false),
+            ("current-owner", Work::CurrentOwner, false),
+            ("same-id-other-kind", Work::SameIdOtherKind, true),
+        ]
+        .map(|(scenario, work, expected)| Case {
+            scenario,
+            input: (scenario, work),
+            expect: Yields(expected),
+        }),
+        |(scenario, work)| {
+            let pool = &pool;
+            async move {
+                let logical_pool = format!("probe-{scenario}");
+                let request =
+                    new_request(pool, &logical_pool, ResourcePoolValueDomain::Integer).await?;
+                let authority = match work {
+                    Work::Controller | Work::Cancel | Work::Release => controller_authority(),
+                    _ => CompletionAuthority::Foreground {
+                        attempt_id: Uuid::new_v4(),
+                        attach_before: Utc::now() + chrono::Duration::seconds(60),
+                    },
+                };
+                begin(pool, &request, &authority).await?;
+                match work {
+                    Work::Release => {
+                        let grant = assignment();
+                        attach_assignment(pool, request.request_id, &authority, &grant).await?;
+                        let mut txn = pool.txn_begin().await?;
+                        assert_eq!(
+                            request_release(&mut txn, request.request_id, &grant.allocation_id)
+                                .await?,
+                            Applied(())
+                        );
+                        txn.commit().await?;
+                    }
+                    Work::Cancel | Work::Rejected => {
+                        let mut txn = pool.txn_begin().await?;
+                        if work == Work::Rejected {
+                            let result = AllocationResult::Failed(AllocationFailure {
+                                code: AllocationFailureCode::ResourceExhausted,
+                                message: "confirmed shortage".into(),
+                            });
+                            assert_eq!(
+                                record_result(&mut txn, request.request_id, &result).await?,
+                                Applied(())
+                            );
+                        }
+                        assert_eq!(
+                            request_cancel(&mut txn, request.request_id).await?,
+                            Applied(())
+                        );
+                        txn.commit().await?;
+                    }
+                    _ => {}
+                }
+                let current_owner = if matches!(work, Work::CurrentOwner | Work::SameIdOtherKind) {
+                    request.owner.owner_id.as_str()
+                } else {
+                    "startup-owner"
+                };
+                let current_kind = if work == Work::SameIdOtherKind {
+                    OwnerType::NetworkSegment
+                } else {
+                    request.owner.owner_type
+                };
+                Ok::<_, eyre::Report>(
+                    super::cleanup_may_free_capacity(
+                        pool,
+                        &logical_pool,
+                        current_kind,
+                        current_owner,
+                    )
+                    .await?,
+                )
+            }
+            .map_err(|error| format!("{error:#}"))
+        },
+    )
+    .await;
+    Ok(())
+}

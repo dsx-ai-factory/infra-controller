@@ -52,6 +52,7 @@ var (
 // Config stays flat so PostgreSQL JSONB concatenation can apply partial
 // updates without replacing unrelated settings.
 type SiteConfig struct {
+	TenantSitePrefix                 bool `json:"tenant_site_prefix"`
 	NetworkSecurityGroup             bool `json:"network_security_group"`
 	NativeNetworking                 bool `json:"native_networking"`
 	VpcSlaac                         bool `json:"vpc_slaac"`
@@ -148,6 +149,7 @@ type SiteCreateInput struct {
 }
 
 type SiteConfigUpdateInput struct {
+	TenantSitePrefix                 *bool `json:"tenant_site_prefix,omitempty"`
 	NetworkSecurityGroup             *bool `json:"network_security_group,omitempty"`
 	NativeNetworking                 *bool `json:"native_networking,omitempty"`
 	VpcSlaac                         *bool `json:"vpc_slaac,omitempty"`
@@ -452,35 +454,15 @@ func (ssd SiteSQLDAO) Update(ctx context.Context, tx *db.Tx, input SiteUpdateInp
 
 	updatedFields := []string{}
 
-	// If Config is not nil, there's a chance we'll need to
-	// do two separate UPDATEs, so we need to make sure we wrap
-	// things in a txn if one wasn't provided.
-	// If we end up with another case like this, we should either
-	// simply create a txn if tx is nil or switch this function to
-	// use SetColumn for all fields.
-
-	// We're going to intentionally close over this variable.
-	// If input.Config == nil OR we were handed a txn by the caller,
-	// then this will do nothing.
-	// Otherwise, this will control whether we should commit/rollback
-	// the txn we created in this function.  We'll set this to true
-	// as the very last step just before we return.
-	commitInternalTx := false
-
-	var err error
+	// Config updates may use two statements and must commit atomically.
 	if input.Config != nil && tx == nil {
-		tx, err = db.BeginTx(ctx, ssd.dbSession, &sql.TxOptions{})
-		if err != nil {
-			return nil, err
-		}
-
-		defer func() {
-			if commitInternalTx {
-				tx.Commit()
-			} else {
-				db.RollbackTx(ctx, tx, &commitInternalTx)
-			}
-		}()
+		var updated *Site
+		err := db.WithTx(ctx, ssd.dbSession, func(inner *db.Tx) error {
+			var err error
+			updated, err = ssd.Update(ctx, inner, input)
+			return err
+		})
+		return updated, err
 	}
 
 	st := &Site{
@@ -612,8 +594,6 @@ func (ssd SiteSQLDAO) Update(ctx context.Context, tx *db.Tx, input SiteUpdateInp
 	if err != nil {
 		return nil, err
 	}
-
-	commitInternalTx = true
 
 	return ust, nil
 }

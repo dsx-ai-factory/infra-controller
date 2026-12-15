@@ -2656,14 +2656,9 @@ func TestMachineHandler_Update(t *testing.T) {
 				beforeHandle: func(t *testing.T) {
 					t.Helper()
 					machineRepairResetReady(t)
-					health := map[string]interface{}{
-						"alerts": []map[string]interface{}{
-							{
-								"id":      model.MachineHealthAlertIDOnlineRepair,
-								"message": `{}`,
-							},
-						},
-					}
+					health := &cdbm.SiteControllerMachineHealth{HealthReport: &corev1.HealthReport{
+						Alerts: []*corev1.HealthProbeAlert{{Id: model.MachineHealthAlertIDOnlineRepair, Message: `{}`}},
+					}}
 					_, uerr := machineDAO.Update(ctx, nil, cdbm.MachineUpdateInput{
 						MachineID: mOnlineRepairReady.ID,
 						Health:    health,

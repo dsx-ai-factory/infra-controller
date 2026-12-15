@@ -10,8 +10,7 @@ nico-admin-cli-redfish-create-volume - Create a storage volume
 
 ```text
 nico-admin-cli redfish create-volume <--controller-id>
-<--volume-name> [--extended] [--sort-by]
-[-h|--help]
+<--volume-name> [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -27,24 +26,6 @@ controller_id
 `--volume-name <VOLUME_NAME>`
 
 volume_name
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

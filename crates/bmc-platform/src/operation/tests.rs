@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use carbide_test_support::value_scenarios;
 use nv_redfish::core::{AsyncTask, ODataId};
 use serde_json::json;
 
@@ -176,4 +177,93 @@ fn vendor_job_ids_reject_empty_values() {
         assert!(invalid.parse::<VendorJobId>().is_err());
     }
     assert!("JID_42".parse::<VendorJobId>().is_ok());
+}
+
+#[test]
+fn task_id_encoding_round_trips_losslessly_for_tasks_and_task_monitors() {
+    let plain_task = OperationReference::RedfishTask {
+        uri: "/redfish/v1/TaskService/Tasks/95".to_string().into(),
+        retry_after_seconds: None,
+        task: None,
+    };
+    let encoded = plain_task.encode_task_id();
+    assert_eq!(encoded, "95");
+    assert_eq!(
+        OperationReference::decode_task_id(&encoded).expect("decode plain task"),
+        plain_task
+    );
+
+    // Pin the exact JSON shape so serde renames cannot silently break persisted rows.
+    let monitor_with_task = monitor_reference();
+    let encoded = monitor_with_task.encode_task_id();
+    assert_eq!(
+        encoded,
+        r#"{"type":"redfish_task","uri":"/redfish/v1/TaskService/TaskMonitors/42","retry_after_seconds":null,"task":"/redfish/v1/TaskService/Tasks/42"}"#,
+    );
+    assert_eq!(
+        OperationReference::decode_task_id(&encoded).expect("decode monitor"),
+        monitor_with_task
+    );
+
+    let sub_monitor = OperationReference::RedfishTask {
+        uri: "/redfish/v1/TaskService/Tasks/95/Monitor"
+            .to_string()
+            .into(),
+        retry_after_seconds: None,
+        task: None,
+    };
+    let encoded = sub_monitor.encode_task_id();
+    assert_eq!(
+        encoded,
+        r#"{"type":"redfish_task","uri":"/redfish/v1/TaskService/Tasks/95/Monitor","retry_after_seconds":null}"#,
+    );
+    assert_eq!(
+        OperationReference::decode_task_id(&encoded).expect("decode sub-monitor"),
+        sub_monitor
+    );
+
+    assert_eq!(
+        OperationReference::decode_task_id("/redfish/v1/TaskService/TaskMonitors/42")
+            .expect("decode bare uri"),
+        OperationReference::RedfishTask {
+            uri: "/redfish/v1/TaskService/TaskMonitors/42".to_string().into(),
+            retry_after_seconds: None,
+            task: None,
+        }
+    );
+}
+
+#[test]
+fn redfish_task_uri_and_id_resolve_canonical_task_from_task_or_uri() {
+    let task = |uri: &str, task: Option<&str>| OperationReference::RedfishTask {
+        uri: uri.to_string().into(),
+        retry_after_seconds: None,
+        task: task.map(|task| task.to_string().into()),
+    };
+    value_scenarios!(
+        run = |reference: OperationReference| (
+            reference.redfish_task_uri().map(|uri| uri.to_string()),
+            reference.redfish_task_id(),
+        );
+        "the Task the BMC named" {
+            monitor_reference() => (
+                Some("/redfish/v1/TaskService/Tasks/42".to_string()),
+                Some("42".to_string()),
+            ),
+        }
+        "the URI it polls, stripping trailing monitor segments" {
+            task("/redfish/v1/TaskService/Tasks/7/Monitor", None) => (
+                Some("/redfish/v1/TaskService/Tasks/7".to_string()),
+                Some("7".to_string()),
+            ),
+            task_reference() => (
+                Some("/redfish/v1/TaskService/Tasks/42".to_string()),
+                Some("42".to_string()),
+            ),
+        }
+        "no Task" {
+            task("/redfish/v1/TaskService/TaskMonitors/7", None) => (None, None),
+            job_reference() => (None, None),
+        }
+    );
 }

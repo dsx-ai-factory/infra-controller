@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the MachineDMIData type satisfies the MappedNullable interface at compile time
@@ -23,31 +25,42 @@ var _ MappedNullable = &MachineDMIData{}
 // MachineDMIData Describes DMI data of a Machine
 type MachineDMIData struct {
 	// DMI board name reported by the Machine
-	BoardName NullableString `json:"boardName,omitempty"`
+	BoardName NullableString `json:"boardName"`
 	// DMI board serial number reported by the Machine
-	BoardSerial NullableString `json:"boardSerial,omitempty"`
+	BoardSerial NullableString `json:"boardSerial"`
 	// DMI board version reported by the Machine
-	BoardVersion NullableString `json:"boardVersion,omitempty"`
+	BoardVersion NullableString `json:"boardVersion"`
 	// DMI BIOS release date reported by the Machine
-	BiosDate NullableString `json:"biosDate,omitempty"`
+	BiosDate NullableString `json:"biosDate"`
 	// DMI BIOS version reported by the Machine
-	BiosVersion NullableString `json:"biosVersion,omitempty"`
+	BiosVersion NullableString `json:"biosVersion"`
 	// DMI product name reported by the Machine
-	ProductName NullableString `json:"productName,omitempty"`
+	ProductName NullableString `json:"productName"`
 	// DMI product serial number reported by the Machine
-	ProductSerial NullableString `json:"productSerial,omitempty"`
+	ProductSerial NullableString `json:"productSerial"`
 	// DMI chassis serial number reported by the Machine
-	ChassisSerial NullableString `json:"chassisSerial,omitempty"`
+	ChassisSerial NullableString `json:"chassisSerial"`
 	// DMI system vendor reported by the Machine
-	SysVendor NullableString `json:"sysVendor,omitempty"`
+	SysVendor NullableString `json:"sysVendor"`
 }
+
+type _MachineDMIData MachineDMIData
 
 // NewMachineDMIData instantiates a new MachineDMIData object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewMachineDMIData() *MachineDMIData {
+func NewMachineDMIData(boardName NullableString, boardSerial NullableString, boardVersion NullableString, biosDate NullableString, biosVersion NullableString, productName NullableString, productSerial NullableString, chassisSerial NullableString, sysVendor NullableString) *MachineDMIData {
 	this := MachineDMIData{}
+	this.BoardName = boardName
+	this.BoardSerial = boardSerial
+	this.BoardVersion = boardVersion
+	this.BiosDate = biosDate
+	this.BiosVersion = biosVersion
+	this.ProductName = productName
+	this.ProductSerial = productSerial
+	this.ChassisSerial = chassisSerial
+	this.SysVendor = sysVendor
 	return &this
 }
 
@@ -59,16 +72,18 @@ func NewMachineDMIDataWithDefaults() *MachineDMIData {
 	return &this
 }
 
-// GetBoardName returns the BoardName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBoardName returns the BoardName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetBoardName() string {
-	if o == nil || IsNil(o.BoardName.Get()) {
+	if o == nil || o.BoardName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BoardName.Get()
 }
 
-// GetBoardNameOk returns a tuple with the BoardName field value if set, nil otherwise
+// GetBoardNameOk returns a tuple with the BoardName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetBoardNameOk() (*string, bool) {
@@ -78,40 +93,23 @@ func (o *MachineDMIData) GetBoardNameOk() (*string, bool) {
 	return o.BoardName.Get(), o.BoardName.IsSet()
 }
 
-// HasBoardName returns a boolean if a field has been set.
-func (o *MachineDMIData) HasBoardName() bool {
-	if o != nil && o.BoardName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBoardName gets a reference to the given NullableString and assigns it to the BoardName field.
+// SetBoardName sets field value
 func (o *MachineDMIData) SetBoardName(v string) {
 	o.BoardName.Set(&v)
 }
 
-// SetBoardNameNil sets the value for BoardName to be an explicit nil
-func (o *MachineDMIData) SetBoardNameNil() {
-	o.BoardName.Set(nil)
-}
-
-// UnsetBoardName ensures that no value is present for BoardName, not even an explicit nil
-func (o *MachineDMIData) UnsetBoardName() {
-	o.BoardName.Unset()
-}
-
-// GetBoardSerial returns the BoardSerial field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBoardSerial returns the BoardSerial field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetBoardSerial() string {
-	if o == nil || IsNil(o.BoardSerial.Get()) {
+	if o == nil || o.BoardSerial.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BoardSerial.Get()
 }
 
-// GetBoardSerialOk returns a tuple with the BoardSerial field value if set, nil otherwise
+// GetBoardSerialOk returns a tuple with the BoardSerial field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetBoardSerialOk() (*string, bool) {
@@ -121,40 +119,23 @@ func (o *MachineDMIData) GetBoardSerialOk() (*string, bool) {
 	return o.BoardSerial.Get(), o.BoardSerial.IsSet()
 }
 
-// HasBoardSerial returns a boolean if a field has been set.
-func (o *MachineDMIData) HasBoardSerial() bool {
-	if o != nil && o.BoardSerial.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBoardSerial gets a reference to the given NullableString and assigns it to the BoardSerial field.
+// SetBoardSerial sets field value
 func (o *MachineDMIData) SetBoardSerial(v string) {
 	o.BoardSerial.Set(&v)
 }
 
-// SetBoardSerialNil sets the value for BoardSerial to be an explicit nil
-func (o *MachineDMIData) SetBoardSerialNil() {
-	o.BoardSerial.Set(nil)
-}
-
-// UnsetBoardSerial ensures that no value is present for BoardSerial, not even an explicit nil
-func (o *MachineDMIData) UnsetBoardSerial() {
-	o.BoardSerial.Unset()
-}
-
-// GetBoardVersion returns the BoardVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBoardVersion returns the BoardVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetBoardVersion() string {
-	if o == nil || IsNil(o.BoardVersion.Get()) {
+	if o == nil || o.BoardVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BoardVersion.Get()
 }
 
-// GetBoardVersionOk returns a tuple with the BoardVersion field value if set, nil otherwise
+// GetBoardVersionOk returns a tuple with the BoardVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetBoardVersionOk() (*string, bool) {
@@ -164,40 +145,23 @@ func (o *MachineDMIData) GetBoardVersionOk() (*string, bool) {
 	return o.BoardVersion.Get(), o.BoardVersion.IsSet()
 }
 
-// HasBoardVersion returns a boolean if a field has been set.
-func (o *MachineDMIData) HasBoardVersion() bool {
-	if o != nil && o.BoardVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBoardVersion gets a reference to the given NullableString and assigns it to the BoardVersion field.
+// SetBoardVersion sets field value
 func (o *MachineDMIData) SetBoardVersion(v string) {
 	o.BoardVersion.Set(&v)
 }
 
-// SetBoardVersionNil sets the value for BoardVersion to be an explicit nil
-func (o *MachineDMIData) SetBoardVersionNil() {
-	o.BoardVersion.Set(nil)
-}
-
-// UnsetBoardVersion ensures that no value is present for BoardVersion, not even an explicit nil
-func (o *MachineDMIData) UnsetBoardVersion() {
-	o.BoardVersion.Unset()
-}
-
-// GetBiosDate returns the BiosDate field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBiosDate returns the BiosDate field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetBiosDate() string {
-	if o == nil || IsNil(o.BiosDate.Get()) {
+	if o == nil || o.BiosDate.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BiosDate.Get()
 }
 
-// GetBiosDateOk returns a tuple with the BiosDate field value if set, nil otherwise
+// GetBiosDateOk returns a tuple with the BiosDate field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetBiosDateOk() (*string, bool) {
@@ -207,40 +171,23 @@ func (o *MachineDMIData) GetBiosDateOk() (*string, bool) {
 	return o.BiosDate.Get(), o.BiosDate.IsSet()
 }
 
-// HasBiosDate returns a boolean if a field has been set.
-func (o *MachineDMIData) HasBiosDate() bool {
-	if o != nil && o.BiosDate.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBiosDate gets a reference to the given NullableString and assigns it to the BiosDate field.
+// SetBiosDate sets field value
 func (o *MachineDMIData) SetBiosDate(v string) {
 	o.BiosDate.Set(&v)
 }
 
-// SetBiosDateNil sets the value for BiosDate to be an explicit nil
-func (o *MachineDMIData) SetBiosDateNil() {
-	o.BiosDate.Set(nil)
-}
-
-// UnsetBiosDate ensures that no value is present for BiosDate, not even an explicit nil
-func (o *MachineDMIData) UnsetBiosDate() {
-	o.BiosDate.Unset()
-}
-
-// GetBiosVersion returns the BiosVersion field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetBiosVersion returns the BiosVersion field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetBiosVersion() string {
-	if o == nil || IsNil(o.BiosVersion.Get()) {
+	if o == nil || o.BiosVersion.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.BiosVersion.Get()
 }
 
-// GetBiosVersionOk returns a tuple with the BiosVersion field value if set, nil otherwise
+// GetBiosVersionOk returns a tuple with the BiosVersion field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetBiosVersionOk() (*string, bool) {
@@ -250,40 +197,23 @@ func (o *MachineDMIData) GetBiosVersionOk() (*string, bool) {
 	return o.BiosVersion.Get(), o.BiosVersion.IsSet()
 }
 
-// HasBiosVersion returns a boolean if a field has been set.
-func (o *MachineDMIData) HasBiosVersion() bool {
-	if o != nil && o.BiosVersion.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetBiosVersion gets a reference to the given NullableString and assigns it to the BiosVersion field.
+// SetBiosVersion sets field value
 func (o *MachineDMIData) SetBiosVersion(v string) {
 	o.BiosVersion.Set(&v)
 }
 
-// SetBiosVersionNil sets the value for BiosVersion to be an explicit nil
-func (o *MachineDMIData) SetBiosVersionNil() {
-	o.BiosVersion.Set(nil)
-}
-
-// UnsetBiosVersion ensures that no value is present for BiosVersion, not even an explicit nil
-func (o *MachineDMIData) UnsetBiosVersion() {
-	o.BiosVersion.Unset()
-}
-
-// GetProductName returns the ProductName field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetProductName returns the ProductName field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetProductName() string {
-	if o == nil || IsNil(o.ProductName.Get()) {
+	if o == nil || o.ProductName.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ProductName.Get()
 }
 
-// GetProductNameOk returns a tuple with the ProductName field value if set, nil otherwise
+// GetProductNameOk returns a tuple with the ProductName field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetProductNameOk() (*string, bool) {
@@ -293,40 +223,23 @@ func (o *MachineDMIData) GetProductNameOk() (*string, bool) {
 	return o.ProductName.Get(), o.ProductName.IsSet()
 }
 
-// HasProductName returns a boolean if a field has been set.
-func (o *MachineDMIData) HasProductName() bool {
-	if o != nil && o.ProductName.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetProductName gets a reference to the given NullableString and assigns it to the ProductName field.
+// SetProductName sets field value
 func (o *MachineDMIData) SetProductName(v string) {
 	o.ProductName.Set(&v)
 }
 
-// SetProductNameNil sets the value for ProductName to be an explicit nil
-func (o *MachineDMIData) SetProductNameNil() {
-	o.ProductName.Set(nil)
-}
-
-// UnsetProductName ensures that no value is present for ProductName, not even an explicit nil
-func (o *MachineDMIData) UnsetProductName() {
-	o.ProductName.Unset()
-}
-
-// GetProductSerial returns the ProductSerial field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetProductSerial returns the ProductSerial field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetProductSerial() string {
-	if o == nil || IsNil(o.ProductSerial.Get()) {
+	if o == nil || o.ProductSerial.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ProductSerial.Get()
 }
 
-// GetProductSerialOk returns a tuple with the ProductSerial field value if set, nil otherwise
+// GetProductSerialOk returns a tuple with the ProductSerial field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetProductSerialOk() (*string, bool) {
@@ -336,40 +249,23 @@ func (o *MachineDMIData) GetProductSerialOk() (*string, bool) {
 	return o.ProductSerial.Get(), o.ProductSerial.IsSet()
 }
 
-// HasProductSerial returns a boolean if a field has been set.
-func (o *MachineDMIData) HasProductSerial() bool {
-	if o != nil && o.ProductSerial.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetProductSerial gets a reference to the given NullableString and assigns it to the ProductSerial field.
+// SetProductSerial sets field value
 func (o *MachineDMIData) SetProductSerial(v string) {
 	o.ProductSerial.Set(&v)
 }
 
-// SetProductSerialNil sets the value for ProductSerial to be an explicit nil
-func (o *MachineDMIData) SetProductSerialNil() {
-	o.ProductSerial.Set(nil)
-}
-
-// UnsetProductSerial ensures that no value is present for ProductSerial, not even an explicit nil
-func (o *MachineDMIData) UnsetProductSerial() {
-	o.ProductSerial.Unset()
-}
-
-// GetChassisSerial returns the ChassisSerial field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetChassisSerial returns the ChassisSerial field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetChassisSerial() string {
-	if o == nil || IsNil(o.ChassisSerial.Get()) {
+	if o == nil || o.ChassisSerial.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.ChassisSerial.Get()
 }
 
-// GetChassisSerialOk returns a tuple with the ChassisSerial field value if set, nil otherwise
+// GetChassisSerialOk returns a tuple with the ChassisSerial field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetChassisSerialOk() (*string, bool) {
@@ -379,40 +275,23 @@ func (o *MachineDMIData) GetChassisSerialOk() (*string, bool) {
 	return o.ChassisSerial.Get(), o.ChassisSerial.IsSet()
 }
 
-// HasChassisSerial returns a boolean if a field has been set.
-func (o *MachineDMIData) HasChassisSerial() bool {
-	if o != nil && o.ChassisSerial.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetChassisSerial gets a reference to the given NullableString and assigns it to the ChassisSerial field.
+// SetChassisSerial sets field value
 func (o *MachineDMIData) SetChassisSerial(v string) {
 	o.ChassisSerial.Set(&v)
 }
 
-// SetChassisSerialNil sets the value for ChassisSerial to be an explicit nil
-func (o *MachineDMIData) SetChassisSerialNil() {
-	o.ChassisSerial.Set(nil)
-}
-
-// UnsetChassisSerial ensures that no value is present for ChassisSerial, not even an explicit nil
-func (o *MachineDMIData) UnsetChassisSerial() {
-	o.ChassisSerial.Unset()
-}
-
-// GetSysVendor returns the SysVendor field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetSysVendor returns the SysVendor field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *MachineDMIData) GetSysVendor() string {
-	if o == nil || IsNil(o.SysVendor.Get()) {
+	if o == nil || o.SysVendor.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.SysVendor.Get()
 }
 
-// GetSysVendorOk returns a tuple with the SysVendor field value if set, nil otherwise
+// GetSysVendorOk returns a tuple with the SysVendor field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *MachineDMIData) GetSysVendorOk() (*string, bool) {
@@ -422,28 +301,9 @@ func (o *MachineDMIData) GetSysVendorOk() (*string, bool) {
 	return o.SysVendor.Get(), o.SysVendor.IsSet()
 }
 
-// HasSysVendor returns a boolean if a field has been set.
-func (o *MachineDMIData) HasSysVendor() bool {
-	if o != nil && o.SysVendor.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetSysVendor gets a reference to the given NullableString and assigns it to the SysVendor field.
+// SetSysVendor sets field value
 func (o *MachineDMIData) SetSysVendor(v string) {
 	o.SysVendor.Set(&v)
-}
-
-// SetSysVendorNil sets the value for SysVendor to be an explicit nil
-func (o *MachineDMIData) SetSysVendorNil() {
-	o.SysVendor.Set(nil)
-}
-
-// UnsetSysVendor ensures that no value is present for SysVendor, not even an explicit nil
-func (o *MachineDMIData) UnsetSysVendor() {
-	o.SysVendor.Unset()
 }
 
 func (o MachineDMIData) MarshalJSON() ([]byte, error) {
@@ -456,34 +316,86 @@ func (o MachineDMIData) MarshalJSON() ([]byte, error) {
 
 func (o MachineDMIData) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.BoardName.IsSet() {
-		toSerialize["boardName"] = o.BoardName.Get()
-	}
-	if o.BoardSerial.IsSet() {
-		toSerialize["boardSerial"] = o.BoardSerial.Get()
-	}
-	if o.BoardVersion.IsSet() {
-		toSerialize["boardVersion"] = o.BoardVersion.Get()
-	}
-	if o.BiosDate.IsSet() {
-		toSerialize["biosDate"] = o.BiosDate.Get()
-	}
-	if o.BiosVersion.IsSet() {
-		toSerialize["biosVersion"] = o.BiosVersion.Get()
-	}
-	if o.ProductName.IsSet() {
-		toSerialize["productName"] = o.ProductName.Get()
-	}
-	if o.ProductSerial.IsSet() {
-		toSerialize["productSerial"] = o.ProductSerial.Get()
-	}
-	if o.ChassisSerial.IsSet() {
-		toSerialize["chassisSerial"] = o.ChassisSerial.Get()
-	}
-	if o.SysVendor.IsSet() {
-		toSerialize["sysVendor"] = o.SysVendor.Get()
-	}
+	toSerialize["boardName"] = o.BoardName.Get()
+	toSerialize["boardSerial"] = o.BoardSerial.Get()
+	toSerialize["boardVersion"] = o.BoardVersion.Get()
+	toSerialize["biosDate"] = o.BiosDate.Get()
+	toSerialize["biosVersion"] = o.BiosVersion.Get()
+	toSerialize["productName"] = o.ProductName.Get()
+	toSerialize["productSerial"] = o.ProductSerial.Get()
+	toSerialize["chassisSerial"] = o.ChassisSerial.Get()
+	toSerialize["sysVendor"] = o.SysVendor.Get()
 	return toSerialize, nil
+}
+
+func (o *MachineDMIData) UnmarshalJSON(data []byte) (err error) {
+	varMachineDMIData := _MachineDMIData{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varMachineDMIData)
+
+	if err != nil {
+		return err
+	}
+
+	*o = MachineDMIData(varMachineDMIData)
+
+	return err
+}
+
+func (o *MachineDMIData) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineDMIData")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["boardName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "boardName")
+	}
+	if _, exists := allProperties["boardSerial"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "boardSerial")
+	}
+	if _, exists := allProperties["boardVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "boardVersion")
+	}
+	if _, exists := allProperties["biosDate"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "biosDate")
+	}
+	if _, exists := allProperties["biosVersion"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "biosVersion")
+	}
+	if _, exists := allProperties["productName"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "productName")
+	}
+	if _, exists := allProperties["productSerial"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "productSerial")
+	}
+	if _, exists := allProperties["chassisSerial"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "chassisSerial")
+	}
+	if _, exists := allProperties["sysVendor"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "sysVendor")
+	}
+
+	varMachineDMIData := _MachineDMIData{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineDMIData)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineDMIData(varMachineDMIData)
+	return nil
 }
 
 type NullableMachineDMIData struct {

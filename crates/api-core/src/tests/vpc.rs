@@ -472,10 +472,6 @@ async fn vpc_creation_rolls_back_allocation_on_entity_write_failure(
             .fetch_all(&mut *observer)
             .await?;
         assert_eq!(after, before, "{name}");
-        let unfinished: i64 = sqlx::query_scalar("SELECT count(*) FROM vpc_creation_requests")
-            .fetch_one(&mut *observer)
-            .await?;
-        assert_eq!(unfinished, 0, "{name}");
     }
     Ok(())
 }
@@ -882,29 +878,6 @@ async fn find_vpcs_by_ids_omits_retained_incompatible_effective_profile(
             .as_ref()
             .and_then(|status| status.effective_routing_profile.as_ref())
             .is_some()
-    );
-
-    // Cancellation must return a committed VPC even if its derived routing
-    // profile became incompatible. REST can then follow ordinary deletion.
-    let cancelled = api
-        .cancel_vpc_creation(tonic::Request::new(rpc::forge::CancelVpcCreationRequest {
-            id: Some(incompatible_id),
-            tenant_organization_id: incompatible
-                .config
-                .as_ref()
-                .unwrap()
-                .tenant_organization_id
-                .clone(),
-        }))
-        .await?
-        .into_inner();
-    assert_eq!(
-        cancelled.result,
-        Some(
-            rpc::forge::cancel_vpc_creation_response::Result::CreatedVpc(
-                found_by_id[&incompatible_id].clone()
-            )
-        )
     );
 
     // Emit one actionable warning identifying the incompatible retained VPC.
@@ -1631,6 +1604,7 @@ async fn vpc_policy_updates_skip_unneeded_overlap_locks_without_restoring_stale_
         &UpdateVpc {
             id: vpc_id,
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_overrides: Some(VpcRoutingProfileOverrides {
                 leak_default_route_from_underlay: Some(true),
                 ..Default::default()
@@ -3366,6 +3340,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
             if_version_match: None,
             metadata: updated_metadata.clone(),
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_overrides: None,
             power_resource_group: Some(PowerResourceGroupUpdate::Set("power-group".to_string())),
         },
@@ -3438,6 +3413,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
             id: no_org_vpc_id,
             if_version_match: Some(initial_no_org_vpc_version),
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_overrides: None,
             power_resource_group: None,
             metadata: Metadata {
@@ -3469,6 +3445,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
         &UpdateVpc {
             id: no_org_vpc_id,
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_overrides: None,
             power_resource_group: None,
             if_version_match: Some(updated_vpc.version),
@@ -3492,6 +3469,7 @@ async fn create_vpc(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>
         &UpdateVpc {
             id: no_org_vpc_id,
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_overrides: None,
             power_resource_group: Some(PowerResourceGroupUpdate::Clear),
             if_version_match: Some(updated_vpc.version),
@@ -3854,6 +3832,7 @@ async fn update_vpc_rejects_unresolvable_routing_profile_base(
                 ..Default::default()
             },
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_type: None,
             routing_profile_overrides: None,
             power_resource_group: None,
@@ -3874,6 +3853,7 @@ async fn update_vpc_rejects_unresolvable_routing_profile_base(
                 ..Default::default()
             },
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_type: Some("REMOVED_PROFILE".to_string()),
             routing_profile_overrides: None,
             power_resource_group: Some("stale-power-group".to_string()),
@@ -5726,6 +5706,7 @@ async fn vpc_deletion_rejects_inconsistent_owned_allocations(
                     .expect("created VPC has an active VNI");
                 assert_eq!(
                     db::resource_pool::release(
+                        &env.api.instrumentation,
                         &env.common_pools.ethernet.pool_vpc_vni,
                         &mut txn,
                         i32::try_from(active_vni)?,
@@ -6056,9 +6037,17 @@ async fn create_admin_vpc(pool: sqlx::PgPool) -> Result<(), eyre::Report> {
 async fn create_admin_vpc_updates_existing_admin_vpc_vni(
     pool: sqlx::PgPool,
 ) -> Result<(), eyre::Report> {
-    let env = create_test_env(pool).await;
-    let initial_vni = 10000;
+    // An enabled Admin with an empty routing profile accepts the historical zero VNI.
+    let initial_vni = 0;
     let updated_vni = 10001;
+    let mut overrides = TestEnvOverrides::default().with_fnn_config(None);
+    overrides.fnn_config.as_mut().unwrap().admin_vpc = Some(AdminFnnConfig {
+        enabled: true,
+        l3_only: false,
+        vpc_vni: Some(initial_vni),
+        routing_profile: Default::default(),
+    });
+    let env = create_test_env_with_overrides(pool, overrides).await;
 
     // Create the initial admin VPC and verify the admin segments attach to it.
     db_init::create_admin_vpc(&env.api, Some(initial_vni)).await?;
@@ -6436,6 +6425,92 @@ async fn create_flat_vpc_rejects_routing_profile_type(
         "error should mention flat VPC and the routing_profile_type field, got: {}",
         err.message()
     );
+
+    Ok(())
+}
+
+#[crate::sqlx_test]
+async fn vpc_persists_and_updates_default_nvlink_logical_partition_id(
+    pool: sqlx::PgPool,
+) -> Result<(), eyre::Report> {
+    let env = create_test_env(pool).await;
+    let initial_partition =
+        carbide_uuid::nvlink::NvLinkLogicalPartitionId::from(uuid::Uuid::new_v4());
+    let replacement_partition =
+        carbide_uuid::nvlink::NvLinkLogicalPartitionId::from(uuid::Uuid::new_v4());
+
+    let mut create_req = VpcCreationRequest::builder("nvlink-partition-tenant")
+        .metadata(rpc::forge::Metadata {
+            name: "nvlink-vpc".to_string(),
+            ..Default::default()
+        })
+        .tonic_request();
+    create_req.get_mut().default_nvlink_logical_partition_id = Some(initial_partition);
+    let created = env.api.create_vpc(create_req).await?.into_inner();
+    let vpc_id = created.id.expect("created VPC ID");
+    assert_eq!(
+        created
+            .config
+            .as_ref()
+            .and_then(|config| config.default_nvlink_logical_partition_id),
+        Some(initial_partition)
+    );
+
+    let fetched = env
+        .api
+        .find_vpcs_by_ids(tonic::Request::new(rpc::forge::VpcsByIdsRequest {
+            vpc_ids: vec![vpc_id],
+        }))
+        .await?
+        .into_inner();
+    assert_eq!(fetched.vpcs.len(), 1);
+    assert_eq!(
+        fetched.vpcs[0]
+            .config
+            .as_ref()
+            .and_then(|config| config.default_nvlink_logical_partition_id),
+        Some(initial_partition)
+    );
+
+    let mut version = created.version;
+    for expected in [Some(replacement_partition), None] {
+        let updated = env
+            .api
+            .update_vpc(tonic::Request::new(rpc::forge::VpcUpdateRequest {
+                id: Some(vpc_id),
+                if_version_match: Some(version),
+                metadata: Some(rpc::forge::Metadata {
+                    name: "nvlink-vpc".to_string(),
+                    ..Default::default()
+                }),
+                network_security_group_id: None,
+                default_nvlink_logical_partition_id: expected,
+                routing_profile_overrides: None,
+                power_resource_group: None,
+            }))
+            .await?
+            .into_inner()
+            .vpc
+            .expect("updated VPC");
+        assert_eq!(
+            updated
+                .config
+                .as_ref()
+                .and_then(|config| config.default_nvlink_logical_partition_id),
+            expected
+        );
+        version = updated.version;
+    }
+
+    let cancel_err = env
+        .api
+        .cancel_vpc_creation(tonic::Request::new(rpc::forge::CancelVpcCreationRequest {
+            id: Some(vpc_id),
+            tenant_organization_id: "nvlink-partition-tenant".to_string(),
+        }))
+        .await
+        .expect_err("deprecated RPC returns unimplemented");
+    assert_eq!(cancel_err.code(), tonic::Code::Unimplemented);
 
     Ok(())
 }

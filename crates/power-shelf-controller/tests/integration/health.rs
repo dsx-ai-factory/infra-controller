@@ -83,6 +83,7 @@ async fn power_shelf_health_history(
                 power_shelf_ids: vec![id],
                 start_time: None,
                 end_time: None,
+                ..Default::default()
             },
         ))
         .await

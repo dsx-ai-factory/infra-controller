@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 
 use super::schema::network_adapter::NetworkAdapter as NetworkAdapterModel;
-use crate::{hw, redfish};
+use crate::redfish;
 
 const NETWORK_ADAPTER_TYPE: &str = redfish::schema::network_adapter::NetworkAdapter::ODATA_TYPE;
 const NETWORK_ADAPTER_NAME: &str = "Network Adapter";
@@ -66,20 +66,6 @@ pub(crate) fn builder(resource: &redfish::Resource) -> NetworkAdapterModel {
         resource.id.as_ref(),
         resource.name.as_ref(),
     )
-}
-
-pub(crate) fn builder_from_nic(
-    resource: &redfish::Resource,
-    nic: &hw::nic::Nic,
-) -> NetworkAdapterModel {
-    NetworkAdapterModel {
-        serial_number: nic.serial_number.as_ref().map(|v| Some(v.to_string())),
-        description: nic.description.as_ref().map(|v| Some(v.to_string())),
-        manufacturer: nic.manufacturer.as_ref().map(|v| Some(v.to_string())),
-        model: nic.model.as_ref().map(|v| Some(v.to_string())),
-        part_number: nic.part_number.as_ref().map(|v| Some(v.to_string())),
-        ..builder(resource)
-    }
 }
 
 impl NetworkAdapterModel {

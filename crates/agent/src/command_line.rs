@@ -95,6 +95,11 @@ pub enum InitContainerBootstrapCaSource {
 
 #[derive(Parser, Debug)]
 pub struct InitContainerOptions {
+    /// Atomically install the packaged nico-service-vpc-ipam in this mounted host CNI directory.
+    /// Omission skips installation; the DPU agent chart supplies its host-directory mount.
+    #[clap(long)]
+    pub service_vpc_cni_bin_dir: Option<PathBuf>,
+
     /// Selects where the bootstrap CA is obtained. The default preserves the
     /// legacy unauthenticated PXE download.
     #[clap(long, default_value = "legacy_download")]

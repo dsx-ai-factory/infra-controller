@@ -638,9 +638,8 @@ func TestManageInstanceInventory_DiscoverInstanceInventory(t *testing.T) {
 			},
 		},
 		{
-			// The failure is often the activity deadline itself, so reporting it has to survive
-			// a context that is already dead. Publishing on the caller's context would mean the
-			// one case Cloud most needs to hear about is the one it never hears.
+			// The mock rejects every fetch even when the caller is already canceled. Reporting
+			// that failure must use a live context, independently of what caused the fetch error.
 			name: "test collecting and publishing instance inventory, failure reported on a dead context",
 			fields: fields{
 				siteID:               uuid.New(),

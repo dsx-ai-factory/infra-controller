@@ -43,38 +43,47 @@ func VpcPrefixExplicitCreateRequestAsVpcPrefixCreateRequest(v *VpcPrefixExplicit
 func (dst *VpcPrefixCreateRequest) UnmarshalJSON(data []byte) error {
 	var err error
 	match := 0
-	// try to unmarshal data into VpcPrefixAutomaticCreateRequest
-	err = newStrictDecoder(data).Decode(&dst.VpcPrefixAutomaticCreateRequest)
-	if err == nil {
-		jsonVpcPrefixAutomaticCreateRequest, _ := json.Marshal(dst.VpcPrefixAutomaticCreateRequest)
-		if string(jsonVpcPrefixAutomaticCreateRequest) == "{}" { // empty struct
-			dst.VpcPrefixAutomaticCreateRequest = nil
-		} else {
-			if err = validator.Validate(dst.VpcPrefixAutomaticCreateRequest); err != nil {
+	// Match with unknown fields rejected first so variants that differ only by
+	// their properties stay distinct. When no variant matches, retry tolerating
+	// unknown fields so a property added by a newer server does not fail decoding.
+	for _, strict := range []bool{true, false} {
+		// try to unmarshal data into VpcPrefixAutomaticCreateRequest
+		err = decodeOneOfVariant(data, &dst.VpcPrefixAutomaticCreateRequest, strict)
+		if err == nil {
+			jsonVpcPrefixAutomaticCreateRequest, _ := json.Marshal(dst.VpcPrefixAutomaticCreateRequest)
+			if string(jsonVpcPrefixAutomaticCreateRequest) == "{}" { // empty struct
 				dst.VpcPrefixAutomaticCreateRequest = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.VpcPrefixAutomaticCreateRequest); err != nil {
+					dst.VpcPrefixAutomaticCreateRequest = nil
+				} else {
+					match++
+				}
 			}
-		}
-	} else {
-		dst.VpcPrefixAutomaticCreateRequest = nil
-	}
-
-	// try to unmarshal data into VpcPrefixExplicitCreateRequest
-	err = newStrictDecoder(data).Decode(&dst.VpcPrefixExplicitCreateRequest)
-	if err == nil {
-		jsonVpcPrefixExplicitCreateRequest, _ := json.Marshal(dst.VpcPrefixExplicitCreateRequest)
-		if string(jsonVpcPrefixExplicitCreateRequest) == "{}" { // empty struct
-			dst.VpcPrefixExplicitCreateRequest = nil
 		} else {
-			if err = validator.Validate(dst.VpcPrefixExplicitCreateRequest); err != nil {
+			dst.VpcPrefixAutomaticCreateRequest = nil
+		}
+
+		// try to unmarshal data into VpcPrefixExplicitCreateRequest
+		err = decodeOneOfVariant(data, &dst.VpcPrefixExplicitCreateRequest, strict)
+		if err == nil {
+			jsonVpcPrefixExplicitCreateRequest, _ := json.Marshal(dst.VpcPrefixExplicitCreateRequest)
+			if string(jsonVpcPrefixExplicitCreateRequest) == "{}" { // empty struct
 				dst.VpcPrefixExplicitCreateRequest = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.VpcPrefixExplicitCreateRequest); err != nil {
+					dst.VpcPrefixExplicitCreateRequest = nil
+				} else {
+					match++
+				}
 			}
+		} else {
+			dst.VpcPrefixExplicitCreateRequest = nil
 		}
-	} else {
-		dst.VpcPrefixExplicitCreateRequest = nil
+
+		if match > 0 {
+			break
+		}
 	}
 
 	if match > 1 { // more than 1 match

@@ -159,7 +159,7 @@ async fn lenovo_gb300_legacy_client_raw_push_activates_bmc() {
     use libredfish::model::update_service::ComponentType;
     use libredfish::{Endpoint, RedfishClientPool, RedfishError};
 
-    let (router, state) = lenovo_gb300_router(HostMachineInfo {
+    let (router, _) = lenovo_gb300_router(HostMachineInfo {
         initial_host_firmware: Some(HostFirmwareVersions {
             bmc: Some("bmc-old".into()),
             uefi: Some("uefi-old".into()),
@@ -249,26 +249,32 @@ async fn lenovo_gb300_legacy_client_raw_push_activates_bmc() {
     })
     .await
     .expect("firmware task must complete");
-    let inventory = || {
-        state
-            .update_service_state
-            .find_firmware_inventory("BMC")
-            .unwrap()
-    };
-    assert_eq!(inventory()["Version"], "bmc-old");
+    let bmc_inventory = "/redfish/v1/UpdateService/FirmwareInventory/BMC";
+    assert_eq!(
+        get_json(&system_router, bmc_inventory).await["Version"],
+        "bmc-old"
+    );
     client.bmc_reset(None).await.unwrap();
-    assert_eq!(inventory()["Version"], "bmc-new");
+    assert_eq!(
+        get_json(&system_router, bmc_inventory).await["Version"],
+        "bmc-new"
+    );
     let task_after_reset = client.get_task(&task.id).await.unwrap();
     assert_eq!(task_after_reset.id, task.id);
     assert_eq!(
         serde_json::to_value(task_after_reset).unwrap()["TaskState"],
         "Completed"
     );
-    assert_eq!(
-        state.update_service_state.find_firmware_inventory("UEFI"),
-        None,
-        "Lenovo exposes BIOS on System_0, not a synthetic firmware inventory entry"
-    );
+    let uefi = system_router
+        .clone()
+        .oneshot(
+            Request::get("/redfish/v1/UpdateService/FirmwareInventory/UEFI")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uefi.status(), StatusCode::NOT_FOUND);
     assert_eq!(
         get_json(&system_router, "/redfish/v1/Systems/System_0").await["BiosVersion"],
         bios_before,

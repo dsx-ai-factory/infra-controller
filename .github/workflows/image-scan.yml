@@ -145,7 +145,7 @@ jobs:
       - name: Grype vulnerability scan
         id: scan
         continue-on-error: true
-        uses: dsx-ai-factory/dsx-github-actions/.github/actions/security-container-scan@29a2dd8dfd1d9ba54cc5ca756e0a708596fe61a6 # v1.31.0
+        uses: dsx-ai-factory/dsx-github-actions/.github/actions/security-container-scan@7288c4d29726d296c97b50dab5ab1871cb4299b0 # v1.35.4
         with:
           image: ${{ matrix.target.image }}
           fail-on: critical

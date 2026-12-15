@@ -45,13 +45,13 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
             rack_id: Some(rack_id),
             members: vec![
                 forge::ExpectedRackGroupMember {
-                    cartridge_index: Some(0),
+                    position: Some(0),
                     r#type: "Compute".into(),
                     manufacturer: "WiWynn".into(),
                     id: "compute-01".into(),
                 },
                 forge::ExpectedRackGroupMember {
-                    cartridge_index: Some(0),
+                    position: Some(0),
                     r#type: "Switch".into(),
                     manufacturer: "NVIDIA".into(),
                     id: "switch-01".into(),
@@ -129,12 +129,17 @@ async fn expected_rack_derived_profile(pool: sqlx::PgPool) {
         .add_expected_rack(Request::new(request.clone()))
         .await
         .unwrap();
-    let mut duplicate = group.clone();
-    duplicate.rack_group_id = Some(RackGroupId::new("group-02"));
-    env.api
-        .add_expected_rack_group(Request::new(duplicate))
+    // Reproduce ambiguous inventory persisted before cross-group ownership checks.
+    sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) SELECT 'group-02', topology, racks FROM expected_rack_groups WHERE rack_group_id='group-01'")
+        .execute(&pool)
         .await
         .unwrap();
+    let duplicate = env
+        .api
+        .add_expected_rack_group(Request::new(group.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), Code::AlreadyExists);
     let err = env
         .api
         .replace_all_expected_racks(Request::new(forge::ExpectedRackList {

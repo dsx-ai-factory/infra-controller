@@ -81,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "SerialInterface.SerialInterface",
         "ServiceRoot.ServiceRoot",
         "SoftwareInventory.SoftwareInventory",
+        "Task.Task",
         "ThermalSubsystem.ThermalSubsystem",
         "UpdateService.UpdateService",
     ]

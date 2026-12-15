@@ -17,7 +17,7 @@ type APIMachineBMCResetRequest struct {
 // ToProto converts the APIMachineBMCResetRequest to a Core gRPC AdminBmcResetRequest
 func (ambrr *APIMachineBMCResetRequest) ToProto(machineID string) *corev1.AdminBmcResetRequest {
 	return &corev1.AdminBmcResetRequest{
-		MachineId:   &machineID,
+		DeviceId:    &corev1.DeviceId{Value: &corev1.DeviceId_MachineId{MachineId: &corev1.MachineId{Id: machineID}}},
 		UseIpmitool: ambrr.UseIpmiTool,
 	}
 }

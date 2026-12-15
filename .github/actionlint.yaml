@@ -1,0 +1,9 @@
+# actionlint configuration. The NVIDIA-hosted runners use custom labels
+# that stock actionlint does not know; declare them so `actionlint` (run by
+# contrib/ansible CI) does not flag valid runs-on values.
+self-hosted-runner:
+  labels:
+    - linux-amd64-cpu4
+    - linux-amd64-cpu8
+    - linux-amd64-cpu32
+    - linux-arm64-cpu4

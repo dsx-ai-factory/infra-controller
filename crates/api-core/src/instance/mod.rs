@@ -25,6 +25,7 @@ use carbide_dpf::types::DpuServiceInterfaceTemplateType;
 use carbide_machine_controller::handler::is_bf4_dmi_product;
 use carbide_network::ip::IpAddressFamily;
 use carbide_network::virtualization::VpcVirtualizationType;
+use carbide_uuid::dhcp_option_set::DhcpOptionSetId;
 use carbide_uuid::extension_service::ExtensionServiceId;
 use carbide_uuid::infiniband::IBPartitionId;
 use carbide_uuid::instance::InstanceId;
@@ -468,6 +469,33 @@ pub(crate) async fn validate_os_definition_usable(
             "operating system `{os_id}` is not ready (status: {})",
             row.status
         )));
+    }
+    Ok(())
+}
+
+/// Validates that the DHCP option sets External OS choices boot from belong to the instance's
+/// tenant. The instance's foreign key keeps a set from being deleted while it boots from it.
+pub(crate) async fn validate_external_boot_option_sets<'a>(
+    txn: &mut PgConnection,
+    uses: impl IntoIterator<Item = (DhcpOptionSetId, &'a TenantOrganizationId)>,
+) -> Result<(), CarbideError> {
+    let mut uses: Vec<_> = uses.into_iter().collect();
+    uses.sort_by_key(|(id, _)| *id);
+    uses.dedup();
+    for (id, tenant_org) in uses {
+        if db::dhcp_option_set::find_by_ids(
+            &mut *txn,
+            std::slice::from_ref(&id),
+            Some(tenant_org),
+            false,
+        )
+        .await?
+        .is_empty()
+        {
+            return Err(CarbideError::FailedPrecondition(format!(
+                "DhcpOptionSet `{id}` does not exist or is not owned by tenant `{tenant_org}`"
+            )));
+        }
     }
     Ok(())
 }
@@ -2011,6 +2039,11 @@ fn not_allocatable_error(
         }
         NotAllocatableReason::MaintenanceMode => CarbideError::MaintenanceMode,
         NotAllocatableReason::HealthAlert(_) => CarbideError::UnhealthyHost,
+        NotAllocatableReason::DpuNetworkConfigNotApplied => {
+            CarbideError::FailedPrecondition(format!(
+                "machine {machine_id} has a DPU that has not applied the current network configuration; retry after it has been applied"
+            ))
+        }
     }
 }
 
@@ -2250,6 +2283,7 @@ pub(crate) async fn batch_allocate_instances(
                 NotAllocatableReason::PendingBootConfiguration
                     | NotAllocatableReason::DpuReprovisioningStarted
                     | NotAllocatableReason::PendingDecommission
+                    | NotAllocatableReason::DpuNetworkConfigNotApplied
             ) {
                 tracing::info!(
                     %machine_id,
@@ -2298,6 +2332,17 @@ pub(crate) async fn batch_allocate_instances(
             )));
         }
     }
+
+    validate_external_boot_option_sets(
+        &mut txn,
+        requests.iter().filter_map(|r| match &r.config.os.variant {
+            OperatingSystemVariant::External(id) => {
+                Some((*id, &r.config.tenant.tenant_organization_id))
+            }
+            _ => None,
+        }),
+    )
+    .await?;
 
     // Collect every requested service ID before resolving them while their
     // service and version rows are locked.
@@ -2838,11 +2883,7 @@ pub(crate) async fn batch_allocate_instances(
     }
 
     // ==== Phase 9: Load final instances ====
-    let machine_id_refs: Vec<&HostMachineId> = processed_requests
-        .iter()
-        .map(|(r, _)| &r.machine_id)
-        .collect();
-    let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_id_refs).await?;
+    let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_ids).await?;
     let mut final_instance_map: HashMap<_, _> = final_instances
         .into_iter()
         .map(|i| (i.machine_id, i))
@@ -4425,6 +4466,13 @@ mod tests {
                     input: NotAllocatableReason::DpuReprovisioningStarted,
                     expect: Yields(format!(
                         "machine {machine_id} has started DPU reprovisioning; retry after it has completed"
+                    )),
+                },
+                Case {
+                    scenario: "unapplied DPU network configuration requires acknowledgement",
+                    input: NotAllocatableReason::DpuNetworkConfigNotApplied,
+                    expect: Yields(format!(
+                        "machine {machine_id} has a DPU that has not applied the current network configuration; retry after it has been applied"
                     )),
                 },
             ],

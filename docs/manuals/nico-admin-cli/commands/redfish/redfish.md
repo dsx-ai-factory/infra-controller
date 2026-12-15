@@ -9,9 +9,8 @@ nico-admin-cli-redfish - Redfish BMC actions
 ## SYNOPSIS
 
 ```text
-nico-admin-cli redfish [--extended] <--address>
-[--username] [--password] [--sort-by]
-[-h|--help] <subcommands>
+nico-admin-cli redfish <--address> [--username]
+[--password] [-h|--help] <subcommands>
 ```
 
 ## DESCRIPTION
@@ -19,14 +18,6 @@ nico-admin-cli redfish [--extended] <--address>
 Redfish BMC actions
 
 ## OPTIONS
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
 
 `--address <ADDRESS>`
 
@@ -39,16 +30,6 @@ Username for machine BMC
 `--password <PASSWORD>`
 
 Password for machine BMC
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 
@@ -115,6 +96,7 @@ nico-admin-cli redfish --address 192.0.2.10 --username admin --password mypasswo
 | [`dpu`](./redfish-dpu.md) | DPU specific operations |
 | [`get-manager`](./redfish-get-manager.md) | Get information about the managers |
 | [`update-firmware-multipart`](./redfish-update-firmware-multipart.md) | Update host firmware |
+| [`simple-update`](./redfish-simple-update.md) | Submit a SimpleUpdate installation and return its task ID without waiting |
 | [`get-task`](./redfish-get-task.md) | Get detailed info on a Redfish task |
 | [`get-tasks`](./redfish-get-tasks.md) | Get a list of Redfish tasks |
 | [`clear-uefi-password`](./redfish-clear-uefi-password.md) | Clear UEFI password |

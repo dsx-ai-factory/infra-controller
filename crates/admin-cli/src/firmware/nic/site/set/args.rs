@@ -36,8 +36,7 @@ the firmware subcommand. JSON/YAML returns a one-element array with hardware \
 (part_number and psid), profile_id, and version. Table/CSV returns one row with \
 Part Number, PSID, Profile ID, and Selection Version columns. Output defaults \
 to stdout. --output requires a path that does not exist and creates the file \
-before the operation, even if it later fails. --sort-by and --extended have no \
-effect.",
+before the operation, even if it later fails.",
     after_long_help = "\
 EXAMPLES:
 

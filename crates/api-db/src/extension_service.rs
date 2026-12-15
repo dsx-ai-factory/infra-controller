@@ -1164,6 +1164,26 @@ pub async fn find_version_info_of_known_service(
     }
 }
 
+/// Reads the soft-deleted V1 so deletion can recover the DPUService namespace on retry.
+pub async fn find_deleted_dpf_helm_chart_version(
+    db: impl DbReader<'_>,
+    service_id: ExtensionServiceId,
+) -> DatabaseResult<ExtensionServiceVersionInfo> {
+    // The delete request retires V1 in the same transaction as the service row.
+    let mut builder = sqlx::QueryBuilder::new(format!(
+        "SELECT {} FROM extension_service_versions
+         WHERE deleted IS NOT NULL AND split_part(version, '-', 1) = 'V1'
+           AND service_id = ",
+        ExtensionServiceVersionInfo::db_table_columns(),
+    ));
+    builder.push_bind(service_id);
+    builder
+        .build_query_as()
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(builder.sql(), error))
+}
+
 /// Finds version infos for a given extension service, optionally filtered by version numbers.
 ///
 /// # Parameters
@@ -1539,6 +1559,92 @@ mod test_batched_lookups {
     const TENANT_ORG: &str = "test-org";
     const SQL_VIOLATION_INTERFACE_MAC_ORDINAL_NEGATIVE: &str =
         "extension_service_interface_macs_interface_ordinal_nonnegative";
+
+    #[crate::sqlx_test]
+    async fn name_length_migration_preserves_rows(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let [(existing_id, _)] = seed_services(&pool, 1).await.try_into().unwrap();
+        // The harness applies all migrations; restore the populated predecessor.
+        sqlx::raw_sql(
+            "ALTER TABLE extension_services ALTER COLUMN name TYPE VARCHAR(64);
+             UPDATE extension_services SET name = repeat('a', 64);",
+        )
+        .execute(&pool)
+        .await?;
+        let snapshot = "SELECT to_jsonb(extension_services) FROM extension_services ORDER BY id";
+        let before: Vec<serde_json::Value> = sqlx::query_scalar(snapshot).fetch_all(&pool).await?;
+
+        sqlx::raw_sql(include_str!(
+            "../migrations/20261130213915_extension_service_name_length.sql"
+        ))
+        .execute(&pool)
+        .await?;
+        let after: Vec<serde_json::Value> = sqlx::query_scalar(snapshot).fetch_all(&pool).await?;
+        assert_eq!(after, before);
+
+        let mut txn = pool.txn_begin().await?;
+        let service_id = ExtensionServiceId::new();
+        let version = ConfigVersion::initial();
+        let tenant: TenantOrganizationId = TENANT_ORG.parse()?;
+        create(
+            &mut txn,
+            version,
+            &service_id,
+            &ExtensionServiceType::KubernetesPod,
+            ExtensionServiceDeploymentType::DemandDriven,
+            None,
+            &"b".repeat(65),
+            &tenant,
+            Some("long-name service"),
+            &[],
+            "some-data",
+            None,
+            None,
+            false,
+        )
+        .await?;
+        txn.commit().await?;
+        let stored = find_by_ids(&pool, &[service_id], false).await?;
+        assert_eq!(stored[0].name, "b".repeat(65));
+
+        let mut txn = pool.txn_begin().await?;
+        update(
+            &mut txn,
+            service_id,
+            Some(&"c".repeat(256)),
+            None,
+            &[],
+            "updated-data",
+            None,
+            false,
+            version.incremental_change(),
+        )
+        .await?;
+        txn.commit().await?;
+        let stored = find_by_ids(&pool, &[service_id, existing_id], false).await?;
+        assert_eq!(stored.len(), 2);
+        let names: HashMap<_, _> = stored
+            .iter()
+            .map(|service| (service.id, &service.name))
+            .collect();
+        assert_eq!(names[&service_id], &"c".repeat(256));
+        assert_eq!(names[&existing_id], &"a".repeat(64));
+
+        let error = sqlx::query("UPDATE extension_services SET name = $1 WHERE id = $2")
+            .bind("d".repeat(257))
+            .bind(service_id)
+            .execute(&pool)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("22001")
+        );
+        let stored = find_by_ids(&pool, &[service_id], false).await?;
+        assert_eq!(stored[0].name, "c".repeat(256));
+        Ok(())
+    }
 
     /// Verifies existing registrations retain attachment-based placement while the
     /// shipped migration permits selector-free baseline Helm services, so upgrades
@@ -2991,6 +3097,7 @@ mod test_batched_lookups {
 
     /// Inventory enumeration and exact snapshots retain deletion intent until the
     /// controller confirms finalization, while ordinary active services remain visible.
+    /// The retired V1 stays readable by cleanup so it can locate the DPUService.
     #[crate::sqlx_test]
     async fn inventory_ids_retain_in_progress_deletion(pool: sqlx::PgPool) {
         let [(active_id, _), (deleting_id, version)] =
@@ -3022,6 +3129,24 @@ mod test_batched_lookups {
         .execute(&mut *txn)
         .await
         .expect("order active service before DPF registration");
+
+        // Store the Helm definition as text so cleanup can recover the full version after deletion.
+        let helm_data = r#"{
+            "repoURL":"oci://registry.example.com/charts",
+            "chartName":"test-service",
+            "chartVersion":"1.0.0",
+            "serviceID":"test-service",
+            "deployInCluster":false,
+            "security":{"privileged":false},
+            "namespace":"tenant-workloads",
+            "values":{"payload":"\u0000"}
+        }"#;
+        sqlx::query("UPDATE extension_service_versions SET data = $1 WHERE service_id = $2")
+            .bind(helm_data)
+            .bind(deleting_id)
+            .execute(&mut *txn)
+            .await
+            .expect("store Helm definition before deletion");
         request_dpf_helm_chart_deletion(
             &mut txn,
             deleting_id,
@@ -3031,6 +3156,15 @@ mod test_batched_lookups {
         )
         .await
         .expect("record deletion intent");
+
+        // Cleanup must recover the retired V1 intact, including escaped NULs in Helm values.
+        let retired = find_deleted_dpf_helm_chart_version(txn.as_mut(), deleting_id)
+            .await
+            .expect("read retired V1");
+        assert_eq!(
+            retired.data, helm_data,
+            "the retired Helm definition is available for namespace recovery"
+        );
 
         for finalized in [false, true] {
             if finalized {

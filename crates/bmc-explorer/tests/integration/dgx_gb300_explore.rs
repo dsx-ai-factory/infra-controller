@@ -82,6 +82,48 @@ async fn explore_dgx_gb300() {
 }
 
 #[test]
+async fn explore_dgx_gb300_reports_gpu_chassis_sku_as_reported() {
+    let h = test_support::dgx_gb300_bmc().await;
+    // GB300 boards report different SKUs for their two GPUs; degraded boards report `NA`.
+    h.state.injection.put(
+        [
+            ("HGX_GPU_0", "0x6C070000"),
+            ("HGX_GPU_1", "0x6D070000"),
+            ("HGX_GPU_2", "NA"),
+        ]
+        .into_iter()
+        .map(|(id, sku)| bmc_mock::injection::Rule {
+            id: format!("gpu_sku_{id}").into(),
+            selector: bmc_mock::injection::Selector::Path {
+                method: Some("GET".into()),
+                glob: format!("/redfish/v1/Chassis/{id}"),
+            },
+            action: bmc_mock::injection::Action::JsonMerge(serde_json::json!({ "SKU": sku })),
+            remaining: None,
+        })
+        .collect(),
+    );
+
+    let report = nv_generate_exploration_report(h.service_root, &common::explorer_config())
+        .await
+        .unwrap();
+
+    let sku = |id: &str| {
+        report
+            .chassis
+            .iter()
+            .find(|chassis| chassis.id == id)
+            .unwrap_or_else(|| panic!("{id} chassis must be present"))
+            .sku
+            .as_deref()
+    };
+    assert_eq!(sku("HGX_GPU_0"), Some("0x6C070000"));
+    assert_eq!(sku("HGX_GPU_1"), Some("0x6D070000"));
+    assert_eq!(sku("HGX_GPU_2"), Some("NA"));
+    assert_eq!(sku("HGX_GPU_3"), None);
+}
+
+#[test]
 async fn explore_dgx_gb300_skips_erot_bmc_chassis() {
     let h = test_support::dgx_gb300_bmc().await;
     let report = nv_generate_exploration_report(h.service_root, &common::explorer_config())

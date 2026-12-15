@@ -24,6 +24,7 @@ var _ MappedNullable = &BatchUpdateNVLinkDomainPowerStateRequest{}
 
 // BatchUpdateNVLinkDomainPowerStateRequest Request body for power control of explicitly selected NVLink Domains
 type BatchUpdateNVLinkDomainPowerStateRequest struct {
+	ExecutionMode *ExecutionMode `json:"executionMode,omitempty"`
 	// ID of the Site
 	SiteId string `json:"siteId"`
 	// Nonblank, case-sensitive IDs of the NVLink Domains to power control. Exact duplicate IDs are rejected.
@@ -44,6 +45,8 @@ type _BatchUpdateNVLinkDomainPowerStateRequest BatchUpdateNVLinkDomainPowerState
 // will change when the set of required properties is changed
 func NewBatchUpdateNVLinkDomainPowerStateRequest(siteId string, domainIds []string, state string) *BatchUpdateNVLinkDomainPowerStateRequest {
 	this := BatchUpdateNVLinkDomainPowerStateRequest{}
+	var executionMode ExecutionMode = EXECUTIONMODE_STRICT
+	this.ExecutionMode = &executionMode
 	this.SiteId = siteId
 	this.DomainIds = domainIds
 	this.State = state
@@ -57,9 +60,43 @@ func NewBatchUpdateNVLinkDomainPowerStateRequest(siteId string, domainIds []stri
 // but it doesn't guarantee that properties required by API are set
 func NewBatchUpdateNVLinkDomainPowerStateRequestWithDefaults() *BatchUpdateNVLinkDomainPowerStateRequest {
 	this := BatchUpdateNVLinkDomainPowerStateRequest{}
+	var executionMode ExecutionMode = EXECUTIONMODE_STRICT
+	this.ExecutionMode = &executionMode
 	var overrideReadinessCheck bool = false
 	this.OverrideReadinessCheck = &overrideReadinessCheck
 	return &this
+}
+
+// GetExecutionMode returns the ExecutionMode field value if set, zero value otherwise.
+func (o *BatchUpdateNVLinkDomainPowerStateRequest) GetExecutionMode() ExecutionMode {
+	if o == nil || IsNil(o.ExecutionMode) {
+		var ret ExecutionMode
+		return ret
+	}
+	return *o.ExecutionMode
+}
+
+// GetExecutionModeOk returns a tuple with the ExecutionMode field value if set, nil otherwise
+// and a boolean to check if the value has been set.
+func (o *BatchUpdateNVLinkDomainPowerStateRequest) GetExecutionModeOk() (*ExecutionMode, bool) {
+	if o == nil || IsNil(o.ExecutionMode) {
+		return nil, false
+	}
+	return o.ExecutionMode, true
+}
+
+// HasExecutionMode returns a boolean if a field has been set.
+func (o *BatchUpdateNVLinkDomainPowerStateRequest) HasExecutionMode() bool {
+	if o != nil && !IsNil(o.ExecutionMode) {
+		return true
+	}
+
+	return false
+}
+
+// SetExecutionMode gets a reference to the given ExecutionMode and assigns it to the ExecutionMode field.
+func (o *BatchUpdateNVLinkDomainPowerStateRequest) SetExecutionMode(v ExecutionMode) {
+	o.ExecutionMode = &v
 }
 
 // GetSiteId returns the SiteId field value
@@ -208,6 +245,9 @@ func (o BatchUpdateNVLinkDomainPowerStateRequest) MarshalJSON() ([]byte, error) 
 
 func (o BatchUpdateNVLinkDomainPowerStateRequest) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	if !IsNil(o.ExecutionMode) {
+		toSerialize["executionMode"] = o.ExecutionMode
+	}
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["domainIds"] = o.DomainIds
 	toSerialize["state"] = o.State
@@ -221,29 +261,6 @@ func (o BatchUpdateNVLinkDomainPowerStateRequest) ToMap() (map[string]interface{
 }
 
 func (o *BatchUpdateNVLinkDomainPowerStateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"domainIds",
-		"state",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varBatchUpdateNVLinkDomainPowerStateRequest := _BatchUpdateNVLinkDomainPowerStateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -256,6 +273,38 @@ func (o *BatchUpdateNVLinkDomainPowerStateRequest) UnmarshalJSON(data []byte) (e
 	*o = BatchUpdateNVLinkDomainPowerStateRequest(varBatchUpdateNVLinkDomainPowerStateRequest)
 
 	return err
+}
+
+func (o *BatchUpdateNVLinkDomainPowerStateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"domainIds",
+		"state",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into BatchUpdateNVLinkDomainPowerStateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varBatchUpdateNVLinkDomainPowerStateRequest := _BatchUpdateNVLinkDomainPowerStateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchUpdateNVLinkDomainPowerStateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = BatchUpdateNVLinkDomainPowerStateRequest(varBatchUpdateNVLinkDomainPowerStateRequest)
+	return nil
 }
 
 type NullableBatchUpdateNVLinkDomainPowerStateRequest struct {

@@ -22,8 +22,7 @@
 #   Core VIP preflight also requires python3 with PyYAML (unless --skip-core).
 #   So does the default for NICO_DPF_COREDNS_UPSTREAM (unless --skip-dpf).
 #   The default DPF image tag requires Python 3.11+ or the tomli package.
-#   --skip-vault preflight also requires a python3 TOML parser (3.11 tomllib
-#   or the tomli package) to inspect the site config's [secrets] section.
+#   Core config checks for --skip-vault and --skip-dpf also need that TOML parser.
 #
 # Required environment:
 #   KUBECONFIG            Optional only if the current kubectl context already
@@ -2099,7 +2098,7 @@ if "${INSTALL_DPF}"; then
     #      retries every 60 seconds until it creates bmc-shared-password.
     echo "DPF stack installed (Core will start with carbide-api DPF enabled in phase 6)"
 else
-    echo "Skipping DPF (--skip-dpf / NICO_SKIP_DPF=true). DPUs, if any, use the deprecated iPXE path."
+    echo "Skipping DPF operator installation (--skip-dpf / NICO_SKIP_DPF=true)."
 fi
 
 if ! "${SKIP_CORE}"; then
@@ -2127,8 +2126,7 @@ fi
 #     :8801 with component-manager backends set to rms; this phase provides
 #     that server. Needs nico-pg-cluster + ESO (5: the rms database, user, and
 #     rms-db-eso sync are created by nico-prereqs when NICO_INSTALL_RMS=true)
-#     and a ClusterIssuer for the mTLS certificate: vault-nico-issuer (5), or
-#     site-issuer (2) when Vault is skipped.
+#     and the site-issuer ClusterIssuer (2) for the mTLS certificate.
 #     Runs before Core (6) only so rack operations work as soon as Core is up;
 #     Core's RMS client is lazy and tolerates RMS arriving later.
 # ---------------------------------------------------------------------------
@@ -2214,12 +2212,11 @@ if "${INSTALL_RMS}"; then
         --set-string "apiServer.image.repository=${NICO_RMS_IMAGE_REPO}"
         --set-string "global.image.tag=${NICO_RMS_IMAGE_TAG}"
     )
-    # values/rms.yaml names vault-nico-issuer; without Vault the cert-manager
-    # CA ClusterIssuer site-issuer (phase 2) signs rms-api-server-certificate,
-    # pinned with its kind and group like the Core, Flow, and site-agent issuers.
-    _RMS_ISSUER="vault-nico-issuer"
+    # values/rms.yaml names site-issuer (phase 2). Without Vault, pin it with
+    # its kind and group like the Core, Flow, and site-agent issuers, so a
+    # site copy of the file that still names vault-nico-issuer keeps working.
+    _RMS_ISSUER="site-issuer"
     if ! "${INSTALL_VAULT}"; then
-        _RMS_ISSUER="site-issuer"
         NICO_RMS_CMD+=(
             --set "certificates.issuerRef.name=${_RMS_ISSUER}"
             --set "certificates.issuerRef.kind=ClusterIssuer"
@@ -2240,10 +2237,8 @@ if "${INSTALL_RMS}"; then
         -n "${_RMS_NS}" --timeout=180s
 
     # The RMS binary refuses to start unless ca.crt is present in the TLS
-    # Secret (it is the client-CA for mTLS). cert-manager's Vault issuer does
-    # not populate ca.crt under every role/chain configuration (the CA issuer
-    # always does), so verify it here with a targeted message rather than
-    # letting the pod crashloop.
+    # Secret (it is the client-CA for mTLS), so verify it here with a targeted
+    # message rather than letting the pod crashloop.
     if [[ -z "$(kubectl get secret rms-api-server-certificate \
             -n "${_RMS_NS}" -o jsonpath='{.data.ca\.crt}' 2>/dev/null)" ]]; then
         echo "Error: the issued Secret rms-api-server-certificate has no ca.crt."
@@ -2379,6 +2374,12 @@ else
             fi
             exit 1
         fi
+        _CORE_VALUES_ARG="${_DPF_VALUES}"
+    else
+        # Core defaults DPF on; skipping its operator must explicitly opt out unless the site
+        # already sets dpf.enabled. Reuse the rendered-values cleanup on exit.
+        _DPF_VALUES="$(mktemp -t nico-core-skip-dpf.XXXXXX)"
+        python3 "${SCRIPT_DIR}/render-skip-dpf-values.py" "${_CORE_VALUES_FILE}" "${_DPF_VALUES}"
         _CORE_VALUES_ARG="${_DPF_VALUES}"
     fi
 
@@ -2517,17 +2518,11 @@ else
             echo "See docs/manuals/dpf.md §3.6 for the supported credential workflows."
         fi
         _CORE_INSTALLED_THIS_RUN=true
-    elif "${INSTALL_DPF}"; then
-        # The DPF path deploys from a rendered mktemp values file that the EXIT
+    else
+        # Core deploys from a rendered mktemp values file that the EXIT
         # trap deletes, so point back at setup.sh rather than print a command
         # whose values path will no longer exist.
-        echo "Skipped. Re-run setup.sh to deploy NICo Core with DPF enabled,"
-        echo "or pass --skip-dpf to deploy without DPF."
-    else
-        echo "Skipped. To deploy manually, run from $(dirname "${SCRIPT_DIR}"):"
-        echo "  First ensure the enabled API and PXE legacy-alias namespaces exist (forge-system by default)."
-        echo "  Create missing namespaces, or opt in to nico-api.legacyAlias.aliases[].createNamespace only for namespaces the chart should own."
-        echo "  ${_NICO_CORE_CMD_DISPLAY}"
+        echo "Skipped. Re-run setup.sh with the same options to deploy NICo Core."
     fi
 fi
 
@@ -3151,8 +3146,12 @@ fi
 # before the pod schedules. Certificate names come from the rendered chart so a
 # values file that renames them is followed. The namespace cannot move: setup.sh
 # and the NICo REST site-agent address flow.flow.svc.cluster.local directly.
+# The chart defaults createNamespace=false (helm --create-namespace owns the
+# Namespace), but this pre-apply needs the template to render it, so force the
+# flag on for the render only.
 _flow_render() {
-    helm template flow "${NICO_FLOW_CHART}" "${NICO_FLOW_ARGS[@]}" --show-only "templates/$1"
+    helm template flow "${NICO_FLOW_CHART}" "${NICO_FLOW_ARGS[@]}" \
+        --set createNamespace=true --show-only "templates/$1"
 }
 _flow_namespace_yaml="$(_flow_render namespace.yaml)"
 _flow_certificates_yaml="$(_flow_render certificate.yaml)"
@@ -3216,10 +3215,22 @@ _wait_for_secret() {
     return 1
 }
 
-echo "Waiting for Flow DB credentials..."
-_wait_for_secret "flow.nico.nico-pg-cluster.credentials" \
+# Derive the DB credentials Secret name from the rendered Flow deployment so
+# the wait matches whatever the site's Flow values configure (e.g. a Crunchy
+# PGO pguser Secret instead of the ESO default). Falls back to the ESO name.
+_flow_db_secret="flow.nico.nico-pg-cluster.credentials"
+# Stream the render straight into the extractor: never hold the Deployment in
+# a shell variable, where --debug shell tracing could log credential-bearing
+# extraEnv values.
+_flow_db_secret_configured="$(_flow_render deployment.yaml 2>/dev/null \
+    | awk '/- name: DB_USER/{found=1; next} found && /^[[:space:]]*name:/ {print $2; exit}' \
+    || true)"
+[[ -n "${_flow_db_secret_configured}" ]] && _flow_db_secret="${_flow_db_secret_configured}"
+
+echo "Waiting for Flow DB credentials (${_flow_db_secret})..."
+_wait_for_secret "${_flow_db_secret}" \
     "${NICO_FLOW_NAMESPACE}" \
-    "Synced by the flow-db-eso ClusterExternalSecret in nico-prereqs. Check 'kubectl describe clusterexternalsecret flow-db-eso'. Flow is mandatory: sites running an external PostgreSQL (helm-prereqs postgresql.enabled=false) must provision a flow database and create this Secret in the '${NICO_FLOW_NAMESPACE}' namespace themselves before running setup.sh."
+    "Synced by the flow-db-eso ClusterExternalSecret in nico-prereqs (default name), or provisioned by the site's Flow values (e.g. a Crunchy PGO pguser Secret when helm-prereqs postgresql.enabled=false). Flow is mandatory: check the database.flow.credentialsSecret in the Flow values and create that Secret in the '${NICO_FLOW_NAMESPACE}' namespace before running setup.sh."
 
 echo "Installing flow helm chart..."
 helm upgrade --install flow "${NICO_FLOW_CHART}" \
@@ -3246,7 +3257,6 @@ echo "NICo Flow deployed"
 #      no FailedMount window. Do NOT pre-create the secret — that would trigger
 #      the Job's idempotency check and skip the real bootstrap.
 #
-# The site-agent binary also needs DB credentials for its local elektratest DB.
 # All of this is wired via --set flags so nico-rest.yaml stays registry-agnostic.
 NICO_SITE_AGENT_CHART="${NICO_REST_HELM_DIR}/nico-rest-site-agent"
 

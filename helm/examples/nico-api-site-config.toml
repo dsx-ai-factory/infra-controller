@@ -79,6 +79,10 @@ deny_prefixes = [
 # display_name = "Argo CD"
 # url = "https://argocd-ENVIORNMENT_NAME.example.com"
 
+# To enable DPF, see the Site Configuration section in helm/PREREQUISITES.md.
+[dpf]
+enabled = false
+
 [site_explorer]
 run_interval = "30s"
 

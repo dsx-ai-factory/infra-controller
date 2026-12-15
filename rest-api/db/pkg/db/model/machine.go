@@ -14,10 +14,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/mitchellh/mapstructure"
 	"go.opentelemetry.io/otel/attribute"
 	otrace "go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
@@ -131,6 +131,29 @@ func (s *SiteControllerMachine) GetNormalizedState() string {
 	return strings.TrimSpace(controllerState)
 }
 
+// A light wrapper around the health report protobuf, like SiteControllerMachine.
+// It uses encoding/json instead of protojson because the health column has always
+// been stored in that format.
+type SiteControllerMachineHealth struct {
+	*corev1.HealthReport
+}
+
+func (s *SiteControllerMachineHealth) UnmarshalJSON(b []byte) error {
+	if s.HealthReport == nil {
+		s.HealthReport = &corev1.HealthReport{}
+	}
+
+	// As with metadata, a health column that can't be parsed shouldn't
+	// prevent the entire machine record from being read.
+	_ = json.Unmarshal(b, s.HealthReport)
+
+	return nil
+}
+
+func (s *SiteControllerMachineHealth) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.HealthReport)
+}
+
 // Machine is the baremetal server that sits in the datacenter
 type Machine struct {
 	bun.BaseModel `bun:"table:machine,alias:m"`
@@ -153,20 +176,20 @@ type Machine struct {
 	// IsUsableByTenant indicates whether this machine can be used by tenants
 	// Note: The database also has a deprecated is_allocatable column (not exposed in this model)
 	// that will be removed in a future migration after all services migrate to this field
-	IsUsableByTenant     bool                   `bun:"is_usable_by_tenant,notnull"`
-	MaintenanceMessage   *string                `bun:"maintenance_message"`
-	IsNetworkDegraded    bool                   `bun:"is_network_degraded,notnull"`
-	NetworkHealthMessage *string                `bun:"network_health_message"`
-	Health               map[string]interface{} `bun:"health,type:jsonb,json_use_number"`
-	DefaultMacAddress    *string                `bun:"default_mac_address"`
-	Hostname             *string                `bun:"hostname"`
-	IsAssigned           bool                   `bun:"is_assigned,notnull"` // true when machine is assigned to an Instance
-	Labels               map[string]string      `bun:"labels,type:jsonb"`   // Labels are used to store additional metadata about the machine
-	Status               string                 `bun:"status,notnull"`
-	IsMissingOnSite      bool                   `bun:"is_missing_on_site,notnull"`
-	Created              time.Time              `bun:"created,nullzero,notnull,default:current_timestamp"`
-	Updated              time.Time              `bun:"updated,nullzero,notnull,default:current_timestamp"`
-	Deleted              *time.Time             `bun:"deleted,soft_delete"`
+	IsUsableByTenant     bool                         `bun:"is_usable_by_tenant,notnull"`
+	MaintenanceMessage   *string                      `bun:"maintenance_message"`
+	IsNetworkDegraded    bool                         `bun:"is_network_degraded,notnull"`
+	NetworkHealthMessage *string                      `bun:"network_health_message"`
+	Health               *SiteControllerMachineHealth `bun:"health,type:jsonb"`
+	DefaultMacAddress    *string                      `bun:"default_mac_address"`
+	Hostname             *string                      `bun:"hostname"`
+	IsAssigned           bool                         `bun:"is_assigned,notnull"` // true when machine is assigned to an Instance
+	Labels               map[string]string            `bun:"labels,type:jsonb"`   // Labels are used to store additional metadata about the machine
+	Status               string                       `bun:"status,notnull"`
+	IsMissingOnSite      bool                         `bun:"is_missing_on_site,notnull"`
+	Created              time.Time                    `bun:"created,nullzero,notnull,default:current_timestamp"`
+	Updated              time.Time                    `bun:"updated,nullzero,notnull,default:current_timestamp"`
+	Deleted              *time.Time                   `bun:"deleted,soft_delete"`
 }
 
 // GetControllerState returns the normalized controller state from Machine metadata, or empty when
@@ -250,7 +273,7 @@ type MachineCreateInput struct {
 	MaintenanceMessage       *string
 	IsNetworkDegraded        bool
 	NetworkHealthMessage     *string
-	Health                   map[string]interface{}
+	Health                   *SiteControllerMachineHealth
 	DefaultMacAddress        *string
 	Hostname                 *string
 	Status                   string
@@ -276,7 +299,7 @@ type MachineUpdateInput struct {
 	MaintenanceMessage       *string
 	IsNetworkDegraded        *bool
 	NetworkHealthMessage     *string
-	Health                   map[string]interface{}
+	Health                   *SiteControllerMachineHealth
 	DefaultMacAddress        *string
 	Hostname                 *string
 	IsAssigned               *bool
@@ -399,16 +422,44 @@ func (m *Machine) BeforeCreateTable(ctx context.Context, query *bun.CreateTableQ
 	return nil
 }
 
-// returns db.ErrDoesNotExist error if the record is not found
-func (m *Machine) GetHealth() (*MachineHealth, error) {
-	var health *MachineHealth
-	serr := mapstructure.Decode(m.Health, &health)
+// GetHealth returns the machine's health report, or nil if it has none.
+func (m *Machine) GetHealth() *MachineHealth {
+	if m.Health == nil || m.Health.HealthReport == nil {
+		return nil
+	}
+	report := m.Health.HealthReport
 
-	if serr != nil {
-		return nil, db.ErrInvalidValue
+	health := &MachineHealth{
+		Source:     report.GetSource(),
+		ObservedAt: healthTimestamp(report.GetObservedAt()),
+	}
+	for _, success := range report.GetSuccesses() {
+		health.Successes = append(health.Successes, HealthProbeSuccess{
+			Id:     success.GetId(),
+			Target: success.Target,
+		})
+	}
+	for _, alert := range report.GetAlerts() {
+		health.Alerts = append(health.Alerts, HealthProbeAlert{
+			Id:              alert.GetId(),
+			Target:          alert.Target,
+			InAlertSince:    healthTimestamp(alert.GetInAlertSince()),
+			Message:         alert.GetMessage(),
+			TenantMessage:   alert.TenantMessage,
+			Classifications: alert.GetClassifications(),
+		})
 	}
 
-	return health, nil
+	return health
+}
+
+// Same format as the health that APIAggregateHealth.FromProto builds from Core.
+func healthTimestamp(t *timestamppb.Timestamp) *string {
+	if t == nil {
+		return nil
+	}
+	s := t.AsTime().Format(time.RFC3339)
+	return &s
 }
 
 // MachineDAO is an interface for interacting with the Machine model

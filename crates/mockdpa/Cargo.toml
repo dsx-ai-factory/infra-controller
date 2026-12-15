@@ -43,3 +43,4 @@ carbide-dpa = { path = "../dpa" }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

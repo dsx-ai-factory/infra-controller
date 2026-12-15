@@ -366,7 +366,10 @@ impl From<RegistryReadingString> for String {
         });
 
         let completed = completed_rx.recv_timeout(Duration::from_secs(5)).is_ok();
-        input.worker.send((worker, completed)).unwrap();
+        input
+            .worker
+            .send((worker, completed))
+            .expect("the test must receive the worker to join it");
 
         "callback".into()
     }
@@ -376,6 +379,10 @@ impl From<RegistryReadingString> for String {
 fn caller_string_conversions_can_access_telemetry_registry_handles() {
     struct RejectedPrefix;
 
+    #[expect(
+        clippy::fallible_impl_from,
+        reason = "the test must fail if a duplicate namespace triggers conversion"
+    )]
     impl From<RejectedPrefix> for String {
         fn from(_: RejectedPrefix) -> Self {
             panic!("duplicate namespace must fail before prefix conversion");

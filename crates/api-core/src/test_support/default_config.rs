@@ -289,6 +289,7 @@ pub fn get() -> CarbideConfig {
             rack_firmware_reprovisioning_enabled: false,
             controller: StateControllerConfig::default(),
         },
+        managed_domain: false,
         nvlink_domain_state_controller: Default::default(),
         rack_state_controller: RackStateControllerConfig {
             controller: StateControllerConfig::default(),
@@ -385,7 +386,10 @@ pub fn get() -> CarbideConfig {
             ..Default::default()
         },
         dsx_exchange_event_bus: None,
-        dpf: crate::cfg::file::DpfConfig::default(),
+        dpf: crate::cfg::file::DpfConfig {
+            enabled: false,
+            ..Default::default()
+        },
         x86_pxe_boot_url_override: None,
         arm_pxe_boot_url_override: None,
         pxe_public_base_url: default_pxe_public_base_url(),
@@ -423,6 +427,7 @@ fn dpu_fw_example() -> HashMap<String, Firmware> {
                     FirmwareComponent {
                         current_version_reported_as: Some(Regex::new("BMC_Firmware").unwrap()),
                         preingest_upgrade_when_below: None,
+                        version_format: None,
                         known_firmware: vec![FirmwareEntry::standard("BF-24.10-17")],
                     },
                 ),
@@ -431,6 +436,7 @@ fn dpu_fw_example() -> HashMap<String, Firmware> {
                     FirmwareComponent {
                         current_version_reported_as: Some(Regex::new("Bluefield_FW_ERoT").unwrap()),
                         preingest_upgrade_when_below: None,
+                        version_format: None,
                         known_firmware: vec![FirmwareEntry::standard("00.02.0180.0000")],
                     },
                 ),
@@ -439,6 +445,7 @@ fn dpu_fw_example() -> HashMap<String, Firmware> {
                     FirmwareComponent {
                         current_version_reported_as: Some(Regex::new("DPU_NIC").unwrap()),
                         preingest_upgrade_when_below: None,
+                        version_format: None,
                         known_firmware: vec![FirmwareEntry::standard("32.39.2048")],
                     },
                 ),
@@ -463,6 +470,7 @@ fn host_firmware_example() -> HashMap<String, Firmware> {
                                 Regex::new("^Installed-.*__iDRAC.").unwrap(),
                             ),
                             preingest_upgrade_when_below: Some("5".to_string()),
+                            version_format: None,
                             known_firmware: vec![
                                 FirmwareEntry::standard_notdefault("6.1"),
                                 FirmwareEntry::standard_multiple_filenames("6.00.30.00"),
@@ -477,6 +485,7 @@ fn host_firmware_example() -> HashMap<String, Firmware> {
                                 Regex::new("^Current-.*__BIOS.Setup.").unwrap(),
                             ),
                             preingest_upgrade_when_below: Some("1.13.2".to_string()),
+                            version_format: None,
                             known_firmware: vec![FirmwareEntry::standard("1.13.2")],
                         },
                     ),
@@ -497,6 +506,7 @@ fn host_firmware_example() -> HashMap<String, Firmware> {
                             Regex::new("^Current-.*__BIOS.Setup.").unwrap(),
                         ),
                         preingest_upgrade_when_below: Some("1.13.2".to_string()),
+                        version_format: None,
                         known_firmware: vec![FirmwareEntry::standard_powerdrains("1.13.2", 1002)],
                     },
                 )]),

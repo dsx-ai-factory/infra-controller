@@ -63,14 +63,14 @@ pub(crate) struct Args {
         long,
         value_enum,
         help = "Submit one service interface requirement for a demand-driven DPF Helm chart",
-        long_help = "Submit the complete service interface requirement for a demand-driven DPF Helm chart. Pass the stored family to keep it. Changing the family requires that no active or terminating attachment references the registration. Use either this option or --clear-service-vpc. Omit both to read and resubmit the stored requirement. An accepted Helm definition update with an IPv6 requirement waits in Updating while IPv6 registration reconciliation is unavailable. Use extension-service show to check the Lifecycle Reason."
+        long_help = "Submit the complete service interface requirement for a demand-driven DPF Helm chart. Pass the stored family to keep it. Changing the family requires that no active or terminating attachment references the registration. Use either this option or --clear-service-vpc. Omit both to read and resubmit the stored requirement. An accepted Helm definition update with an IPv4 or IPv6 requirement reconciles asynchronously through DPF. Changing to a family disabled on every supported deployment retires the prior DPUService and waits in Updating until the family is enabled. Use extension-service show to check the Lifecycle Reason."
     )]
     pub(super) service_vpc_family: Option<ServiceVpcAddressFamily>,
 
     #[arg(
         long,
         conflicts_with = "service_vpc_family",
-        help = "Remove the service interface requirement from a Ready Helm registration with no active or terminating attachments"
+        help = "Remove the service interface requirement from a Ready Helm registration with no active or terminating attachments. Requires the complete chart definition in --data."
     )]
     pub(super) clear_service_vpc: bool,
 
@@ -88,7 +88,7 @@ pub(crate) struct Args {
         short = 'd',
         long,
         help = "Complete desired service definition",
-        long_help = "Complete desired service definition. For a metadata-only update, pass --data '' with --name or --description, keep the existing family, and omit credential and observability flags. Helm definition updates require Ready, keep the chart's serviceID, and revise stable V1. Core rejects a Helm definition update when the parsed chart data and family requirement are both unchanged."
+        long_help = "Complete desired service definition. For a metadata-only update, pass --data '' with --name or --description, keep the existing family, and omit credential and observability flags. A Helm definition update requires the registration to be Ready and the data to keep the registration's existing serviceID. Core updates version V1 in place. Core rejects a Helm definition update when the parsed chart data and family requirement are both unchanged."
     )]
     data: String,
 
@@ -111,7 +111,7 @@ pub(crate) struct Args {
 
     #[clap(
         long,
-        help = "Update only if the registration's version counter matches this revision. When resubmitting the stored family, the CLI defaults to the revision it read"
+        help = "Update only if the registration's version counter (the Version Counter column of extension-service show) matches this value. When you omit both --service-vpc-family and --clear-service-vpc, the CLI defaults this value to the version counter it read."
     )]
     if_version_ctr_match: Option<i32>,
 

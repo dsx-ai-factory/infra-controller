@@ -21,7 +21,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use ::carbide_utils::metrics::SharedMetricsHolder;
-use carbide_instrument::{Event, LabelValue};
+use carbide_instrument::{Event, Instrumentation, LabelValue};
 use carbide_metrics_utils::OtelView;
 use carbide_uuid::machine::{HostMachineId, MachineType};
 use mac_address::MacAddress;
@@ -33,6 +33,7 @@ use opentelemetry_sdk::metrics::{Aggregation, InstrumentKind};
 
 use super::config::SiteExplorerConfig;
 use crate::rack_order::RackHostFill;
+use crate::{expected_inventory, explored_endpoint_index};
 
 /// Reasons why a host fails to pair with its DPU(s).
 /// These are issues that require manual intervention.
@@ -188,6 +189,59 @@ impl Default for SiteExplorationMetrics {
 }
 
 impl SiteExplorationMetrics {
+    pub(crate) fn record_expected_inventory_counts(
+        &mut self,
+        expected: &expected_inventory::ExpectedInventory,
+    ) {
+        self.record_update_explored_endpoints_count("expected_machines", expected.machines.len());
+        self.record_update_explored_endpoints_count("expected_switches", expected.switches.len());
+        self.record_update_explored_endpoints_count(
+            "expected_power_shelves",
+            expected.power_shelves.len(),
+        );
+    }
+
+    pub(crate) fn record_expected_inventory_skus(
+        &mut self,
+        expected: &expected_inventory::ExpectedInventory,
+        sku_device_types: HashMap<String, Option<String>>,
+    ) {
+        for machine in &expected.machines {
+            let device_type = machine
+                .data
+                .sku_id
+                .as_ref()
+                .and_then(|sku_id| sku_device_types.get(sku_id))
+                .and_then(|device_type| device_type.as_deref());
+            self.increment_expected_machines_sku_count(machine.data.sku_id.as_deref(), device_type);
+        }
+    }
+
+    pub(crate) fn record_endpoint_index_load(
+        &mut self,
+        load: explored_endpoint_index::LoadMetrics,
+    ) {
+        self.record_phase_latency("update_explored_endpoints_load", load.load_duration);
+        self.record_update_explored_endpoints_count(
+            "explored_endpoints_loaded",
+            load.explored_endpoint_count,
+        );
+        self.record_phase_latency(
+            "update_explored_endpoints_interface_load",
+            load.interface_load_duration,
+        );
+        self.record_update_explored_endpoints_count(
+            "scannable_interfaces",
+            load.scannable_interface_count,
+        );
+        self.record_phase_latency(
+            "update_explored_endpoints_build_index",
+            load.build_index_duration,
+        );
+        self.endpoint_explorations_expected_machines_missing_overall_count =
+            load.missing_expected_machine_count;
+    }
+
     pub fn new() -> Self {
         Self {
             recording_started_at: Instant::now(),
@@ -357,14 +411,57 @@ const SITE_EXPLORER_CREATION_HISTOGRAM_BOUNDARIES_SECONDS: &[f64] = &[
 pub fn site_explorer_latency_histogram_view(
     name_filter: &'static str,
 ) -> carbide_metrics_utils::Result<OtelView> {
-    carbide_metrics_utils::new_view(
+    let milliseconds = carbide_metrics_utils::new_view(
         name_filter,
         Some(InstrumentKind::Histogram),
         Aggregation::ExplicitBucketHistogram {
             boundaries: SITE_EXPLORER_DURATION_HISTOGRAM_BOUNDARIES_MS.to_vec(),
             record_min_max: true,
         },
-    )
+    )?;
+    let seconds = carbide_metrics_utils::new_view(
+        name_filter,
+        Some(InstrumentKind::Histogram),
+        Aggregation::ExplicitBucketHistogram {
+            boundaries: SITE_EXPLORER_CREATION_HISTOGRAM_BOUNDARIES_SECONDS.to_vec(),
+            record_min_max: true,
+        },
+    )?;
+    Ok(Box::new(move |instrument| {
+        if instrument.unit() == "s" {
+            seconds(instrument)
+        } else {
+            milliseconds(instrument)
+        }
+    }))
+}
+
+#[derive(Event)]
+#[event(
+    event_name = "site_explorer_power_shelf_creation_finished",
+    metric_name = "carbide_site_explorer_create_power_shelves_latency_seconds",
+    component = "site-explorer",
+    log = off,
+    metric = histogram,
+    describe = "Total time spent in the power shelf creation phase across all passes within one Site Explorer iteration, in seconds; each sample may cover multiple devices; replaces deprecated site_explorer_create_power_shelves_latency_seconds"
+)]
+struct SiteExplorerPowerShelfCreationFinished {
+    #[observation]
+    latency: Duration,
+}
+
+#[derive(Event)]
+#[event(
+    event_name = "site_explorer_switch_creation_finished",
+    metric_name = "carbide_site_explorer_create_switches_latency_seconds",
+    component = "site-explorer",
+    log = off,
+    metric = histogram,
+    describe = "Total time spent in the switch creation phase across all passes within one Site Explorer iteration, in seconds; each sample may cover multiple devices; replaces deprecated site_explorer_create_switches_latency_seconds"
+)]
+struct SiteExplorerSwitchCreationFinished {
+    #[observation]
+    latency: Duration,
 }
 
 /// One Site Explorer pass. Both cases sample the duration; only a failure logs
@@ -815,6 +912,7 @@ pub(crate) struct SiteExplorerHostAdminAddressReconcileFailed {
 
 /// Instruments that are used by the Site Explorer
 struct SiteExplorerInstruments {
+    instrumentation: Instrumentation,
     endpoint_exploration_duration: Histogram<f64>,
     endpoint_exploration_step_latency: Histogram<f64>,
     site_explorer_phase_latency: Histogram<f64>,
@@ -1291,6 +1389,8 @@ impl SiteExplorerInstruments {
                 .build();
         }
 
+        // Deprecated compatibility instruments: retain their names, HELP text,
+        // units and buckets. The prefixed Event metrics are their replacements.
         let site_explorer_create_power_shelves_latency = meter
             .f64_histogram("site_explorer_create_power_shelves_latency")
             .with_description("Duration of power shelf creation")
@@ -1332,6 +1432,7 @@ impl SiteExplorerInstruments {
         }
 
         SiteExplorerInstruments {
+            instrumentation: Instrumentation::new(meter),
             endpoint_exploration_duration,
             endpoint_exploration_step_latency,
             site_explorer_phase_latency,
@@ -1351,11 +1452,15 @@ impl SiteExplorerInstruments {
         }
 
         if let Some(latency) = metrics.create_power_shelves_latency {
+            self.instrumentation
+                .emit(SiteExplorerPowerShelfCreationFinished { latency });
             self.site_explorer_create_power_shelves_latency
                 .record(latency.as_secs_f64(), &[]);
         }
 
         if let Some(latency) = metrics.create_switches_latency {
+            self.instrumentation
+                .emit(SiteExplorerSwitchCreationFinished { latency });
             self.site_explorer_create_switches_latency
                 .record(latency.as_secs_f64(), &[]);
         }
@@ -2209,6 +2314,16 @@ mod tests {
                     expect: (prometheus::proto::MetricType::HISTOGRAM, 1, 375.0, 500.0),
                 },
                 Check {
+                    scenario: "prefixed power-shelf creation",
+                    input: "carbide_site_explorer_create_power_shelves_latency_seconds",
+                    expect: (prometheus::proto::MetricType::HISTOGRAM, 1, 0.125, 0.25),
+                },
+                Check {
+                    scenario: "prefixed switch creation",
+                    input: "carbide_site_explorer_create_switches_latency_seconds",
+                    expect: (prometheus::proto::MetricType::HISTOGRAM, 1, 1.25, 2.5),
+                },
+                Check {
                     scenario: "power-shelf creation",
                     input: "site_explorer_create_power_shelves_latency_seconds",
                     expect: (prometheus::proto::MetricType::HISTOGRAM, 1, 0.125, 0.25),
@@ -2241,6 +2356,36 @@ mod tests {
                 )
             },
         );
+
+        // Each deprecated histogram and its replacement must share every bucket boundary.
+        let upper_bounds = |name: &str| {
+            families
+                .iter()
+                .find(|family| family.name() == name)
+                .unwrap_or_else(|| panic!("missing {name} histogram"))
+                .get_metric()[0]
+                .get_histogram()
+                .get_bucket()
+                .iter()
+                .map(|bucket| bucket.upper_bound())
+                .collect::<Vec<_>>()
+        };
+        for (legacy, replacement) in [
+            (
+                "site_explorer_create_power_shelves_latency_seconds",
+                "carbide_site_explorer_create_power_shelves_latency_seconds",
+            ),
+            (
+                "site_explorer_create_switches_latency_seconds",
+                "carbide_site_explorer_create_switches_latency_seconds",
+            ),
+        ] {
+            assert_eq!(
+                upper_bounds(legacy),
+                upper_bounds(replacement),
+                "{legacy} and {replacement} must use the same bucket boundaries",
+            );
+        }
     }
 
     #[test]

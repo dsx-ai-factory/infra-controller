@@ -38,6 +38,10 @@ pub enum LoopManager {
     MachineValidationManager,
     /// The managed-host-state republisher's MQTT sweep (`nico-api`).
     ManagedHostStateRepublisher,
+    /// The attestation message publisher's MQTT pass (`nico-api`).
+    AttestationPublisher,
+    /// The attestation message republisher's MQTT sweep (`nico-api`).
+    AttestationRepublisher,
     /// The BMC endpoint discovery pass (`nico-hardware-health`).
     HealthDiscovery,
 }
@@ -98,13 +102,6 @@ impl carbide_instrument::DynamicLog for ManagedLoopIteration {
     }
 }
 
-/// Counts one loop iteration from its result: an ok iteration counts
-/// silently, a failed one also writes the event's WARN line with the error
-/// text.
-pub fn record_iteration<T, E: std::fmt::Display>(manager: LoopManager, result: &Result<T, E>) {
-    carbide_instrument::emit(ManagedLoopIteration::from_result(manager, result));
-}
-
 #[cfg(test)]
 mod tests {
     use carbide_instrument::testing::{CapturedLog, MetricsCapture, capture_logs};
@@ -118,7 +115,7 @@ mod tests {
             .map(|(_, value)| value.as_str())
     }
 
-    /// One `record_iteration` call moves the counter under the site's
+    /// Each iteration moves the counter under the site's
     /// manager and the result's outcome; an ok iteration builds no log line
     /// at all, a failed one writes exactly the WARN line with the error text.
     #[test]
@@ -152,8 +149,15 @@ mod tests {
         ];
 
         for case in cases {
-            let metrics = MetricsCapture::start();
-            let logs = capture_logs(|| record_iteration(case.manager, &case.result));
+            let metrics = MetricsCapture::owned();
+            let logs = capture_logs(|| {
+                metrics
+                    .instrumentation()
+                    .emit(ManagedLoopIteration::from_result(
+                        case.manager,
+                        &case.result,
+                    ));
+            });
 
             match case.expect_warn_error {
                 None => {
@@ -200,13 +204,18 @@ mod tests {
     /// managers reporting the same outcome each move their own counter once.
     #[test]
     fn record_iteration_counts_each_manager_separately() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         capture_logs(|| {
             for manager in [
                 LoopManager::MachineValidationManager,
                 LoopManager::ManagedHostStateRepublisher,
             ] {
-                record_iteration::<(), &str>(manager, &Ok(()));
+                metrics
+                    .instrumentation()
+                    .emit(ManagedLoopIteration::from_result(
+                        manager,
+                        &Ok::<(), &str>(()),
+                    ));
             }
         });
 

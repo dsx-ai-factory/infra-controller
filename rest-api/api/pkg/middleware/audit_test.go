@@ -64,6 +64,19 @@ func TestObfuscateRequestBody(t *testing.T) {
 			},
 		},
 		{
+			// The PKCE verifier redeems an authorization code, so the callback
+			// body must not persist it.
+			name: "obfuscates the auth callback codeVerifier",
+			body: map[string]interface{}{
+				"code":         "synthetic-code",
+				"codeVerifier": "synthetic-verifier",
+			},
+			want: map[string]interface{}{
+				"code":         "synthetic-code",
+				"codeVerifier": auditObfuscatedValue,
+			},
+		},
+		{
 			// Regression: the expected-switch NVOS password field must never be
 			// persisted in plaintext in the audit body.
 			name: "obfuscates expected switch nvOsPassword",

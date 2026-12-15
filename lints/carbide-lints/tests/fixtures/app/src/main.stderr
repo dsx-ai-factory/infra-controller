@@ -214,28 +214,124 @@ note: Transaction declared here
     |                                        ^^^
 
 error: A sqlx::Transaction is being held across this 'await' point
-   --> src/main.rs:492:37
+   --> src/main.rs:512:37
     |
-492 |         unrelated_async_work("bad").await;
+512 |         unrelated_async_work("bad").await;
     |                                     ^^^^^
     |
 note: Transaction declared here
-   --> src/main.rs:489:13
+   --> src/main.rs:509:13
     |
-489 |     let mut txn = make_transaction();
+509 |     let mut txn = make_transaction();
     |             ^^^
 
 error: A sqlx::Transaction is being held across this 'await' point
-   --> src/main.rs:504:6
+   --> src/main.rs:524:6
     |
-504 |     .await;
+524 |     .await;
     |      ^^^^^
     |
 note: Transaction declared here
-   --> src/main.rs:500:9
+   --> src/main.rs:520:9
     |
-500 |     let uncaptured = make_transaction();
+520 |     let uncaptured = make_transaction();
     |         ^^^^^^^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:531:33
+    |
+531 |     unrelated_async_work("bad").await;
+    |                                 ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:529:47
+    |
+529 | async fn bad_unrelated_work_with_as_db_reader(db: &mut impl db_read::AsDbReader) {
+    |                                               ^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:548:47
+    |
+548 |     unrelated_async_work(conn.as_db_reader()).await;
+    |                                               ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:547:33
+    |
+547 | async fn bad_lookalike_accessor(conn: &mut PgConnection) {
+    |                                 ^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:550:79
+    |
+550 |     db::actually_use_txn(db_read::AsDbReader::as_db_reader(conn.as_pgconn())).await;
+    |                                                                               ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:547:33
+    |
+547 | async fn bad_lookalike_accessor(conn: &mut PgConnection) {
+    |                                 ^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:561:50
+    |
+561 |         unrelated_async_work("before the query").await;
+    |                                                  ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:560:22
+    |
+560 |     let run_query = |reader| async move {
+    |                      ^^^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:563:49
+    |
+563 |         unrelated_async_work("after the query").await;
+    |                                                 ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:560:22
+    |
+560 |     let run_query = |reader| async move {
+    |                      ^^^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:569:50
+    |
+569 |         unrelated_async_work("before the query").await;
+    |                                                  ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:568:28
+    |
+568 |     let run_query = async |reader| {
+    |                            ^^^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:571:49
+    |
+571 |         unrelated_async_work("after the query").await;
+    |                                                 ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:568:28
+    |
+568 |     let run_query = async |reader| {
+    |                            ^^^^^^
+
+error: A sqlx::Transaction is being held across this 'await' point
+   --> src/main.rs:607:75
+    |
+607 |     db::actually_use_txn(db_read::AsDbReader::as_db_reader(txn.as_mut())).await;
+    |                                                                           ^^^^^
+    |
+note: Transaction declared here
+   --> src/main.rs:605:31
+    |
+605 | async fn bad_alternate_reader(mut txn: Transaction<'_>) {
+    |                               ^^^^^^^
 
 error: sqlx::Transaction is dropped by this function without commit()/rollback(), or being moved out
    --> src/main.rs:362:29
@@ -243,4 +339,4 @@ error: sqlx::Transaction is dropped by this function without commit()/rollback()
 362 | fn bad_missing_commit_param(_txn: PgTransaction<'_>) {
     |                             ^^^^
 
-error: could not compile `sqlx_app` (bin "sqlx_app") due to 21 previous errors
+error: could not compile `sqlx_app` (bin "db") due to 29 previous errors

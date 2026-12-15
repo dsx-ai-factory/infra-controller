@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Debug, Display};
@@ -390,11 +391,52 @@ pub struct FirmwareComponent {
     #[serde(with = "serde_regex")]
     pub current_version_reported_as: Option<Regex>,
     pub preingest_upgrade_when_below: Option<String>,
+    /// How this component's version strings are ordered. When unset, versions
+    /// are ordered as generic dotted decimal versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_format: Option<FirmwareVersionFormat>,
     #[serde(default)]
     pub known_firmware: Vec<FirmwareEntry>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+impl FirmwareComponent {
+    /// Orders two versions of this component in its version format. Returns
+    /// `None` when either version cannot be read in that format.
+    pub fn compare_versions(&self, lhs: &str, rhs: &str) -> Option<Ordering> {
+        match self.version_format {
+            None => version_compare::compare(lhs, rhs)
+                .ok()
+                .and_then(|cmp| cmp.ord()),
+            Some(FirmwareVersionFormat::Vbios) => {
+                Some(parse_vbios_version(lhs)?.cmp(&parse_vbios_version(rhs)?))
+            }
+        }
+    }
+}
+
+/// Version string layouts that need their own ordering rule.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum FirmwareVersionFormat {
+    /// NVIDIA GPU VBIOS version: five dot-separated two-digit hexadecimal
+    /// bytes, such as `97.10.7E.00.03`.
+    Vbios,
+}
+
+fn parse_vbios_version(version: &str) -> Option<[u8; 5]> {
+    let mut bytes = [0; 5];
+    let mut fields = version.split('.');
+    for byte in &mut bytes {
+        let field = fields.next()?;
+        if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(field, 16).ok()?;
+    }
+    fields.next().is_none().then_some(bytes)
+}
+
+#[derive(Clone, Deserialize, Serialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FirmwareEntry {
     pub version: String,
@@ -424,6 +466,29 @@ pub struct FirmwareEntry {
     pub files: Vec<FirmwareFileArtifact>,
     #[serde(default)]
     pub scout: Option<ScoutConfig>,
+}
+
+// The API logs both the site catalog and the catalog after runtime overrides.
+// Artifact and Scout script locations in either can carry credentials.
+impl fmt::Debug for FirmwareEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FirmwareEntry")
+            .field("version", &self.version)
+            .field("default", &self.default)
+            .field("artifact_count", &self.artifact_count())
+            .field(
+                "mandatory_upgrade_from_priority",
+                &self.mandatory_upgrade_from_priority,
+            )
+            .field("install_only_specified", &self.install_only_specified)
+            .field("power_drains_needed", &self.power_drains_needed)
+            .field(
+                "preingestion_exclusive_config",
+                &self.preingestion_exclusive_config,
+            )
+            .field("pre_update_resets", &self.pre_update_resets)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -611,7 +676,11 @@ fn validate_scout_script(config: &ScoutConfig, url: &str, sha256: &str) -> Resul
 /// `loggable_url` removes userinfo, query parameters, and fragments from
 /// artifact URLs before they reach logs or operator-visible errors.
 pub fn loggable_url(url: &str) -> String {
-    let Ok(url) = url::Url::parse(url) else {
+    let Some(url) = url::Url::parse(url)
+        .ok()
+        .filter(|url| url.has_host() || url.scheme() == "file")
+    else {
+        // Without an authority a user:password pair can parse as scheme:path.
         return "<invalid firmware URL>".to_string();
     };
     format!(
@@ -757,7 +826,7 @@ pub struct InstalledFirmwareEntry {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::{scenarios, value_scenarios};
+    use carbide_test_support::{Check, check_values, scenarios, value_scenarios};
 
     use super::*;
     use crate::site_explorer::Inventory;
@@ -960,6 +1029,76 @@ drive-KCD8DPUG15T3 = "b"
     }
 
     #[test]
+    fn compare_versions_orders_by_version_format() {
+        const VBIOS: Option<FirmwareVersionFormat> = Some(FirmwareVersionFormat::Vbios);
+
+        check_values(
+            [
+                Check {
+                    scenario: "vbios orders a decimal-looking byte below a hex byte",
+                    input: (VBIOS, "97.10.64.00.0C", "97.10.7E.00.03"),
+                    expect: Some(Ordering::Less),
+                },
+                Check {
+                    scenario: "vbios orders a byte that starts with a letter",
+                    input: (VBIOS, "97.10.A0.00.00", "97.10.64.00.00"),
+                    expect: Some(Ordering::Greater),
+                },
+                Check {
+                    scenario: "vbios ignores hex digit case",
+                    input: (VBIOS, "97.10.7e.00.03", "97.10.7E.00.03"),
+                    expect: Some(Ordering::Equal),
+                },
+                Check {
+                    scenario: "vbios rejects a version with too few bytes",
+                    input: (VBIOS, "97.10.7E", "97.10.7E.00.03"),
+                    expect: None,
+                },
+                Check {
+                    scenario: "vbios rejects a field that is not one byte",
+                    input: (VBIOS, "97.10.7E.00.03", "28.47.2526.00.00"),
+                    expect: None,
+                },
+                Check {
+                    scenario: "unset format keeps the generic decimal ordering",
+                    input: (None, "97.10.64.00.0C", "97.10.7E.00.03"),
+                    expect: Some(Ordering::Greater),
+                },
+                Check {
+                    scenario: "unset format orders numeric versions",
+                    input: (None, "28.47.2526", "28.48.1132"),
+                    expect: Some(Ordering::Less),
+                },
+            ],
+            |(version_format, lhs, rhs)| {
+                FirmwareComponent {
+                    version_format,
+                    ..FirmwareComponent::default()
+                }
+                .compare_versions(lhs, rhs)
+            },
+        );
+    }
+
+    #[test]
+    fn version_format_is_optional_and_rejects_unknown_values() {
+        let component = |extra: &str| {
+            toml::from_str::<FirmwareComponent>(&format!(
+                "current_version_reported_as = \"^ExpBoard_1$\"\n{extra}"
+            ))
+        };
+
+        let vbios = component("version_format = \"vbios\"").unwrap();
+        assert_eq!(vbios.version_format, Some(FirmwareVersionFormat::Vbios));
+
+        let unset = component("").unwrap();
+        assert_eq!(unset.version_format, None);
+        assert!(!toml::to_string(&unset).unwrap().contains("version_format"));
+
+        component("version_format = \"semver\"").unwrap_err();
+    }
+
+    #[test]
     fn artifact_count_prefers_files_then_legacy_fields() {
         let files_count = FirmwareEntry {
             files: vec![
@@ -1086,6 +1225,40 @@ sha256 = "abc123"
         );
     }
 
+    /// Catalog diagnostics identify the version without exposing any of its download locations.
+    #[test]
+    fn firmware_entry_debug_omits_download_locations() {
+        let source = "https://firmware.example/image?catalog-secret";
+        let artifact = FirmwareFileArtifact {
+            url: Some(source.to_string()),
+            ..Default::default()
+        };
+        let entry = FirmwareEntry {
+            version: "3.4.5".into(),
+            url: Some(source.into()),
+            files: vec![artifact.clone()],
+            scout: Some(ScoutConfig {
+                script: Some(artifact),
+                execution_timeout_seconds: 30,
+                artifact_download_timeout_seconds: 30,
+            }),
+            ..Default::default()
+        };
+        let diagnostic = format!("{entry:?}");
+        assert!(diagnostic.contains("3.4.5"));
+        assert!(diagnostic.contains("artifact_count: 1"));
+        assert!(!diagnostic.contains("catalog-secret"));
+        // The original locations still serialize for all three consumers.
+        let stored = serde_json::to_value(entry).unwrap();
+        for value in [
+            &stored["url"],
+            &stored["files"][0]["url"],
+            &stored["scout"]["script"]["url"],
+        ] {
+            assert_eq!(value, source);
+        }
+    }
+
     /// Origin credentials and malformed authority text never appear in the logged URL.
     #[test]
     fn loggable_url_removes_credentials() {
@@ -1103,6 +1276,10 @@ sha256 = "abc123"
             "local files" {
                 // Credential removal leaves the local source path intact.
                 "file:///tmp/bmc.fwpkg" => "file:///tmp/bmc.fwpkg".to_string(),
+            }
+            "missing scheme before userinfo" {
+                // URL parsing alone accepts this as an opaque URI with the username as its scheme.
+                "user:password@firmware.example/bmc.fwpkg?token=secret" => "<invalid firmware URL>".to_string(),
             }
             "malformed URL" {
                 // Unparseable authority text cannot safely be echoed back.

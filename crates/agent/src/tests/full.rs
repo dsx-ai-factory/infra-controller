@@ -81,11 +81,191 @@ struct State {
 }
 
 const DHCP_GATE_CONFIG_VERSION: &str = "V1-T1748645613333257";
+const INSTANCE_CONFIG_VERSION: &str = "V1-T1748645613333260";
+
+/// SIGHUP must renew the credentials the agent actually reads, including custom paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn certificate_renewal_uses_configured_paths() -> eyre::Result<()> {
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if std::env::var_os("CERT_RENEWAL_TEST_CHILD").is_none() {
+        // Isolate SIGHUP and environment overrides from other tests.
+        let inherited_path = std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing PATH"))?;
+        let path = std::env::join_paths(
+            std::iter::once(repo_root.join("dev/bin"))
+                .chain(std::env::split_paths(&inherited_path)),
+        )?;
+        let output = tokio::time::timeout(
+            Duration::from_secs(150),
+            tokio::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "tests::full::certificate_renewal_uses_configured_paths",
+                    "--nocapture",
+                ])
+                .env("CERT_RENEWAL_TEST_CHILD", "true")
+                .env("DISABLE_TLS_ENFORCEMENT", "true")
+                .env("IGNORE_MGMT_VRF", "true")
+                .env("NO_DPU_CONTAINERS", "true")
+                .env("PATH", path)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "certificate renewal test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    let state = Arc::new(Mutex::new(State::default()));
+    let app = mock_core(state.clone()).route(
+        ::rpc::service_path!("RenewMachineCertificate"),
+        post(|| async {
+            common::respond(rpc::forge::MachineCertificateResult {
+                machine_certificate: Some(rpc::forge::MachineCertificate {
+                    public_key: b"renewed-certificate".to_vec(),
+                    issuing_ca: b"renewed-issuing-ca".to_vec(),
+                    private_key: b"renewed-key".to_vec(),
+                }),
+            })
+        }),
+    );
+    let (addr, server) = common::run_grpc_server(app).await?;
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+        let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+            eyre::bail!("test fixture did not configure an agent run");
+        };
+        run.override_machine_id =
+            Some("fm100dsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g".parse()?);
+        let cert_path = directory.path().join("custom-cert.pem");
+        let key_path = directory.path().join("custom-key.pem");
+        // Generate fresh credentials so the initial client never depends on an expiring fixture.
+        let credentials = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+        fs::write(&cert_path, credentials.cert.pem())?;
+        fs::write(&key_path, credentials.signing_key.serialize_pem())?;
+        fs::write(directory.path().join("root-ca.pem"), credentials.cert.pem())?;
+        let config = fs::read_to_string(config_file.path())?
+            .replace("root-ca = ", "# root-ca = ")
+            .replace(
+                "[forge-system]",
+                &format!(
+                    concat!(
+                        "[forge-system]\n",
+                        "client-cert = {:?}\nclient-key = {:?}\n",
+                        "local-api-socket = {:?}\nroot-ca = {:?}",
+                    ),
+                    cert_path,
+                    key_path,
+                    directory.path().join("agent.sock"),
+                    directory.path().join("root-ca.pem"),
+                ),
+            );
+        fs::write(config_file.path(), config)?;
+        let defaults = [
+            carbide_tls::default::CLIENT_CERT,
+            carbide_tls::default::CLIENT_KEY,
+        ];
+        let before = defaults.map(fs::read);
+        for contents in &before {
+            if let Err(error) = contents {
+                eyre::ensure!(
+                    error.kind() == std::io::ErrorKind::NotFound,
+                    "cannot inspect default credential: {error}"
+                );
+            }
+        }
+        let agent = tokio::spawn(async move {
+            crate::start(options).await.expect("agent run failed");
+        });
+        let result = async {
+            // A second report proves the first iteration finished and signal handlers are live.
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while state.lock().await.num_health_reports.load(Ordering::SeqCst) < 2 {
+                    eyre::ensure!(!agent.is_finished(), "agent exited before renewal");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, eyre::Report>(())
+            })
+            .await??;
+            // SAFETY: This child is isolated and the agent's SIGHUP handler is installed.
+            let status = unsafe { libc::raise(libc::SIGHUP) };
+            eyre::ensure!(status == 0, "failed to send SIGHUP");
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while fs::read(&cert_path)? != b"renewed-certificate\nrenewed-issuing-ca\n"
+                    || fs::read(&key_path)? != b"renewed-key"
+                {
+                    eyre::ensure!(!agent.is_finished(), "agent exited during renewal");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Ok::<_, eyre::Report>(())
+            })
+            .await??;
+            for (path, before) in defaults.into_iter().zip(before) {
+                let after = fs::read(path);
+                eyre::ensure!(
+                    match (before, after) {
+                        (Ok(before), Ok(after)) => before == after,
+                        (Err(before), Err(after)) => before.kind() == after.kind(),
+                        _ => false,
+                    },
+                    "renewal changed default credential path {path}"
+                );
+            }
+            Ok::<_, eyre::Report>(())
+        }
+        .await;
+        agent.abort();
+        let _ = agent.await;
+        result
+    }
+    .await;
+    server.abort();
+    let _ = server.await;
+    result
+}
 
 #[derive(Default, Debug)]
 struct TestOut {
     is_skip: bool,
     hbn_root_dir: Option<tempfile::TempDir>,
+}
+
+/// Configures a child test process with repository commands so full-agent fixtures cannot alter
+/// another test's environment.
+///
+/// # Arguments
+/// * `repo_root` - Checkout containing the fake commands prepended to the child's PATH.
+/// * `test_name` - Complete test path selected in the child so unrelated tests cannot run.
+/// * `child_marker` - Environment variable telling the selected test not to spawn another child.
+fn isolated_agent_test_command(
+    repo_root: &std::path::Path,
+    test_name: &str,
+    child_marker: &str,
+) -> eyre::Result<tokio::process::Command> {
+    // Install command overrides before the child's runtime starts instead of mutating shared environment.
+    let inherited_path =
+        std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
+    let path = std::env::join_paths(
+        std::iter::once(repo_root.join("dev/bin")).chain(std::env::split_paths(&inherited_path)),
+    )?;
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_marker, "true")
+        .env("DISABLE_TLS_ENFORCEMENT", "true")
+        .env("IGNORE_MGMT_VRF", "true")
+        .env("NO_DPU_CONTAINERS", "true")
+        .env("PATH", path)
+        .kill_on_drop(true);
+    Ok(command)
 }
 
 // test_etv_nvue tests that config is being generated successfully
@@ -106,6 +286,151 @@ async fn test_etv_nvue() -> eyre::Result<()> {
 async fn test_fnn_l3() -> eyre::Result<()> {
     let expected = include_str!("../../templates/tests/full_nvue_startup_fnn_l3.yaml.expected");
     test_nvue_generic(VpcVirtualizationType::Fnn, expected).await
+}
+
+/// Serves Core's accepted IPv6 reservation through the socket started by `crate::start`, protecting
+/// the shared network configuration passed to the fetcher and AgentLocal during `AgentCommand::Run` startup.
+/// Holds host-ID lookup pending to observe the reservation before reconciling host networking.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_shares_accepted_network_configuration_with_local_api() -> eyre::Result<()> {
+    use rpc::agent_local::GetServiceVpcReservationRequest;
+    use rpc::agent_local::agent_local_client::AgentLocalClient;
+    use rpc::node_token_socket::connect_uds;
+
+    // Locate the command fixtures before launching the isolated full-agent test.
+    let repo_root = std::env::var("REPO_ROOT")
+        .or_else(|_| std::env::var("CONTAINER_REPO_ROOT"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+    eyre::ensure!(
+        repo_root.join("dev/bin/ip").is_file(),
+        "reservation startup test requires repository fixtures; set REPO_ROOT to the checkout"
+    );
+    if std::env::var_os("RESERVATION_STARTUP_TEST_CHILD").is_none() {
+        // Keep fake commands and TLS overrides in a child so the public startup path remains isolated.
+        let mut command = isolated_agent_test_command(
+            &repo_root,
+            "tests::full::startup_shares_accepted_network_configuration_with_local_api",
+            "RESERVATION_STARTUP_TEST_CHILD",
+        )?;
+        // Ignore a surrounding service's notification socket because this child is only a fixture.
+        command.env_remove("NOTIFY_SOCKET");
+        let output = tokio::time::timeout(Duration::from_secs(90), command.output()).await??;
+        eyre::ensure!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+            "reservation startup test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return Ok(());
+    }
+
+    // Enable one registered IPv6 service endpoint; the remaining fixture fields provide normal startup.
+    let state = Arc::new(Mutex::new(State {
+        virtualization_type: VpcVirtualizationType::Fnn, // Service endpoints require FNN.
+        loopback_ip_override: Some("2001:db8::1"), // Use the IPv6-primary full-agent response.
+        include_service_vpc: true, // Return the existing 2001:db8::10/127 service link.
+        service_mac_address: "02:00:00:00:00:01", // Select the endpoint through the local API.
+        ..Default::default()
+    }));
+    // Keep setup pending after the accepted fetch so no host reconciliation can run.
+    let app = mock_core(state).layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if request.uri().path() == ::rpc::service_path!("FindInterfaces") {
+                return std::future::pending::<axum::response::Response>().await;
+            }
+            next.run(request).await
+        },
+    ));
+    let (addr, server) = common::run_grpc_server(app).await?;
+    let result = async {
+        let directory = tempfile::tempdir()?;
+        let config_file = tempfile::NamedTempFile::new()?;
+        let mut options =
+            common::setup_agent_run_options(&addr, &directory, &config_file, false, &repo_root)?;
+
+        // Skip DPU OS startup commands while fake-DPU discovery avoids the fixed hardware cache.
+        let Some(crate::AgentCommand::Run(run_options)) = options.cmd.as_mut() else {
+            eyre::bail!("startup fixture must run the agent");
+        };
+        run_options.agent_platform_type = crate::AgentPlatformType::Containerized;
+
+        // Isolate startup credentials and the socket, and disable the unrelated metrics listener.
+        let socket = directory.path().join("run").join("agent.sock");
+        let socket_path = socket.to_string_lossy().into_owned();
+        let mut config = crate::AgentConfig::load_from(config_file.path())?;
+        config.forge_system.local_api_socket = socket_path.clone();
+        config.forge_system.root_ca = directory.path().join("root-ca.pem").display().to_string();
+        config.forge_system.client_cert = directory
+            .path()
+            .join("client-cert.pem")
+            .display()
+            .to_string();
+        config.forge_system.client_key = directory
+            .path()
+            .join("client-key.pem")
+            .display()
+            .to_string();
+        config.telemetry.prometheus_enabled = false;
+        fs::write(
+            &config.forge_system.root_ca,
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../dev/forge_prodroot.pem"
+            )),
+        )?;
+        fs::write(config_file.path(), toml::to_string(&config)?)?;
+
+        // Let production startup construct both consumers of the accepted network configuration.
+        let agent = tokio::spawn(crate::start(options));
+        let reservation = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                eyre::ensure!(
+                    !agent.is_finished(),
+                    "agent exited before serving its reservation"
+                );
+                if let Ok(channel) = connect_uds(&socket_path).await {
+                    let mut client = AgentLocalClient::new(channel);
+                    match client
+                        .get_service_vpc_reservation(GetServiceVpcReservationRequest {
+                            mac_address: "02:00:00:00:00:01".to_string(),
+                        })
+                        .await
+                    {
+                        Ok(response) => break Ok::<_, eyre::Report>(response.into_inner()),
+                        // The socket can start before the first configuration fetch completes.
+                        Err(status) if status.code() == tonic::Code::Unavailable => {}
+                        Err(status) => return Err(status.into()),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .wrap_err("agent did not publish its fetched service reservation");
+
+        // Stop the full agent before reporting lookup failures or checking the returned allocation.
+        agent.abort();
+        match agent.await {
+            Ok(Err(error)) => return Err(error).wrap_err("agent startup failed"),
+            Err(error) if !error.is_cancelled() => return Err(error).wrap_err("agent task failed"),
+            _ => {}
+        }
+        let reservation = reservation??;
+        assert_eq!(reservation.address, "2001:db8::11/127");
+        assert_eq!(reservation.gateway, "2001:db8::10");
+        Ok::<_, eyre::Report>(())
+    }
+    .await;
+
+    server.abort();
+    if let Err(error) = server.await
+        && !error.is_cancelled()
+    {
+        return Err(error).wrap_err("mock core task failed");
+    }
+    result
 }
 
 /// Verifies the agent leaves Tenant configuration pending and preserves the NVUE startup file
@@ -238,8 +563,24 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
         // Route DHCP to the mock so the IPv6-only update can reach NVUE.
         run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
         // Enable live NVUE application because the normal full-agent fixture only saves YAML.
-        let config = fs::read_to_string(config_file.path())?
+        let mut config = fs::read_to_string(config_file.path())?
             .replace("skip-reload = true", "skip-reload = false");
+        // After the first failure, `network_status_gate`, `hold-apply`, and
+        // `num_netconf_fetches` order each phase without the active/fetch delays.
+        for key in ["main-loop-active-secs", "network-config-fetch-secs"] {
+            let assignment = format!("{key} = 1");
+            let original = format!("\n{assignment}\n");
+            eyre::ensure!(
+                config
+                    .lines()
+                    .filter(|line| *line == assignment.as_str())
+                    .count()
+                    == 1
+                    && config.contains(original.as_str()),
+                "expected exactly one {key} = 1 setting in the HBN test configuration"
+            );
+            config = config.replacen(original.as_str(), &format!("\n{key} = 0\n"), 1);
+        }
         fs::write(config_file.path(), config)?;
         fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
         let startup_path = directory.path().join(crate::nvue::PATH);
@@ -313,8 +654,8 @@ async fn hbn_apply_failure_retries_the_same_network_configuration_before_acknowl
                 state.service_nsg_version = Some("V2-T2");
                 state.num_netconf_fetches.load(Ordering::SeqCst)
             };
-            // The fetcher stores each response before starting its next fetch, so two
-            // later fetch starts prove the changed response has entered its cache.
+            // The fetcher caches valid responses before starting its next fetch, so two
+            // later fetch starts put this fixture's changed response in its cache.
             tokio::time::timeout(Duration::from_secs(10), async {
                 while state
                     .lock()
@@ -579,25 +920,11 @@ async fn astra_failure_reports_without_blocking_network_configuration_and_recove
     if std::env::var_os("ASTRA_RECOVERY_TEST_CHILD").is_none() {
         // Keep fixture commands and environment overrides in a child process
         // so those overrides cannot affect other tests in the parent process.
-        let inherited_path =
-            std::env::var_os("PATH").ok_or_else(|| eyre::eyre!("missing test PATH"))?;
-        let path = std::env::join_paths(
-            std::iter::once(repo_root.join("dev/bin"))
-                .chain(std::env::split_paths(&inherited_path)),
+        let mut command = isolated_agent_test_command(
+            &repo_root,
+            "tests::full::astra_failure_reports_without_blocking_network_configuration_and_recovers",
+            "ASTRA_RECOVERY_TEST_CHILD",
         )?;
-        let mut command = tokio::process::Command::new(std::env::current_exe()?);
-        command
-            .args([
-                "--exact",
-                "tests::full::astra_failure_reports_without_blocking_network_configuration_and_recovers",
-                "--nocapture",
-            ])
-            .env("ASTRA_RECOVERY_TEST_CHILD", "true")
-            .env("DISABLE_TLS_ENFORCEMENT", "true")
-            .env("IGNORE_MGMT_VRF", "true")
-            .env("NO_DPU_CONTAINERS", "true")
-            .env("PATH", path)
-            .kill_on_drop(true);
         // Both report phases allow 60 seconds, with time for startup and cleanup.
         let output = tokio::time::timeout(Duration::from_secs(210), command.output()).await??;
         eyre::ensure!(
@@ -1608,6 +1935,113 @@ async fn test_fmds_get_data() -> eyre::Result<()> {
     Ok(())
 }
 
+/// A failed FMDS push must not be acknowledged to Core as the applied instance config, while
+/// the network acknowledgements an instance release waits for are still sent. Until FMDS has
+/// accepted the instance, the report names the version that matches no instance config. The
+/// retry that FMDS accepts must then be acknowledged without any change to the desired
+/// configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn fmds_push_failure_withholds_the_instance_config_acknowledgement_until_a_retry_succeeds()
+-> eyre::Result<()> {
+    // The IPv6 loopback fixture pins the network configuration version and the DHCP control
+    // server accepts every update, so the agent acknowledges the network configuration
+    // throughout.
+    let state = Arc::new(Mutex::new(State {
+        loopback_ip_override: Some("2001:db8::1"),
+        ..Default::default()
+    }));
+    let (addr, core) = common::run_grpc_server(mock_core(state.clone())).await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dhcp_addr = listener.local_addr()?;
+    let dhcp_app = Router::new()
+        .route(
+            "/dhcp_server_control.DhcpServerControl/UpdateAndReloadConfig",
+            post(handle_dhcp_update),
+        )
+        .route(
+            "/dhcp_server_control.DhcpServerControl/GetDhcpTimestamps",
+            post(|| async { common::respond(()) }),
+        )
+        .with_state(state.clone());
+    let dhcp_server = tokio::spawn(async move { axum::serve(listener, dhcp_app).await });
+
+    let directory = tempfile::tempdir()?;
+    let config_file = tempfile::NamedTempFile::new()?;
+    let Some(mut options) = common::setup_agent_run_env(&addr, &directory, &config_file, false)?
+    else {
+        dhcp_server.abort();
+        core.abort();
+        return Ok(());
+    };
+    fs::create_dir_all(directory.path().join("var/support/forge-dhcp/conf"))?;
+    // A bound socket that is not listening refuses connections, so every push to the
+    // external FMDS fails until `listen` below.
+    let fmds_socket = tokio::net::TcpSocket::new_v4()?;
+    fmds_socket.bind("127.0.0.1:0".parse()?)?;
+    let fmds_addr = fmds_socket.local_addr()?;
+    let Some(crate::AgentCommand::Run(run)) = options.cmd.as_mut() else {
+        eyre::bail!("test fixture did not configure an agent run");
+    };
+    run.fmds_grpc_server = Some(format!("http://{fmds_addr}"));
+    run.dhcp_grpc_server = Some(format!("http://{dhcp_addr}"));
+
+    let agent = tokio::spawn(crate::start(options));
+    // Save the result until the agent and the mock servers have been stopped.
+    let mut fmds = None;
+    let result = async {
+        // The extension service version comes from the instance metadata an iteration pushes,
+        // so its presence shows the report follows a failed push of the instance rather than
+        // an iteration that ran before the metadata was fetched.
+        let unpushed = wait_for_network_status(&state, |status| {
+            status.network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION)
+                && status.dpu_extension_service_version.is_some()
+        })
+        .await?;
+        // Core reads a missing version as synced, so the report must carry the invalid one.
+        let unaccepted = config_version::ConfigVersion::invalid().version_string();
+        eyre::ensure!(
+            unpushed.instance_config_version.as_deref() == Some(unaccepted.as_str()),
+            "instance config not reported as unaccepted while FMDS was unreachable: {unpushed:?}"
+        );
+        eyre::ensure!(
+            unpushed.instance_network_config_version.as_deref() == Some(DHCP_GATE_CONFIG_VERSION),
+            "FMDS failure withheld the instance network acknowledgement: {unpushed:?}"
+        );
+
+        // Only FMDS availability changes. A later iteration must push the same instance and
+        // acknowledge it while retaining the same network acknowledgements.
+        let (_, server, mut pushed) =
+            crate::fmds_client::test::serve_fmds(fmds_socket.listen(1024)?, false);
+        fmds = Some(server);
+        let acknowledged = wait_for_network_status(&state, |status| {
+            status.instance_config_version.as_deref() == Some(INSTANCE_CONFIG_VERSION)
+        })
+        .await?;
+        eyre::ensure!(
+            acknowledged.network_config_version == unpushed.network_config_version
+                && acknowledged.instance_network_config_version
+                    == unpushed.instance_network_config_version,
+            "FMDS recovery changed the network acknowledgements: {acknowledged:?}"
+        );
+        // The push precedes the report in an iteration, so FMDS already holds the instance.
+        let update = pushed.try_recv()?;
+        eyre::ensure!(
+            update.instance_name.as_deref() == Some("test-instance"),
+            "FMDS accepted an unexpected instance: {update:?}"
+        );
+        eyre::ensure!(!agent.is_finished(), "agent exited during FMDS recovery");
+        Ok::<_, eyre::Report>(())
+    }
+    .await;
+    agent.abort();
+    dhcp_server.abort();
+    core.abort();
+    if let Some(fmds) = fmds {
+        fmds.abort();
+    }
+    result
+}
+
 // run_common_parts exists, because most of the test is
 // shared between the [legacy] ETV files mechanism and the
 // new nvue templating mechanism.
@@ -1676,6 +2110,15 @@ async fn run_common_parts(
     // happened 2 times but just a single time
     assert!(statel.num_netconf_fetches.load(Ordering::SeqCst) > 0);
     assert!(statel.num_get_dpu_ips.load(Ordering::SeqCst) > 0);
+    // The embedded FMDS accepts every update, so each report acknowledges the instance config
+    // the same iteration pushed.
+    assert_eq!(
+        statel
+            .last_network_status
+            .as_ref()
+            .and_then(|status| status.instance_config_version.as_deref()),
+        Some(INSTANCE_CONFIG_VERSION)
+    );
     Ok(TestOut {
         is_skip: false,
         hbn_root_dir: Some(td),
@@ -1833,6 +2276,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         prefix: Some("192.168.0.1/32".to_string()),
         fqdn: "host1".to_string(),
         booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -1867,6 +2311,7 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         // IPv6-primary tenants need the same explicit IPv6 boot URL as the admin fixture;
         // their IPv4-only service discovery cannot generate one.
         booturl: loopback_ip_override.map(|_| "http://[2001:db8::80]/boot.efi".to_string()),
+        tenant_dhcp_options: None,
         svi_ip: get_svi_ip(&Some(svi_ip), virtualization_type, false, 28)
             .unwrap()
             .map(|ip| ip.to_string()),
@@ -2256,10 +2701,11 @@ async fn handle_netconf(AxumState(state): AxumState<Arc<Mutex<State>>>) -> impl 
         }),
         network_config_version: "V1-T1748645613333257".to_string(),
         ib_config_version: "V1-T1748645613333260".to_string(),
-        config_version: "V1-T1748645613333260".to_string(),
+        config_version: INSTANCE_CONFIG_VERSION.to_string(),
         dpu_extension_service_version: "V1-T1748645613333257".to_string(),
         tpm_ek_certificate: None,
         nvlink_config_version: "V1-T1748645613333260".to_string(),
+        spx_config_version: "V1-T1748645613333260".to_string(),
     };
 
     // The HBN and DHCP retry scenarios add one endpoint and its fixed slot; the remaining fields

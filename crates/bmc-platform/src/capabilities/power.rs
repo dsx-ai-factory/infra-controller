@@ -15,13 +15,15 @@
  * limitations under the License.
  */
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use nv_redfish::core::Bmc;
 use nv_redfish::resource::{PowerState, ResetType};
 /// The Redfish boot stages a [`BootProgress`] reports.
 pub use nv_redfish::schema::computer_system::BootProgressTypes;
 
-use crate::{DriverOutcome, OpCx, PlatformError};
+use crate::{DriverOutcome, FixedBiosSettings, OpCx, PlatformError};
 
 /// What a system reports of its last boot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -42,6 +44,11 @@ pub trait Power<B: Bmc>: Send + Sync {
     /// implement only their deviations. The standard driver implements every
     /// operation and returns `self`.
     fn standard(&self) -> &dyn Power<B>;
+
+    /// The BIOS attributes this driver writes itself; the default is empty.
+    fn reserved_bios_attributes(&self) -> FixedBiosSettings {
+        FixedBiosSettings::default()
+    }
 
     /// The power state; `None` when the platform cannot tell, such as a power
     /// shelf whose supplies disagree or do not report.
@@ -89,5 +96,18 @@ pub trait Power<B: Bmc>: Send + Sync {
         self.standard()
             .chassis_reset(cx, chassis_id, reset_type)
             .await
+    }
+
+    /// When the system last restarted at or after `since`, compared to the
+    /// whole second, as the BMC reports it; `None` when it reports no restart
+    /// since then. A platform reading a paged source reads only its first
+    /// page, so `None` does not prove the system did not restart.
+    /// [`PlatformError::Unsupported`] on a platform that reports no restarts.
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        self.standard().restarted_since(cx, since).await
     }
 }

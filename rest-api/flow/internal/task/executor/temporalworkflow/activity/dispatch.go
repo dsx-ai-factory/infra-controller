@@ -52,15 +52,19 @@ func (a *Activities) dispatchContext(ctx context.Context) context.Context {
 	})
 }
 
-// Flow's root workflow ID is the task UUID; component children use the stable
-// component-step-<task UUID>-<component type> name, including predecessor runs.
+// Flow's root workflow ID is the task UUID. Strict component children and
+// BestEffort action children prefix that UUID and append their step identity.
 func dispatchTaskID(workflowID string) (uuid.UUID, error) {
-	if strings.HasPrefix(workflowID, "component-step-") {
-		suffix := strings.TrimPrefix(workflowID, "component-step-")
+	for _, prefix := range []string{"component-step-", "best-effort-"} {
+		if !strings.HasPrefix(workflowID, prefix) {
+			continue
+		}
+		suffix := strings.TrimPrefix(workflowID, prefix)
 		if len(suffix) <= 37 || suffix[36] != '-' {
 			return uuid.Nil, fmt.Errorf("invalid component workflow ID")
 		}
 		workflowID = suffix[:36]
+		break
 	}
 	return uuid.Parse(workflowID)
 }

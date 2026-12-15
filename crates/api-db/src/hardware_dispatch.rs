@@ -5,6 +5,7 @@
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
 use model::hardware_dispatch::{HardwareDispatch, HardwareDispatchOwner};
+use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
@@ -77,6 +78,8 @@ pub async fn check_admin_power(db: impl DbReader<'_>, host: HostMachineId) -> Da
 /// serializes with NIC ownership and other command reservations; typed loading
 /// prevents malformed saved evidence from being overwritten as completed.
 /// Missing hosts, unresolved commands and admitted NIC work reject the command.
+/// MLX mutations also wait through the post-flash checks so they cannot change
+/// the restored lockdown policy before the host becomes Ready.
 /// Unattached DPUs proceed without a host reservation.
 pub async fn begin(
     txn: &mut PgConnection,
@@ -106,6 +109,23 @@ pub async fn begin(
     if state == NIC_FIRMWARE_UPDATING {
         return Err(DatabaseError::FailedPrecondition(
             "NIC firmware work already owns this host".into(),
+        ));
+    }
+    if matches!(owner, HardwareDispatchOwner::MlxAdmin { .. })
+        && crate::nic_firmware::baseline::find(&mut *txn, host)
+            .await?
+            .is_some_and(|baseline| {
+                matches!(
+                    baseline.initial_preparation,
+                    Some(
+                        InitialNicFirmwareStage::Requalifying { .. }
+                            | InitialNicFirmwareStage::Checked { .. }
+                    )
+                )
+            })
+    {
+        return Err(DatabaseError::FailedPrecondition(
+            "initial NIC firmware checks must finish before an MLX mutation".into(),
         ));
     }
     if let Some(previous) = previous.as_ref().filter(|dispatch| dispatch.is_pending()) {
@@ -185,6 +205,7 @@ pub async fn settle(
 }
 
 /// Record an ordinary reboot attempt only while the exact pending request still owns the host.
+/// On retry, retain the earliest known attempt for matching delayed restart evidence.
 /// The caller holds its Instance and Machine locks and has rechecked the prepared BMC target.
 /// Returns the updated record, or None when the request changed or already settled.
 pub async fn record_instance_reboot_attempt(
@@ -195,6 +216,7 @@ pub async fn record_instance_reboot_attempt(
 ) -> DatabaseResult<Option<HardwareDispatch>> {
     let mut next = current.clone();
     let HardwareDispatchOwner::InstanceReboot {
+        first_attempt_at,
         last_attempt_at,
         reconcile_after,
         ..
@@ -210,6 +232,9 @@ pub async fn record_instance_reboot_attempt(
         ));
     }
     let now = crate::machine::database_now(&mut *txn).await?;
+    if first_attempt_at.is_none() {
+        *first_attempt_at = *last_attempt_at;
+    }
     *last_attempt_at = Some(now);
     *reconcile_after = Some(now + reservation);
     let query = "UPDATE machines SET hardware_dispatch = $3
@@ -249,6 +274,7 @@ pub async fn restore_instance_reboot_attempt(
 ) -> DatabaseResult<()> {
     let mut next = current.clone();
     let HardwareDispatchOwner::InstanceReboot {
+        first_attempt_at,
         last_attempt_at,
         reconcile_after,
         ..
@@ -259,6 +285,7 @@ pub async fn restore_instance_reboot_attempt(
         ));
     };
     let HardwareDispatchOwner::InstanceReboot {
+        first_attempt_at: previous_first_attempt,
         last_attempt_at: previous_attempt,
         reconcile_after: previous_reservation,
         ..
@@ -268,6 +295,7 @@ pub async fn restore_instance_reboot_attempt(
             "expected an instance reboot request".into(),
         ));
     };
+    *first_attempt_at = *previous_first_attempt;
     *last_attempt_at = *previous_attempt;
     *reconcile_after = *previous_reservation;
     if next != *previous {
@@ -340,24 +368,23 @@ mod tests {
                 mac: Some("02:00:00:00:00:01".parse().unwrap()),
                 ..Default::default()
             },
+            first_attempt_at: None,
             last_attempt_at: None,
             reconcile_after: None,
         };
         let mut txn = pool.begin().await.unwrap();
         begin(txn.as_mut(), token, &owner).await.unwrap();
-        // Older unsent requests omit the reservation field. Keep that exact JSON
-        // representation so the first checkpoint's whole-record comparison succeeds.
+        // An older unsent request lacks both optional keys. Even an explicit JSON
+        // null would prevent the first checkpoint from matching that stored owner.
         let stored: serde_json::Value =
             sqlx::query_scalar("SELECT hardware_dispatch FROM machines WHERE id = $1")
                 .bind(host)
                 .fetch_one(txn.as_mut())
                 .await
                 .unwrap();
-        assert!(
-            stored["owner"]["InstanceReboot"]
-                .get("reconcile_after")
-                .is_none()
-        );
+        let stored_owner = &stored["owner"]["InstanceReboot"];
+        assert!(stored_owner.get("first_attempt_at").is_none());
+        assert!(stored_owner.get("reconcile_after").is_none());
         let queued = find(txn.as_mut(), token).await.unwrap().unwrap().1;
         txn.commit().await.unwrap();
 
@@ -390,8 +417,51 @@ mod tests {
             find(txn.as_mut(), token).await.unwrap().unwrap().1,
             attempted
         );
+        // A third send must retain the first checkpoint. If the third send is
+        // known to have been skipped, restore the entire second checkpoint.
+        let checkpoint = |record: &HardwareDispatch| match record.owner {
+            HardwareDispatchOwner::InstanceReboot {
+                first_attempt_at,
+                last_attempt_at: Some(last),
+                ..
+            } => (first_attempt_at, last),
+            _ => panic!("expected an attempted instance reboot"),
+        };
+        let (first_saved, first) = checkpoint(&attempted);
+        assert_eq!(first_saved, None);
+        let reservation = chrono::Duration::minutes(9);
+        let second = record_instance_reboot_attempt(txn.as_mut(), host, &attempted, reservation)
+            .await
+            .unwrap()
+            .unwrap();
+        let (second_first, second_last) = checkpoint(&second);
+        assert_eq!(second_first, Some(first));
+        assert_ne!(second_last, first);
+        let third = record_instance_reboot_attempt(txn.as_mut(), host, &second, reservation)
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = find(txn.as_mut(), token).await.unwrap().unwrap().1;
+        assert_eq!(saved, third);
+        assert_eq!(checkpoint(&saved).0, Some(first));
+        restore_instance_reboot_attempt(txn.as_mut(), host, &third, &second)
+            .await
+            .unwrap();
+        assert_eq!(find(txn.as_mut(), token).await.unwrap().unwrap().1, second);
+        // Rolling back the first retry must also clear the earliest-attempt field.
+        restore_instance_reboot_attempt(txn.as_mut(), host, &second, &attempted)
+            .await
+            .unwrap();
+        assert_eq!(
+            find(txn.as_mut(), token).await.unwrap().unwrap().1,
+            attempted
+        );
+        let second = record_instance_reboot_attempt(txn.as_mut(), host, &attempted, reservation)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
-            settle(txn.as_mut(), host, token, &attempted.owner)
+            settle(txn.as_mut(), host, token, &second.owner)
                 .await
                 .unwrap()
         );
@@ -404,7 +474,7 @@ mod tests {
             record_instance_reboot_attempt(
                 txn.as_mut(),
                 host,
-                &attempted,
+                &second,
                 chrono::Duration::minutes(9)
             )
             .await
@@ -412,7 +482,7 @@ mod tests {
             .is_none()
         );
         assert!(
-            restore_instance_reboot_attempt(txn.as_mut(), host, &attempted, &queued)
+            restore_instance_reboot_attempt(txn.as_mut(), host, &second, &attempted)
                 .await
                 .is_err()
         );
@@ -540,6 +610,58 @@ mod tests {
             ManagedHostState::NicFirmwareUpdating { .. }
         ));
         Ok(())
+    }
+
+    /// Restored NIC lockdown must survive rediscovery and boot configuration.
+    /// Clearing that saved work permits the same administrator command again.
+    #[crate::sqlx_test]
+    async fn mlx_dispatch_waits_for_initial_nic_firmware_checks(pool: PgPool) {
+        let host = *model::test_support::machine_snapshot::host_machine_id();
+        seed_host(&pool, host).await;
+        let cards = vec![model::test_support::nic_firmware::target().selector];
+        for (scenario, stage) in [
+            (
+                "rediscovery after a flash",
+                Some(InitialNicFirmwareStage::Requalifying {
+                    cards: cards.clone(),
+                    submitted: Vec::new(),
+                }),
+            ),
+            (
+                "final boot configuration",
+                Some(InitialNicFirmwareStage::Checked { cards }),
+            ),
+            ("initial checks completed", None),
+        ] {
+            let mut txn = pool.txn_begin().await.unwrap();
+            crate::nic_firmware::baseline::update(&mut txn, host, |baseline| {
+                baseline.initial_preparation = stage.clone();
+            })
+            .await
+            .unwrap();
+            txn.commit().await.unwrap();
+            let mut txn = pool.txn_begin().await.unwrap();
+            let result = begin(txn.as_mut(), uuid::Uuid::new_v4(), &owner(host.into())).await;
+            if stage.is_some() {
+                assert!(
+                    matches!(result,
+                    Err(DatabaseError::FailedPrecondition(message)) if message.contains("initial NIC firmware checks")),
+                    "{scenario}"
+                );
+            } else {
+                assert_eq!(result.unwrap(), Some(host), "{scenario}");
+            }
+            txn.rollback().await.unwrap();
+            assert_eq!(
+                crate::nic_firmware::baseline::find(&pool, host)
+                    .await
+                    .unwrap()
+                    .and_then(|baseline| baseline.initial_preparation),
+                stage,
+                "{scenario}"
+            );
+            assert!(!has_pending(&pool, host).await.unwrap(), "{scenario}");
+        }
     }
 
     /// A waiter must read the first committed reservation after acquiring the

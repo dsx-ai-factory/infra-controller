@@ -1,4 +1,4 @@
-# DNS <Badge intent="info">v2.0</Badge>
+# DNS
 
 NICo answers DNS for everything it manages. Records are never authored by hand: they derive from the machine, BMC, and instance inventory in the `nico-api` database, appear when an interface or instance gains an address, and disappear when it loses one. This page covers the names NICo serves, site zones and per-segment subdomains, reverse (PTR) resolution, and IPv6 Service configuration. For the overall DNS deployment, including the recursive resolver and fixed infrastructure service names, refer to [IP and Network Configuration](../provisioning/ip-and-network-configuration.md#3-dns-configuration).
 
@@ -50,10 +50,10 @@ These are `POST` and `GET` on `/v2/org/{org}/nico/domain/dns`, and `GET`, `PATCH
 
 ## Reverse DNS
 
-Reverse resolution mirrors the forward records that matter to humans:
+NICo publishes a PTR record only when the address has one owner and its name belongs to a live domain. Overlapping allocations suppress the answer even if an owner publishes no name. When an instance on a `host_inband` segment uses the host interface address, NICo counts the host interface as the owner.
 
-- An address on a primary interface or a BMC interface answers PTR with `<hostname>.<domain>`.
-- An overlay instance address answers PTR with its instance name.
+- For an address on a primary or BMC interface, the PTR record returns `<hostname>.<domain>`.
+- For an overlay instance address, the PTR record returns the instance name.
 - The `adm` and `bmc` machine-id forms are forward-only.
 
 NICo derives reverse zones when it creates a segment or [adds a prefix to an existing underlay](../provisioning/dhcpv6-deployment.md#add-ipv6-to-an-existing-bmc-underlay). Startup also repairs missing zones for the persisted prefixes of site-configured networks. For example, `192.0.2.0/24` produces `2.0.192.in-addr.arpa`. NICo creates zones only for octet-aligned IPv4 prefixes (/8, /16, /24, /32) and nonzero IPv6 prefix lengths divisible by four. It removes the zone when the last segment prefix using it is deleted. PTR answers come from assigned addresses, not zone rows: an unaligned prefix does not prevent a PTR answer when the query reaches NICo.
@@ -77,6 +77,7 @@ DHCP option 6 tells managed machines where to resolve, and it must point at the 
 
 - On the site DHCP path, option 6 comes from the `nico-dhcp` Kea hook parameter `carbide-nameservers` (the `config.kea.hookParameters.nameservers` Helm value emits it).
 - Hosts behind a DPU receive the DPU's own resolver set.
+- Hosts that receive DHCPv6 from the DPU get the IPv6 members of the DPU agent's resolver set in option 23. While Core applies a tenant DHCP Option Set with IPv6 DNS servers, those servers replace that list in option 23. Core does not apply the set in some instance states, including discovery-image boot and reprovisioning, even while the host uses tenant networking. Routed FNN tenant interfaces that receive router advertisements (RAs) also get the agent's IPv6 resolvers as Recursive DNS Server (RDNSS) options, which a DHCP Option Set does not change. [Tenant IPv6 Addressing and Router Advertisements](../dpu-management/dpu_configuration.md#tenant-ipv6-addressing-and-router-advertisements) describes when the DPU sends RAs, when Core applies a DHCP Option Set, how the agent refreshes its resolver list, and how guests choose between these sources.
 - The opt-in [DHCPv6 deployment](../provisioning/dhcpv6-deployment.md) advertises IPv6 recursive resolvers in option 23 through the `dhcp.v6DnsServers` Helm value.
 
 ## nico-dns External Services

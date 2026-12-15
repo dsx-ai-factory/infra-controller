@@ -10,8 +10,7 @@ the site has and what would attest each
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm coverage [--sort-by]
-[-h|--help]
+nico-admin-cli attestation spdm coverage [-h|--help]
 ```
 
 ## DESCRIPTION
@@ -19,16 +18,6 @@ nico-admin-cli attestation spdm coverage [--sort-by]
 Show which hardware classes the site has and what would attest each
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

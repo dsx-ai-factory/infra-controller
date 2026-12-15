@@ -37,6 +37,7 @@ pub mod lldp_collector_task;
 #[cfg(feature = "linux-build")]
 pub mod lldp_snapshot_cache;
 pub mod registration;
+pub mod run_control;
 
 static LOG_SETUP: Once = Once::new();
 

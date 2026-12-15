@@ -22,3 +22,4 @@ tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

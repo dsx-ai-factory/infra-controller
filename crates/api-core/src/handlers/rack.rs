@@ -187,6 +187,8 @@ pub(crate) async fn find_rack_health_histories(
         db::health_history::HealthHistoryTableId::Rack,
         request.start_time,
         request.end_time,
+        request.page_size,
+        &request.page_token,
     )
     .await
 }

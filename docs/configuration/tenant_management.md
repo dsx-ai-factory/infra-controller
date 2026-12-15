@@ -184,6 +184,15 @@ Example tenant account detail (Ready, with active allocations):
 
 The tenant admin accepts the invitation, which moves the account to `Ready`.
 
+Before accepting, confirm the following. The API checks each one:
+
+- **The tenant org has a tenant.** Run `nicocli tenant current` with the tenant's config file first, as described in [Creating a Tenant](#creating-a-tenant). Accepting from an org that has no tenant fails.
+- **That tenant matches the invitation.** The tenant ID of the org named in the request must equal the `tenantId` on the tenant account. An invitation that does not yet carry a `tenantId` matches on the tenant org name instead.
+- **The account is in `Invited` status.**
+- **The user holds a `TENANT_ADMIN` role in the tenant org.**
+
+Refer to [Update Tenant Account](https://docs.nvidia.com/infra-controller/rest-api-reference/api-reference/tenant-account/update-tenant-account) in the REST API reference for the endpoint definition.
+
 Accepting is a tenant call, so `nicocli` has to act as the tenant. Two things decide who it acts as: the token it sends, and the org in the request path. Both have to name the tenant org.
 
 Give the tenant its own config file, and set `api.org` to the tenant org in it. Pass that file with `--config` to `nicocli login` and to every tenant command. The request then carries the tenant's token, which can act only in orgs it holds a role for. If it holds no role for the org in `api.org`, the request fails with `403 Requested organization not found in token claims`. If it holds roles in several orgs, `api.org` picks which one it acts as.
@@ -211,6 +220,14 @@ Only an account in `Invited` status can be accepted. An account that is already 
 $ nicocli --config ~/.nico/<tenant-org>.yaml tenant-account update --data '{}' <account-id>
 Error: API error 400: Tenant Account status is not Invited
 ```
+
+The accept request can fail for these other reasons:
+
+| Error | Cause | Resolution |
+|-------|-------|------------|
+| `404 Org does not have tenant` | The org in the request has no tenant | Confirm that the request targets the invited org. Check `api.org` in the config file and any `NICO_ORG` or `--org` override. Use that org's config and credentials to run `nicocli tenant current`, then retry acceptance |
+| `400 Tenant in org does not match tenant in TenantAccount` | The request reached a tenant that does not match the invitation | Accept with the invited tenant's config file, or pass `--org "<tenant-org>"` before `tenant-account` using an identity with `TENANT_ADMIN` in that org |
+| `403 User does not have Tenant Admin role with org` or `403 User does not have Provider Admin or Tenant Admin role with org` | The caller lacks `TENANT_ADMIN` in the request org | Confirm the request targets the invited org. Grant `TENANT_ADMIN` in that org if needed, then log in again. If the config file sets `auth.token`, mint a new token or remove `auth.token`, because OIDC login does not replace a token issued before the grant |
 
 ### Granting Targeted Instance Creation
 
@@ -365,16 +382,9 @@ nicocli tui
 
 The detail view for an instance type includes an `allocationStats` section showing how many machines are assigned, allocated, and available (`maxAllocatable`). This tells you the upper bound for a new allocation's constraint value.
 
-### Creating Instance Types (Provider Admin, gRPC Only)
+### Creating and Managing Instance Types (Provider Admin)
 
-Instance type creation is a gRPC operation via nico-admin-cli:
-
-```bash
-nico-admin-cli -a <core-api-url> instance-type create --name "GB200-NVL72" --gpu-count 72
-nico-admin-cli -a <core-api-url> instance-type associate --instance-type-id <id> --machine-id <machine-id>
-```
-
-See the Quick Start Guide, Step 7 for nico-admin-cli access patterns. The REST API exposes instance type CRUD endpoints, but machine association management is currently gRPC-only.
+Provider admins can use the NICo REST API or `nicocli` to create instance types and associate machines. Follow [Create Compute Allocation](#step-4-create-compute-allocation-provider-admin) for both commands.
 
 ## Assigning Resources with Allocations
 
@@ -435,6 +445,41 @@ EOF
 ```
 
 The system validates that enough machines of the specified instance type are available before accepting the allocation.
+
+### IP Blocks
+
+A network allocation creates a tenant IP block from a provider-owned site IP block. The tenant can use the allocated range for VPC prefixes or subnets, depending on the VPC’s network virtualization type. The parent site IP block must be `Ready`.
+
+After the Site Agent upgrade, NICo reconciles site IP blocks from the agent’s inventory of configured `site_fabric_prefixes`. NICo can adopt a manually created block whose range and routing type match a fabric prefix. Removing that prefix can move the block to `Deleting` and block new allocations. For details, refer to [Creating Site IP Blocks](/infra-controller/rest-api-reference/getting-started#creating-site-ip-blocks). List the existing blocks first:
+
+```bash
+nicocli ip-block list --site-id '<site-uuid>' --all --output json
+```
+
+Create an IP Block manually only for an additional, non-overlapping range that is not already represented:
+
+```bash
+nicocli ip-block create --data '{
+  "name": "acme-overlay-v4",
+  "siteId": "<site-uuid>",
+  "routingType": "DatacenterOnly",
+  "prefix": "10.64.0.0",
+  "prefixLength": 16,
+  "protocolVersion": "IPv4"
+}'
+```
+
+| Field  | Required | Description |
+| :----- | :------: | :---------- |
+| `name` | yes | IP block name, 2 to 256 characters |
+| `siteId` | yes | UUID of the site that owns the range |
+| `routingType` | yes | `Public` or `DatacenterOnly` |
+| `prefix` | yes | Network address in the family specified by `protocolVersion`, with host bits set to zero for the specified prefix length |
+| `prefixLength` | yes | 1 to 32 for IPv4, 1 to 128 for IPv6 |
+| `protocolVersion` | yes | `IPv4` or `IPv6` |
+| `description` | no | Free-form description |
+
+The API returns HTTP 409 if the range overlaps an existing provider-owned site IP block, including across routing types. If the API indicates that fabric inventory is updating, retry when reconciliation finishes. Use the ID returned by a successful create as the `resourceTypeId` for the network allocation.
 
 ### Creating a Network Allocation
 
@@ -542,7 +587,7 @@ A tenant can have multiple allocations at the same site with different resource 
 
 1. **Provision the tenant** -- `nicocli tenant current`
 2. **Establish a tenant account** -- Provider admin links provider to tenant org
-3. **Discover available resources** -- List sites, instance types, and IP blocks
+3. **Discover or create available resources** -- List sites, instance types, and IP blocks, and create an instance type or IP block if the needed one does not exist
 4. **Create compute allocation(s)** -- One per instance type the tenant needs
 5. **Create network allocation(s)** -- One per IP block the tenant needs
 6. **Verify** -- List allocations and confirm they reach `Registered` status
@@ -693,12 +738,16 @@ An instance in NICo is a bare-metal machine assigned to a tenant within a VPC. C
 | `--vpc-id` | yes | Parent VPC |
 | `--machine-id` | no | Pin to a specific machine (requires [targeted instance creation](#granting-targeted-instance-creation) on the tenant's account for that site) |
 | `--instance-type-id` | no | Pick from the pool of machines of this type (alternative to `--machine-id`) |
-| `--operating-system-id` | no | OS for PXE provisioning; see [Templated iPXE Operating Systems](templated-ipxe-operating-systems.md) |
+| `--operating-system-id` | conditional | ID of an operating system definition. Required when you omit `--ipxe-script` |
 | `--allow-unhealthy-machine` | no | Override health checks |
-| `--ipxe-script` | no | Custom iPXE script that can use [iPXE script variables](../provisioning/ipxe-script-variables.md). |
+| `--ipxe-script` | conditional | Custom iPXE script. Required and must be non-empty when you omit `--operating-system-id`. Refer to [iPXE script variables](../provisioning/ipxe-script-variables.md) |
 | `--user-data` | no | cloud-init style user data |
 | `--phone-home-enabled` | no | Whether to wait for the OS to phone home for `BootCompleted` |
 | `--network-security-group-id` | no | NSG to apply |
+
+Provide an operating system ID or a non-empty iPXE script. When you select an iPXE operating system and omit the script, NICo uses the script stored in the definition. A script supplied with that OS ID overrides the stored script. Image-based and templated iPXE operating systems reject a non-empty `--ipxe-script`.
+
+If you omit both inputs, the API returns HTTP 400 with a validation error on `operatingSystemId`.
 
 `interfaces[]` and `sshKeyGroupIds[]` are array-typed and must go through `--data` / `--data-file`.
 
@@ -712,6 +761,7 @@ nicocli instance create --data-file - <<'EOF'
   "tenantId": "<tenant-uuid>",
   "vpcId": "<vpc-uuid>",
   "instanceTypeId": "<instance-type-uuid>",
+  "operatingSystemId": "<os-uuid>",
   "interfaces": [
     {"vpcPrefixId": "<vpc-prefix-uuid>"}
   ],
@@ -729,14 +779,19 @@ nicocli tui
 > instance create
 ```
 
-1. **VPC** -- select the target VPC
-2. **Machine** -- select from machines in `Ready` state at the VPC's site
-3. **Instance name** -- unique name
-4. **Operating system** -- optional
-5. **Network resource** -- select a VPC Prefix for `FNN` or a Subnet for
-   `ETHERNET_VIRTUALIZER` (loops, can add more). `FLAT` VPCs attach the network
-   automatically and skip this prompt.
-6. **SSH key groups** -- optional, attaches SSH keys for serial-console access
+Follow these prompts in order:
+
+- **VPC.** Select the target VPC.
+- **Machine.** Select a machine in `Ready` at the VPC's site.
+- **Instance name.** Enter a unique name.
+- **Boot definition.** Select an existing operating system when offered, or enter an
+  iPXE script. To use a hosted script, enter `#!ipxe` on the first line and
+  `chain https://boot.example.com/menu.ipxe` on the next. Finish with a line containing
+  only `.`.
+- **Network resource.** Select a VPC Prefix for `FNN` or a Subnet for
+  `ETHERNET_VIRTUALIZER`. You can add more than one. `FLAT` VPCs attach the network
+  automatically and skip this prompt.
+- **SSH key groups.** Optionally attach SSH keys for serial-console access.
 
 For key registration, Site synchronization, and the connection procedure, see
 [SSH Console Setup and Access](ssh-console.md). The guide also covers updating
@@ -891,23 +946,30 @@ For creating multiple identical instances at once, use `instance batch-create`. 
 | `--instance-type-id` | yes | Shared across all instances in the batch (machine targeting is not available in batch mode) |
 | `--tenant-id` | yes | Owning tenant |
 | `--vpc-id` | yes | Parent VPC |
-| `--operating-system-id` | no | OS for PXE provisioning |
+| `--operating-system-id` | conditional | ID of an operating system definition. Required when you omit `--ipxe-script` |
 | `--topology-optimized` | no | Hint to schedule the batch close together on the fabric |
-| `--phone-home-enabled`, `--ipxe-script`, `--user-data`, `--network-security-group-id`, `--description`, `--always-boot-with-custom-ipxe` | no | Same semantics as `instance create` |
+| `--ipxe-script` | conditional | Required and must be non-empty when you omit `--operating-system-id`. The boot inputs follow the rules in [Launching an Instance](#launching-an-instance) |
+| `--phone-home-enabled`, `--user-data`, `--network-security-group-id`, `--description`, `--always-boot-with-custom-ipxe` | no | Same semantics as `instance create` |
 
-Non-interactive form:
+Non-interactive form for an `FNN` VPC using an existing operating system and a shared VPC prefix:
 
 ```bash
-nicocli instance batch-create \
-  --tenant-id <tenant-uuid> \
-  --vpc-id <vpc-uuid> \
-  --instance-type-id <instance-type-uuid> \
-  --name-prefix acme-worker \
-  --count 4 \
-  --topology-optimized=true
+nicocli instance batch-create --data-file - <<'EOF'
+{
+  "namePrefix": "acme-worker",
+  "count": 4,
+  "tenantId": "<tenant-uuid>",
+  "vpcId": "<vpc-uuid>",
+  "instanceTypeId": "<instance-type-uuid>",
+  "operatingSystemId": "<os-uuid>",
+  "interfaces": [
+    {"vpcPrefixId": "<vpc-prefix-uuid>"}
+  ]
+}
+EOF
 ```
 
-`interfaces[]` and `sshKeyGroupIds[]` are still array-typed and must go through `--data` / `--data-file` if you need to attach them at create time.
+Supply `interfaces[]` and any `sshKeyGroupIds[]` through `--data` or `--data-file`.
 
 For batches where each instance needs a different machine ID, OS, or interface set, call `instance create` in a loop instead -- batch-create only handles the homogeneous case.
 
@@ -1073,17 +1135,38 @@ Or via TUI: `tenant-account create`.
 
 ### Step 3: Accept Tenant Account (Tenant Admin)
 
+The tenant org needs a tenant from Step 1, and the account must be in `Invited` status. Use the tenant's config for both commands by passing `--config ~/.nico/<tenant-org>.yaml` before `tenant-account`. See [Accepting the Invitation](#accepting-the-invitation-tenant-side).
+
 ```bash
 # Find the invitation
-nicocli tenant-account list --tenant-id <tenant-uuid>
+nicocli --config ~/.nico/<tenant-org>.yaml tenant-account list --tenant-id <tenant-uuid>
 
 # Accept it
-nicocli tenant-account update --data '{}' <account-id>
+nicocli --config ~/.nico/<tenant-org>.yaml tenant-account update --data '{}' <account-id>
 ```
 
 ### Step 4: Create Compute Allocation (Provider Admin)
 
-Use the TUI for the first one -- it filters instance types by the selected site and validates capacity:
+A compute allocation references an instance type at the site. Confirm that one exists with machines associated to it:
+
+```bash
+nicocli instance-type list --site-id '<site-uuid>' --include-machine-assignment --all --output json
+```
+
+If the site has no suitable instance type, create one first. The REST API requires `name` and `siteId`:
+
+```bash
+nicocli instance-type create --data '{"name": "GB200-NVL72", "siteId": "<site-uuid>"}'
+```
+
+Associate an eligible, unassociated machine at the same site before allocating. Its state must be `Ready` or `Reset`.
+
+```bash
+nicocli instance-type machine-association create \
+  --data '{"machineIds":["<machine-id>"]}' '<instance-type-id>'
+```
+
+Use the TUI to create the allocation. It filters instance types by site, and the REST API rejects requests that exceed available capacity. When prompted for a description, you can press Enter to skip it:
 
 ```bash
 nicocli tui
@@ -1092,6 +1175,16 @@ nicocli tui
 ```
 
 ### Step 5: Create Network Allocation (Provider Admin)
+
+A network allocation references a provider-owned site IP block. List the blocks at the site and choose a `Ready` parent block with enough free address space:
+
+```bash
+nicocli ip-block list --site-id '<site-uuid>' --include-usage-stats --all --output json
+```
+
+If the required range does not exist, follow [IP Blocks](#ip-blocks) to check how NICo reconciles configured fabric prefixes before creating an additional, non-overlapping block.
+
+Then create the allocation. When prompted for a description, you can press Enter to skip it:
 
 ```bash
 nicocli tui
@@ -1126,7 +1219,7 @@ The first instance is easiest via TUI because `interfaces[]` is array-typed:
 ```bash
 nicocli tui
 > instance create
-# VPC -> Machine -> name -> OS (optional) -> VPC prefix -> SSH key groups (optional)
+# VPC -> Machine -> name -> OS or iPXE script -> VPC prefix -> SSH key groups (optional)
 ```
 
 For automation, use `--data-file` -- see the Launching an Instance section above.

@@ -5,7 +5,7 @@
 # built from the repository root so later suites can add sibling modules.
 # Base images are digest-pinned for reproducible rebuilds (bump the tag AND the
 # digest together: docker buildx imagetools inspect <ref> | head -1).
-FROM golang:1.27.3@sha256:f20d83a83e18dbd2a4714b8ffd4b30b287b6243962dd75608e86abcc63ba4efc AS build
+FROM golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5 AS build
 WORKDIR /src/dev/k8s/scale-test
 # The inventory suite imports the Forge stubs through the module's
 # ../../../rest-api replace, so that sibling module is kept in the build.

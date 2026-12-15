@@ -571,6 +571,7 @@ fn nvidia_dgx_h100(host: &HostMachineInfo) -> DiscoveryInfo {
                     .into(),
                 platform_info: None,
                 pci_device_id: String::new(),
+                sku: None,
             })
             .collect(),
         memory_device_groups: memory_device_groups(32, 65536, "DDR5"),
@@ -776,6 +777,7 @@ fn gb200_gpus(host: &HostMachineInfo) -> Vec<Gpu> {
                     (24, 14),
                 )),
                 pci_device_id: String::new(),
+                sku: None,
             })
         })
         .collect()
@@ -807,6 +809,7 @@ fn gb300_gpus(host: &HostMachineInfo) -> Vec<Gpu> {
                 .into(),
             platform_info: Some(gpu_platform_info(host, [2, 1, 4, 3][index], (4, 3))),
             pci_device_id: String::new(),
+            sku: None,
         })
         .collect()
 }

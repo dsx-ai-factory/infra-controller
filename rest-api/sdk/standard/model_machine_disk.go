@@ -203,36 +203,6 @@ func (o MachineDisk) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *MachineDisk) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"type",
-		"model",
-		"serial",
-		"sizeMb",
-		"pciPath",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"sizeMb":  {},
-		"pciPath": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineDisk := _MachineDisk{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -245,6 +215,44 @@ func (o *MachineDisk) UnmarshalJSON(data []byte) (err error) {
 	*o = MachineDisk(varMachineDisk)
 
 	return err
+}
+
+func (o *MachineDisk) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"type",
+		"model",
+		"serial",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineDisk")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["sizeMb"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "sizeMb")
+	}
+	if _, exists := allProperties["pciPath"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "pciPath")
+	}
+
+	varMachineDisk := _MachineDisk{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineDisk)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineDisk(varMachineDisk)
+	return nil
 }
 
 type NullableMachineDisk struct {

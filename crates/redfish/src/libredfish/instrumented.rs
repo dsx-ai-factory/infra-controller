@@ -66,9 +66,9 @@ use libredfish::model::{BootOption, ComputerSystem, Manager, ODataId};
 use libredfish::standard::RedfishStandard;
 use libredfish::{
     Assembly, BiosProfileType, BiosProfileVendor, Boot, BootInterfaceRef, BootOptions,
-    BootOverride, Chassis, Collection, EnabledDisabled, EthernetInterface, JobState,
-    MachineSetupStatus, ManagerResetType, NetworkAdapter, NetworkDeviceFunction, NetworkPort,
-    PCIeDevice, PowerState, Redfish, RedfishError, RedfishFuture, Resource, RoleId,
+    BootOverride, BossController, Chassis, Collection, EnabledDisabled, EthernetInterface,
+    JobState, MachineSetupStatus, ManagerResetType, NetworkAdapter, NetworkDeviceFunction,
+    NetworkPort, PCIeDevice, PowerState, Redfish, RedfishError, RedfishFuture, Resource, RoleId,
     SpxNicModelAndName, Status, SystemPowerControl,
 };
 
@@ -388,7 +388,7 @@ impl Redfish for InstrumentedRedfish {
         fn set_host_rshim<'a>(&'a self, enabled: EnabledDisabled) -> ();
         fn get_host_rshim<'a>(&'a self) -> Option<EnabledDisabled>;
         fn set_idrac_lockdown<'a>(&'a self, enabled: EnabledDisabled) -> ();
-        fn get_boss_controller<'a>(&'a self) -> Option<String>;
+        fn get_boss_controller<'a>(&'a self) -> Option<BossController>;
         fn decommission_storage_controller<'a>(
             &'a self,
             controller_id: &'a str,

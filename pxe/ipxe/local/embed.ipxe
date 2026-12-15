@@ -55,12 +55,17 @@ prompt --key p --timeout 30000 Hit the ${bold}p${boldoff} key to open NICo menu;
 time imgexec nico-boot && goto exit_to_firmware || goto retry_nico_boot
 
 :configure_network
-# This configuration pass can switch families; clear any previous HTTP binding.
+clear nico-discovered-pxe-url
 clear http-source6
+# Reset the interface open order used by netX before DHCP.
+ifclose ||
 # Try DHCPv4 first to preserve the boot path on dual-stack networks.
 ifconf -c dhcp || goto configure_ipv6
-# NICo's DHCPv4 boot endpoint uses the standard HTTP port (80).
+# Use global DHCP settings because netX can name a VLAN child of the DHCP interface.
 set nico-pxe-base http://${next-server}
+isset -- ${43.72:string} || goto ${nico-after-network}
+set nico-discovered-pxe-url ${43.72:string}
+set nico-pxe-base ${nico-discovered-pxe-url}
 goto ${nico-after-network}
 
 :configure_ipv6

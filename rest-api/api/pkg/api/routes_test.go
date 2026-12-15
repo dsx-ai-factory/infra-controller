@@ -15,6 +15,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
+	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/stretchr/testify/assert"
 
 	temporalClient "go.temporal.io/sdk/client"
@@ -85,7 +86,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"run":                       8,
 		"domain":                    12,
 		"rack":                      18,
-		"tray":                      15,
+		"tray":                      16,
 		"stats":                     4,
 		"identity-config":           3,
 		"identity-token-delegation": 3,
@@ -185,6 +186,13 @@ func TestNewAPIRoutes(t *testing.T) {
 			// Exercise Echo's selection among the actual routes. An inventory ID
 			// may equal the static task prefix; ordinary task UUIDs must still work.
 			router := echo.New()
+			router.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
+				return func(c echo.Context) error {
+					// An authenticated non-member must reach the handler and stop before DB use.
+					c.Set("user", &cdbm.User{})
+					return next(c)
+				}
+			})
 			for _, route := range got {
 				router.Add(route.Method, route.Path, route.Handler.Handle)
 			}
@@ -194,6 +202,11 @@ func TestNewAPIRoutes(t *testing.T) {
 				path   string
 				want   RequestHandler
 			}{
+				// GET and PATCH must select their respective firmware handlers.
+				{"tray firmware", http.MethodGet, "/tray/tray-01/firmware", apiHandler.NewGetTrayFirmwareStateHandler(tt.args.dbSession, scp)},
+				{"tray firmware update", http.MethodPatch, "/tray/tray-01/firmware", apiHandler.NewUpdateTrayFirmwareHandler(tt.args.dbSession, tc, scp, cfg)},
+				// A static-looking inventory ID remains a tray selector on the new route.
+				{"tray named firmware", http.MethodGet, "/tray/firmware/firmware", apiHandler.NewGetTrayFirmwareStateHandler(tt.args.dbSession, scp)},
 				// A normal external ID follows the new parameterized power route.
 				{"rack power", http.MethodGet, "/rack/rack-01/power", apiHandler.NewGetRackPowerStateHandler(tt.args.dbSession, scp)},
 				// The existing task route must not capture a valid rack inventory ID.
@@ -216,6 +229,12 @@ func TestNewAPIRoutes(t *testing.T) {
 						}
 					}
 					assert.Equal(t, selection.want, selected)
+					if _, isFirmwareRead := selection.want.(apiHandler.GetTrayFirmwareStateHandler); isFirmwareRead {
+						response := httptest.NewRecorder()
+						router.ServeHTTP(response, request)
+						assert.Equal(t, http.StatusForbidden, response.Code)
+						assert.Contains(t, response.Body.String(), "Failed to validate membership for org")
+					}
 				})
 			}
 			trayPowerPath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/power"
@@ -229,6 +248,9 @@ func TestNewAPIRoutes(t *testing.T) {
 					assert.IsType(t, apiHandler.GetTrayPowerStateHandler{}, route.Handler)
 				}
 			}
+			trayFirmwarePath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/firmware"
+			assertRouteExists(t, got, http.MethodGet, trayFirmwarePath)
+			assertRouteExists(t, got, http.MethodPatch, trayFirmwarePath)
 			trayHealthReportPath := "/org/:orgName/" + cfg.GetAPIName() + "/tray/:id/health-report"
 			assertRouteExists(t, got, http.MethodGet, trayHealthReportPath)
 			assertRouteExists(t, got, http.MethodPut, trayHealthReportPath)

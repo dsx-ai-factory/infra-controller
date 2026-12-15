@@ -846,8 +846,9 @@ async fn handle_reload_with_service_config(
 
     let new_dhcp = format!("{}_new", args.dhcp_config);
     let has_new_dhcp = tokio::fs::try_exists(&new_dhcp).await?;
-    let has_new_host = if let Some(host_path) = &args.host_config {
-        tokio::fs::try_exists(format!("{}_new", host_path)).await?
+    let new_host = args.host_config.as_ref().map(|path| format!("{path}_new"));
+    let has_new_host = if let Some(host_path) = &new_host {
+        tokio::fs::try_exists(host_path).await?
     } else {
         false
     };
@@ -862,13 +863,11 @@ async fn handle_reload_with_service_config(
     } else {
         &args.dhcp_config
     };
-    let candidate_host = args.host_config.as_ref().map(|path| {
-        if has_new_host {
-            format!("{path}_new")
-        } else {
-            path.clone()
-        }
-    });
+    let candidate_host = if has_new_host {
+        new_host.as_deref()
+    } else {
+        args.host_config.as_deref()
+    };
     let config = load_config(args, candidate_dhcp, candidate_host, true, instrumentation)
         .await?
         .with_service_config(service_config);
@@ -1001,12 +1000,10 @@ async fn apply_update_with_service_config(
             if dhcp_handle.is_some() {
                 let mut generation_args = args.clone();
                 generation_args.interfaces.clone_from(active_interfaces);
-                let live_dhcp = generation_args.dhcp_config.clone();
-                let live_host = generation_args.host_config.clone();
                 let config = load_config(
                     &generation_args,
-                    &live_dhcp,
-                    live_host,
+                    &generation_args.dhcp_config,
+                    generation_args.host_config.as_deref(),
                     true,
                     &instrumentation,
                 )
@@ -1280,9 +1277,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         load_config(
             &args,
             candidate,
-            args.host_config.clone(),
+            args.host_config.as_deref(),
             false,
-            &Instrumentation::global(),
+            &Instrumentation::noop(),
         )
         .await?;
         return Ok(());
@@ -1363,7 +1360,7 @@ async fn init(args: Args, instrumentation: &Instrumentation) -> Result<Config, D
     load_config(
         &args,
         &args.dhcp_config,
-        args.host_config.clone(),
+        args.host_config.as_deref(),
         false,
         instrumentation,
     )
@@ -1405,7 +1402,7 @@ async fn pin_server_identity(args: &Args) -> Result<(), DhcpError> {
 async fn load_config(
     args: &Args,
     candidate_dhcp: &str,
-    candidate_host: Option<String>,
+    candidate_host: Option<&str>,
     allow_missing_host: bool,
     instrumentation: &Instrumentation,
 ) -> Result<Config, DhcpError> {
@@ -1414,7 +1411,6 @@ async fn load_config(
 
     let host_config;
     if let ServerMode::Dpu = args.mode {
-        let host_path = candidate_host.clone();
         host_config = match get_host_config(candidate_host).await {
             Ok(host_config) => host_config,
             // Controlled replacements may omit host.yaml because service reservations are served
@@ -1426,9 +1422,9 @@ async fn load_config(
                 None
             }
             Err(error) => {
-                return Err(match host_path {
+                return Err(match candidate_host {
                     Some(path) => DhcpError::ConfigFile {
-                        path,
+                        path: path.to_owned(),
                         source: Box::new(error),
                     },
                     None => error,
@@ -1837,6 +1833,7 @@ mod test {
                 booturl: None,
                 last_invalidation_time: None,
                 ntp_servers: vec!["1.2.3.4".to_string(), "5.6.7.8".to_string()],
+                dns_servers: vec![],
             })
         }
 
@@ -1847,6 +1844,7 @@ mod test {
                 prefix: "2001:db8::/64".to_string(),
                 gateway: None,
                 ntp_servers: vec!["2001:db8::123".to_string()],
+                dns_servers: vec![],
                 ..Self::dhcp_record()?
             })
         }
@@ -2746,10 +2744,19 @@ mod test {
         let (mut cancel_token, mut dhcp_handle) = (None, None);
         let mut unchanged_reply = None;
 
-        for url in [
-            Some("http://old-pxe.example:8080"),
-            Some("http://PXE.example:8081/path%2F/"),
-            None,
+        for (url, filename) in [
+            (
+                Some("http://old-pxe.example:8080"),
+                "http://old-pxe.example:8080/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+            (
+                Some("http://PXE.example:8081/path%2F/"),
+                "http://PXE.example:8081/path%2F/public/blobs/internal/x86_64/ipxe.efi",
+            ),
+            (
+                None,
+                "http://192.0.2.10:8080/public/blobs/internal/x86_64/ipxe.efi",
+            ),
         ] {
             dhcp_config.nico_pxe_service_url = url.map(str::to_string);
             let previous_token = cancel_token.clone();
@@ -2801,6 +2808,10 @@ mod test {
             reply
                 .opts_mut()
                 .insert(DhcpOption::VendorExtensions(retained_vendor));
+            assert_eq!(
+                reply.opts_mut().remove(OptionCode::BootfileName),
+                Some(DhcpOption::BootfileName(filename.as_bytes().to_vec())),
+            );
             let encoded = reply.to_vec().unwrap();
             if let Some(expected) = &unchanged_reply {
                 assert_eq!(&encoded, expected);

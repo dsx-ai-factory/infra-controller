@@ -3,6 +3,7 @@
 
 //! Ordinary instance reboot requests, executed by the existing machine controller.
 
+use bmc_backend::BackendBmc;
 use bmc_platform::ResetType;
 use carbide_utils::redfish::BmcAccessInfo;
 use db::TransactionVending as _;
@@ -17,8 +18,8 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
-use crate::context::MachineStateHandlerContextObjects;
-use crate::redfish::PowerControlError;
+use crate::context::{MachineStateHandlerContextObjects, MutationRetries};
+use crate::redfish::{PowerControlError, restarted_since};
 
 /// Cancel an unsent reboot after provisioning fails or its allocation or BMC target changes.
 pub(super) async fn cancel_unsent_request(
@@ -203,6 +204,7 @@ async fn attempt(
         machine_id,
         instance_id,
         bmc,
+        first_attempt_at,
         last_attempt_at,
         ..
     } = &dispatch.owner
@@ -246,39 +248,42 @@ async fn attempt(
             missing: "saved BMC MAC",
         })?,
     };
-    // Restart evidence uses the existing read-only pool for both backends. An
-    // unavailable mutation backend must not prevent settlement from valid evidence.
-    let observed_restart = if let Some(attempt) = last_attempt_at {
-        let observation_budget =
-            deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
-        let logs = tokio::time::timeout(observation_budget, async {
-            let client = ctx
-                .services
-                .redfish_client_pool
-                .client_by_info(&access)
-                .await?;
-            Ok::<_, eyre::Report>(client.get_bmc_event_log(Some(*attempt)).await?)
-        })
-        .await;
-        match logs {
-            Ok(Ok(logs)) => logs
-                .iter()
-                .any(|log| is_host_restart_after(&log.message, &log.created, *attempt)),
+    // Restart evidence is read first: valid evidence settles the request
+    // without preparing a resend.
+    let observed_attempt = if let Some(last_attempt) = *last_attempt_at {
+        let first_attempt = first_attempt_at.unwrap_or(last_attempt);
+        let now = tokio::time::Instant::now();
+        let observation_deadline = now + deadline.saturating_duration_since(now) / 2;
+        match tokio::time::timeout_at(
+            observation_deadline,
+            ctx.services
+                .connect_bmc_at((*machine_id).into(), &access, MutationRetries::Allowed),
+        )
+        .await
+        {
+            Ok(Ok(bmc)) => {
+                read_restart_logs(
+                    &bmc,
+                    *machine_id,
+                    first_attempt,
+                    last_attempt,
+                    observation_deadline,
+                )
+                .await
+            }
             Ok(Err(error)) => {
-                tracing::debug!(host_machine_id = %machine_id, %error, "Instance reboot logs unavailable; retaining controller retry policy");
-                false
+                tracing::debug!(host_machine_id = %machine_id, %error, "Could not prepare the BMC client to read instance reboot logs");
+                None
             }
             Err(error) => {
-                // A stalled read is not completion evidence. Leave time to evaluate
-                // the operator hold and retry limit, or make a permitted attempt.
-                tracing::debug!(host_machine_id = %machine_id, %error, "Instance reboot log read timed out; retaining controller retry policy");
-                false
+                tracing::debug!(host_machine_id = %machine_id, %error, "Timed out preparing the BMC client to read instance reboot logs");
+                None
             }
         }
     } else {
-        false
+        None
     };
-    if !observed_restart
+    if observed_attempt.is_none()
         && last_attempt_at.is_some()
         && let Some(outcome) = retry_outcome(
             dispatch,
@@ -293,12 +298,12 @@ async fn attempt(
         // Observation stays first so either policy still permits confirmed settlement.
         return Ok(outcome);
     }
-    let prepared = if observed_restart {
+    let prepared = if observed_attempt.is_some() {
         None
     } else {
         Some(
             ctx.services
-                .connect_bmc_for_mutation((*machine_id).into(), &access)
+                .connect_bmc_at((*machine_id).into(), &access, MutationRetries::None)
                 .await?,
         )
     };
@@ -346,21 +351,23 @@ async fn attempt(
             dispatch.token,
         )));
     }
-    if observed_restart {
+    if let Some(verified_attempt_at) = observed_attempt {
+        // TODO(chet): If this log is from before our retry, we know the host
+        // rebooted once. The retry could still reset it during the next firmware update.
+        // https://github.com/dsx-ai-factory/infra-controller/issues/9832
         settle(&mut txn, *machine_id, dispatch).await?;
-        let observed_at = last_attempt_at.unwrap_or(dispatch.started_at);
         // Another controller flow can have rebooted before this request is
         // reconciled. Keep that newer bookkeeping while settling the old owner.
         if current
             .status
             .last_reboot_requested
-            .is_none_or(|request| request.time <= observed_at)
+            .is_none_or(|request| request.time <= verified_attempt_at)
         {
             db::machine::record_reboot_request(
                 &(*machine_id).into(),
                 &mut txn,
                 &MachineLastRebootRequested {
-                    time: observed_at,
+                    time: verified_attempt_at,
                     mode: MachineLastRebootRequestedMode::Reboot,
                     restart_verified: Some(true),
                     verification_attempts: Some(0),
@@ -541,18 +548,65 @@ fn retry_outcome(
     Ok(None)
 }
 
-/// Recognize supported host restarts without treating generic power or DPU events as completion.
-fn is_host_restart_after(
-    message: &str,
-    created: &str,
-    attempt: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    matches!(
-        message,
-        "Server reset." | "Server power restored." // HPE reset or the initial-Off On fallback
-            | "The server is restarted by chassis control command." // Lenovo
-            | "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service." // GB200
-    ) && chrono::DateTime::parse_from_rfc3339(created).is_ok_and(|created| created > attempt)
+/// Check the latest log window first so an older first page cannot hide a recent reset.
+async fn read_restart_logs(
+    bmc: &BackendBmc,
+    machine_id: carbide_uuid::machine::HostMachineId,
+    first_attempt: chrono::DateTime<chrono::Utc>,
+    last_attempt: chrono::DateTime<chrono::Utc>,
+    deadline: tokio::time::Instant,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let read = async |from| match before_deadline(deadline, async {
+        Ok(restarted_since(bmc, from).await)
+    })
+    .await
+    {
+        Ok(Ok(restarted)) => restarted
+            .and_then(|restarted| observed_restart_attempt(restarted, first_attempt, last_attempt)),
+        Ok(Err(error)) => {
+            tracing::debug!(host_machine_id = %machine_id, %from, %error, "Could not read instance reboot logs");
+            None
+        }
+        Err(error) => {
+            tracing::debug!(host_machine_id = %machine_id, %from, %error, "Instance reboot log query timed out");
+            None
+        }
+    };
+    let mut latest = std::pin::pin!(read(last_attempt));
+    if first_attempt == last_attempt {
+        return latest.await;
+    }
+
+    // Start the wider query if the BMC is slow, but keep the latest query alive:
+    // either filter can return evidence that is absent from the other's first page.
+    let head_start = deadline.saturating_duration_since(tokio::time::Instant::now()) / 2;
+    let mut earlier = std::pin::pin!(read(first_attempt));
+    let (observed, remaining) = match tokio::time::timeout(head_start, latest.as_mut()).await {
+        Ok(observed) => (observed, earlier),
+        Err(_) => tokio::select! {
+            biased;
+            observed = latest.as_mut() => (observed, earlier),
+            observed = earlier.as_mut() => (observed, latest),
+        },
+    };
+    if observed == Some(last_attempt) {
+        return observed;
+    }
+    // The log query uses whole seconds, so even the latest page can
+    // show only the first attempt. Keep that match if the other page has nothing newer.
+    observed.max(remaining.await)
+}
+
+/// Return the newest saved attempt that the host's last restart strictly
+/// follows.
+fn observed_restart_attempt(
+    restarted: chrono::DateTime<chrono::Utc>,
+    first_attempt: chrono::DateTime<chrono::Utc>,
+    last_attempt: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    [last_attempt, first_attempt]
+        .into_iter()
+        .find(|attempt| restarted > *attempt)
 }
 
 /// Clear exclusion only for the request whose response or cancellation was established.
@@ -573,41 +627,66 @@ async fn settle(
 mod tests {
     use super::*;
 
-    /// Accept only supported host events strictly newer than the recorded attempt.
+    /// A restart verifies the newest checkpoint it strictly follows.
     #[test]
     fn restart_observation_requires_a_fresh_host_event() {
-        let attempt = "2026-11-19T01:00:00.500Z".parse().unwrap();
-        for (message, created, expected) in [
-            // Each supported vendor/action must remain recognized.
-            ("Server reset.", "2026-11-19T01:00:01Z", true),
-            ("Server power restored.", "2026-11-19T01:00:01Z", true),
-            (
-                "The server is restarted by chassis control command.",
-                "2026-11-19T01:00:01Z",
-                true,
-            ),
-            (
-                "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.",
-                "2026-11-19T01:00:01Z",
-                true,
-            ),
-            // Equality and a rounded same-second event cannot establish chronology.
-            ("Server reset.", "2026-11-19T01:00:00.500Z", false),
-            ("Server reset.", "2026-11-19T01:00:00Z", false),
-            // Neither invalid timestamps nor unrelated power events prove this reboot.
-            ("Server reset.", "invalid", false),
-            (
-                "Power supply redundancy lost",
-                "2026-11-19T01:00:01Z",
-                false,
-            ),
-        ] {
-            assert_eq!(
-                is_host_restart_after(message, created, attempt),
-                expected,
-                "{message}: {created}"
-            );
+        let at = |timestamp: &str| timestamp.parse::<chrono::DateTime<chrono::Utc>>().unwrap();
+        let first = at("2026-11-19T01:00:00.500Z");
+        let retry = at("2026-11-19T01:00:02Z");
+        carbide_test_support::value_scenarios!(
+            run = |restarted| observed_restart_attempt(restarted, first, retry);
+            "after a checkpoint" {
+                at("2026-11-19T01:00:03Z") => Some(retry),
+                at("2026-11-19T01:00:01Z") => Some(first),
+                at("2026-11-19T01:00:02Z") => Some(first),
+            }
+            "not after any checkpoint" {
+                at("2026-11-19T01:00:00.500Z") => None,
+                at("2026-11-19T01:00:00Z") => None,
+            }
+        );
+    }
+
+    /// A worker resuming after the shared deadline must not start the wider BMC query.
+    #[tokio::test(start_paused = true)]
+    async fn instance_reboot_skips_wider_log_query_after_deadline() {
+        struct StalledLatestLog(chrono::DateTime<chrono::Utc>);
+
+        impl libredfish::Redfish for StalledLatestLog {
+            fn std_redfish(&self) -> &libredfish::standard::RedfishStandard {
+                unreachable!("the test only reads the BMC event log")
+            }
+
+            fn get_bmc_event_log(
+                &self,
+                from: Option<chrono::DateTime<chrono::Utc>>,
+            ) -> libredfish::RedfishFuture<
+                '_,
+                Result<Vec<libredfish::model::sel::LogEntry>, libredfish::RedfishError>,
+            > {
+                assert_eq!(from, Some(self.0), "wider query started after its deadline");
+                Box::pin(std::future::pending())
+            }
         }
+
+        let latest = chrono::Utc::now();
+        let bmc =
+            BackendBmc::from(Box::new(StalledLatestLog(latest)) as Box<dyn libredfish::Redfish>);
+        let host = "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+            .parse()
+            .unwrap();
+        let budget = std::time::Duration::from_secs(10);
+        let logs = read_restart_logs(
+            &bmc,
+            host,
+            latest - chrono::Duration::minutes(1),
+            latest,
+            tokio::time::Instant::now() + budget,
+        );
+        let mut logs = std::pin::pin!(logs);
+        assert!(futures_util::poll!(logs.as_mut()).is_pending());
+        tokio::time::advance(budget).await;
+        assert_eq!(logs.await, None);
     }
 
     /// A ready response must not resume a suspended sender after its deadline.

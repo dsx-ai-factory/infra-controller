@@ -22,8 +22,7 @@ config, and version. Table and CSV output has one row per entry. The command doe
 retry creation; after a connection error, use show to inspect whether it committed.
 
 Output defaults to stdout. --output requires a path that does not exist; the \
-file is created before the operation, even if the operation later fails. \
---sort-by and --extended have no effect.",
+file is created before the operation, even if the operation later fails.",
     after_long_help = "\
 EXAMPLES:
 

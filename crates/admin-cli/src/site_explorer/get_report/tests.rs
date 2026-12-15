@@ -36,7 +36,7 @@ use rpc::forge::BuildInfo;
 use rpc::site_explorer::{
     ExploredDpu, ExploredEndpoint, ExploredEndpointList, ExploredEndpointsByIdsRequest,
     ExploredManagedHost, ExploredManagedHostIdList, ExploredManagedHostList,
-    ExploredManagedHostsByIdsRequest,
+    ExploredManagedHostSearchFilter, ExploredManagedHostsByIdsRequest,
 };
 use tokio::net::TcpListener;
 
@@ -131,8 +131,44 @@ async fn report_selectors_match_ip_addresses() {
     }
 }
 
+#[tokio::test]
+async fn oversized_managed_host_report_falls_back_to_paging() {
+    let hosts = (1..=120)
+        .map(|i| ExploredManagedHost {
+            host_bmc_ip: format!("192.0.2.{i}"),
+            dpus: vec![ExploredDpu {
+                bmc_ip: format!("198.51.100.{i}"),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let options = CliOptions::try_parse_from([
+        "nico-admin-cli",
+        "site-explorer",
+        "get-report",
+        "managed-host",
+    ])
+    .unwrap();
+    let Some(CliCommand::SiteExplorer(command)) = options.commands else {
+        panic!("site explorer command");
+    };
+    let output = dispatch_report_output(
+        command,
+        hosts.clone(),
+        OutputFormat::Json,
+        false,
+        Some(4096),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
+        serde_json::to_value(hosts).unwrap()
+    );
+}
+
 async fn dispatch_report(command: Cmd, hosts: Vec<ExploredManagedHost>) -> serde_json::Value {
-    let output = dispatch_report_output(command, hosts, OutputFormat::Json, false).await;
+    let output = dispatch_report_output(command, hosts, OutputFormat::Json, false, None).await;
     serde_json::from_slice(&output).expect("command writes JSON")
 }
 
@@ -141,12 +177,14 @@ async fn dispatch_report_output(
     hosts: Vec<ExploredManagedHost>,
     format: OutputFormat,
     paused: bool,
+    max_decoding_message_size: Option<usize>,
 ) -> Vec<u8> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let request_timeout = Duration::from_secs(5);
     let client_config = CarbideClientConfig {
         request_timeout: Some(request_timeout),
+        max_decoding_message_size,
         ..Default::default()
     };
     let mut captured = CapturedOutput::new();
@@ -211,9 +249,17 @@ async fn mock_report_request(
                     .collect(),
             })
         }
-        "/forge.Forge/FindExploredManagedHostIds" => grpc_response(ExploredManagedHostIdList {
-            host_ids: hosts.into_iter().map(|host| host.host_bmc_ip).collect(),
-        }),
+        "/forge.Forge/FindExploredManagedHostIds" => {
+            let request: ExploredManagedHostSearchFilter = decode_request(request).await;
+            grpc_response(ExploredManagedHostIdList {
+                host_ids: hosts.iter().map(|host| host.host_bmc_ip.clone()).collect(),
+                managed_host_list: request.include_managed_hosts.then_some(
+                    ExploredManagedHostList {
+                        managed_hosts: hosts,
+                    },
+                ),
+            })
+        }
         "/forge.Forge/FindExploredManagedHostsByIds" => {
             let request: ExploredManagedHostsByIdsRequest = decode_request(request).await;
             grpc_response(ExploredManagedHostList {
@@ -270,7 +316,7 @@ async fn endpoint_table_displays_provisioning_pause() {
         panic!("site explorer command");
     };
     let output = String::from_utf8(
-        dispatch_report_output(command, hosts.clone(), OutputFormat::AsciiTable, true).await,
+        dispatch_report_output(command, hosts.clone(), OutputFormat::AsciiTable, true, None).await,
     )
     .unwrap();
     assert!(output.contains("Exploration Pause"));
@@ -298,6 +344,7 @@ async fn endpoint_table_displays_provisioning_pause() {
                 hosts.clone(),
                 OutputFormat::AsciiTable,
                 true,
+                None,
             )
             .await,
         )

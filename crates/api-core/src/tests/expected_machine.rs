@@ -151,6 +151,7 @@ async fn test_add_expected_machine(pool: sqlx::PgPool) {
             .expect("unable to add expected machine ");
 
         let expected_machine_query = rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: expected_machine.bmc_mac_address.clone(),
             id: None,
         };
@@ -209,6 +210,7 @@ async fn test_delete_expected_machine(pool: sqlx::PgPool) {
         .len();
 
     let expected_machine_query = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "2A:2B:2C:2D:2E:2F".into(),
         id: None,
     };
@@ -234,25 +236,40 @@ async fn test_delete_expected_machine(pool: sqlx::PgPool) {
 async fn test_delete_expected_machine_error(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let bmc_mac_address: MacAddress = "2A:2B:2C:2D:2E:2F".parse().unwrap();
-    let expected_machine_request = rpc::forge::ExpectedMachineRequest {
-        bmc_mac_address: bmc_mac_address.to_string(),
-        id: None,
-    };
-
-    let err = env
-        .api
-        .delete_expected_machine(tonic::Request::new(expected_machine_request))
-        .await
-        .unwrap_err();
-
-    assert_eq!(
-        err.message().to_string(),
-        CarbideError::NotFoundError {
-            kind: "expected_machine",
-            id: bmc_mac_address.to_string(),
+    for (selector, expected) in [
+        // A valid selector with no row must retain the Core not-found metadata.
+        (
+            bmc_mac_address.to_string(),
+            CarbideError::NotFoundError {
+                kind: "expected_machine",
+                id: bmc_mac_address.to_string(),
+            },
+        ),
+        // An omitted selector is invalid, not a missing row.
+        (
+            String::new(),
+            CarbideError::InvalidArgument("either id or bmc_mac_address must be provided".into()),
+        ),
+    ] {
+        let expected = tonic::Status::from(expected);
+        let err = env
+            .api
+            .delete_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+                bmc_mac_address: selector,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), expected.code());
+        assert_eq!(err.message(), expected.message());
+        for key in ["nico-error-code", "nico-error-text"] {
+            assert_eq!(
+                err.metadata().get(key),
+                expected.metadata().get(key),
+                "{key}"
+            );
         }
-        .to_string()
-    );
+    }
 }
 
 #[crate::sqlx_test]
@@ -317,6 +334,7 @@ async fn test_update_expected_machine(pool: sqlx::PgPool) {
         let mut retrieved_expected_machine = env
             .api
             .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: bmc_mac_address.to_string(),
                 id: None,
             }))
@@ -423,6 +441,7 @@ async fn test_replace_all_expected_machines(pool: sqlx::PgPool) {
     assert_eq!(expected_machine_count, 6);
 
     let mut expected_machine_list = ExpectedMachineList {
+        allow_delete_with_actual_inventory: false,
         expected_machines: Vec::new(),
     };
 
@@ -570,6 +589,7 @@ async fn test_replace_all_prevalidates_batch_before_clearing_existing_machines(
         let error = env
             .api
             .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                allow_delete_with_actual_inventory: false,
                 expected_machines: replacements,
             }))
             .await
@@ -599,6 +619,7 @@ async fn test_get_expected_machine_error(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let bmc_mac_address: MacAddress = "2A:2B:2C:2D:2E:2F".parse().unwrap();
     let expected_machine_query = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: bmc_mac_address.to_string(),
         id: None,
     };
@@ -716,6 +737,187 @@ async fn test_get_linked_expected_machines_completed(pool: sqlx::PgPool) {
     );
 }
 
+/// Exercises each deletion RPC against the same live inventory so refusals,
+/// explicit overrides, and same-MAC replacement cannot diverge.
+#[crate::sqlx_test]
+async fn expected_machine_removal_checks_actual_inventory(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(Clone, Copy, Debug)]
+    enum Removal {
+        DeleteById,
+        ReplaceAllWithEmptyList,
+        Erase,
+    }
+
+    let env = create_test_env(pool).await;
+    let host_config = model::test_support::ManagedHostConfig::default();
+    let mac = host_config.bmc_mac_address.to_string();
+    let live_id = ::rpc::common::Uuid {
+        value: Uuid::new_v4().to_string(),
+    };
+    let live = rpc::forge::ExpectedMachine {
+        id: Some(live_id.clone()),
+        bmc_mac_address: mac.clone(),
+        chassis_serial_number: "live-inventory".into(),
+        ..Default::default()
+    };
+    let unlinked = rpc::forge::ExpectedMachine {
+        id: Some(::rpc::common::Uuid {
+            value: Uuid::new_v4().to_string(),
+        }),
+        bmc_mac_address: "00:11:22:33:44:55".into(),
+        chassis_serial_number: "unlinked-inventory".into(),
+        ..Default::default()
+    };
+    env.api
+        .add_expected_machine(tonic::Request::new(live.clone()))
+        .await?;
+    let (host_id, _) = common::api_fixtures::create_managed_host_with_config(&env, host_config)
+        .await
+        .into();
+
+    // Reload persisted declarations in a stable order so rollback compares whole rows.
+    let snapshot = async || -> Result<_, tonic::Status> {
+        let mut rows = env
+            .api
+            .get_all_expected_machines(tonic::Request::new(()))
+            .await?
+            .into_inner()
+            .expected_machines;
+        rows.sort_by(|left, right| left.bmc_mac_address.cmp(&right.bmc_mac_address));
+        Ok(rows)
+    };
+    // Restore both declarations before each refusal so the unlinked neighbor is always checked.
+    let restore = async || {
+        env.api
+            .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                expected_machines: vec![live.clone(), unlinked.clone()],
+                allow_delete_with_actual_inventory: false,
+            }))
+            .await
+    };
+
+    for removal in [
+        // ID selection must check the stored MAC, even when no MAC is supplied.
+        Removal::DeleteById,
+        // Empty replacement erases the whole inventory only with an explicit override.
+        Removal::ReplaceAllWithEmptyList,
+        // Plain erase must reject the whole operation.
+        Removal::Erase,
+    ] {
+        restore().await?;
+        let before = snapshot().await?;
+        assert_eq!(before.len(), 2, "{removal:?}");
+        let remove = async |allow_delete_with_actual_inventory| match removal {
+            Removal::DeleteById => {
+                env.api
+                    .delete_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                        id: Some(live_id.clone()),
+                        bmc_mac_address: String::new(),
+                        allow_delete_with_actual_inventory,
+                    }))
+                    .await
+            }
+            Removal::ReplaceAllWithEmptyList => {
+                env.api
+                    .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                        expected_machines: Vec::new(),
+                        allow_delete_with_actual_inventory,
+                    }))
+                    .await
+            }
+            Removal::Erase => {
+                env.api
+                    .delete_all_expected_machines(tonic::Request::new(()))
+                    .await
+            }
+        };
+        let error = remove(false).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{removal:?}");
+        assert_eq!(
+            error.message(),
+            format!(
+                "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: {mac}"
+            ),
+            "{removal:?}"
+        );
+        assert_eq!(snapshot().await?, before, "{removal:?}");
+
+        // An override for erase requires an empty replacement.
+        if matches!(removal, Removal::Erase) {
+            continue;
+        }
+        remove(true).await?;
+        let remaining = snapshot().await?;
+        if matches!(removal, Removal::DeleteById) {
+            assert_eq!(
+                remaining,
+                before
+                    .into_iter()
+                    .filter(|row| row.id == unlinked.id)
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            assert!(remaining.is_empty(), "{removal:?}");
+        }
+        assert_eq!(env.find_machine(&host_id).await.len(), 1, "{removal:?}");
+    }
+
+    // A new ID for the same BMC MAC is not a removal; only the unlinked row disappears.
+    restore().await?;
+    let new_id = ::rpc::common::Uuid {
+        value: Uuid::new_v4().to_string(),
+    };
+    env.api
+        .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+            expected_machines: vec![rpc::forge::ExpectedMachine {
+                id: Some(new_id.clone()),
+                ..live
+            }],
+            allow_delete_with_actual_inventory: false,
+        }))
+        .await?;
+    let remaining = snapshot().await?;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, Some(new_id));
+    assert_eq!(remaining[0].bmc_mac_address, mac);
+
+    // A batch refusal names both live MACs in order and preserves every declaration.
+    let second_host = model::test_support::ManagedHostConfig::default();
+    let second_mac = second_host.bmc_mac_address.to_string();
+    env.api
+        .add_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+            bmc_mac_address: second_mac.clone(),
+            chassis_serial_number: "second-live-inventory".into(),
+            ..Default::default()
+        }))
+        .await?;
+    common::api_fixtures::create_managed_host_with_config(&env, second_host).await;
+    env.api
+        .add_expected_machine(tonic::Request::new(unlinked))
+        .await?;
+    let before = snapshot().await?;
+    assert_eq!(before.len(), 3);
+    let error = env
+        .api
+        .delete_all_expected_machines(tonic::Request::new(()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    let mut macs = [mac, second_mac];
+    macs.sort();
+    assert_eq!(
+        error.message(),
+        format!(
+            "cannot remove expected machines: these BMC MACs still have a machine or explored endpoint: {}",
+            macs.join(", ")
+        )
+    );
+    assert_eq!(snapshot().await?, before);
+    Ok(())
+}
+
 #[crate::sqlx_test()]
 async fn test_add_expected_machine_dpu_serials(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
@@ -751,6 +953,7 @@ async fn test_add_expected_machine_dpu_serials(pool: sqlx::PgPool) {
         .expect("unable to add expected machine ");
 
     let expected_machine_query = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: bmc_mac_address.to_string(),
         id: None,
     };
@@ -899,6 +1102,7 @@ async fn test_update_expected_machine_add_dpu_serial(pool: sqlx::PgPool) {
     let mut ee1 = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "2A:2B:2C:2D:2E:2F".into(),
             id: None,
         }))
@@ -917,6 +1121,7 @@ async fn test_update_expected_machine_add_dpu_serial(pool: sqlx::PgPool) {
     let ee2 = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "2A:2B:2C:2D:2E:2F".into(),
             id: None,
         }))
@@ -934,6 +1139,7 @@ async fn test_update_expected_machine_add_duplicate_dpu_serial(pool: sqlx::PgPoo
     let mut ee1 = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "2A:2B:2C:2D:2E:2F".into(),
             id: None,
         }))
@@ -963,6 +1169,7 @@ async fn test_update_expected_machine_add_sku(pool: sqlx::PgPool) {
     let mut ee1 = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "2A:2B:2C:2D:2E:2F".into(),
             id: None,
         }))
@@ -981,6 +1188,7 @@ async fn test_update_expected_machine_add_sku(pool: sqlx::PgPool) {
     let ee2 = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "2A:2B:2C:2D:2E:2F".into(),
             id: None,
         }))
@@ -1015,6 +1223,7 @@ async fn test_add_expected_machine_with_id_and_get_by_id(pool: sqlx::PgPool) {
 
     // Get by id
     let get_req = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: provided_id.clone(),
@@ -1066,6 +1275,7 @@ async fn test_update_expected_machine_by_id(pool: sqlx::PgPool) {
 
     // Fetch by id and verify
     let get_req = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: provided_id.clone(),
@@ -1110,6 +1320,7 @@ async fn test_delete_expected_machine_by_id(pool: sqlx::PgPool) {
 
     // Delete by id
     let del_req = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: provided_id.clone(),
@@ -1122,6 +1333,7 @@ async fn test_delete_expected_machine_by_id(pool: sqlx::PgPool) {
 
     // Verify NotFound by id
     let get_req = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: provided_id.clone(),
@@ -1151,6 +1363,7 @@ async fn test_batch_create_expected_machines_all_or_nothing_success(pool: sqlx::
 
     let request = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 rpc::forge::ExpectedMachine {
                     id: Some(::rpc::common::Uuid {
@@ -1192,6 +1405,7 @@ async fn test_batch_create_expected_machines_all_or_nothing_success(pool: sqlx::
 
     // Verify both machines were created
     let get_req1 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id1.to_string(),
@@ -1205,6 +1419,7 @@ async fn test_batch_create_expected_machines_all_or_nothing_success(pool: sqlx::
     assert_eq!(machine1.into_inner().bmc_username, "admin1");
 
     let get_req2 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id2.to_string(),
@@ -1227,6 +1442,7 @@ async fn test_batch_create_expected_machines_all_or_nothing_failure(pool: sqlx::
 
     let request = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 rpc::forge::ExpectedMachine {
                     id: Some(::rpc::common::Uuid {
@@ -1265,6 +1481,7 @@ async fn test_batch_create_expected_machines_all_or_nothing_failure(pool: sqlx::
 
     // Verify neither machine was created (transaction rollback)
     let get_req1 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id1.to_string(),
@@ -1287,6 +1504,7 @@ async fn test_batch_create_expected_machines_partial_results(pool: sqlx::PgPool)
 
     let request = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 rpc::forge::ExpectedMachine {
                     id: Some(::rpc::common::Uuid {
@@ -1340,6 +1558,7 @@ async fn test_batch_create_expected_machines_partial_results(pool: sqlx::PgPool)
 
     // Verify first machine was created
     let get_req1 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id1.to_string(),
@@ -1354,6 +1573,7 @@ async fn test_batch_create_expected_machines_partial_results(pool: sqlx::PgPool)
 
     // Verify second machine was NOT created
     let get_req2 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id2.to_string(),
@@ -1367,6 +1587,7 @@ async fn test_batch_create_expected_machines_partial_results(pool: sqlx::PgPool)
 
     // Verify third machine was created
     let get_req3 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id3.to_string(),
@@ -1386,6 +1607,7 @@ async fn test_batch_create_missing_id(pool: sqlx::PgPool) {
 
     let request = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![rpc::forge::ExpectedMachine {
                 id: None, // Missing ID
                 bmc_mac_address: "AA:BB:CC:DD:EE:08".to_string(),
@@ -1417,6 +1639,7 @@ async fn test_batch_update_expected_machines_all_or_nothing_failure(pool: sqlx::
     // Create initial machines
     let create_req = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![rpc::forge::ExpectedMachine {
                 id: Some(::rpc::common::Uuid {
                     value: id1.to_string(),
@@ -1440,6 +1663,7 @@ async fn test_batch_update_expected_machines_all_or_nothing_failure(pool: sqlx::
     // Try to update with one valid and one invalid (non-existent id)
     let update_req = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 rpc::forge::ExpectedMachine {
                     id: Some(::rpc::common::Uuid {
@@ -1496,6 +1720,7 @@ async fn test_batch_update_expected_machines_all_or_nothing_failure(pool: sqlx::
 
     // Verify first machine was NOT updated (transaction rollback)
     let get_req1 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id1.to_string(),
@@ -1524,6 +1749,7 @@ async fn test_batch_update_expected_machines_partial_results(pool: sqlx::PgPool)
     // Create initial machines
     let create_req = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 rpc::forge::ExpectedMachine {
                     id: Some(::rpc::common::Uuid {
@@ -1560,6 +1786,7 @@ async fn test_batch_update_expected_machines_partial_results(pool: sqlx::PgPool)
     // Try to update with partial results
     let update_req = rpc::forge::BatchExpectedMachineOperationRequest {
         expected_machines: Some(rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 rpc::forge::ExpectedMachine {
                     id: Some(::rpc::common::Uuid {
@@ -1632,6 +1859,7 @@ async fn test_batch_update_expected_machines_partial_results(pool: sqlx::PgPool)
 
     // Verify first machine was updated
     let get_req1 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id1.to_string(),
@@ -1646,6 +1874,7 @@ async fn test_batch_update_expected_machines_partial_results(pool: sqlx::PgPool)
 
     // Verify second machine does not exist
     let get_req2 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id2.to_string(),
@@ -1659,6 +1888,7 @@ async fn test_batch_update_expected_machines_partial_results(pool: sqlx::PgPool)
 
     // Verify third machine was updated
     let get_req3 = rpc::forge::ExpectedMachineRequest {
+        allow_delete_with_actual_inventory: false,
         bmc_mac_address: "".to_string(),
         id: Some(::rpc::common::Uuid {
             value: id3.to_string(),
@@ -1767,6 +1997,7 @@ async fn test_concurrent_older_client_update_preserves_interface_fields(
                     .update_expected_machines(tonic::Request::new(
                         rpc::forge::BatchExpectedMachineOperationRequest {
                             expected_machines: Some(ExpectedMachineList {
+                                allow_delete_with_actual_inventory: false,
                                 expected_machines: vec![update],
                             }),
                             accept_partial_results: false,
@@ -1795,6 +2026,7 @@ async fn test_concurrent_older_client_update_preserves_interface_fields(
         let stored = env
             .api
             .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid {
                     value: id.to_string(),
@@ -1882,6 +2114,7 @@ async fn test_concurrent_replace_all_preserves_latest_interface_fields(
     let api = env.api.clone();
     let replace_task = tokio::spawn(async move {
         api.replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![replacement],
         }))
         .await?;
@@ -1898,6 +2131,7 @@ async fn test_concurrent_replace_all_preserves_latest_interface_fields(
     let stored = env
         .api
         .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: String::new(),
             id: Some(::rpc::common::Uuid {
                 value: id.to_string(),
@@ -1987,6 +2221,7 @@ async fn test_replace_all_preserves_interface_fields_omitted_by_older_client(
 
         env.api
             .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                allow_delete_with_actual_inventory: false,
                 expected_machines: vec![rpc::forge::ExpectedMachine {
                     id: (!omit_id).then(|| ::rpc::common::Uuid {
                         value: id.to_string(),
@@ -2009,6 +2244,7 @@ async fn test_replace_all_preserves_interface_fields_omitted_by_older_client(
         let stored = env
             .api
             .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: if omit_id { bmc_mac } else { String::new() },
                 id: (!omit_id).then(|| ::rpc::common::Uuid {
                     value: id.to_string(),
@@ -2142,6 +2378,7 @@ async fn test_authoritative_interface_replacement_removes_nested_host_bmc(
                     .update_expected_machines(tonic::Request::new(
                         rpc::forge::BatchExpectedMachineOperationRequest {
                             expected_machines: Some(ExpectedMachineList {
+                                allow_delete_with_actual_inventory: false,
                                 expected_machines: vec![replacement],
                             }),
                             accept_partial_results: false,
@@ -2154,6 +2391,7 @@ async fn test_authoritative_interface_replacement_removes_nested_host_bmc(
             Operation::ReplaceAll => {
                 env.api
                     .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                        allow_delete_with_actual_inventory: false,
                         expected_machines: vec![replacement],
                     }))
                     .await?;
@@ -2163,6 +2401,7 @@ async fn test_authoritative_interface_replacement_removes_nested_host_bmc(
         let stored = env
             .api
             .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid {
                     value: id.to_string(),
@@ -2217,6 +2456,7 @@ async fn test_patch_dpf_enabled_none_to_true(pool: sqlx::PgPool) {
     let mut updated = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac_address.to_string(),
             id: None,
         }))
@@ -2239,6 +2479,7 @@ async fn test_patch_dpf_enabled_none_to_true(pool: sqlx::PgPool) {
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac_address.to_string(),
             id: None,
         }))
@@ -2275,6 +2516,7 @@ async fn test_patch_dpf_enabled_true_stays_true_when_patched_with_null(pool: sql
     let mut updated = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac_address.to_string(),
             id: None,
         }))
@@ -2296,6 +2538,7 @@ async fn test_patch_dpf_enabled_true_stays_true_when_patched_with_null(pool: sql
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac_address.to_string(),
             id: None,
         }))
@@ -2333,6 +2576,7 @@ async fn test_add_expected_machine_with_static_ip(pool: sqlx::PgPool) {
     let retrieved_machine = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "5A:5B:5C:5D:5E:60".to_string(),
             id: None,
         }))
@@ -2374,6 +2618,7 @@ async fn test_update_expected_machine_add_static_ip(pool: sqlx::PgPool) {
     let mut updated_machine = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "5A:5B:5C:5D:5E:62".to_string(),
             id: None,
         }))
@@ -2392,6 +2637,7 @@ async fn test_update_expected_machine_add_static_ip(pool: sqlx::PgPool) {
     let retrieved_machine = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "5A:5B:5C:5D:5E:62".to_string(),
             id: None,
         }))
@@ -2460,6 +2706,7 @@ async fn test_expected_machine_update_fixed_interface_single_batch_parity(
                 .update_expected_machines(tonic::Request::new(
                     rpc::forge::BatchExpectedMachineOperationRequest {
                         expected_machines: Some(ExpectedMachineList {
+                            allow_delete_with_actual_inventory: false,
                             expected_machines: vec![update],
                         }),
                         accept_partial_results: false,
@@ -2590,6 +2837,7 @@ async fn test_expected_machine_update_fixed_interface_requires_managed_prefix(
                 .update_expected_machines(tonic::Request::new(
                     rpc::forge::BatchExpectedMachineOperationRequest {
                         expected_machines: Some(ExpectedMachineList {
+                            allow_delete_with_actual_inventory: false,
                             expected_machines: vec![update],
                         }),
                         accept_partial_results: false,
@@ -2660,6 +2908,7 @@ async fn test_expected_machine_update_fixed_interface_requires_managed_prefix(
         let stored = env
             .api
             .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: String::new(),
                 id: Some(::rpc::common::Uuid {
                     value: id.to_string(),
@@ -2732,6 +2981,7 @@ async fn test_expected_machine_create_fixed_interface_requires_managed_prefix(
                 .create_expected_machines(tonic::Request::new(
                     rpc::forge::BatchExpectedMachineOperationRequest {
                         expected_machines: Some(ExpectedMachineList {
+                            allow_delete_with_actual_inventory: false,
                             expected_machines: vec![machine],
                         }),
                         accept_partial_results: false,
@@ -2742,6 +2992,7 @@ async fn test_expected_machine_create_fixed_interface_requires_managed_prefix(
             CreatePath::ReplaceAll => env
                 .api
                 .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![machine],
                 }))
                 .await
@@ -2866,6 +3117,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
     let mut update = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac.to_string(),
             id: None,
         }))
@@ -2904,6 +3156,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
     let mut update = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac.to_string(),
             id: None,
         }))
@@ -2918,6 +3171,7 @@ async fn test_legacy_bmc_update_preserves_interface_behavior_and_restores_naming
     let expected = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac.to_string(),
             id: None,
         }))
@@ -2958,6 +3212,7 @@ async fn test_update_expected_machine_change_static_ip(pool: sqlx::PgPool) {
     let mut updated_machine = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "5A:5B:5C:5D:5E:63".to_string(),
             id: None,
         }))
@@ -2976,6 +3231,7 @@ async fn test_update_expected_machine_change_static_ip(pool: sqlx::PgPool) {
     let retrieved_machine = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: "5A:5B:5C:5D:5E:63".to_string(),
             id: None,
         }))
@@ -3256,6 +3512,7 @@ async fn test_site_explorer_skips_superseded_expected_interface_allocations(
             Change::DeleteMachine | Change::ReplaceMachine => {
                 env.api
                     .delete_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         id: Some(::rpc::common::Uuid {
                             value: id.to_string(),
                         }),
@@ -3276,6 +3533,7 @@ async fn test_site_explorer_skips_superseded_expected_interface_allocations(
                     format!("7A:7B:7C:7D:83:{:02X}", suffix + 2).parse()?;
                 env.api
                     .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                        allow_delete_with_actual_inventory: false,
                         expected_machines: vec![replacement.into()],
                     }))
                     .await?;
@@ -3403,6 +3661,7 @@ async fn test_site_explorer_holds_expected_machine_lock_through_address_applicat
         tasks.spawn(async move {
             if replace_all {
                 api.replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![update],
                 }))
                 .await?;
@@ -3691,6 +3950,7 @@ async fn test_add_expected_machine_with_bmc_retain_credentials(pool: sqlx::PgPoo
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac.to_string(),
             id: None,
         }))
@@ -3746,6 +4006,7 @@ async fn test_update_preserves_bmc_retain_credentials(
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: bmc_mac.to_string(),
             id: None,
         }))
@@ -3983,6 +4244,7 @@ async fn test_batch_update_rejects_multiple_primary_host_nics(
         .update_expected_machines(tonic::Request::new(
             rpc::forge::BatchExpectedMachineOperationRequest {
                 expected_machines: Some(rpc::forge::ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![update],
                 }),
                 accept_partial_results: false,
@@ -4099,6 +4361,7 @@ async fn test_dpu_mode_round_trip_for_non_default_values(
         let retrieved = env
             .api
             .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.clone(),
                 id: None,
             }))
@@ -4137,6 +4400,7 @@ async fn test_dpu_mode_default_value_omitted_on_wire(
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: mac.into(),
             id: None,
         }))
@@ -4187,6 +4451,7 @@ async fn test_update_changes_dpu_mode(
         let retrieved = env
             .api
             .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.into(),
                 id: None,
             }))
@@ -4222,6 +4487,8 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
         (rpc::forge::BmcIpAllocationType::Dynamic, None),
         (rpc::forge::BmcIpAllocationType::Retained, None),
         (rpc::forge::BmcIpAllocationType::Fixed, Some("192.0.2.25")),
+        // The nested form must normalize into both public BMC representations.
+        (rpc::forge::BmcIpAllocationType::Preserved, None),
     ]
     .into_iter()
     .enumerate()
@@ -4232,8 +4499,21 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
             bmc_username: "ADMIN".into(),
             bmc_password: "PASS".into(),
             chassis_serial_number: format!("EM-BMC-ALLOC-{idx}"),
-            bmc_ip_allocation: Some(mode as i32),
+            bmc_ip_allocation: (mode != rpc::forge::BmcIpAllocationType::Preserved)
+                .then_some(mode as i32),
             bmc_ip_address: bmc_ip_address.map(str::to_string),
+            host_nics: if mode == rpc::forge::BmcIpAllocationType::Preserved {
+                vec![rpc::forge::ExpectedInterface {
+                    mac_address: Some(mac.clone()),
+                    role: Some(rpc::forge::ExpectedInterfaceRole::HostBmc as i32),
+                    ip_allocation: Some(
+                        rpc::forge::ExpectedInterfaceIpAllocation::Preserved as i32,
+                    ),
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            },
             ..Default::default()
         };
 
@@ -4244,6 +4524,7 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
         let retrieved = env
             .api
             .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: mac.clone(),
                 id: None,
             }))
@@ -4260,6 +4541,38 @@ async fn test_bmc_ip_allocation_round_trip_for_non_default_values(
             bmc_ip_address,
             "bmc_ip_address for {mode:?} should survive DB round-trip unchanged"
         );
+        if mode == rpc::forge::BmcIpAllocationType::Preserved {
+            // An omitted-policy update must retain the scalar and the nested
+            // declaration, not merely produce the right initial Add response.
+            env.api
+                .update_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachine {
+                    bmc_mac_address: mac.clone(),
+                    ..Default::default()
+                }))
+                .await?;
+            let after = env
+                .api
+                .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+                    bmc_mac_address: mac,
+                    id: None,
+                    allow_delete_with_actual_inventory: false,
+                }))
+                .await?
+                .into_inner();
+            assert_eq!(after.bmc_ip_allocation, retrieved.bmc_ip_allocation);
+            assert_eq!(after.host_nics, retrieved.host_nics);
+            let host_bmc = after
+                .host_nics
+                .iter()
+                .find(|interface| {
+                    interface.role == Some(rpc::forge::ExpectedInterfaceRole::HostBmc as i32)
+                })
+                .unwrap();
+            assert_eq!(
+                host_bmc.ip_allocation,
+                Some(rpc::forge::ExpectedInterfaceIpAllocation::Preserved as i32)
+            );
+        }
     }
 
     Ok(())
@@ -4289,6 +4602,7 @@ async fn test_bmc_ip_allocation_default_value_omitted_on_wire(
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: mac.into(),
             id: None,
         }))
@@ -4528,6 +4842,7 @@ async fn test_bmc_ip_allocation_combinations_enforced_at_the_api_boundary(
     let retrieved = env
         .api
         .get_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: mac.into(),
             id: None,
         }))
@@ -4683,6 +4998,7 @@ async fn test_host_bmc_declaration_validation(
                 let stored = env
                     .api
                     .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: bmc_mac,
                         id: None,
                     }))
@@ -4754,6 +5070,7 @@ async fn test_host_bmc_compatibility_drift_is_read_and_healed(
     let read = env
         .api
         .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+            allow_delete_with_actual_inventory: false,
             bmc_mac_address: String::new(),
             id: Some(::rpc::common::Uuid {
                 value: id.to_string(),
@@ -4886,6 +5203,7 @@ async fn test_host_bmc_updates_preserve_and_reset_compatibility_fixed(
                     .update_expected_machines(tonic::Request::new(
                         rpc::forge::BatchExpectedMachineOperationRequest {
                             expected_machines: Some(ExpectedMachineList {
+                                allow_delete_with_actual_inventory: false,
                                 expected_machines: vec![machine],
                             }),
                             accept_partial_results: false,
@@ -5013,6 +5331,7 @@ async fn test_expected_machine_update_rejects_bmc_mac_change(
                 .update_expected_machines(tonic::Request::new(
                     rpc::forge::BatchExpectedMachineOperationRequest {
                         expected_machines: Some(ExpectedMachineList {
+                            allow_delete_with_actual_inventory: false,
                             expected_machines: vec![update],
                         }),
                         accept_partial_results: false,
@@ -5042,6 +5361,7 @@ async fn test_expected_machine_update_rejects_bmc_mac_change(
         let stored = env
             .api
             .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: original_mac,
                 id: None,
             }))
@@ -5204,22 +5524,22 @@ async fn add_rejects_malformed_dpu_loopback_reservations(pool: sqlx::PgPool) {
 
     let cases: [(&str, Vec<Vec<rpc::forge::ExpectedInterface>>); 4] = [
         (
-            "reservation with no address",
+            "ip_allocation=fixed requires fixed_ip",
             vec![dpu_loopback_reservation("02:00:00:00:00:01", None, None)],
         ),
         (
-            "empty MAC",
+            "is not valid",
             vec![dpu_loopback_reservation("   ", Some("192.0.2.10"), None)],
         ),
         (
-            "duplicate MAC and family in request",
+            "duplicate DPU loopback address family for the same MAC",
             vec![
                 dpu_loopback_reservation("02:00:00:00:00:01", Some("192.0.2.10"), None),
                 dpu_loopback_reservation("02:00:00:00:00:01", Some("192.0.2.11"), None),
             ],
         ),
         (
-            "duplicate ipv4 in request",
+            "duplicate DPU loopback address in request",
             vec![
                 dpu_loopback_reservation("02:00:00:00:00:01", Some("192.0.2.10"), None),
                 dpu_loopback_reservation("02:00:00:00:00:02", Some("192.0.2.10"), None),
@@ -5227,7 +5547,7 @@ async fn add_rejects_malformed_dpu_loopback_reservations(pool: sqlx::PgPool) {
         ),
     ];
 
-    for (case, reservations) in cases {
+    for (reason, reservations) in cases {
         let machine =
             expected_machine_with_reservations("3A:3B:3C:3D:3E:3F", "VVG121GI", reservations);
         let err = env
@@ -5235,14 +5555,13 @@ async fn add_rejects_malformed_dpu_loopback_reservations(pool: sqlx::PgPool) {
             .add_expected_machine(tonic::Request::new(machine))
             .await
             .unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument, "case: {case}");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument, "{reason}: {err}");
+        assert!(err.message().contains(reason), "{reason}: {err}");
     }
 }
 
-/// A reserved address must exist in the matching pool, sit in the
-/// non-auto-assign partition, and be free; a free requestable value is
-/// accepted, and re-submitting the identical reservation stays a no-op even
-/// while the pool value is still free.
+/// A new declaration rejects addresses outside the requestable pool or held
+/// by another DPU. Replaying an existing declaration does not revalidate it.
 #[crate::sqlx_test()]
 async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     use std::net::IpAddr;
@@ -5258,6 +5577,7 @@ async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     let free: IpAddr = "192.0.2.10".parse().unwrap();
     let auto_assign: IpAddr = "192.0.2.20".parse().unwrap();
     let taken: IpAddr = "192.0.2.30".parse().unwrap();
+    let free_v6 = "2001:db8::10".parse().unwrap();
     let mut txn = pool.txn_begin().await.unwrap();
     db::resource_pool::populate(loopback_pool, &mut txn, vec![free, taken], false)
         .await
@@ -5265,27 +5585,19 @@ async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     db::resource_pool::populate(loopback_pool, &mut txn, vec![auto_assign], true)
         .await
         .unwrap();
+    db::resource_pool::populate(
+        &env.api.common_pools.ethernet.pool_loopback_ip_v6,
+        &mut txn,
+        vec![free_v6],
+        false,
+    )
+    .await
+    .unwrap();
     let owner = dpu_machine_id(1).to_string();
     db::resource_pool::allocate_exact(loopback_pool, &mut txn, OwnerType::Machine, &owner, taken)
         .await
         .unwrap();
     txn.commit().await.unwrap();
-
-    // A value outside the pool is rejected as invalid.
-    let err = env
-        .api
-        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:01",
-            "VVG12101",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:03",
-                Some("198.51.100.1"),
-                None,
-            )],
-        )))
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
     // An auto-assignable value cannot be explicitly reserved.
     let err = env
@@ -5304,54 +5616,480 @@ async fn dpu_loopback_reservation_pool_membership(pool: sqlx::PgPool) {
     assert_eq!(err.code(), tonic::Code::InvalidArgument);
 
     // A value already allocated to another DPU is a precondition failure.
+    let foreign = expected_machine_with_reservations(
+        "1A:1B:1C:1D:1E:03",
+        "VVG12103",
+        vec![dpu_loopback_reservation(
+            "02:00:00:00:00:05",
+            Some("192.0.2.30"),
+            None,
+        )],
+    );
     let err = env
         .api
-        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:03",
-            "VVG12103",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:05",
-                Some("192.0.2.30"),
-                None,
-            )],
-        )))
+        .add_expected_machine(tonic::Request::new(foreign.clone()))
         .await
         .unwrap_err();
     assert_eq!(err.code(), tonic::Code::FailedPrecondition);
 
     // A free, requestable value is accepted.
+    let mut existing = expected_machine_with_reservations(
+        "1A:1B:1C:1D:1E:04",
+        "VVG12104",
+        vec![dpu_loopback_reservation(
+            "02:00:00:00:00:06",
+            Some("192.0.2.10"),
+            None,
+        )],
+    );
     env.api
-        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:04",
-            "VVG12104",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:06",
-                Some("192.0.2.10"),
-                None,
-            )],
-        )))
+        .add_expected_machine(tonic::Request::new(existing.clone()))
         .await
         .expect("a free requestable value must be accepted");
 
-    // A fresh reservation would now fail ownership validation, but replaying
-    // unchanged intent does not revalidate or reassign the live address.
+    // Add must reject the missing IPv6 pool member before it tries to write
+    // the IPv4 declaration that already belongs to the existing host.
+    let add_error = env
+        .api
+        .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
+            "1A:1B:1C:1D:1E:01",
+            "VVG12101",
+            vec![dpu_loopback_reservation(
+                "02:00:00:00:00:03",
+                Some("192.0.2.10"),
+                Some("2001:db8::99"),
+            )],
+        )))
+        .await
+        .unwrap_err();
+    // Update must reject the foreign owner before reconciling a fixed
+    // physical address that has no managed prefix.
+    let mut invalid = existing.clone();
+    invalid.host_nics = foreign.host_nics.clone();
+    invalid.host_nics.push(rpc::forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:07".into()),
+        ip_allocation: Some(rpc::forge::ExpectedInterfaceIpAllocation::Fixed as i32),
+        fixed_ip: Some("203.0.113.243".into()),
+        ..Default::default()
+    });
+    let update_error = env
+        .api
+        .update_expected_machine(tonic::Request::new(invalid))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (add_error.code(), update_error.code()),
+        (
+            tonic::Code::InvalidArgument,
+            tonic::Code::FailedPrecondition
+        ),
+        "Add: {add_error}; Update: {update_error}"
+    );
+    assert!(add_error.message().contains("2001:db8::99"), "{add_error}");
+    assert!(
+        update_error.message().contains("192.0.2.30"),
+        "{update_error}"
+    );
+
+    // A fresh reservation would fail ownership validation for IPv4. Adding a
+    // free IPv6 address to the same MAC must not revalidate that unchanged IPv4.
     let mut txn = pool.txn_begin().await.unwrap();
     db::resource_pool::allocate_exact(loopback_pool, &mut txn, OwnerType::Machine, &owner, free)
         .await
         .unwrap();
     txn.commit().await.unwrap();
+    existing.host_nics = dpu_loopback_reservation(
+        "02:00:00:00:00:06",
+        Some("192.0.2.10"),
+        Some("2001:db8::10"),
+    );
     env.api
-        .update_expected_machine(tonic::Request::new(expected_machine_with_reservations(
-            "1A:1B:1C:1D:1E:04",
-            "VVG12104",
-            vec![dpu_loopback_reservation(
-                "02:00:00:00:00:06",
-                Some("192.0.2.10"),
-                None,
-            )],
-        )))
+        .update_expected_machine(tonic::Request::new(existing.clone()))
         .await
-        .expect("re-submitting an unchanged reservation must be a no-op");
+        .expect("adding IPv6 must not revalidate the unchanged IPv4");
+
+    // The DB write validates logical_ifname after replace-all has cleared the
+    // old inventory and written the first replacement. Restore parent and child.
+    let inventory = || env.api.get_all_expected_machines(tonic::Request::new(()));
+    let before = inventory().await.unwrap().into_inner().expected_machines;
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].host_nics, existing.host_nics);
+    existing.chassis_serial_number = "AN-UNCOMMITTED-EDIT".into();
+    let mut bad_ifname = foreign;
+    bad_ifname.host_nics = vec![rpc::forge::ExpectedInterface {
+        mac_address: Some("02:00:00:00:00:08".into()),
+        logical_ifname: Some("not a valid name".into()),
+        ..Default::default()
+    }];
+    let error = env
+        .api
+        .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
+            expected_machines: vec![existing, bad_ifname],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("logical_ifname"), "{error}");
+    assert!(error.metadata().get("nico-error-code").is_none(), "{error}");
+    assert_eq!(
+        inventory().await.unwrap().into_inner().expected_machines,
+        before
+    );
+}
+
+/// Hold the old declaration's unique key until the competing writer waits.
+/// Discovery normally commits the claim before an inventory edit clears that
+/// declaration. The fixture combines both writes in one commit so the waiter
+/// sees the original free value before the wait and the live owner afterward.
+async fn finish_after_loopback_claim<F: Future>(
+    pool: &sqlx::PgPool,
+    loopbacks: &model::resource_pool::ResourcePool<std::net::IpAddr>,
+    host: MacAddress,
+    owner: &str,
+    claimed: std::net::IpAddr,
+    write: F,
+) -> Result<F::Output, Box<dyn std::error::Error>> {
+    let mut claim = pool.txn_begin().await?;
+    db::resource_pool::allocate_exact(
+        loopbacks,
+        &mut claim,
+        model::resource_pool::OwnerType::Machine,
+        owner,
+        claimed,
+    )
+    .await?;
+    let cleared = sqlx::query(
+        "DELETE FROM expected_dpu_loopback_reservations WHERE host_bmc_mac_address = $1",
+    )
+    .bind(host)
+    .execute(claim.as_mut())
+    .await?;
+    assert_eq!(cleared.rows_affected(), 1);
+    let pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(claim.as_mut())
+        .await?;
+    tokio::pin!(write);
+    tokio::select! {
+        _ = &mut write => panic!("writer did not wait for the old declaration"),
+        _ = wait_for_blocked_query(pool, pid, "SET CONSTRAINTS expected_dpu_loopback_reservations") => {}
+    }
+    claim.commit().await?;
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(10), write).await?)
+}
+
+/// A busy physical interface must not delay rejection of a nonmember or hold
+/// up another writer's declaration of a valid loopback.
+#[crate::sqlx_test]
+async fn waiting_for_a_fixed_interface_leaves_the_loopback_available(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = create_test_env(pool.clone()).await;
+    let loopback = "192.0.2.10";
+    let host = "02:00:00:00:01:01";
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(
+        &env.api.common_pools.ethernet.pool_loopback_ip,
+        &mut setup,
+        vec![loopback.parse()?],
+        false,
+    )
+    .await?;
+    let iface = db::machine_interface::find_or_create_observed_machine_interface(
+        &mut setup,
+        None,
+        host.parse()?,
+        &["192.0.2.1".parse()?],
+        None,
+        None,
+        None,
+    )
+    .await?;
+    setup.commit().await?;
+    let mut machine = expected_machine_with_reservations(host, "WAITING-HOST", vec![]);
+    env.api
+        .add_expected_machine(tonic::Request::new(machine.clone()))
+        .await?;
+    machine.bmc_ip_address = Some("192.0.2.240".into());
+    machine.host_nics = dpu_loopback_reservation("02:00:00:00:02:01", Some(loopback), None);
+
+    // An earlier item in an atomic batch can retain this lock until commit.
+    let mut holder = pool.txn_begin().await?;
+    db::machine_interface::lock_for_address_assignment(&mut holder, iface.id).await?;
+    let holder_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(holder.as_mut())
+        .await?;
+    let mut invalid = machine.clone();
+    invalid.host_nics[0].fixed_ip = Some("192.0.2.99".into());
+    let error = tokio::select! {
+        result = env.api.update_expected_machine(tonic::Request::new(invalid)) => result.unwrap_err(),
+        _ = wait_for_blocked_query(&pool, holder_pid, "SELECT segment_id FROM machine_interfaces") => {
+            panic!("an out-of-pool declaration waited for the physical interface");
+        }
+    };
+    assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+    assert!(error.message().contains("not a member"), "{error}");
+
+    let update = env
+        .api
+        .update_expected_machine(tonic::Request::new(machine));
+    tokio::pin!(update);
+    let waiter = tokio::select! {
+        result = &mut update => panic!("update did not wait for its interface: {result:?}"),
+        pid = wait_for_blocked_query(&pool, holder_pid, "SELECT segment_id FROM machine_interfaces") => pid,
+    };
+
+    // Probe the other resource separately, without creating an actual deadlock.
+    // A later batch item must still be able to reserve this free address.
+    let other = expected_machine_with_reservations(
+        "02:00:00:00:01:02",
+        "OTHER-HOST",
+        vec![dpu_loopback_reservation(
+            "02:00:00:00:02:02",
+            Some(loopback),
+            None,
+        )],
+    );
+    tokio::select! {
+        result = env.api.add_expected_machine(tonic::Request::new(other)) => { result?; }
+        _ = wait_for_blocked_query(&pool, waiter, "SET CONSTRAINTS expected_dpu_loopback_reservations") => {
+            panic!("the update holds the loopback while waiting for its interface");
+        }
+    }
+    holder.commit().await?;
+    let error = update.await.expect_err("another DPU reserved the address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("already reserved"), "{error}");
+    assert!(
+        db::machine_interface::find_one(&pool, iface.id)
+            .await?
+            .addresses
+            .is_empty()
+    );
+    Ok(())
+}
+
+/// Losing an address after preflight must roll back the whole update, including
+/// an otherwise valid fixed BMC preallocation.
+#[crate::sqlx_test]
+async fn dpu_loopback_reservation_rechecks_owner_after_declaration_conflict(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::resource_pool::{OwnerType, ResourcePoolEntryState};
+    use model::test_support::machine_snapshot::dpu_machine_id;
+
+    let env = create_test_env(pool.clone()).await;
+    let loopbacks = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
+    let claimed = "192.0.2.10";
+    let original = "192.0.2.11";
+    let free = "192.0.2.12";
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(
+        loopbacks,
+        &mut setup,
+        vec![claimed.parse()?, original.parse()?, free.parse()?],
+        false,
+    )
+    .await?;
+    setup.commit().await?;
+
+    let host_a = "1A:1B:1C:1D:1E:01";
+    let host_b = "1A:1B:1C:1D:1E:02";
+    let dpu_b = "02:00:00:00:00:02";
+    for (host, dpu, serial, address) in [
+        (host_a, "02:00:00:00:00:01", "LOOPBACK-A", claimed),
+        (host_b, dpu_b, "LOOPBACK-B", original),
+    ] {
+        env.api
+            .add_expected_machine(tonic::Request::new(expected_machine_with_reservations(
+                host,
+                serial,
+                vec![dpu_loopback_reservation(dpu, Some(address), None)],
+            )))
+            .await?;
+    }
+    let host_b_mac = host_b.parse()?;
+    let before = db::expected_dpu_loopback_reservation::find_for_machine(&pool, host_b_mac).await?;
+    let owner = dpu_machine_id(1).to_string();
+    let bmc_ip = "192.0.2.240";
+    let replace = |address| {
+        let mut request = expected_machine_with_reservations(
+            host_b,
+            "LOOPBACK-B-UPDATED",
+            vec![dpu_loopback_reservation(dpu_b, Some(address), None)],
+        );
+        request.bmc_ip_address = Some(bmc_ip.into());
+        env.api
+            .update_expected_machine(tonic::Request::new(request))
+    };
+    let metrics = MetricsCapture::for_registry(env.test_meter.registry());
+    let created = || {
+        metrics.counter_delta(
+            "carbide_static_address_preallocations_total",
+            &[("outcome", "created")],
+        )
+    };
+    let error = finish_after_loopback_claim(
+        &pool,
+        loopbacks,
+        host_a.parse()?,
+        &owner,
+        claimed.parse()?,
+        replace(claimed),
+    )
+    .await?
+    .expect_err("a replacement cannot reserve another DPU's live address");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(claimed), "{error}");
+    assert!(
+        db::machine_interface::find_by_mac_address(&pool, host_b_mac)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        created(),
+        0.0,
+        "rolled-back preallocation must not be counted"
+    );
+    assert_eq!(
+        db::expected_dpu_loopback_reservation::find_for_machine(&pool, host_b.parse()?).await?,
+        before
+    );
+    let read_host = || db::expected_machine::find_by_bmc_mac_address(&pool, host_b_mac);
+    assert_eq!(read_host().await?.unwrap().data.serial_number, "LOOPBACK-B");
+    let allocation = db::resource_pool::find_value_in_pool(loopbacks, &pool, &claimed.parse()?)
+        .await?
+        .unwrap();
+    assert_eq!(
+        allocation.state,
+        ResourcePoolEntryState::Allocated {
+            owner: owner.clone(),
+            owner_type: OwnerType::Machine.to_string()
+        }
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(10), replace(free)).await??;
+    assert_eq!(
+        db::machine_interface_address::find_by_address(&pool, bmc_ip.parse()?)
+            .await?
+            .expect("committed BMC address")
+            .mac_address,
+        host_b_mac
+    );
+    assert_eq!(created(), 1.0);
+    assert_eq!(
+        read_host().await?.unwrap().data.serial_number,
+        "LOOPBACK-B-UPDATED"
+    );
+    assert_eq!(
+        db::expected_dpu_loopback_reservation::find_for_machine(&pool, host_b.parse()?).await?,
+        [model::expected_machine::DpuLoopbackReservation {
+            dpu_oob_net0_mac_address: dpu_b.parse()?,
+            loopback_ipv4: Some(free.parse()?),
+            loopback_ipv6: None,
+        }]
+    );
+    assert_eq!(
+        db::resource_pool::find_value_in_pool(loopbacks, &pool, &free.parse()?)
+            .await?
+            .unwrap()
+            .state,
+        ResourcePoolEntryState::Free
+    );
+    let allocations: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT value, owner_type, owner_id FROM resource_pool_allocations
+         WHERE pool_name = $1 AND value IN ($2, $3)",
+    )
+    .bind(loopbacks.name())
+    .bind(claimed)
+    .bind(free)
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        allocations,
+        [(claimed.into(), OwnerType::Machine.to_string(), owner)]
+    );
+    Ok(())
+}
+
+/// A partial create batch must report the lost address on the rejected item
+/// and still commit its independent peer.
+#[crate::sqlx_test]
+async fn dpu_loopback_reservation_batch_create_rechecks_owner_after_declaration_conflict(
+    pool: sqlx::PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use model::test_support::machine_snapshot::dpu_machine_id;
+
+    let env = create_test_env(pool.clone()).await;
+    let loopbacks = env.api.common_pools.ethernet.pool_loopback_ip.as_ref();
+    let claimed = "192.0.2.20";
+    let owner = dpu_machine_id(1).to_string();
+    let mut setup = pool.txn_begin().await?;
+    db::resource_pool::populate(loopbacks, &mut setup, vec![claimed.parse()?], false).await?;
+    setup.commit().await?;
+
+    let machine = |host: &str, serial: &str, dpu: Option<&str>| {
+        let mut machine = expected_machine_with_reservations(
+            host,
+            serial,
+            dpu.map(|mac| dpu_loopback_reservation(mac, Some(claimed), None))
+                .into_iter()
+                .collect(),
+        );
+        machine.id = Some(Uuid::new_v4().into());
+        machine
+    };
+    let old = "02:00:00:00:00:11";
+    env.api
+        .add_expected_machine(tonic::Request::new(machine(
+            old,
+            "OLD-HOST",
+            Some("02:00:00:00:01:11"),
+        )))
+        .await?;
+    let rejected = machine("02:00:00:00:00:13", "REJECTED", Some("02:00:00:00:01:13"));
+    let peer = machine("02:00:00:00:00:14", "ACCEPTED", None);
+    let create = env.api.create_expected_machines(tonic::Request::new(
+        rpc::forge::BatchExpectedMachineOperationRequest {
+            expected_machines: Some(ExpectedMachineList {
+                allow_delete_with_actual_inventory: false,
+                expected_machines: vec![rejected.clone(), peer.clone()],
+            }),
+            accept_partial_results: true,
+        },
+    ));
+    let response = finish_after_loopback_claim(
+        &pool,
+        loopbacks,
+        old.parse()?,
+        &owner,
+        claimed.parse()?,
+        create,
+    )
+    .await??
+    .into_inner();
+    let [refused, accepted] = response.results.as_slice() else {
+        panic!("expected one result per batch item: {:?}", response.results);
+    };
+    assert!(!refused.success && accepted.success, "{response:?}");
+    assert_eq!(refused.id, rejected.id);
+    assert!(
+        refused.error_message.as_deref().unwrap().contains(claimed),
+        "{refused:?}"
+    );
+    assert!(
+        db::expected_machine::find_by_bmc_mac_address(&pool, rejected.bmc_mac_address.parse()?)
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        db::expected_machine::find_by_bmc_mac_address(&pool, peer.bmc_mac_address.parse()?)
+            .await?
+            .unwrap()
+            .data
+            .serial_number,
+        peer.chassis_serial_number
+    );
+    Ok(())
 }
 
 /// Build a minimal model `ExpectedMachine` (as the `expected_machines.json`
@@ -5472,6 +6210,7 @@ async fn dpu_loopback_interface_update_compatibility(pool: sqlx::PgPool) {
         input.id = Some(Uuid::new_v4().into());
         env.api
             .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                allow_delete_with_actual_inventory: false,
                 expected_machines: vec![input.clone()],
             }))
             .await
@@ -5488,6 +6227,7 @@ async fn dpu_loopback_interface_update_compatibility(pool: sqlx::PgPool) {
                         .update_expected_machines(tonic::Request::new(
                             rpc::forge::BatchExpectedMachineOperationRequest {
                                 expected_machines: Some(ExpectedMachineList {
+                                    allow_delete_with_actual_inventory: false,
                                     expected_machines: vec![replacement],
                                 }),
                                 accept_partial_results: false,
@@ -5500,6 +6240,7 @@ async fn dpu_loopback_interface_update_compatibility(pool: sqlx::PgPool) {
                 }
                 Operation::ReplaceAll => api
                     .replace_all_expected_machines(tonic::Request::new(ExpectedMachineList {
+                        allow_delete_with_actual_inventory: false,
                         expected_machines: vec![replacement],
                     }))
                     .await
@@ -5509,6 +6250,7 @@ async fn dpu_loopback_interface_update_compatibility(pool: sqlx::PgPool) {
         let read = || async {
             env.api
                 .get_expected_machine(tonic::Request::new(ExpectedMachineRequest {
+                    allow_delete_with_actual_inventory: false,
                     bmc_mac_address: input.bmc_mac_address.clone(),
                     id: None,
                 }))

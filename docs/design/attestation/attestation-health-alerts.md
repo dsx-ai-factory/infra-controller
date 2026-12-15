@@ -101,11 +101,11 @@ A follow-up design handles the rest: typed failure reasons, the event-bus topic,
 | Scheduling     | The step that decides what to attest. It resolves the machine's hardware class, finds the profile for that class, matches the profile's selection against the attesters the BMC reports, and creates a job if any were selected. It always produces an outcome saying why it scheduled what it did (§5.5) |
 | Job            | One scheduling attempt. A job covers the attesters selected for one machine at one moment and carries its own ID |
 | Source         | The name a health report is stored under, such as `site-explorer` or `forge-dpu-agent`. A machine holds one report per source, and NICo merges them into the machine's overall health |
-| Failure alert  | `SpdmAttestationFailed`, raised once for each selected attester whose newest finished result counts as a failure (§5.3). It blocks tenant allocation (§5.2) |
+| Failure alert  | `SpdmAttestationFailed`, raised once for each selected attester whose newest finished result counts as a failure (§5.3). It blocks tenant allocation unless the machine has a standing waiver (§5.2) |
 | Coverage       | How much of what a profile asked for was actually attested, which is a separate question from whether it passed. It falls short when a profile applies but the attesters the BMC reports cannot satisfy it. A machine whose hardware class has no profile is instead called uncovered: no profile asks anything of it, so only an attester override can attest it (§5.5) |
 | Coverage alert | `AttestationNoAttesters` or `AttestationPolicyUnsatisfied`, raised when attestation did not cover what the profile asked for. A machine carries at most one, and it does not block allocation (§5.2) |
 | Consumer       | The layer above NICo that applies the site's policy and calls NICo back, for example to quarantine a machine |
-| Waiver         | An operator's decision to accept an attestation despite its result. #7664 provides one per job, which covers one machine's attesters for that attempt alone. A standing exception that outlives the attempt does not exist (§7) |
+| Waiver         | An operator's decision to accept an attestation despite its result. #7664 provides one per job, which covers one machine's attesters for that attempt alone. A standing waiver, which outlives the attempt, is defined in [attestation events](attestation-events.md) §4.2 |
 
 ## 3 How health alerts work before this phase
 
@@ -123,7 +123,7 @@ So an alert deliberately left unclassified shows its machine as unhealthy to all
 
 ## 4 How SPDM attestation works before this phase
 
-New attestation scheduling and controller work require `spdm.enabled`, which defaults to `false`. The job-scoped `FailAttestation` and `WaiveAttestation` overrides remain available for retained jobs while SPDM is disabled.
+New attestation scheduling and controller work require `spdm.enabled`, which defaults to `false`. While SPDM is disabled, `FailAttestation` and `WaiveAttestation` are refused.
 
 An operator writes attestation profiles keyed by hardware class, plus a reserved `any` profile that covers classes with no profile of their own.
 
@@ -221,7 +221,7 @@ An edited profile is the usual reason to trigger again, and per-attester schedul
 
 | Alert ID                       | Raised when                                         | Target                      | Classification       |
 | ------------------------------ | --------------------------------------------------- | --------------------------- | -------------------- |
-| `SpdmAttestationFailed`        | Each selected attester whose newest finished result counts as a failure (§5) | Attester ID | `PreventAllocations` |
+| `SpdmAttestationFailed`        | Each selected attester whose newest finished result counts as a failure (§5) | Attester ID | `PreventAllocations`, or none under a standing waiver ([attestation events](attestation-events.md) §4.2) |
 | `AttestationNoAttesters`       | `NoAttestersFound`                                  | Hardware class, if recorded | None                 |
 | `AttestationPolicyUnsatisfied` | `PartiallySatisfied` or `PolicyMatchedNothing`      | Hardware class, if recorded | None                 |
 
@@ -265,7 +265,7 @@ One failed attester, as stored in `machines.health_reports`. The other sources s
           "id": "SpdmAttestationFailed",
           "target": "HGX_ERoT_GPU_3",
           "in_alert_since": "2026-11-10T18:08:46.715149530Z",
-          "message": "Exceeded redfish retry limit while attempting to collect evidence (job 7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6)",
+          "message": "Exceeded redfish retry limit while attempting to collect evidence (job 7c3f1f0e-1d2a-4f7b-9a21-0b5e3c8d41a6, category Attester, reason RedfishRetriesExhausted)",
           "classifications": ["PreventAllocations"]
         }
       ]
@@ -428,19 +428,19 @@ Blocking allocation rarely matters in practice. A host that fails attestation al
 
 **A coverage alert still shows as unhealthy.** Such a machine is neither healthy nor unhealthy: nothing found a bad device, and nothing verified it either. Health reports have no third value for that, so the alert reads as unhealthy to a person while the machine stays allocatable. Raising no coverage alert where no profile applied (§5.5) is what keeps this from reaching a whole fleet.
 
-**Scheduling is gated by `spdm.enabled`.** The flag defaults to `false` and prevents new attestation scheduling through every path that schedules attestation when disabled. The existing job-scoped `FailAttestation` and `WaiveAttestation` overrides remain available while SPDM is disabled and can rebuild alerts for retained jobs.
+**Scheduling is gated by `spdm.enabled`.** The flag defaults to `false` and prevents new attestation scheduling through every path that schedules attestation when disabled. `FailAttestation` and `WaiveAttestation` are refused while SPDM is disabled.
 
 ## 7 Not in this phase
 
 These are known gaps, listed so nobody expects more from the **Health Alerts** column than it delivers.
 
-**There is no standing waiver.** #7664 lets an operator waive a job, which clears the alerts for that attempt's results on that machine. It does not carry forward: the next attestation writes rows with no override, so an attester that fails again is reported again. The other ways out are attesting that attester again and passing, or, for a profile-based selection, removing it from the profile, which affects every machine of that hardware class. A waiver that outlives one attempt is follow-up work.
+**This phase has no standing waiver.** #7664 lets an operator waive a job, which clears the alerts for that attempt's results on that machine. It does not carry forward: the next attestation writes rows with no override, so an attester that fails again is reported again. The other ways out are attesting that attester again and passing, or, for a profile-based selection, removing it from the profile, which affects every machine of that hardware class. A waiver that outlives one attempt is defined in [attestation events](attestation-events.md) §4.2.
 
-**Turning `spdm.enabled` off does not clear a failure alert.** The recovery handler can return a failed host to `Ready`. The allocation gate in `is_usable_as_instance` still checks stored alerts. With SPDM disabled, use `WaiveAttestation` on the retained job that supplies the affected attester's newest finished result. The RPC rebuilds the report and suppresses that failure if the attester remains selected. Re-enable SPDM before retrying attestation. Automatic alert cleanup when the flag is disabled is follow-up work.
+**Turning `spdm.enabled` off clears failure alerts at the next startup.** At startup with SPDM disabled, NICo deletes all attestation results and their history, and clears every standing waiver, scheduling decision, and `attestation` health alert. Failures then no longer block allocation.
 
-**Failure text stays unstructured.** Two very different failures read the same to software: a device whose evidence the verifier rejected, and a verifier NICo could not reach. A person can read the message and tell them apart. A program cannot match on it safely. Typed failure categories and reasons are follow-up work, and they can improve the message without changing the alert ID, target, or classification this phase establishes.
+**Failure text stays unstructured.** The message ends with the failure category and reason (see [attestation events](attestation-events.md) §3.1), but the text before them is free-form. Software should match on the category and reason, not the text.
 
-**An empty attestation alert list does not prove verification happened.** When the Redfish driver cannot read an attester's firmware version, the pipeline records that attester as `Passed` without fetching a certificate, collecting evidence, or calling the verifier. The default `libredfish` implementation answers that way for every component, so on a BMC with no vendor driver every selected attester passes this way and the outcome still says `Scheduled`. This phase reports those machines as healthy because that is what the pipeline decides. Changing it turns them into failures, which cannot ship before a standing waiver.
+**An unsupported firmware version fails the attester.** When the Redfish driver answers `NotSupported` for an attester's firmware version, the pipeline records `Failed` with the reason `FirmwareVersionUnavailable`. The default `libredfish` implementation answers that way for every component, so on a BMC with no vendor driver every selected attester fails. A standing waiver keeps such a machine allocatable.
 
 **Uncovered machines look the same in the column.** A machine whose class has no profile raises no coverage alert (§5.5), so it looks like one that attested everything. The stored decision and the scheduling metric answer that question instead.
 
@@ -482,7 +482,7 @@ Seven steps. All have landed.
 
 **The second migration keeps what the report reads.** Cleanup now also keeps each device's newest finished job, which a retry would otherwise leave unprotected.
 
-**Scheduling and controller-driven updates are gated by `spdm.enabled`.** The existing `FailAttestation` and `WaiveAttestation` RPCs are exceptions: they can rebuild alerts for retained jobs while SPDM is disabled. This does not change another health source’s behavior.
+**Scheduling and controller-driven updates are gated by `spdm.enabled`.** `FailAttestation` and `WaiveAttestation` are refused while SPDM is disabled. This does not change another health source’s behavior.
 
 ## 9 Testing
 

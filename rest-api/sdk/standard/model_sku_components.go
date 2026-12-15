@@ -31,8 +31,8 @@ type SkuComponents struct {
 	// Storage components
 	Storage []SkuStorage `json:"storage,omitempty"`
 	// Chassis component
-	Chassis *SkuChassis `json:"chassis,omitempty"`
-	// Read-only Ethernet device components reported by Core. Omit this property from REST mutation requests; null and an empty array are accepted for compatibility, while a non-empty array is rejected with HTTP 400.
+	Chassis NullableSkuChassis `json:"chassis,omitempty"`
+	// Read-only Ethernet device components reported by Core. Omit this property from REST mutation requests; an empty array is accepted for compatibility, while a non-empty array is rejected with HTTP 400.
 	EthernetDevices []SkuEthernetDevice `json:"ethernetDevices,omitempty"`
 	// Infiniband device components
 	InfinibandDevices []SkuInfinibandDevice `json:"infinibandDevices,omitempty"`
@@ -57,9 +57,9 @@ func NewSkuComponentsWithDefaults() *SkuComponents {
 	return &this
 }
 
-// GetCpus returns the Cpus field value if set, zero value otherwise.
+// GetCpus returns the Cpus field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetCpus() []SkuCpu {
-	if o == nil || IsNil(o.Cpus) {
+	if o == nil {
 		var ret []SkuCpu
 		return ret
 	}
@@ -89,9 +89,9 @@ func (o *SkuComponents) SetCpus(v []SkuCpu) {
 	o.Cpus = v
 }
 
-// GetGpus returns the Gpus field value if set, zero value otherwise.
+// GetGpus returns the Gpus field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetGpus() []SkuGpu {
-	if o == nil || IsNil(o.Gpus) {
+	if o == nil {
 		var ret []SkuGpu
 		return ret
 	}
@@ -121,9 +121,9 @@ func (o *SkuComponents) SetGpus(v []SkuGpu) {
 	o.Gpus = v
 }
 
-// GetMemory returns the Memory field value if set, zero value otherwise.
+// GetMemory returns the Memory field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetMemory() []SkuMemory {
-	if o == nil || IsNil(o.Memory) {
+	if o == nil {
 		var ret []SkuMemory
 		return ret
 	}
@@ -153,9 +153,9 @@ func (o *SkuComponents) SetMemory(v []SkuMemory) {
 	o.Memory = v
 }
 
-// GetStorage returns the Storage field value if set, zero value otherwise.
+// GetStorage returns the Storage field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetStorage() []SkuStorage {
-	if o == nil || IsNil(o.Storage) {
+	if o == nil {
 		var ret []SkuStorage
 		return ret
 	}
@@ -185,41 +185,52 @@ func (o *SkuComponents) SetStorage(v []SkuStorage) {
 	o.Storage = v
 }
 
-// GetChassis returns the Chassis field value if set, zero value otherwise.
+// GetChassis returns the Chassis field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetChassis() SkuChassis {
-	if o == nil || IsNil(o.Chassis) {
+	if o == nil || IsNil(o.Chassis.Get()) {
 		var ret SkuChassis
 		return ret
 	}
-	return *o.Chassis
+	return *o.Chassis.Get()
 }
 
 // GetChassisOk returns a tuple with the Chassis field value if set, nil otherwise
 // and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *SkuComponents) GetChassisOk() (*SkuChassis, bool) {
-	if o == nil || IsNil(o.Chassis) {
+	if o == nil {
 		return nil, false
 	}
-	return o.Chassis, true
+	return o.Chassis.Get(), o.Chassis.IsSet()
 }
 
 // HasChassis returns a boolean if a field has been set.
 func (o *SkuComponents) HasChassis() bool {
-	if o != nil && !IsNil(o.Chassis) {
+	if o != nil && o.Chassis.IsSet() {
 		return true
 	}
 
 	return false
 }
 
-// SetChassis gets a reference to the given SkuChassis and assigns it to the Chassis field.
+// SetChassis gets a reference to the given NullableSkuChassis and assigns it to the Chassis field.
 func (o *SkuComponents) SetChassis(v SkuChassis) {
-	o.Chassis = &v
+	o.Chassis.Set(&v)
 }
 
-// GetEthernetDevices returns the EthernetDevices field value if set, zero value otherwise.
+// SetChassisNil sets the value for Chassis to be an explicit nil
+func (o *SkuComponents) SetChassisNil() {
+	o.Chassis.Set(nil)
+}
+
+// UnsetChassis ensures that no value is present for Chassis, not even an explicit nil
+func (o *SkuComponents) UnsetChassis() {
+	o.Chassis.Unset()
+}
+
+// GetEthernetDevices returns the EthernetDevices field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetEthernetDevices() []SkuEthernetDevice {
-	if o == nil || IsNil(o.EthernetDevices) {
+	if o == nil {
 		var ret []SkuEthernetDevice
 		return ret
 	}
@@ -249,9 +260,9 @@ func (o *SkuComponents) SetEthernetDevices(v []SkuEthernetDevice) {
 	o.EthernetDevices = v
 }
 
-// GetInfinibandDevices returns the InfinibandDevices field value if set, zero value otherwise.
+// GetInfinibandDevices returns the InfinibandDevices field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SkuComponents) GetInfinibandDevices() []SkuInfinibandDevice {
-	if o == nil || IsNil(o.InfinibandDevices) {
+	if o == nil {
 		var ret []SkuInfinibandDevice
 		return ret
 	}
@@ -334,25 +345,25 @@ func (o SkuComponents) MarshalJSON() ([]byte, error) {
 
 func (o SkuComponents) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if !IsNil(o.Cpus) {
+	if o.Cpus != nil {
 		toSerialize["cpus"] = o.Cpus
 	}
-	if !IsNil(o.Gpus) {
+	if o.Gpus != nil {
 		toSerialize["gpus"] = o.Gpus
 	}
-	if !IsNil(o.Memory) {
+	if o.Memory != nil {
 		toSerialize["memory"] = o.Memory
 	}
-	if !IsNil(o.Storage) {
+	if o.Storage != nil {
 		toSerialize["storage"] = o.Storage
 	}
-	if !IsNil(o.Chassis) {
-		toSerialize["chassis"] = o.Chassis
+	if o.Chassis.IsSet() {
+		toSerialize["chassis"] = o.Chassis.Get()
 	}
-	if !IsNil(o.EthernetDevices) {
+	if o.EthernetDevices != nil {
 		toSerialize["ethernetDevices"] = o.EthernetDevices
 	}
-	if !IsNil(o.InfinibandDevices) {
+	if o.InfinibandDevices != nil {
 		toSerialize["infinibandDevices"] = o.InfinibandDevices
 	}
 	if o.Tpm.IsSet() {

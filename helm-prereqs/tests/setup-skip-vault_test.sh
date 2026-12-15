@@ -98,6 +98,8 @@ phases="$(extract_section "${SETUP_SH}" \
 # Phase 5 calls _vault_consumers, which setup.sh gets from the sourced preflight.sh.
 vault_consumers_fn="$(sed -n '/^_vault_consumers()/,/^}/p' "${PREFLIGHT_SH}")"
 [[ -n "${vault_consumers_fn}" ]] || fail "could not extract _vault_consumers from preflight.sh"
+# It calls the Deployment probe that preflight.sh sources from vault-consumers.sh.
+vault_consumers_fn="$(cat "${SCRIPT_DIR}/../vault-consumers.sh")"$'\n'"${vault_consumers_fn}"
 printf 'set -euo pipefail\n%s\n%s\n' "${vault_consumers_fn}" "${phases}" > "${TEST_TMP_DIR}/phases.sh"
 # Surface the retention decision for the assertions below.
 cat >> "${TEST_TMP_DIR}/phases.sh" <<'TRAILER'
@@ -111,6 +113,9 @@ cat > "${TEST_TMP_DIR}/bin/kubectl" <<'FAKE_KUBECTL'
 #!/usr/bin/env bash
 set -euo pipefail
 printf 'kubectl %s\n' "$*" >> "${TEST_CALLS}"
+deployment() { # $1 name, $2 pod spec
+    printf '{"metadata":{"name":"%s"},"spec":{"template":{"spec":%s}}}' "$1" "$2"
+}
 case "$*" in
     'apply '*' -f -') cat >/dev/null ;;
     *'get statefulset vault --ignore-not-found -o jsonpath={.metadata.generation} {.status.observedGeneration}') printf '1 1' ;;
@@ -139,15 +144,18 @@ case "$*" in
             absent) echo 'Error from server (NotFound): secrets "nico-vault-token" not found' >&2; exit 1 ;;
             error) echo 'Unable to connect to the server: dial tcp 192.0.2.10:6443: i/o timeout' >&2; exit 1 ;;
         esac ;;
-    'get deployments -n nico-system -o jsonpath={range .items[*]}'*)
-        # FAKE_CORE_ENV: the Deployments and their env names (vault: a renamed Core that
-        # references Vault; novault), none (absent), or a failed query (error).
+    'get deployments -n nico-system -o json')
+        # FAKE_CORE_ENV: the Deployments (vault: a renamed Core with the chart's Vault
+        # environment; novault), none (absent), or a failed query (error).
+        vault_pod='{"containers":[{"name":"nico-api","env":[{"name":"VAULT_TOKEN","valueFrom":{"secretKeyRef":{"name":"nico-vault-token","key":"token"}}},{"name":"VAULT_ADDR","valueFrom":{"configMapKeyRef":{"name":"vault-cluster-info","key":"VAULT_SERVICE"}}}]}]}'
+        plain_pod='{"containers":[{"name":"main","env":[{"name":"RUST_LOG","value":"info"}]}]}'
         case "${FAKE_CORE_ENV:-absent}" in
-            vault) printf 'carbide-api DATASTORE_USER,VAULT_ADDR,\nnico-bmc-proxy RUST_LOG,\n' ;;
-            novault) printf 'nico-api DATASTORE_USER,\n' ;;
-            absent) ;;
+            vault) items="$(deployment carbide-api "${vault_pod}"),$(deployment nico-bmc-proxy "${plain_pod}")" ;;
+            novault) items="$(deployment nico-api "${plain_pod}")" ;;
+            absent) items="" ;;
             error) echo 'Unable to connect to the server: dial tcp 192.0.2.10:6443: i/o timeout' >&2; exit 1 ;;
-        esac ;;
+        esac
+        printf '{"apiVersion":"v1","kind":"List","items":[%s]}\n' "${items}" ;;
     'get certificates.cert-manager.io -A -o jsonpath='*)
         # FAKE_CERTS: Certificates and their issuers (vault: Flow's SPIFFE certificate still
         # from vault-nico-issuer; none), no cert-manager CRDs (nocrd), or a failed query (error).
@@ -259,7 +267,7 @@ assert_not_called "nico-vault-approle-tokens"
 assert_not_called "get secret nico-vault-token"
 # No Deployment and no Vault-issued Certificate exists, so nothing needs the Vault
 # resources: nico-prereqs renders without them.
-assert_called "kubectl get deployments -n nico-system -o jsonpath={range .items[*]}"
+assert_called "kubectl get deployments -n nico-system -o json"
 assert_called "kubectl get certificates.cert-manager.io -A -o jsonpath="
 assert_called "helmfile sync -l name=nico-prereqs [NICO_PREREQS_VAULT_ENABLED=false APPROLE=unset/unset TOKEN=unset]"
 assert_not_called "vault.configJob.enabled"
@@ -538,6 +546,8 @@ grep -Fq 'fail "vaultroottoken in namespace vault holds an empty token' <<< "${g
 #    declines the deployment prompt with DPF off) shows them.
 # ---------------------------------------------------------------------------
 rms_block="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    fi')" || fail "could not extract the RMS command block"
+# The block ends at the Vault-free issuer pin, so it never runs the install.
+! grep -Fq '"${NICO_RMS_CMD[@]}"' <<< "${rms_block}" || fail "setup.sh no longer pins the RMS issuer under --skip-vault" "${rms_block}"
 core_block="$(extract_section "${SETUP_SH}" '    NICO_CORE_CMD=(' '    done')" || fail "could not extract the Core command block"
 flow_block="$(extract_section "${SETUP_SH}" 'NICO_FLOW_ARGS=(' 'fi')" || fail "could not extract the Flow arguments block"
 agent_block="$(extract_section "${SETUP_SH}" 'NICO_SITE_AGENT_ARGS=(' 'fi')" || fail "could not extract the site-agent arguments block"
@@ -556,8 +566,7 @@ build() { # $1 block, $2 array name, $3 INSTALL_VAULT; prints the array on one l
         NICO_CORE_IMAGE_NAME="${core_image_name}"
         NICO_FLOW_NAMESPACE=flow
         eval "$1"
-        local -n _built="$2"
-        printf '%s\n' "${_built[*]}"
+        eval "printf '%s\n' \"\${$2[*]}\"" # bash 3.2 has no namerefs
         [[ "$2" != NICO_CORE_CMD ]] || printf 'DISPLAY: %s\n' "${_NICO_CORE_CMD_DISPLAY}"
     )
 }
@@ -573,8 +582,23 @@ issuer_sets="--set global.certificate.issuerRef.name=site-issuer --set global.ce
 vault_free_core_sets="${issuer_sets} --set global.certificate.useCertManager=true --set global.certificate.useCertManagerUfm=true --set nico-api.vault.enabled=false"
 expect_command "RMS default" "${rms_block}" NICO_RMS_CMD true \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0" >/dev/null
+# Helm applies --set over -f, so the pin overrides a site copy of
+# values/rms.yaml that still names vault-nico-issuer. The default command
+# leaves the file in charge.
 expect_command "RMS --skip-vault" "${rms_block}" NICO_RMS_CMD false \
     "helm upgrade --install rack /charts/rms --namespace rack-manager -f /prereqs/values/rms.yaml --set namespace=rack-manager --set-string apiServer.image.repository=registry.example.com/rms --set-string global.image.tag=v0.8.0 --set certificates.issuerRef.name=site-issuer --set certificates.issuerRef.kind=ClusterIssuer --set certificates.issuerRef.group=cert-manager.io" >/dev/null
+# After the pin, no mode adds a certificates value on the command line, where
+# it would override values/rms.yaml.
+rms_install="$(extract_section "${SETUP_SH}" '    NICO_RMS_CMD=(' '    "${NICO_RMS_CMD[@]}"')" || fail "could not extract the RMS install block"
+! grep -Fq 'certificates.' <<< "${rms_install#"${rms_block}"}" || fail "setup.sh sets RMS certificate values outside the Vault-free issuer pin; values/rms.yaml owns them" "${rms_install}"
+# values/rms.yaml issues the RMS certificate from site-issuer and leaves
+# renewBefore empty: the Vault PKI role caps lifetimes at 720h, and a fixed
+# renewBefore at a capped lifetime re-issues the certificate without pause.
+rms_values="$(grep -v '^[[:space:]]*#' "${SCRIPT_DIR}/../values/rms.yaml")"
+grep -Fxq '    name: site-issuer' <<< "${rms_values}" || fail "values/rms.yaml must issue the RMS certificate from site-issuer"
+! grep -Fq 'vault-nico-issuer' <<< "${rms_values}" || fail "values/rms.yaml names vault-nico-issuer, whose PKI role caps the lifetime at 720h"
+[[ "$(grep -E '^[[:space:]]*renewBefore:' <<< "${rms_values}")" == '  renewBefore: ""' ]] \
+    || fail "values/rms.yaml must leave certificates.renewBefore empty and set it at no other scope"
 core_default="$(expect_command "Core default" "${core_block}" NICO_CORE_CMD true \
     "helm upgrade --install nico ./helm --namespace nico-system -f /values/core.yaml --set-string global.image.repository=registry.example.com/nico/nico --set-string global.image.tag=core-tag --timeout 600s --wait --set nico-api.dpf.rbacCreate=true")"
 ! grep -Fq "site-issuer" <<< "${core_default}" || fail "Core default: the manual command names site-issuer" "${core_default}"

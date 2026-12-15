@@ -43,38 +43,47 @@ func TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotationAsTenantIdentity
 func (dst *TenantIdentityConfigCreateOrUpdateRequest) UnmarshalJSON(data []byte) error {
 	var err error
 	match := 0
-	// try to unmarshal data into TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation
-	err = newStrictDecoder(data).Decode(&dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation)
-	if err == nil {
-		jsonTenantIdentityConfigCreateOrUpdateRequestWithKeyRotation, _ := json.Marshal(dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation)
-		if string(jsonTenantIdentityConfigCreateOrUpdateRequestWithKeyRotation) == "{}" { // empty struct
-			dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation = nil
-		} else {
-			if err = validator.Validate(dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation); err != nil {
+	// Match with unknown fields rejected first so variants that differ only by
+	// their properties stay distinct. When no variant matches, retry tolerating
+	// unknown fields so a property added by a newer server does not fail decoding.
+	for _, strict := range []bool{true, false} {
+		// try to unmarshal data into TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation
+		err = decodeOneOfVariant(data, &dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation, strict)
+		if err == nil {
+			jsonTenantIdentityConfigCreateOrUpdateRequestWithKeyRotation, _ := json.Marshal(dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation)
+			if string(jsonTenantIdentityConfigCreateOrUpdateRequestWithKeyRotation) == "{}" { // empty struct
 				dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation); err != nil {
+					dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation = nil
+				} else {
+					match++
+				}
 			}
-		}
-	} else {
-		dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation = nil
-	}
-
-	// try to unmarshal data into TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation
-	err = newStrictDecoder(data).Decode(&dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
-	if err == nil {
-		jsonTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation, _ := json.Marshal(dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
-		if string(jsonTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) == "{}" { // empty struct
-			dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation = nil
 		} else {
-			if err = validator.Validate(dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation); err != nil {
+			dst.TenantIdentityConfigCreateOrUpdateRequestWithKeyRotation = nil
+		}
+
+		// try to unmarshal data into TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation
+		err = decodeOneOfVariant(data, &dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation, strict)
+		if err == nil {
+			jsonTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation, _ := json.Marshal(dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation)
+			if string(jsonTenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation) == "{}" { // empty struct
 				dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation = nil
 			} else {
-				match++
+				if err = validator.Validate(dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation); err != nil {
+					dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation = nil
+				} else {
+					match++
+				}
 			}
+		} else {
+			dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation = nil
 		}
-	} else {
-		dst.TenantIdentityConfigCreateOrUpdateRequestWithoutKeyRotation = nil
+
+		if match > 0 {
+			break
+		}
 	}
 
 	if match > 1 { // more than 1 match

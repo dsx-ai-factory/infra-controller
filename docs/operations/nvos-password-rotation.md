@@ -1,4 +1,4 @@
-# NVOS Password Rotation <Badge intent="info">v2.0</Badge>
+# NVOS Password Rotation
 
 Use this workflow to publish the NVOS admin password for NVLink switches, monitor managed-switch convergence, and recover switches that do not reach the published target.
 

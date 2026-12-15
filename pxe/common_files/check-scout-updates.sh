@@ -43,18 +43,19 @@ then
 	exit 0
 fi
 
-# Get the last updated value for the main scout image.
-# Use the PXE URL from the kernel command line if available (supports
-# external hosts that can't resolve internal hostnames), otherwise fall
-# back to the default internal hostname.
-pxe_uri=$(sed 's/ /\n/g' /proc/cmdline | grep '^pxe_uri=' | cut -d'=' -f2)
-static_pxe_base_url=${pxe_uri:-http://carbide-static-pxe.forge}
-arch=$(uname -m)
-scout_url="${static_pxe_base_url}/public/blobs/internal/${arch}/scout.squashfs"
+# Match `scout-loader-rclocal`: another server can report a different
+# `Last-Modified` for the same image and cause an unnecessary reboot.
+if [ "$(grep -c 'newrootfs=' /proc/cmdline)" -eq 1 ]
+then
+    scout_url=$(cat /proc/cmdline | sed -e 's/.*newrootfs=//' -e 's/ .*//')
+else
+    arch=$(uname -m)
+    scout_url="http://carbide-static-pxe.forge/public/blobs/internal/${arch}/scout.squashfs"
+fi
 www_last_modified_str=$(curl -sf --max-time 30 --head "${scout_url}" 2>/dev/null | get_last_modified)
 if (( $? != 0 ))
 then
-	echo "Unable to query last-modified value for ${scout_url}"
+	echo "Unable to query last-modified value for the Scout image"
 	exit 1
 fi
 
