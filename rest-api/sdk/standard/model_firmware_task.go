@@ -51,10 +51,10 @@ type FirmwareTask struct {
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
 	// Whether the request asked to bypass the updater version check. The effect depends on backend support.
 	OverrideVersionCheck bool `json:"overrideVersionCheck"`
-	// Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null; the requested window does not establish whether the selected backend enforces it.
-	RequestedWindowStart NullableInt64 `json:"requestedWindowStart"`
-	// Recorded requested execution-window end in Unix seconds. Omitted or stored-zero bounds are null; the requested window does not establish whether the selected backend enforces it.
-	RequestedWindowEnd NullableInt64 `json:"requestedWindowEnd"`
+	// Requested execution window start as an RFC 3339 UTC timestamp, distinct from `started`. Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999. This value does not establish whether the selected backend enforces the window.
+	RequestedWindowStart NullableTime `json:"requestedWindowStart"`
+	// Requested execution window end as an RFC 3339 UTC timestamp, distinct from `started`. Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999. This value does not establish whether the selected backend enforces the window.
+	RequestedWindowEnd NullableTime `json:"requestedWindowEnd"`
 	// Context for a Flow `Waiting` task, or null for other statuses. A waiting task without supplied context has empty lists and `Unsupported`.
 	WaitingContext NullableFirmwareTaskWaitingContext `json:"waitingContext"`
 }
@@ -65,7 +65,7 @@ type _FirmwareTask FirmwareTask
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareTask(id string, rackId NullableString, operation FirmwareTaskOperation, targets []FirmwareTaskTargetGroup, targetsError NullableFirmwareReadError, status TaskStatus, created NullableTime, updated NullableTime, started NullableTime, requestedTargets NullableFirmwareRequestedTargets, subTargets []string, overrideReadinessCheck bool, overrideVersionCheck bool, requestedWindowStart NullableInt64, requestedWindowEnd NullableInt64, waitingContext NullableFirmwareTaskWaitingContext) *FirmwareTask {
+func NewFirmwareTask(id string, rackId NullableString, operation FirmwareTaskOperation, targets []FirmwareTaskTargetGroup, targetsError NullableFirmwareReadError, status TaskStatus, created NullableTime, updated NullableTime, started NullableTime, requestedTargets NullableFirmwareRequestedTargets, subTargets []string, overrideReadinessCheck bool, overrideVersionCheck bool, requestedWindowStart NullableTime, requestedWindowEnd NullableTime, waitingContext NullableFirmwareTaskWaitingContext) *FirmwareTask {
 	this := FirmwareTask{}
 	this.Id = id
 	this.RackId = rackId
@@ -420,10 +420,10 @@ func (o *FirmwareTask) SetOverrideVersionCheck(v bool) {
 }
 
 // GetRequestedWindowStart returns the RequestedWindowStart field value
-// If the value is explicit nil, the zero value for int64 will be returned
-func (o *FirmwareTask) GetRequestedWindowStart() int64 {
+// If the value is explicit nil, the zero value for time.Time will be returned
+func (o *FirmwareTask) GetRequestedWindowStart() time.Time {
 	if o == nil || o.RequestedWindowStart.Get() == nil {
-		var ret int64
+		var ret time.Time
 		return ret
 	}
 
@@ -433,7 +433,7 @@ func (o *FirmwareTask) GetRequestedWindowStart() int64 {
 // GetRequestedWindowStartOk returns a tuple with the RequestedWindowStart field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareTask) GetRequestedWindowStartOk() (*int64, bool) {
+func (o *FirmwareTask) GetRequestedWindowStartOk() (*time.Time, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -441,15 +441,15 @@ func (o *FirmwareTask) GetRequestedWindowStartOk() (*int64, bool) {
 }
 
 // SetRequestedWindowStart sets field value
-func (o *FirmwareTask) SetRequestedWindowStart(v int64) {
+func (o *FirmwareTask) SetRequestedWindowStart(v time.Time) {
 	o.RequestedWindowStart.Set(&v)
 }
 
 // GetRequestedWindowEnd returns the RequestedWindowEnd field value
-// If the value is explicit nil, the zero value for int64 will be returned
-func (o *FirmwareTask) GetRequestedWindowEnd() int64 {
+// If the value is explicit nil, the zero value for time.Time will be returned
+func (o *FirmwareTask) GetRequestedWindowEnd() time.Time {
 	if o == nil || o.RequestedWindowEnd.Get() == nil {
-		var ret int64
+		var ret time.Time
 		return ret
 	}
 
@@ -459,7 +459,7 @@ func (o *FirmwareTask) GetRequestedWindowEnd() int64 {
 // GetRequestedWindowEndOk returns a tuple with the RequestedWindowEnd field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareTask) GetRequestedWindowEndOk() (*int64, bool) {
+func (o *FirmwareTask) GetRequestedWindowEndOk() (*time.Time, bool) {
 	if o == nil {
 		return nil, false
 	}
@@ -467,7 +467,7 @@ func (o *FirmwareTask) GetRequestedWindowEndOk() (*int64, bool) {
 }
 
 // SetRequestedWindowEnd sets field value
-func (o *FirmwareTask) SetRequestedWindowEnd(v int64) {
+func (o *FirmwareTask) SetRequestedWindowEnd(v time.Time) {
 	o.RequestedWindowEnd.Set(&v)
 }
 

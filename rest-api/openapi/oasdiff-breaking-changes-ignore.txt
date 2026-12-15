@@ -1225,3 +1225,5 @@ API PATCH /v2/org/{org}/nico/expected-machine/batch added the new `Preserved` en
 API POST /v2/org/{org}/nico/expected-machine/batch added the new `Preserved` enum value to the `items/interfaces/items/ipAllocation` response property for the response status `201`
 API GET /v2/org/{org}/nico/expected-machine/{expectedMachineId} added the new `Preserved` enum value to the `interfaces/items/ipAllocation` response property for the response status `200`
 API PATCH /v2/org/{org}/nico/expected-machine/{expectedMachineId} added the new `Preserved` enum value to the `interfaces/items/ipAllocation` response property for the response status `200`
+API GET /v2/org/{org}/nico/tray/{id}/firmware the `operations/tasks/items/requestedWindowEnd` response's property `type/format` changed from `integer, null/int64` to `string, null/date-time` for status `200`
+API GET /v2/org/{org}/nico/tray/{id}/firmware the `operations/tasks/items/requestedWindowStart` response's property `type/format` changed from `integer, null/int64` to `string, null/date-time` for status `200`

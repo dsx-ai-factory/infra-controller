@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -97,10 +98,14 @@ func TestGetTrayFirmwareStateHandler_Handle(t *testing.T) {
 	// discard inventory while the other sections remain independently available.
 	populated := proto.Clone(partial).(*flowv1.GetTrayFirmwareDetailsResponse)
 	populated.Details.Actual = &flowv1.FirmwareActualDetails{Result: &flowv1.FirmwareActualDetails_Value{Value: &corev1.ComponentFirmwareInstalled{
+		Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_REDFISH),
 		Result: &corev1.ComponentFirmwareInstalled_Inventory{Inventory: &corev1.ComponentFirmwareInventory{Entries: []*corev1.ComponentFirmwareInventoryEntry{{
 			Result: &corev1.ComponentFirmwareInventoryEntry_Component{Component: &corev1.ComponentFirmwareInstalledComponent{Version: cutil.GetPtr("installed-24.09")}},
 		}}}},
 	}}}
+	// Include a requested bound to prove the handler preserves its timestamp conversion.
+	populated.Details.Operations.Tasks.Entries[0].StartTime = cutil.GetPtr(int64(400))
+
 	// Flow can resolve a MAC and its rack before Core has a managed component ID.
 	unlinked := &flowv1.GetTrayFirmwareDetailsResponse{Details: &flowv1.TrayFirmwareDetails{
 		ComponentType: flowv1.ComponentType_COMPONENT_TYPE_NVSWITCH, RackExternalId: &rackID,
@@ -156,9 +161,12 @@ func TestGetTrayFirmwareStateHandler_Handle(t *testing.T) {
 		// Installed evidence must survive composition, not just its leaf converter.
 		{name: "populated inventory", user: provider, org: org, siteID: site.ID.String(), dispatch: true, response: populated, status: http.StatusOK, check: func(t *testing.T, response model.APITrayFirmwareState) {
 			assert.Nil(t, response.Actual.Error)
+			assert.Equal(t, cutil.GetPtr[model.APIFirmwareSource]("Redfish"), response.Actual.Source)
 			require.Len(t, response.Actual.Entries, 1)
 			require.NotNil(t, response.Actual.Entries[0].Component)
 			assert.Equal(t, cutil.GetPtr("installed-24.09"), response.Actual.Entries[0].Component.Version)
+			require.Len(t, response.Operations.Tasks, 1)
+			assert.Equal(t, cutil.GetPtr(time.Unix(400, 0).UTC()), response.Operations.Tasks[0].RequestedWindowStart)
 		}},
 		// Echo preserves escaped colons in RawPath; Flow needs the decoded MAC.
 		{name: "encoded MAC selector", user: provider, org: org, siteID: site.ID.String(), selector: "d8%3Aab%3Acd%3Aef%3A00%3A01", expectedSelector: "d8:ab:cd:ef:00:01", dispatch: true, response: unlinked, status: http.StatusOK, check: func(t *testing.T, response model.APITrayFirmwareState) {

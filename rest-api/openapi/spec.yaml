@@ -31943,6 +31943,7 @@ components:
         type: NVSwitch
         rackId: rack-01
         actual:
+          source: null
           observed: null
           entries: []
           error: NotLinked
@@ -31965,8 +31966,14 @@ components:
       type: object
       description: Live firmware inventory. Individual member failures remain alongside healthy members.
         Reported versions do not establish active or staged image choice, or update completion.
-      required: [observed, entries, error]
+      required: [source, observed, entries, error]
       properties:
+        source:
+          oneOf:
+            - $ref: '#/components/schemas/FirmwareSource'
+            - type: 'null'
+          description: Selected hardware reader, including when preparation or collection fails. Null before reader selection
+            or when the source is unavailable or unrecognized.
         observed:
           type: [string, 'null']
           format: date-time
@@ -31983,6 +31990,7 @@ components:
             - type: 'null'
           description: Collection read failure, or null on success. Individual member failures remain in entries.
       example:
+        source: Redfish
         observed: '2026-11-30T18:00:02Z'
         entries:
           - inventoryId: BMC_Firmware
@@ -31992,6 +32000,12 @@ components:
             component: null
             error: ReadFailed
         error: null
+    FirmwareSource:
+      title: FirmwareSource
+      type: string
+      description: Hardware reader selected for installed firmware. Selection does not establish that a hardware call was made.
+      enum: [Redfish, RMS]
+      example: Redfish
     FirmwareInventoryEntry:
       title: FirmwareInventoryEntry
       type: object
@@ -32408,8 +32422,8 @@ components:
     FirmwareCurrentWork:
       title: FirmwareCurrentWork
       type: object
-      description: Recorded controller target and job handles. A saved handle does not prove that the backend is executing
-        it.
+      description: Recorded controller target, job handle, and start time. A saved handle does not prove that the backend is
+        executing it.
       required:
       - target
       - jobId
@@ -32575,7 +32589,7 @@ components:
     FirmwareNVOSTarget:
       title: FirmwareNVOSTarget
       type: object
-      description: Recorded NVOS system-image target, independent of password recovery.
+      description: Recorded NVOS system-image target.
       required:
       - objectId
       - version
@@ -32746,18 +32760,20 @@ components:
           description: Whether the request asked to bypass the updater version check. The effect depends on backend support.
         requestedWindowStart:
           type:
-          - integer
+          - string
           - 'null'
-          description: Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null;
-            the requested window does not establish whether the selected backend enforces it.
-          format: int64
+          description: Requested execution window start as an RFC 3339 UTC timestamp, distinct from `started`.
+            Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999.
+            This value does not establish whether the selected backend enforces the window.
+          format: date-time
         requestedWindowEnd:
           type:
-          - integer
+          - string
           - 'null'
-          description: Recorded requested execution-window end in Unix seconds. Omitted or stored-zero bounds are null;
-            the requested window does not establish whether the selected backend enforces it.
-          format: int64
+          description: Requested execution window end as an RFC 3339 UTC timestamp, distinct from `started`.
+            Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999.
+            This value does not establish whether the selected backend enforces the window.
+          format: date-time
         waitingContext:
           oneOf:
           - $ref: '#/components/schemas/FirmwareTaskWaitingContext'
@@ -32786,8 +32802,8 @@ components:
         - BMC
         overrideReadinessCheck: false
         overrideVersionCheck: false
-        requestedWindowStart: null
-        requestedWindowEnd: null
+        requestedWindowStart: '2026-12-03T18:05:00Z'
+        requestedWindowEnd: '2026-12-03T18:35:00Z'
         waitingContext:
           activeConflicts:
           - id: aaaaaaaa-1111-4111-8111-111111111111
