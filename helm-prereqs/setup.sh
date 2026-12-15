@@ -2126,8 +2126,7 @@ fi
 #     :8801 with component-manager backends set to rms; this phase provides
 #     that server. Needs nico-pg-cluster + ESO (5: the rms database, user, and
 #     rms-db-eso sync are created by nico-prereqs when NICO_INSTALL_RMS=true)
-#     and a ClusterIssuer for the mTLS certificate: vault-nico-issuer (5), or
-#     site-issuer (2) when Vault is skipped.
+#     and the site-issuer ClusterIssuer (2) for the mTLS certificate.
 #     Runs before Core (6) only so rack operations work as soon as Core is up;
 #     Core's RMS client is lazy and tolerates RMS arriving later.
 # ---------------------------------------------------------------------------
@@ -2213,12 +2212,11 @@ if "${INSTALL_RMS}"; then
         --set-string "apiServer.image.repository=${NICO_RMS_IMAGE_REPO}"
         --set-string "global.image.tag=${NICO_RMS_IMAGE_TAG}"
     )
-    # values/rms.yaml names vault-nico-issuer; without Vault the cert-manager
-    # CA ClusterIssuer site-issuer (phase 2) signs rms-api-server-certificate,
-    # pinned with its kind and group like the Core, Flow, and site-agent issuers.
-    _RMS_ISSUER="vault-nico-issuer"
+    # values/rms.yaml names site-issuer (phase 2). Without Vault, pin it with
+    # its kind and group like the Core, Flow, and site-agent issuers, so a
+    # site copy of the file that still names vault-nico-issuer keeps working.
+    _RMS_ISSUER="site-issuer"
     if ! "${INSTALL_VAULT}"; then
-        _RMS_ISSUER="site-issuer"
         NICO_RMS_CMD+=(
             --set "certificates.issuerRef.name=${_RMS_ISSUER}"
             --set "certificates.issuerRef.kind=ClusterIssuer"
@@ -2239,10 +2237,8 @@ if "${INSTALL_RMS}"; then
         -n "${_RMS_NS}" --timeout=180s
 
     # The RMS binary refuses to start unless ca.crt is present in the TLS
-    # Secret (it is the client-CA for mTLS). cert-manager's Vault issuer does
-    # not populate ca.crt under every role/chain configuration (the CA issuer
-    # always does), so verify it here with a targeted message rather than
-    # letting the pod crashloop.
+    # Secret (it is the client-CA for mTLS), so verify it here with a targeted
+    # message rather than letting the pod crashloop.
     if [[ -z "$(kubectl get secret rms-api-server-certificate \
             -n "${_RMS_NS}" -o jsonpath='{.data.ca\.crt}' 2>/dev/null)" ]]; then
         echo "Error: the issued Secret rms-api-server-certificate has no ca.crt."
