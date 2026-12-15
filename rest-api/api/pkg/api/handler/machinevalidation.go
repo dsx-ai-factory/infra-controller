@@ -835,9 +835,10 @@ func NewGetMachineValidationResultsHandler(dbSession *cdb.Session, tc tclient.Cl
 // @Security ApiKeyAuth
 // @Param org path string true "Name of NGC organization"
 // @Param machineId path string true "ID of Machine"
-// @Param validationId query string false "ID of one validation run"
+// @Param validationId path string false "ID of Machine validation run"
 // @Success 200 {object} []model.APIMachineValidationResult
 // @Router /v2/org/{org}/nico/machine/{machineId}/validation/result [get]
+// @Router /v2/org/{org}/nico/machine/{machineId}/validation/{validationId}/result [get]
 func (handler GetMachineValidationResultsHandler) Handle(c echo.Context) error {
 	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineValidationResult", "Get", c)
 	if handlerSpan != nil {
@@ -877,12 +878,12 @@ func (handler GetMachineValidationResultsHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, apiError.Code, apiError.Message, apiError.Data)
 	}
 
-	validationID := c.QueryParam("validationId")
+	validationID := c.Param("validationId")
 	if validationID != "" {
 		_, err = uuid.Parse(validationID)
 		if err != nil {
-			logger.Warn().Err(err).Msg("error parsing validationId in query into uuid")
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid validationId in query parameter", nil)
+			logger.Warn().Err(err).Msg("error parsing Validation ID in URL into UUID")
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Invalid Validation ID in URL", nil)
 		}
 	}
 

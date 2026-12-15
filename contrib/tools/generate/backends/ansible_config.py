@@ -274,6 +274,7 @@ TAG_TO_MODULE = {
 # Paths to skip (sub-resources, status-history, special endpoints that don't
 # map to a standalone module)
 SKIP_PATHS = {
+    '/v2/org/{org}/nico/machine/{machineId}/validation/{validationId}/result',
     # Standard OIDC/PKI discovery endpoints — read-only, not Ansible-manageable resources
     '/v2/org/{org}/nico/site/{siteID}/.well-known/jwks.json',
     '/v2/org/{org}/nico/site/{siteID}/.well-known/openid-configuration',

@@ -1696,6 +1696,7 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "machine DPU reprovision", path: []string{"machine", "dpu", "reprovision"}},
 		{name: "machine validation results", path: []string{"machine", "validation", "results", "list"}},
 		{name: "machine validation runs", path: []string{"machine", "validation", "runs", "list"}},
+		{name: "machine validation run results", path: []string{"machine", "validation", "runs", "results"}},
 		{name: "machine validation start", path: []string{"machine", "validation", "start"}},
 		{name: "rack health report delete", path: []string{"rack", "health-report", "delete"}},
 		{name: "rack health report list", path: []string{"rack", "health-report", "list"}},

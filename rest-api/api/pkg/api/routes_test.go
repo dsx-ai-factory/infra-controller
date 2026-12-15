@@ -65,7 +65,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"expected-rack-group":       8,
 		"expected-switch":           7,
 		"instance-type":             5,
-		"machine":                   23,
+		"machine":                   24,
 		"allocation":                6,
 		"subnet":                    5,
 		"machine-instance-type":     3,
@@ -284,6 +284,7 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPost, machineAdminPath+"/validation/run")
 			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/validation/run")
 			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/validation/result")
+			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/validation/:validationId/result")
 
 			siteMachineValidationPath := "/org/:orgName/" + cfg.GetAPIName() + "/site/:siteID/machine-validation/machine/:machineID"
 			assertRouteExists(t, got, http.MethodGet, siteMachineValidationPath+"/runs")

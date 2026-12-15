@@ -930,7 +930,7 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 			scpClient:      scpClientWithTimeout,
 		},
 		{
-			name:           "error when validationId is not a UUID",
+			name:           "error when Validation ID is not a UUID",
 			reqOrgName:     ipOrg1,
 			machineID:      machine.ID,
 			validationID:   "not-a-uuid",
@@ -940,7 +940,7 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 			scpClient:      scpClient,
 		},
 		{
-			name:           "validationId selects one run",
+			name:           "Validation ID selects one run",
 			reqOrgName:     ipOrg1,
 			machineID:      machine.ID,
 			validationID:   validationID,
@@ -1004,7 +1004,7 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 			scp.IDClientMap[site.ID.String()] = tc.scpClient
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodGet, "/?validationId="+tc.validationID, nil)
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -1013,8 +1013,8 @@ func TestGetMachineValidationResultsHandler(t *testing.T) {
 				ec.SetParamNames("orgName", "siteID", "machineID")
 				ec.SetParamValues(tc.reqOrgName, tc.siteID, tc.machineID)
 			} else {
-				ec.SetParamNames("orgName", "id")
-				ec.SetParamValues(tc.reqOrgName, tc.machineID)
+				ec.SetParamNames("orgName", "id", "validationId")
+				ec.SetParamValues(tc.reqOrgName, tc.machineID, tc.validationID)
 			}
 			if tc.user != nil {
 				ec.Set("user", tc.user)

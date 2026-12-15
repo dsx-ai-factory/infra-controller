@@ -223,6 +223,7 @@ var commandPathReplacements = map[string][]string{
 	"factory-reset-nvlink-domain":        {"domain", "nvlink", "factory-reset"},
 	"get-all-machine-validation-results": {"machine", "validation", "results", "list"},
 	"get-all-machine-validation-runs":    {"machine", "validation", "runs", "list"},
+	"get-machine-validation-run-results": {"machine", "validation", "runs", "results"},
 	"reprovision-machine-dpu":            {"machine", "dpu", "reprovision"},
 	"reset-machine-bmc":                  {"machine", "bmc", "reset"},
 	"start-machine-validation":           {"machine", "validation", "start"},

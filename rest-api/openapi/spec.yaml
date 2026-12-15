@@ -13979,13 +13979,6 @@ paths:
       summary: Retrieve Machine validation results
       tags:
         - Machine
-      parameters:
-        - schema:
-            type: string
-            format: uuid
-          in: query
-          name: validationId
-          description: ID of one validation run to retrieve results for. Without it, the results of every run are returned.
       responses:
         '200':
           description: Machine validation results
@@ -14009,6 +14002,56 @@ paths:
         - validation
       description: |-
         Retrieve validation results for a specific Machine.
+
+        Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/machine/{machineId}/validation/{validationId}/result':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: machineId
+        in: path
+        required: true
+        description: ID of the Machine
+      - schema:
+          type: string
+          format: uuid
+        name: validationId
+        in: path
+        required: true
+        description: ID of the Machine validation run
+    get:
+      summary: Retrieve results of one Machine validation run
+      tags:
+        - Machine
+      responses:
+        '200':
+          description: Results of the Machine validation run
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MachineValidationResult'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+      operationId: get-machine-validation-run-results
+      x-fern-sdk-group-name:
+        - machine
+        - validation
+      description: |-
+        Retrieve the results of one validation run for a specific Machine.
 
         Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
   '/v2/org/{org}/nico/machine/{machineId}/status-history':
