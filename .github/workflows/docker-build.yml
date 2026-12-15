@@ -187,10 +187,35 @@ jobs:
           username: ${{ secrets.NICO_SOURCE_REGISTRY_USERNAME || secrets.NVCR_USERNAME }}
           token: ${{ secrets.NICO_SOURCE_REGISTRY_TOKEN || secrets.NVCR_TOKEN }}
 
+      - name: Prepare same-host mirror base images
+        id: mirror-bases
+        if: ${{ github.repository != 'dsx-ai-factory/infra-controller' && inputs.source_registry_host == steps.registry-host.outputs.host && (inputs.target_prebuild_login || (inputs.push && contains(inputs.platforms, ','))) }}
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+          DIRECT_PUSH: ${{ inputs.push && contains(inputs.platforms, ',') }}
+        run: bash .github/ci/prepare-mirror-base-contexts.sh
+
+      - name: Set up ORAS for mixed-namespace pulls
+        if: steps.mirror-bases.outputs.directory != ''
+        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        with:
+          version: 1.4.0
+
+      - name: Copy source bases before switching registry accounts
+        if: steps.mirror-bases.outputs.directory != ''
+        env:
+          CONTEXTS: ${{ steps.mirror-bases.outputs.directory }}
+        run: |
+          set -euo pipefail
+          while read -r ref layout; do
+            oras cp --to-oci-layout "$ref" "$layout:base"
+          done < "$CONTEXTS/sources"
+
       # needed when this run rebuilt base containers (their refs point at the
       # target) and for multi-platform builds that push from the build step
       - name: Login to target registry (pre-build)
-        if: ${{ (inputs.target_prebuild_login && inputs.source_registry_host != '') || (inputs.push && (contains(inputs.platforms, ',') || github.repository == 'dsx-ai-factory/infra-controller')) }}
+        if: ${{ steps.mirror-bases.outputs.target_login != 'false' && ((inputs.target_prebuild_login && inputs.source_registry_host != '') || (inputs.push && (contains(inputs.platforms, ',') || github.repository == 'dsx-ai-factory/infra-controller'))) }}
         uses: ./.github/actions/docker-auth
         with:
           registry: ${{ steps.registry-host.outputs.host }}
@@ -275,7 +300,7 @@ jobs:
       - name: Parse build arguments
         id: parse-args
         env:
-          BUILD_ARGS: ${{ inputs.build_args }}
+          BUILD_ARGS: ${{ steps.mirror-bases.outputs.build_args || inputs.build_args }}
         run: |
           # Convert JSON to docker build-arg format
           if [ "${BUILD_ARGS}" != "{}" ] && [ -n "${BUILD_ARGS}" ]; then
@@ -333,7 +358,9 @@ jobs:
           cache-from: ${{ inputs.cache && format('type=gha,scope={0}', steps.cache.outputs.scope) || '' }}
           cache-to: ${{ inputs.cache && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope={0}', steps.cache.outputs.scope) || '' }}
           # Replaces the empty `sccache-seed` stage with the restored directory.
-          build-contexts: ${{ inputs.sccache_scope != '' && format('sccache-seed={0}', steps.sccache-dir.outputs.dir) || '' }}
+          build-contexts: |
+            ${{ inputs.sccache_scope != '' && format('sccache-seed={0}', steps.sccache-dir.outputs.dir) || '' }}
+            ${{ steps.mirror-bases.outputs.contexts }}
 
       # Only main saves, like the other sccache entries: other refs can read
       # main's entry but not each other's. A run whose Cargo.lock matches the
@@ -375,10 +402,17 @@ jobs:
           context: ${{ inputs.context_path }}
           file: ${{ inputs.dockerfile_path }}
           platforms: ${{ inputs.platforms }}
+          build-contexts: ${{ steps.mirror-bases.outputs.contexts }}
           target: sccache-export
           build-args: ${{ steps.parse-args.outputs.build_args }}
           outputs: type=local,dest=${{ steps.sccache-dir.outputs.dir }}
           provenance: false
+
+      - name: Remove staged mirror contexts
+        if: always() && steps.mirror-bases.outputs.directory != ''
+        env:
+          CONTEXTS: ${{ steps.mirror-bases.outputs.directory }}
+        run: rm -rf -- "$CONTEXTS"
 
       - name: Save sccache
         if: steps.sccache-export.outcome == 'success'

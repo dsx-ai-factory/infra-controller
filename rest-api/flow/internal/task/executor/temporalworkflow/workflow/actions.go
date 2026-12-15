@@ -904,10 +904,10 @@ const maxConsecutiveFailureDuration = 5 * time.Minute
 
 // executeWaitDecommissionedAction polls GetDecommissionStatus until all
 // components reach terminal state. The terminal value is "Decommissioning/Decommissioned".
-// Ready and the managed-host maintenance
-// states are pending because Core records the request before its controller
-// transitions the host; states beginning with "Decommissioning/" are also in
-// progress. Any other non-terminal state is a hard failure.
+// Ready, managed-host maintenance and NIC firmware states are pending because
+// Core records the request before its controller can safely transition the host;
+// states beginning with "Decommissioning/" are also in progress. Any other
+// non-terminal state is a hard failure.
 //
 // Consecutive GetDecommissionStatus errors are tracked by elapsed time; after
 // maxConsecutiveFailureDuration the loop aborts rather than spinning until the
@@ -1049,10 +1049,11 @@ func evaluateDecommissionResult(result *activity.GetDecommissionStatusResult) (b
 		switch {
 		case state == "Decommissioned", state == "Decommissioning/Decommissioned":
 			// Terminal success — keep scanning.
-		case state == "Ready", strings.HasPrefix(state, "Maintenance("):
+		case state == "Ready", strings.HasPrefix(state, "Maintenance("), strings.HasPrefix(state, "NicFirmwareUpdating/"):
 			// Core commits decommission_requested before its asynchronous
 			// controller transitions the managed host out of Ready. A pending
-			// maintenance request takes precedence without clearing that flag.
+			// maintenance request or active NIC firmware recovery delays that
+			// transition without clearing the request.
 			log.Debug().
 				Str("component_id", componentID).
 				Str("state", state).

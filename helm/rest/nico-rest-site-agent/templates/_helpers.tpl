@@ -46,3 +46,12 @@ Gi, of at most nine digits, and the result is at least 1 MiB.
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+The SPIFFE workload identity the bootstrap hook presents to Site Manager. The
+trust domain default matches the one nico-rest-site-manager derives its
+allowlist with, so the two agree without either chart seeing the other.
+*/}}
+{{- define "nico-rest-site-agent.bootstrapIdentity" -}}
+{{- default (printf "spiffe://%s/%s/sa/%s-bootstrap" (default "nico.local" (.Values.global.spiffe | default dict).trustDomain) (include "nico-rest-site-agent.namespace" .) (include "nico-rest-site-agent.name" .)) .Values.bootstrap.clientCertificate.spiffeID -}}
+{{- end -}}

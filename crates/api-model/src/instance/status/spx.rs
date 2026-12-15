@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::spx::SpxPartitionId;
+use carbide_uuid::spx::{NULL_SPX_PARTITION_ID, SpxPartitionId};
 use config_version::Versioned;
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +62,13 @@ impl InstanceSpxStatus {
             let mac_addr = cfg.mac_address.as_deref().unwrap_or_default();
             let status = match obs_by_mac_address.get(mac_addr) {
                 Some(obs) => {
-                    if cfg.spx_partition_id != obs.partition_id.unwrap_or_default() {
+                    // A partition-bound card reports the instance's SPX config
+                    // version; a report of an older version predates the current
+                    // config even when its partition still matches.
+                    if cfg.spx_partition_id != obs.partition_id.unwrap_or_default()
+                        || (cfg.spx_partition_id != NULL_SPX_PARTITION_ID
+                            && obs.config_version != Some(config.version))
+                    {
                         configs_synced = SyncState::Pending;
                     }
                     InstanceSpxAttachmentStatus {
@@ -146,4 +152,68 @@ pub struct SpxAttachmentVfStatus {
 pub struct SpxAttachmentOvsStatus {
     pub bridge_name: String,
     pub ovn_network_name: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use carbide_test_support::value_scenarios;
+    use chrono::Utc;
+    use config_version::ConfigVersion;
+
+    use super::*;
+    use crate::instance::config::spx::InstanceSpxAttachment;
+    use crate::machine::spx::MachineSpxAttachmentStatusObservation;
+
+    const MAC: &str = "02:00:00:00:00:01";
+
+    #[test]
+    fn partition_bound_attachment_is_synced_only_at_the_current_revision() {
+        let partition = SpxPartitionId::new();
+        let other_partition = SpxPartitionId::new();
+        let current = ConfigVersion::new(2);
+        let previous = ConfigVersion::new(1);
+        let config = InstanceSpxConfig {
+            spx_attachments: vec![InstanceSpxAttachment {
+                device: "spx".to_string(),
+                device_instance: 0,
+                mac_address: Some(MAC.to_string()),
+                spx_partition_id: partition,
+                attachment_type: SpxAttachmentType::Physical,
+                attachment_vf: None,
+                attachment_ovs: None,
+            }],
+        };
+
+        value_scenarios!(run = |(partition_id, config_version)| {
+            let observation = MachineSpxStatusObservation {
+                spx_attachments: vec![MachineSpxAttachmentStatusObservation {
+                    mac_address: MAC.parse().unwrap(),
+                    partition_id: Some(partition_id),
+                    config_version,
+                    attachment_type: Some(SpxAttachmentType::Physical),
+                    virtual_function_id: None,
+                    observed_at: Utc::now(),
+                }],
+                observed_at: Utc::now(),
+            };
+            InstanceSpxStatus::from_config_and_observation(
+                Versioned::new(&config, current),
+                Some(&observation),
+            )
+            .configs_synced
+        };
+            "card reported the current revision in the configured partition" {
+                (partition, Some(current)) => SyncState::Synced,
+            }
+            "card still reports the revision before a partial attachment removal" {
+                (partition, Some(previous)) => SyncState::Pending,
+            }
+            "card reported no revision" {
+                (partition, None) => SyncState::Pending,
+            }
+            "card reported the current revision in another partition" {
+                (other_partition, Some(current)) => SyncState::Pending,
+            }
+        );
+    }
 }

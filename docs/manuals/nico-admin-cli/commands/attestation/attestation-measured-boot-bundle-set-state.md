@@ -11,13 +11,15 @@ state for a bundle.
 
 ```text
 nico-admin-cli attestation measured-boot bundle set-state
-[--is-id] [--is-name] [--extended] [--sort-by]
+[--is-id] [--is-name] [--extended]
 [-h|--help] <IDENTIFIER> <STATE>
 ```
 
 ## DESCRIPTION
 
-Set a new state for a bundle.
+Change the state of a bundle. In JSON and YAML, --extended adds
+value_id, bundle_id, and the creation timestamp (ts) to each bundle
+value.
 
 ## OPTIONS
 
@@ -31,21 +33,7 @@ Explicitly say the identifier is a bundle name.
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

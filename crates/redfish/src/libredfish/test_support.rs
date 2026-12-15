@@ -114,6 +114,9 @@ struct RedfishSimState {
     /// (perfectly in sync); tests set it to simulate a BMC clock that is out of
     /// sync to exercise the time-sync reset/retry path.
     bmc_time_offset_seconds: i64,
+    /// Explicit log responses let tests exercise restart verification without
+    /// changing the default unsupported behavior of unrelated fixtures.
+    bmc_event_log: Option<Vec<libredfish::model::sel::LogEntry>>,
     /// When enabled, powered-off hosts report the stable BlueField-3
     /// StandbyOffline state as `Paused`.
     paused_when_off: bool,
@@ -640,6 +643,13 @@ impl RedfishSim {
         self.state.lock().unwrap().bmc_time_offset_seconds = offset;
     }
 
+    /// `set_bmc_event_log` enables successful BMC log reads for this simulator.
+    /// Every client returns these entries unchanged. An empty list means the
+    /// read succeeded without finding a restart; unset logs remain unsupported.
+    pub fn set_bmc_event_log(&self, entries: Vec<libredfish::model::sel::LogEntry>) {
+        self.state.lock().unwrap().bmc_event_log = Some(entries);
+    }
+
     /// Keep the simulated BMC unavailable to task and power-state reads for
     /// this many polls after reset, before allowing the caller to power the
     /// host back on.
@@ -1128,7 +1138,7 @@ impl Redfish for RedfishSimClient {
     fn get_power_metrics<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::power::Power, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn power<'a>(
@@ -1240,7 +1250,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::thermal::Thermal, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn machine_setup<'a>(
@@ -1336,13 +1346,13 @@ impl Redfish for RedfishSimClient {
     fn setup_serial_console<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn serial_console_status<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::Status, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_boot_options<'a>(
@@ -1399,7 +1409,7 @@ impl Redfish for RedfishSimClient {
     }
 
     fn clear_tpm<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn bios<'a>(
@@ -1421,18 +1431,18 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _values: HashMap<String, serde_json::Value>,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pending<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn clear_pending<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pcie_devices<'a>(
@@ -1816,7 +1826,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Assembly, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_manager_ethernet_interfaces<'a>(
@@ -2313,6 +2323,9 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<Vec<libredfish::model::sel::LogEntry>, RedfishError>>
     {
         Box::pin(async move {
+            if let Some(entries) = &self.state.lock().unwrap().bmc_event_log {
+                return Ok(entries.clone());
+            }
             Err(RedfishError::NotSupported(
                 "BMC Event Log not supported for tests".to_string(),
             ))
@@ -2555,7 +2568,7 @@ impl Redfish for RedfishSimClient {
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<NetworkAdapter, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2582,7 +2595,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<UpdateService, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2618,7 +2631,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<GPUSensors>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2626,7 +2639,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<Drives>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 

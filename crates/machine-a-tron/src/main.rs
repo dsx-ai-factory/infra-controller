@@ -23,7 +23,7 @@ mod ufm_mock;
 
 use std::error::Error;
 use std::net::{Ipv6Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -197,13 +197,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let ufm_router = hosted_ufm.as_ref().map(HostedUfmMock::router);
     let certs_dir = app_context
         .bmc_mock_certs_dir
-        .as_ref()
-        .cloned()
-        .or_else(|| {
-            PathBuf::from(forge_root_ca_path.clone())
-                .parent()
-                .map(Path::to_path_buf)
-        });
+        .as_deref()
+        .or_else(|| Path::new(&forge_root_ca_path).parent());
     let mut server_handle: CombinedServer = {
         let bmc_router = bmc_mock::combined_router(app_context.bmc_registry.clone());
         let bmc_router = match ufm_router.clone() {
@@ -254,7 +249,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 async fn start_bmc_server(
     router: axum::Router,
     port: u16,
-    certs_dir: Option<PathBuf>,
+    certs_dir: Option<&Path>,
 ) -> Result<CombinedServer, Box<dyn Error>> {
     let server_config = bmc_mock::tls::server_config(certs_dir)?;
     // IPv6 pod probes and IPv4 clients must reach the same Redfish/control listener.

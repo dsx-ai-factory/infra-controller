@@ -240,6 +240,7 @@ fn switch_services(
             db::credential_rotation::CredentialRotationType::Bmc,
         ),
         bmc_rotation_enabled: false,
+        nvos_prober: crate::common::reachable_prober(),
     }
 }
 

@@ -1463,6 +1463,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 				reported: &corev1.ExpectedMachine{
 					BmcIpAddress: cutil.GetPtr("192.0.2.10"),
 					RackId:       &corev1.RackId{Id: "initial-rack"},
+					ServerName:   cutil.GetPtr("initial-server"),
 					Metadata: &corev1.Metadata{
 						Name:        "initial-name",
 						Description: "initial-description",
@@ -1483,6 +1484,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 					RackID:                   cutil.GetPtr("initial-rack"),
 					Name:                     cutil.GetPtr("initial-name"),
 					Description:              cutil.GetPtr("initial-description"),
+					ServerName:               cutil.GetPtr("initial-server"),
 					Labels:                   cdbm.Labels{"model": "initial-model"},
 					SkuID:                    &sku.ID,
 					MachineID:                &machine.ID,
@@ -1512,6 +1514,10 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 				reported.Metadata.Description = "updated-description"
 				want.Description = cutil.GetPtr("updated-description")
 			}},
+			{"server name", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
+				reported.ServerName = cutil.GetPtr("updated-server")
+				want.ServerName = cutil.GetPtr("updated-server")
+			}},
 			{"DPU policy", func(reported *corev1.ExpectedMachine, want *cdbm.ExpectedMachine) {
 				reported.DpuMode = cutil.GetPtr(corev1.DpuMode_NIC_MODE)
 				want.DpuPolicy = cutil.GetPtr(cdbm.ExpectedMachineDpuPolicyNic)
@@ -1540,7 +1546,14 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		lifecycleUpdate.want.HostLifecycleProfile.DisableLockdown = cutil.GetPtr(false)
 		cases = append(cases, lifecycleUpdate)
 
-		preserved := cases[len(cases)-1]
+		clearedServerName := lifecycleUpdate
+		clearedServerName.name = "clear only the server name"
+		clearedServerName.reported = proto.Clone(lifecycleUpdate.reported).(*corev1.ExpectedMachine)
+		clearedServerName.reported.ServerName = nil
+		clearedServerName.want.ServerName = nil
+		cases = append(cases, clearedServerName)
+
+		preserved := clearedServerName
 		preserved.name = "preserve Cloud metadata when Core omits it"
 		preserved.reported = &corev1.ExpectedMachine{Metadata: &corev1.Metadata{Labels: []*corev1.Label{
 			{Key: "model", Value: cutil.GetPtr("updated-model-label")},
@@ -1664,7 +1677,14 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		}, {
 			MacAddress: cutil.GetPtr("02:00:00:00:00:20"), FixedIP: cutil.GetPtr("198.51.100.20"),
 			Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+		}, {
+			MacAddress: cutil.GetPtr("02:00:00:00:00:21"),
+			Role:       cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationDynamic),
 		}}
+		// A policy-only edit must refresh an existing row even when every
+		// identifier and address stays unchanged.
+		policyChanged := append([]cdbm.ExpectedMachineInterface(nil), initial...)
+		policyChanged[2].IPAllocation = cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)
 		changed := []cdbm.ExpectedMachineInterface{{
 			MacAddress: cutil.GetPtr("02:00:00:00:00:09"), NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.10"),
 		}}
@@ -1676,6 +1696,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		}{
 			{name: "import from Core", reported: initial, want: initial},
 			{name: "recent write survives stale inventory", reported: changed, want: initial},
+			{name: "policy-only change", reported: policyChanged, want: policyChanged, ageRow: true},
 			{name: "interface-only change", reported: changed, want: changed, ageRow: true},
 			{name: "Core clears interfaces", want: []cdbm.ExpectedMachineInterface{}, ageRow: true},
 		}

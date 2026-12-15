@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"github.com/uptrace/bun"
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -164,6 +165,68 @@ func DpuExtensionServiceStatusFromLifecycleStatus(lifecycleStatus *corev1.Lifecy
 	}
 }
 
+// ServiceVpcAddressFamily identifies the IP family required by a service VPC interface.
+type ServiceVpcAddressFamily string
+
+const (
+	// ServiceVpcAddressFamilyIPv4 requires an IPv4 service interface.
+	ServiceVpcAddressFamilyIPv4 ServiceVpcAddressFamily = "IPv4"
+	// ServiceVpcAddressFamilyIPv6 requires an IPv6 service interface.
+	ServiceVpcAddressFamilyIPv6 ServiceVpcAddressFamily = "IPv6"
+)
+
+// ToProto returns the Core address family after request validation.
+func (family ServiceVpcAddressFamily) ToProto() corev1.ServiceVpcAddressFamily {
+	switch family {
+	case ServiceVpcAddressFamilyIPv4:
+		return corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4
+	case ServiceVpcAddressFamilyIPv6:
+		return corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6
+	default:
+		return corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_UNSPECIFIED
+	}
+}
+
+// FromProto clears unsupported families so they cannot appear as supported API values.
+func (family *ServiceVpcAddressFamily) FromProto(value corev1.ServiceVpcAddressFamily) {
+	*family = ""
+	switch value {
+	case corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV4:
+		*family = ServiceVpcAddressFamilyIPv4
+	case corev1.ServiceVpcAddressFamily_SERVICE_VPC_ADDRESS_FAMILY_IPV6:
+		*family = ServiceVpcAddressFamilyIPv6
+	default:
+		log.Warn().Int32("address_family", int32(value)).Msg("Unsupported service VPC address family")
+	}
+}
+
+// ServiceVpcInterfaceRequirement stores the address family for one service-facing interface.
+type ServiceVpcInterfaceRequirement struct {
+	AddressFamily ServiceVpcAddressFamily `json:"address_family"`
+}
+
+// ServiceVpcInterfaceRequirements preserves the ordinal order used by service attachments.
+type ServiceVpcInterfaceRequirements []ServiceVpcInterfaceRequirement
+
+// ToProto returns the interface requirements in attachment ordinal order.
+func (interfaces ServiceVpcInterfaceRequirements) ToProto() []*corev1.ServiceVpcInterfaceRequirement {
+	requirements := make([]*corev1.ServiceVpcInterfaceRequirement, 0, len(interfaces))
+	for _, requirement := range interfaces {
+		requirements = append(requirements, &corev1.ServiceVpcInterfaceRequirement{
+			AddressFamily: requirement.AddressFamily.ToProto(),
+		})
+	}
+	return requirements
+}
+
+// FromProto replaces the stored requirements, clearing them to an empty slice when Core reports none.
+func (interfaces *ServiceVpcInterfaceRequirements) FromProto(requirements []*corev1.ServiceVpcInterfaceRequirement) {
+	*interfaces = make(ServiceVpcInterfaceRequirements, len(requirements))
+	for i, requirement := range requirements {
+		(*interfaces)[i].AddressFamily.FromProto(requirement.GetAddressFamily())
+	}
+}
+
 // DpuExtensionServiceVersionInfo is a data structure to capture information for a specific DPU Extension Service version
 type DpuExtensionServiceVersionInfo struct {
 	Version        string                            `json:"version"`
@@ -234,25 +297,26 @@ func (vi *DpuExtensionServiceVersionInfo) FromProto(protoVersionInfo *corev1.Dpu
 type DpuExtensionService struct {
 	bun.BaseModel `bun:"table:dpu_extension_service,alias:des"`
 
-	ID              uuid.UUID                       `bun:"id,type:uuid,unique,pk"`
-	Name            string                          `bun:"name,notnull"`
-	Description     *string                         `bun:"description"`
-	ServiceType     string                          `bun:"service_type,notnull"`
-	DeploymentType  string                          `bun:"deployment_type,notnull,default:'DemandDriven'"`
-	DpuTarget       *string                         `bun:"dpu_target"`
-	SiteID          uuid.UUID                       `bun:"site_id,type:uuid,notnull,pk"`
-	Site            *Site                           `bun:"rel:belongs-to,join:site_id=id"`
-	TenantID        uuid.UUID                       `bun:"tenant_id,type:uuid,notnull"`
-	Tenant          *Tenant                         `bun:"rel:belongs-to,join:tenant_id=id"`
-	Version         *string                         `bun:"version"`
-	VersionInfo     *DpuExtensionServiceVersionInfo `bun:"version_info,type:jsonb"`
-	ActiveVersions  []string                        `bun:"active_versions,type:text[],default:'{}'"`
-	Status          string                          `bun:"status,notnull"`
-	IsMissingOnSite bool                            `bun:"is_missing_on_site,notnull,default:false"`
-	Created         time.Time                       `bun:"created,nullzero,notnull,default:current_timestamp"`
-	Updated         time.Time                       `bun:"updated,nullzero,notnull,default:current_timestamp"`
-	Deleted         *time.Time                      `bun:"deleted,soft_delete"`
-	CreatedBy       uuid.UUID                       `bun:"created_by,type:uuid,notnull"`
+	ID                   uuid.UUID                       `bun:"id,type:uuid,unique,pk"`
+	Name                 string                          `bun:"name,notnull"`
+	Description          *string                         `bun:"description"`
+	ServiceType          string                          `bun:"service_type,notnull"`
+	DeploymentType       string                          `bun:"deployment_type,notnull,default:'DemandDriven'"`
+	DpuTarget            *string                         `bun:"dpu_target"`
+	ServiceVpcInterfaces ServiceVpcInterfaceRequirements `bun:"service_vpc_interfaces,type:jsonb"`
+	SiteID               uuid.UUID                       `bun:"site_id,type:uuid,notnull,pk"`
+	Site                 *Site                           `bun:"rel:belongs-to,join:site_id=id"`
+	TenantID             uuid.UUID                       `bun:"tenant_id,type:uuid,notnull"`
+	Tenant               *Tenant                         `bun:"rel:belongs-to,join:tenant_id=id"`
+	Version              *string                         `bun:"version"`
+	VersionInfo          *DpuExtensionServiceVersionInfo `bun:"version_info,type:jsonb"`
+	ActiveVersions       []string                        `bun:"active_versions,type:text[],default:'{}'"`
+	Status               string                          `bun:"status,notnull"`
+	IsMissingOnSite      bool                            `bun:"is_missing_on_site,notnull,default:false"`
+	Created              time.Time                       `bun:"created,nullzero,notnull,default:current_timestamp"`
+	Updated              time.Time                       `bun:"updated,nullzero,notnull,default:current_timestamp"`
+	Deleted              *time.Time                      `bun:"deleted,soft_delete"`
+	CreatedBy            uuid.UUID                       `bun:"created_by,type:uuid,notnull"`
 }
 
 // ToDeletionRequestProto builds the workflow request that asks a Site to
@@ -305,6 +369,7 @@ type DpuExtensionServiceCreateInput struct {
 	ServiceType           string
 	DeploymentType        string
 	DpuTarget             *string
+	ServiceVpcInterfaces  ServiceVpcInterfaceRequirements
 	SiteID                uuid.UUID
 	TenantID              uuid.UUID
 	Version               *string
@@ -334,11 +399,15 @@ type DpuExtensionServiceUpdateInput struct {
 	Name                  *string
 	Description           *string
 	DpuTarget             *string
-	Version               *string
-	VersionInfo           *DpuExtensionServiceVersionInfo
-	ActiveVersions        []string
-	Status                *string
-	IsMissingOnSite       *bool
+	// ServiceVpcInterfaces replaces the complete list when non-nil, including an empty list.
+	ServiceVpcInterfaces *ServiceVpcInterfaceRequirements
+	Version              *string
+	VersionInfo          *DpuExtensionServiceVersionInfo
+	ActiveVersions       []string
+	Status               *string
+	IsMissingOnSite      *bool
+	// ExpectedUpdated rejects an inventory write when the stored row changed after its read.
+	ExpectedUpdated *time.Time
 }
 
 // DpuExtensionServiceClearInput is used to clear a DpuExtensionService object
@@ -393,19 +462,20 @@ func (dessd DpuExtensionServiceSQLDAO) Create(ctx context.Context, tx *db.Tx, in
 	}
 
 	des := &DpuExtensionService{
-		ID:             id,
-		DeploymentType: deploymentType,
-		Name:           input.Name,
-		Description:    input.Description,
-		ServiceType:    input.ServiceType,
-		DpuTarget:      input.DpuTarget,
-		SiteID:         input.SiteID,
-		TenantID:       input.TenantID,
-		Version:        input.Version,
-		VersionInfo:    input.VersionInfo,
-		ActiveVersions: input.ActiveVersions,
-		Status:         input.Status,
-		CreatedBy:      input.CreatedBy,
+		ID:                   id,
+		DeploymentType:       deploymentType,
+		Name:                 input.Name,
+		Description:          input.Description,
+		ServiceType:          input.ServiceType,
+		DpuTarget:            input.DpuTarget,
+		ServiceVpcInterfaces: input.ServiceVpcInterfaces,
+		SiteID:               input.SiteID,
+		TenantID:             input.TenantID,
+		Version:              input.Version,
+		VersionInfo:          input.VersionInfo,
+		ActiveVersions:       input.ActiveVersions,
+		Status:               input.Status,
+		CreatedBy:            input.CreatedBy,
 	}
 
 	_, err := db.GetIDB(tx, dessd.dbSession).NewInsert().Model(des).Exec(ctx)
@@ -530,8 +600,10 @@ func (dessd DpuExtensionServiceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, fi
 	return dess, paginatorObj.Total, nil
 }
 
-// Update updates specified fields of an existing DpuExtensionService
-// The updated fields are assumed to be set to non-null values
+// Update writes supplied fields unless the row changed since ExpectedUpdated.
+// Missing or soft-deleted rows and a conditional mismatch return db.ErrDoesNotExist.
+// With no fields it returns the stored row without writing or checking the condition.
+// The updated fields are assumed to be set to non-null values.
 func (dessd DpuExtensionServiceSQLDAO) Update(ctx context.Context, tx *db.Tx, input DpuExtensionServiceUpdateInput) (_ *DpuExtensionService, retErr error) {
 	// Create a child span and set the attributes for current request
 	ctx, desDAOSpan := cotel.StartSpan(ctx, "DpuExtensionServiceDAO.Update")
@@ -558,6 +630,11 @@ func (dessd DpuExtensionServiceSQLDAO) Update(ctx context.Context, tx *db.Tx, in
 	if input.DpuTarget != nil {
 		des.DpuTarget = input.DpuTarget
 		updatedFields = append(updatedFields, "dpu_target")
+	}
+
+	if input.ServiceVpcInterfaces != nil {
+		des.ServiceVpcInterfaces = *input.ServiceVpcInterfaces
+		updatedFields = append(updatedFields, "service_vpc_interfaces")
 	}
 
 	if input.Version != nil {
@@ -590,10 +667,21 @@ func (dessd DpuExtensionServiceSQLDAO) Update(ctx context.Context, tx *db.Tx, in
 		updatedFields = append(updatedFields, "updated")
 
 		query := db.GetIDB(tx, dessd.dbSession).NewUpdate().Model(des).Column(updatedFields...).Where("id = ?", input.DpuExtensionServiceID)
+		// Reject concurrent row changes using the caller's observed timestamp.
+		if input.ExpectedUpdated != nil {
+			query = query.Where("updated = ?", *input.ExpectedUpdated)
+		}
 
-		_, err := query.Exec(ctx)
+		result, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			return nil, db.ErrDoesNotExist
 		}
 	}
 

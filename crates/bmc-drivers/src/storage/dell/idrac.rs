@@ -30,7 +30,7 @@ fn raid_type(drive_count: usize) -> Result<RaidType, PlatformError> {
 fn boss_detail_read_error_summary(error: &PlatformError) -> String {
     match error {
         PlatformError::Bmc { status, .. } => format!("HTTP {status}"),
-        PlatformError::Unreachable => "BMC unreachable".to_string(),
+        PlatformError::Unreachable { .. } => "BMC unreachable".to_string(),
         PlatformError::Timeout { .. } => "timeout".to_string(),
         PlatformError::InvalidResponse { .. } => "invalid response".to_string(),
         PlatformError::NoContent => "empty response body".to_string(),

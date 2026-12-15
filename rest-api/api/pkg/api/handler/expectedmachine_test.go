@@ -319,6 +319,22 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 			expectedStatus: http.StatusCreated,
 		},
 		{
+			name: "Host BMC with Preserved allocation",
+			requestBody: model.APIExpectedMachineCreateRequest{
+				SiteID: site.ID.String(), BmcMacAddress: "00:11:22:33:44:73", ChassisSerialNumber: "PRESERVED-BMC",
+				Interfaces: model.APIExpectedMachineInterfaces{{
+					MacAddress: cutil.GetPtr("00:11:22:33:44:73"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc),
+					IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved),
+				}},
+			},
+			setupContext: func(c echo.Context) {
+				c.Set("user", createMockUser(org))
+				c.SetParamNames("orgName")
+				c.SetParamValues(org)
+			},
+			expectedStatus: http.StatusCreated,
+		},
+		{
 			name:            "successful creation with omitted collections",
 			requestBodyJSON: fmt.Sprintf(`{"siteId":%q,"bmcMacAddress":"00:11:22:33:44:56","chassisSerialNumber":"CHASSIS-EMPTY"}`, site.ID.String()),
 			setupContext: func(c echo.Context) {
@@ -716,6 +732,15 @@ func TestCreateExpectedMachineHandler_Handle(t *testing.T) {
 				assert.Equal(t, tt.requestBody.SkuID, stored.SkuID)
 				require.Len(t, mockTemporalClient.Calls, workflowCallsBefore+1)
 				workflowRequest := mockTemporalClient.Calls[workflowCallsBefore].Arguments.Get(3).(*corev1.ExpectedMachine)
+				if tt.requestBody.Interfaces != nil {
+					assert.Equal(t, tt.requestBody.InterfacesToDBModel(), stored.Interfaces)
+					require.Len(t, response.Interfaces, len(tt.requestBody.Interfaces))
+					require.Len(t, workflowRequest.HostNics, len(tt.requestBody.Interfaces))
+					for index, declared := range tt.requestBody.Interfaces {
+						assert.Equal(t, declared.IPAllocation, response.Interfaces[index].IPAllocation)
+						assert.True(t, proto.Equal(declared.ToDBModel().ToProto(), workflowRequest.HostNics[index]))
+					}
+				}
 				assert.Equal(t, tt.requestBody.SkuID, workflowRequest.SkuId)
 				assert.Nil(t, stored.IsDpfEnabled, "response default must not change the stored optional value")
 				assert.Equal(t, fmt.Sprint(tt.wantRetainBmcCredentials), string(fields["retainBmcCredentials"]))
@@ -2381,6 +2406,8 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 		wantIP         *string
 		wantWorkflowIP *string
 		wantPaths      []string
+		wantAllocation *cdbm.ExpectedInterfaceIPAllocation
+		wantHostNic    *corev1.ExpectedHostNic
 		requests       int
 	}{
 		{
@@ -2419,6 +2446,21 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 			wantPaths:      []string{"bmc_ip_address"},
 			requests:       2,
 		},
+		{
+			// Clear bmcIpAddress with the nested policy. Selecting a scalar
+			// allocation too would override that policy in Core.
+			name:           "Preserved replaces the BMC fixed address",
+			body:           `{"bmcIpAddress":"","interfaces":[{"macAddress":"00:11:22:33:44:C1","role":"HostBmc","ipAllocation":"Preserved"}]}`,
+			wantStatus:     http.StatusOK,
+			wantWorkflowIP: &emptyIP,
+			wantPaths:      []string{"bmc_ip_address", "host_nics"},
+			wantAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved),
+			wantHostNic: &corev1.ExpectedHostNic{
+				MacAddress:   cutil.GetPtr("00:11:22:33:44:C1"),
+				Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_HOST_BMC.Enum(),
+				IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -2426,6 +2468,7 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 			_, err := emDAO.Update(ctx, nil, cdbm.ExpectedMachineUpdateInput{
 				ExpectedMachineID: testEM.ID,
 				BmcIpAddress:      &originalIP,
+				Interfaces:        []cdbm.ExpectedMachineInterface{},
 			})
 			require.NoError(t, err)
 
@@ -2464,6 +2507,15 @@ func testUpdateExpectedMachineBmcIpAddress(t *testing.T) {
 					assert.Equal(t, tc.wantWorkflowIP, patch.ExpectedMachine.BmcIpAddress)
 					require.NotNil(t, patch.UpdateMask)
 					assert.Equal(t, tc.wantPaths, patch.UpdateMask.Paths)
+					if tc.wantAllocation != nil {
+						require.Len(t, stored.Interfaces, 1)
+						require.Len(t, response.Interfaces, 1)
+						require.Len(t, patch.ExpectedMachine.HostNics, 1)
+						assert.Equal(t, tc.wantAllocation, stored.Interfaces[0].IPAllocation)
+						assert.Equal(t, tc.wantAllocation, response.Interfaces[0].IPAllocation)
+						assert.True(t, proto.Equal(tc.wantHostNic, patch.ExpectedMachine.HostNics[0]), "Core must receive the BMC identity and policy without a fixed address")
+						assert.Nil(t, patch.ExpectedMachine.BmcIpAllocation)
+					}
 					if tc.wantWorkflowIP != nil && *tc.wantWorkflowIP != "" {
 						assert.Equal(t, corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_AUTO, patch.ExpectedMachine.GetBmcIpAllocation())
 					}

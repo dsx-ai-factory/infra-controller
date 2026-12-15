@@ -808,7 +808,9 @@ dependencies = [
  "mac_address",
  "nv-redfish 0.23.1",
  "serde_json",
+ "time",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -859,6 +861,7 @@ dependencies = [
  "serde_json",
  "strum",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
  "tracing",
@@ -1526,6 +1529,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
@@ -2896,7 +2900,6 @@ dependencies = [
  "futures-util",
  "hex",
  "itertools 0.14.0",
- "lazy_static",
  "libredfish",
  "mac_address",
  "mockall",
@@ -3267,9 +3270,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tracing",
- "version-compare 0.2.1",
 ]
 
 [[package]]
@@ -3897,6 +3900,7 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bmc-backend",
  "bmc-platform",
  "carbide-api-db",
@@ -4070,7 +4074,6 @@ dependencies = [
  "component-manager",
  "config-version",
  "eyre",
- "libredfish",
  "librms",
  "mac_address",
  "opentelemetry",
@@ -8428,10 +8431,12 @@ dependencies = [
  "async-trait",
  "base64",
  "carbide-instrument",
+ "carbide-test-support",
  "clap",
  "fmt",
  "jsonwebtoken",
  "mockito",
+ "rcgen",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",

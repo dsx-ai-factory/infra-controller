@@ -195,6 +195,7 @@ func testDpuExtensionServiceSetupSchema(t *testing.T, dbSession *db.Session) {
 	assert.Nil(t, err)
 }
 
+// TestDpuExtensionServiceSQLDAO_Create verifies created service fields and reloads requirements so insertion results cannot hide missing persistence.
 func TestDpuExtensionServiceSQLDAO_Create(t *testing.T) {
 	ctx := context.Background()
 	dbSession := testInitDB(t)
@@ -252,6 +253,7 @@ func TestDpuExtensionServiceSQLDAO_Create(t *testing.T) {
 					Description:           &description,
 					ServiceType:           DpuExtensionServiceServiceTypeDpfHelmChart,
 					DpuTarget:             cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+					ServiceVpcInterfaces:  ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv4}}, // Persist the service network alongside its Helm placement.
 					SiteID:                site.ID,
 					TenantID:              tenant.ID,
 					Version:               &version,
@@ -325,6 +327,11 @@ func TestDpuExtensionServiceSQLDAO_Create(t *testing.T) {
 					assert.Equal(t, input.Description, des.Description)
 					assert.Equal(t, input.ServiceType, des.ServiceType)
 					assert.Equal(t, input.DpuTarget, des.DpuTarget)
+					assert.Equal(t, input.ServiceVpcInterfaces, des.ServiceVpcInterfaces)
+					// Reload independently so the insertion result cannot stand in for persistence.
+					stored, getErr := dessd.GetByID(ctx, nil, des.ID, nil)
+					require.NoError(t, getErr)
+					assert.Equal(t, input.ServiceVpcInterfaces, stored.ServiceVpcInterfaces)
 					assert.Equal(t, input.SiteID, des.SiteID)
 					assert.Equal(t, input.TenantID, des.TenantID)
 					assert.Equal(t, input.Status, des.Status)
@@ -738,7 +745,9 @@ func TestDpuExtensionServiceSQLDAO_GetAll_includeRelations(t *testing.T) {
 	}
 }
 
+// TestDpuExtensionServiceSQLDAO_Update verifies list presence and conditional writes so omitted requirements survive and edits after the observed timestamp are preserved.
 func TestDpuExtensionServiceSQLDAO_Update(t *testing.T) {
+
 	ctx := context.Background()
 	dbSession := testInitDB(t)
 	defer dbSession.Close()
@@ -895,6 +904,76 @@ func TestDpuExtensionServiceSQLDAO_Update(t *testing.T) {
 					span := otrace.SpanFromContext(ctx)
 					assert.True(t, span.SpanContext().IsValid())
 				}
+			}
+		})
+	}
+
+	// Isolate interface presence and write conditions from earlier update cases.
+	for _, tc := range []struct {
+		name         string
+		replacement  *ServiceVpcInterfaceRequirements
+		staleUpdated bool
+		wantError    bool
+		want         ServiceVpcInterfaceRequirements
+	}{
+		// Omitting requirements preserves the list while an unrelated name update persists.
+		{name: "preserve interfaces", want: ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv4}}},
+		// A supplied list replaces the family rather than appending another interface.
+		{name: "replace interfaces", replacement: cutil.GetPtr(ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv6}}),
+			want: ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv6}}},
+		// A supplied empty list removes the requirement.
+		{name: "clear interfaces", replacement: cutil.GetPtr(ServiceVpcInterfaceRequirements{}), want: ServiceVpcInterfaceRequirements{}},
+		// A write based on an older timestamp must preserve the concurrent name and requirements.
+		{name: "reject stale Updated", replacement: cutil.GetPtr(ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv6}}), staleUpdated: true, wantError: true,
+			want: ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv4}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Seed one requirement so omission, replacement, clearing, and rejected writes have distinct outcomes.
+			initialInterfaces := ServiceVpcInterfaceRequirements{{AddressFamily: ServiceVpcAddressFamilyIPv4}}
+			service, err := dessd.Create(ctx, nil, DpuExtensionServiceCreateInput{
+				Name: uuid.NewString(), ServiceType: DpuExtensionServiceServiceTypeDpfHelmChart,
+				DpuTarget: cutil.GetPtr(DpuExtensionServiceDpuTargetAll),
+				SiteID:    dessExp[0].SiteID, TenantID: dessExp[0].TenantID,
+				Status: DpuExtensionServiceStatusReady, CreatedBy: dessExp[0].CreatedBy,
+				ServiceVpcInterfaces: initialInterfaces,
+			})
+			require.NoError(t, err)
+			expectedName := service.Name
+			before := service
+			var expectedUpdated *time.Time
+			if tc.staleUpdated {
+				// Commit a metadata edit after the timestamp was observed to exercise the conditional write.
+				expectedUpdated = &service.Updated
+				expectedName = "concurrent-name"
+				before, err = dessd.Update(ctx, nil, DpuExtensionServiceUpdateInput{DpuExtensionServiceID: service.ID, Name: &expectedName})
+				require.NoError(t, err)
+				require.False(t, before.Updated.Equal(*expectedUpdated))
+			}
+
+			// Apply the selected requirements and a visible name change in the same conditional statement.
+			requestedName := uuid.NewString()
+			updated, err := dessd.Update(ctx, nil, DpuExtensionServiceUpdateInput{
+				DpuExtensionServiceID: service.ID, ExpectedUpdated: expectedUpdated, Name: &requestedName,
+				ServiceVpcInterfaces: tc.replacement,
+			})
+			if tc.wantError {
+				require.ErrorIs(t, err, db.ErrDoesNotExist)
+				assert.Nil(t, updated)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, updated)
+				expectedName = requestedName
+				assert.Equal(t, requestedName, updated.Name)
+				assert.Equal(t, tc.want, updated.ServiceVpcInterfaces)
+			}
+
+			// Reload to prove both successful persistence and the absence of partial rejected writes.
+			stored, err := dessd.GetByID(ctx, nil, service.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, expectedName, stored.Name)
+			assert.Equal(t, tc.want, stored.ServiceVpcInterfaces)
+			if tc.wantError {
+				assert.Equal(t, before, stored)
 			}
 		})
 	}

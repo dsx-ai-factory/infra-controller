@@ -25,7 +25,7 @@ async fn get_all_expected_rack_groups(pool: sqlx::PgPool) {
                     "NVLINK_V5".into()
                 },
                 racks: vec![rpc::forge::ExpectedRackGroupRack {
-                    rack_id: Some("rack-01".parse().unwrap()),
+                    rack_id: Some(format!("rack-{id}").parse().unwrap()),
                     members: vec![rpc::forge::ExpectedRackGroupMember {
                         position: Some(0),
                         r#type: "Switch".into(),
@@ -87,6 +87,21 @@ async fn expected_rack_group_duplicate_create(pool: sqlx::PgPool) {
         .await
         .unwrap_err();
     assert_eq!(error.code(), Code::AlreadyExists);
+    let mut conflicting = group.clone();
+    conflicting.rack_group_id = Some(RackGroupId::new("other"));
+    let error = env
+        .api
+        .replace_all_expected_rack_groups(Request::new(rpc::forge::ExpectedRackGroupList {
+            expected_rack_groups: vec![conflicting, group.clone()],
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(
+        error
+            .message()
+            .contains("rack rack-01 already belongs to expected rack group other")
+    );
     let stored = env
         .api
         .get_expected_rack_group(Request::new(ExpectedRackGroupRequest {
@@ -151,4 +166,103 @@ async fn expected_rack_group_duplicate_create(pool: sqlx::PgPool) {
             Code::InvalidArgument
         );
     }
+}
+
+#[crate::sqlx_test()]
+async fn managed_domain_creation_is_reconciled_after_group_writes(pool: sqlx::PgPool) {
+    use db::nvlink_domain::lifecycle;
+
+    use crate::tests::common::api_fixtures::{
+        TestEnvOverrides, create_test_env_with_overrides, get_config,
+    };
+    let mut config = get_config();
+    config.managed_domain = true;
+    let env =
+        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    let rack = |rack_id: &str| rpc::forge::ExpectedRackGroupRack {
+        rack_id: Some(rack_id.parse().unwrap()),
+        members: vec![rpc::forge::ExpectedRackGroupMember {
+            position: Some(11),
+            r#type: "Compute".into(),
+            manufacturer: "NVIDIA".into(),
+            id: "compute-01".into(),
+        }],
+    };
+    let first = ExpectedRackGroup {
+        rack_group_id: Some(RackGroupId::new("first")),
+        topology: "NVL72".into(),
+        racks: vec![rack("rack-first")],
+        ..Default::default()
+    };
+    env.api
+        .add_expected_rack_group(Request::new(first.clone()))
+        .await
+        .unwrap();
+    assert!(lifecycle::find_ids(&pool).await.unwrap().is_empty());
+    let mut txn = db::TransactionVending::txn_begin(&pool).await.unwrap();
+    lifecycle::create_default_if_missing(&mut txn, first.rack_group_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let initial = lifecycle::find_ids(&pool).await.unwrap();
+    assert_eq!(initial.len(), 1);
+    let snapshot = lifecycle::find_snapshot(&pool, initial[0])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        snapshot.controller_state.value,
+        model::nvlink_domain::NvLinkDomainState::Created
+    );
+    assert!(snapshot.config.value.managed && snapshot.domain.members.is_empty());
+    let second = ExpectedRackGroup {
+        rack_group_id: Some(RackGroupId::new("second")),
+        racks: vec![rack("rack-second")],
+        ..first.clone()
+    };
+    let groups = rpc::forge::ExpectedRackGroupList {
+        expected_rack_groups: vec![first, second],
+    };
+    let blocked = env
+        .api
+        .replace_all_expected_rack_groups(Request::new(groups.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.code(), Code::FailedPrecondition);
+    assert_eq!(lifecycle::find_ids(&pool).await.unwrap(), initial);
+    let mut txn = db::TransactionVending::txn_begin(&pool).await.unwrap();
+    db::nvlink_domain::delete(&mut txn, initial[0])
+        .await
+        .unwrap();
+    assert!(
+        lifecycle::delete_pre_hardware(&mut txn, initial[0])
+            .await
+            .unwrap()
+    );
+    txn.commit().await.unwrap();
+    env.api
+        .replace_all_expected_rack_groups(Request::new(groups))
+        .await
+        .unwrap();
+    let groups = lifecycle::groups_without_domains(&pool).await.unwrap();
+    assert_eq!(
+        groups,
+        [RackGroupId::new("first"), RackGroupId::new("second")]
+    );
+    let mut txn = db::TransactionVending::txn_begin(&pool).await.unwrap();
+    for group in groups {
+        lifecycle::create_default_if_missing(&mut txn, &group)
+            .await
+            .unwrap();
+    }
+    txn.commit().await.unwrap();
+    let ids = lifecycle::find_ids(&pool).await.unwrap();
+    assert_eq!(ids.len(), 2);
+    let mut created = Vec::new();
+    for id in ids {
+        let snapshot = lifecycle::find_snapshot(&pool, id).await.unwrap().unwrap();
+        created.push(snapshot.domain.rack_group_id.as_str().to_owned());
+    }
+    created.sort();
+    assert_eq!(created, ["first", "second"]);
 }

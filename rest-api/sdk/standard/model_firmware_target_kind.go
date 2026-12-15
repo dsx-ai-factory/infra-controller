@@ -44,15 +44,8 @@ func (v *FirmwareTargetKind) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareTargetKind(value)
-	for _, existing := range AllowedFirmwareTargetKindEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareTargetKind", value)
+	*v = FirmwareTargetKind(value)
+	return nil
 }
 
 // NewFirmwareTargetKindFromValue returns a pointer to a valid FirmwareTargetKind

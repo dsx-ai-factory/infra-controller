@@ -1635,7 +1635,7 @@ async fn retention_snapshot_sees_membership_committed_while_waiting_for_the_lock
     std::fs::write(&retained_path, retained_bytes).unwrap();
     let app = router(pool.clone(), cache.cache.clone(), CancellationToken::new());
 
-    // Simulate the future producer's final transaction, without enabling it.
+    // Hold the same retention lock the update manager takes before saving an operation.
     let mut writer = pool.txn_begin().await.expect("begin new operation");
     db::nic_firmware_artifact::lock_retention_for_update(&mut writer)
         .await

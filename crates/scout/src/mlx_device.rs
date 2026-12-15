@@ -81,9 +81,10 @@ async fn create_device_report_request(
     .await
 }
 
-/// Keep startup inventory pending while firmware owns the hardware. A confirmed
-/// empty scan finishes locally; a complete populated scan finishes when Core
-/// accepts it. Partial rows can update S-VPC while startup inventory stays pending.
+/// Retry inventory from startup or a missing firmware receipt while firmware
+/// owns the hardware. A confirmed empty scan finishes locally; a complete
+/// populated scan finishes when Core accepts it. Partial rows can update S-VPC
+/// while complete inventory stays pending.
 pub(super) async fn publish_device_report_if_pending(
     config: &Options,
     machine_id: MachineId,
@@ -167,8 +168,8 @@ async fn publish_pending_device_report<PublishFuture>(
             return;
         }
     };
-    // Core accepts an empty host only when the controller has requested inventory.
-    // An empty startup scan has nothing to announce.
+    // Empty inventory is only useful during firmware collection or missing-target
+    // recovery. An empty startup scan has nothing to announce.
     if !request.is_partial
         && request
             .report
@@ -3007,24 +3008,30 @@ mod tests {
                 ..Default::default()
             };
             let mut published = None;
-            let ((), logs) = capture_logs_async(crate::collect_and_publish_mlx_observations(
-                &machine_id,
-                vec![fac::MlxDeviceAction {
-                    pci_name: DEVICE_ID.to_string(),
-                    command: Some(fac::mlx_device_action::Command::UpdateFirmware(
-                        task.clone(),
-                    )),
-                }],
-                Ok(&config),
-                case.core_options.as_ref(),
-                |_| panic!("generic dispatch must not discover hardware"),
-                |request| {
-                    published = Some(request);
-                    std::future::ready(Ok(PublishMlxObservationReportResponse::default()))
-                },
-                &carbide_instrument::Instrumentation::noop(),
-            ))
-            .await;
+            let (refresh_inventory, logs) =
+                capture_logs_async(crate::collect_and_publish_mlx_observations(
+                    &machine_id,
+                    vec![fac::MlxDeviceAction {
+                        pci_name: DEVICE_ID.to_string(),
+                        command: Some(fac::mlx_device_action::Command::UpdateFirmware(
+                            task.clone(),
+                        )),
+                    }],
+                    Ok(&config),
+                    case.core_options.as_ref(),
+                    |_| panic!("generic dispatch must not discover hardware"),
+                    |request| {
+                        published = Some(request);
+                        std::future::ready(Ok(PublishMlxObservationReportResponse::default()))
+                    },
+                    &carbide_instrument::Instrumentation::noop(),
+                ))
+                .await;
+            assert!(
+                !refresh_inventory,
+                "{}: request errors do not request inventory",
+                case.name
+            );
 
             assert_eq!(
                 submissions.load(Ordering::SeqCst),
@@ -4128,7 +4135,7 @@ mod tests {
                     Some(changed_profile.clone())
                 };
                 let published_before = published.len();
-                let ((), poll_logs) =
+                let (refresh_inventory, poll_logs) =
                     capture_logs_async(crate::collect_and_publish_mlx_observations(
                         &machine_id,
                         legacy_device_actions(vec![
@@ -4175,6 +4182,11 @@ mod tests {
                         metrics.instrumentation(),
                     ))
                     .await;
+                assert!(
+                    !refresh_inventory,
+                    "{}: legacy receipts do not request inventory",
+                    case.name
+                );
                 logs.extend(poll_logs);
                 let expect_receipt =
                     matches!(case.expected, Expected::Receipt) || (recovering && poll > 0);

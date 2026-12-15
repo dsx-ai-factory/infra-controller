@@ -10,8 +10,8 @@ profile for one hardware class
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm profile get [--sort-by]
-[-h|--help] <HARDWARE_CLASS>
+nico-admin-cli attestation spdm profile get [-h|--help]
+<HARDWARE_CLASS>
 ```
 
 ## DESCRIPTION
@@ -19,16 +19,6 @@ nico-admin-cli attestation spdm profile get [--sort-by]
 Show the attestation profile for one hardware class
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

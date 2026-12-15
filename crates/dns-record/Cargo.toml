@@ -38,3 +38,4 @@ uuid = { workspace = true, features = ["v4"] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

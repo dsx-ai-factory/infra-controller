@@ -271,7 +271,7 @@ pub struct CarbideConfig {
 
     /// NTP server IP addresses for the site.
     #[serde(default)]
-    pub ntp_servers: Vec<Ipv4Addr>,
+    pub ntp_servers: Vec<IpAddr>,
 
     /// Route server IP addresses for L2VPN (Ethernet
     /// Virtual) network support on DPUs.
@@ -661,6 +661,10 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub rack_state_controller: RackStateControllerConfig,
 
+    /// Create a default NVLink Domain for each expected rack group that has no Domain.
+    #[serde(default)]
+    pub managed_domain: bool,
+
     /// NVLink Domain controller scheduling, independent of the Rack controller.
     #[serde(default)]
     pub nvlink_domain_state_controller: NvLinkDomainStateControllerConfig,
@@ -697,7 +701,8 @@ pub struct CarbideConfig {
 
     /// Maximum number of IDs accepted by `find_*_by_ids` APIs,
     /// routing profile names accepted by `FindRoutingProfilesByNames`, and
-    /// card selections accepted by `SetMachineNicFirmwareConfig`.
+    /// card selections accepted by `SetMachineNicFirmwareConfig`. Also caps the
+    /// number of records in an explicitly paged `Find*HealthHistories` reply.
     /// Default is 100.
     #[serde(default = "default_max_find_by_ids")]
     pub max_find_by_ids: u32,
@@ -930,10 +935,30 @@ pub struct CarbideConfig {
     #[serde(default = "default_pxe_public_base_url")]
     pub pxe_public_base_url: String,
 
-    /// Optional site-wide PXE service URL for Scout firmware downloads and DPU DHCP configuration.
-    /// A nonempty value takes precedence over `pxe_public_base_url` for firmware downloads.
-    /// Omitted by default; supplied strings, including empty values, are preserved.
-    /// Core reads this setting at startup, so changes require a restart.
+    /// Optional site-wide base URL for PXE services.
+    ///
+    /// `nico-api` passes this value unchanged to DPU agents for DHCPv4 advertisement:
+    ///
+    /// 1. Advertise `nico_pxe_service_url` when nonempty.
+    /// 2. If unset or empty, omit the PXE URL suboption.
+    ///
+    /// For Scout firmware downloads, the base URL is chosen in this order:
+    ///
+    /// 1. `nico_pxe_service_url`, if nonempty.
+    /// 2. `pxe_public_base_url`.
+    ///
+    /// For `pxe_url_override` in PXE and cloud-init responses, the service URL
+    /// is chosen in this order:
+    ///
+    /// 1. `external_pxe_url`, if set (including an empty string) and the request
+    ///    resolves to an interface on the static-assignments segment.
+    /// 2. `nico_pxe_service_url`, if nonempty.
+    /// 3. The PXE service's `CARBIDE_PXE_URL`, when `nico-api` returns no
+    ///    `pxe_url_override`.
+    ///
+    /// Static artifact URLs follow separate selection through
+    /// `static_pxe_url_override` and the PXE service's static URL configuration
+    /// (`CARBIDE_STATIC_PXE_URL`).
     #[serde(default)]
     pub nico_pxe_service_url: Option<String>,
 
@@ -962,9 +987,10 @@ pub struct CarbideConfig {
     pub external_api_url: Option<String>,
 
     /// Alternate PXE URL for external hosts (e.g., "http://10.0.0.1:8080"
-    /// or "http://carbide-stack-pxe.corp.example.com"). Used for cloud-init and
-    /// root CA retrieval for interfaces on the static-assignments segment,
-    /// and follows the same rules as external_api_url above.
+    /// or "http://carbide-stack-pxe.corp.example.com"). For requests resolved to
+    /// an interface on the static-assignments segment, any supplied value
+    /// (including an empty string) takes precedence over `nico_pxe_service_url`
+    /// in PXE and cloud-init instructions.
     #[serde(default)]
     pub external_pxe_url: Option<String>,
 
@@ -1573,6 +1599,17 @@ impl CarbideConfig {
         prefixes
     }
 
+    /// Pairs the legacy Scout selection can actually match at this site.
+    pub(crate) fn legacy_supernic_firmware_pairs(&self) -> Vec<(String, String)> {
+        if !self.is_ewethers_enabled() || !self.is_svpc_enabled() {
+            return Vec::new();
+        }
+        self.supernic_firmware_profiles
+            .iter()
+            .flat_map(|(part, profiles)| profiles.keys().map(|psid| (part.clone(), psid.clone())))
+            .collect()
+    }
+
     pub fn machine_state_handler_site_config(&self) -> MachineStateHandlerSiteConfig {
         MachineStateHandlerSiteConfig {
             pxe_public_base_url: self
@@ -1582,6 +1619,7 @@ impl CarbideConfig {
                 .unwrap_or(&self.pxe_public_base_url)
                 .clone(),
             firmware_global: self.firmware_global.clone(),
+            legacy_supernic_firmware_pairs: self.legacy_supernic_firmware_pairs(),
             machine_state_controller: self.machine_state_controller.clone(),
             host_health: self.host_health,
             rack_profiles: self.rack_profiles.clone(),
@@ -4867,6 +4905,7 @@ impl Default for DpuConfig {
                                         Regex::new("BMC_Firmware").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_BMC_VERSION)],
                                 },
                             ),
@@ -4877,6 +4916,7 @@ impl Default for DpuConfig {
                                         Regex::new("Bluefield_FW_ERoT").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_CEC_VERSION)],
                                 },
                             ),
@@ -4887,6 +4927,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_NIC").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_NIC_VERSION)],
                                 },
                             ),
@@ -4897,6 +4938,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_UEFI").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_UEFI_VERSION)],
                                 },
                             ),
@@ -4918,6 +4960,7 @@ impl Default for DpuConfig {
                                         Regex::new("BMC_Firmware").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![
                                         // BF-24.10-33 (DOCA 2.9) is the expected BMC FW that we expect on BF3s after ingesting them
                                         FirmwareEntry::standard(BF3_BMC_VERSION),
@@ -4932,6 +4975,7 @@ impl Default for DpuConfig {
                                     ),
 
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_CEC_VERSION)],
                                 },
                             ),
@@ -4942,6 +4986,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_NIC").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_NIC_VERSION)],
                                 },
                             ),
@@ -4952,6 +4997,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_UEFI").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_UEFI_VERSION)],
                                 },
                             ),

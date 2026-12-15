@@ -336,6 +336,7 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 	assert.Nil(t, err)
 	okBody3, err := json.Marshal(&model.APIIPBlockCreateRequest{
 		Name:            "test-3",
+		Labels:          map[string]string{"owner": "networking"},
 		SiteID:          site.ID.String(),
 		RoutingType:     cdbm.IPBlockRoutingTypeDatacenterOnly,
 		Prefix:          "192.168.1.0",
@@ -451,6 +452,7 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 		expectedIpamErrMsg string
 		expectedErrorText  string
 		expectedPrefix     string
+		expectedLabels     map[string]string
 		expectMessage      *string
 		verifyChildSpanner bool
 		holdSiteFabricLock bool
@@ -529,6 +531,7 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 			paramNamespace:     ipam.GetIpamNamespaceForIPBlock(ctx, cdbm.IPBlockRoutingTypeDatacenterOnly, ip.ID.String(), site.ID.String()),
 			paramCIDR:          ipam.GetCidrForIPBlock(ctx, "192.168.0.1", 24),
 			expectedIpam:       true,
+			expectedLabels:     map[string]string{},
 			expectMessage:      cutil.GetPtr("IP Block is ready for use"),
 			verifyChildSpanner: true,
 		},
@@ -641,6 +644,7 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 			paramNamespace: ipam.GetIpamNamespaceForIPBlock(ctx, cdbm.IPBlockRoutingTypeDatacenterOnly, ip.ID.String(), site.ID.String()),
 			paramCIDR:      ipam.GetCidrForIPBlock(ctx, "192.168.1.0", 24),
 			expectedIpam:   true,
+			expectedLabels: map[string]string{"owner": "networking"},
 		},
 		{
 			name:               "error creating ipam entry",
@@ -717,6 +721,12 @@ func TestCreateIPBlockHandler_Handle(t *testing.T) {
 					_, err = ipamStorage.ReadPrefix(ctx, tc.paramCIDR, tc.paramNamespace)
 					require.NoError(t, err)
 				}
+				if tc.expectedLabels != nil {
+					assert.Equal(t, model.APILabels(tc.expectedLabels), rsp.Labels)
+					storedIPBlock, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(rsp.ID), nil)
+					require.NoError(t, err)
+					assert.Equal(t, cdbm.Labels(tc.expectedLabels), storedIPBlock.Labels)
+				}
 				// validate ipam exists
 				if tc.expectedIpam {
 					ipamer := cipam.NewWithStorage(ipamStorage)
@@ -783,8 +793,25 @@ func TestUpdateIPBlockHandler_Handle(t *testing.T) {
 	testIPBlockBuildStatusDetail(t, dbSession, ipb2.ID.String(), cdbm.IPBlockStatusPending)
 	tenant := testIPBlockBuildTenant(t, dbSession, "private-tenant", "private-tenant", user)
 	tenantSitePrefix := testIPBlockBuildTenantSitePrefix(t, dbSession, "private-site-prefix", site, ip, tenant, "10.202.0.0", 24, cdbm.IPBlockStatusReady, user)
+	// REST owns labels on SitePrefix-linked roots, so they are editable like any other root.
+	linkedRoot, err := cdbm.NewIPBlockDAO(dbSession).Create(ctx, nil, cdbm.IPBlockCreateInput{
+		Name: "linked-root", SiteID: site.ID, InfrastructureProviderID: ip.ID, SitePrefixID: cutil.GetPtr(uuid.New()),
+		Labels:      map[string]string{"owner": "networking", "environment": "production"},
+		RoutingType: cdbm.IPBlockRoutingTypeDatacenterOnly, Prefix: "10.203.0.0", PrefixLength: 16,
+		ProtocolVersion: cdbm.IPBlockProtocolVersionV4, Status: cdbm.IPBlockStatusReady, CreatedBy: &user.ID,
+	})
+	require.NoError(t, err)
+	testIPBlockBuildStatusDetail(t, dbSession, linkedRoot.ID.String(), cdbm.IPBlockStatusReady)
 
 	errBody1, err := json.Marshal(model.APIIPBlockUpdateRequest{Name: cutil.GetPtr("a")})
+	assert.Nil(t, err)
+	errBodyLabels, err := json.Marshal(model.APIIPBlockUpdateRequest{Labels: map[string]string{"": "networking"}})
+	assert.Nil(t, err)
+	replaceLabelsBody, err := json.Marshal(model.APIIPBlockUpdateRequest{Labels: map[string]string{"environment": "staging"}})
+	assert.Nil(t, err)
+	omitLabelsBody, err := json.Marshal(model.APIIPBlockUpdateRequest{Name: cutil.GetPtr("linked-root-renamed")})
+	assert.Nil(t, err)
+	clearLabelsBody, err := json.Marshal(model.APIIPBlockUpdateRequest{Labels: map[string]string{}})
 	assert.Nil(t, err)
 
 	errBodyNameClash, err := json.Marshal(model.APIIPBlockUpdateRequest{Name: cutil.GetPtr("testDel2")})
@@ -810,6 +837,7 @@ func TestUpdateIPBlockHandler_Handle(t *testing.T) {
 		expectedStatus     int
 		expectedName       string
 		expectedDesc       *string
+		expectedLabels     map[string]string
 		verifyChildSpanner bool
 	}{
 		{
@@ -925,6 +953,45 @@ func TestUpdateIPBlockHandler_Handle(t *testing.T) {
 			expectedName:   "UpdatedName2",
 			expectedDesc:   cutil.GetPtr("UpdatedDesc2"),
 		},
+		{
+			name:           "error when a label key is empty",
+			reqOrgName:     ipOrg1,
+			reqBody:        errBodyLabels,
+			user:           user,
+			ipbID:          linkedRoot.ID.String(),
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "replaces labels on a SitePrefix-linked root",
+			reqOrgName:     ipOrg1,
+			reqBody:        replaceLabelsBody,
+			user:           user,
+			ipbID:          linkedRoot.ID.String(),
+			expectedStatus: http.StatusOK,
+			expectedName:   "linked-root",
+			expectedLabels: map[string]string{"environment": "staging"},
+		},
+		{
+			name:           "keeps labels when the request omits them",
+			reqOrgName:     ipOrg1,
+			reqBody:        omitLabelsBody,
+			user:           user,
+			ipbID:          linkedRoot.ID.String(),
+			expectedStatus: http.StatusOK,
+			expectedName:   "linked-root-renamed",
+			expectedLabels: map[string]string{"environment": "staging"},
+		},
+		{
+			name:           "clears labels with an empty object",
+			reqOrgName:     ipOrg1,
+			reqBody:        clearLabelsBody,
+			user:           user,
+			ipbID:          linkedRoot.ID.String(),
+			expectedStatus: http.StatusOK,
+			expectedName:   "linked-root-renamed",
+			expectedLabels: map[string]string{},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -970,6 +1037,12 @@ func TestUpdateIPBlockHandler_Handle(t *testing.T) {
 				assert.Equal(t, tc.expectedName, rsp.Name)
 				if tc.expectedDesc != nil {
 					assert.Equal(t, *tc.expectedDesc, *rsp.Description)
+				}
+				if tc.expectedLabels != nil {
+					assert.Equal(t, model.APILabels(tc.expectedLabels), rsp.Labels)
+					stored, getErr := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.ipbID), nil)
+					require.NoError(t, getErr)
+					assert.Equal(t, cdbm.Labels(tc.expectedLabels), stored.Labels)
 				}
 				assert.False(t, rsp.Updated.Equal(previousUpdated), "updated timestamp did not change: previous=%v actual=%v", previousUpdated, rsp.Updated)
 			}
@@ -3878,6 +3951,38 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 			stored, err := cdbm.NewIPBlockDAO(f.session).GetByID(context.Background(), nil, uuid.MustParse(created.ID), nil)
 			require.NoError(t, err)
 			require.Nil(t, stored.Description)
+		}},
+		{http.MethodPatch, "labels reach REST and Core on create and update", func(t *testing.T, f *tenantIPBlockFixture) {
+			coreLabels := func() map[string]string {
+				var labels cdbm.Labels
+				labels.FromProto(f.core.Metadata.GetLabels())
+				return labels
+			}
+			body := f.body()
+			body.Labels = map[string]string{"owner": "team"}
+			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", body), http.StatusCreated)
+			require.Equal(t, model.APILabels{"owner": "team"}, created.Labels)
+			require.Equal(t, map[string]string{"owner": "team"}, coreLabels())
+
+			for _, step := range []struct {
+				name  string
+				patch map[string]any
+				want  map[string]string
+			}{
+				{"omitted labels preserve them", map[string]any{"name": "renamed"}, map[string]string{"owner": "team"}},
+				{"supplied labels replace them", map[string]any{"labels": map[string]string{"env": "prod"}}, map[string]string{"env": "prod"}},
+				{"empty labels clear them", map[string]any{"labels": map[string]string{}}, map[string]string{}},
+			} {
+				updated := readTenantIPBlock(t, f.request(t, http.MethodPatch, "/"+created.ID, step.patch), http.StatusOK)
+				require.Equal(t, model.APILabels(step.want), updated.Labels, step.name)
+				stored, err := cdbm.NewIPBlockDAO(f.session).GetByID(context.Background(), nil, uuid.MustParse(created.ID), nil)
+				require.NoError(t, err)
+				require.Equal(t, cdbm.Labels(step.want), stored.Labels, step.name)
+				require.Len(t, coreLabels(), len(step.want), step.name)
+				for key, value := range step.want {
+					require.Equal(t, value, coreLabels()[key], step.name)
+				}
+			}
 		}},
 		{http.MethodPatch, "validation includes actionable field errors", func(t *testing.T, f *tenantIPBlockFixture) {
 			created := readTenantIPBlock(t, f.request(t, http.MethodPost, "", f.body()), http.StatusCreated)

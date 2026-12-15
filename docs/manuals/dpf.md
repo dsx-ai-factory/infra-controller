@@ -967,56 +967,83 @@ Per-deployment field reference:
 
 | TOML key | Required | Default (bf3) | Meaning |
 | --- | :---: | --- | --- |
-| `bfb_url` | no | BF3 bf-bundle URL | BlueField firmware bundle (BFB) used to provision the DPU. Mutually exclusive with `bluefield_software`. |
+| `bfb_url` | BF3 when the deployment block is written | BF3 bf-bundle URL only when the complete BF3 block is omitted | BlueField firmware bundle (BFB) used to provision the DPU. A written BF3 block must supply a site-qualified URL. Mutually exclusive with `bluefield_software`. |
 | `bluefield_software.os_iso` | BF4 only | — | OS ISO URL used by BF4 deployments in place of a BFB. Required when `bluefield_software` is set. |
 | `bluefield_software.pldm_fw_bundle` | BF4 only | — | Non-empty map of PSID → PLDM firmware bundle URL. Include one entry for each DPU model served by the deployment. |
 | `flavor_name` | yes | `carbide-dpu-flavor` | Base name for the generated `DPUFlavor` (BF3/generic BF4) or `DPUFlavorTemplate` (Astra) CR. |
 | `deployment_name` | yes | `nico-deployment-v2` | `DPUDeployment` CR name. |
 | `node_label_key` | yes | `carbide.nvidia.com/controlled.node.v2` | Node-selector label key applied to this deployment's DPUNodes. |
+| `max_sf_per_pf` | no | `126` | Operator-declared scalable function (SF) ceiling per parent physical function (PF). Must be positive where it applies. BF3 and generic BF4 apply it only with a positive `service_vpc_slot_count`. BF4 Astra applies it to its inventory-derived pool when slots, independent headroom, or additional direct SF demand are positive. BF3 GB200 uses its fixed 128-SF profile instead. A generated SF pool above the ceiling fails startup before NICo writes DPF resources. Earlier startup steps can already have committed database changes from the configuration, such as resource pool definitions, route servers, and site prefixes. The per-PF base address register (BAR) allocation is the pool multiplied by 1 MiB per SF on BF3 or 16 MiB per SF on both BF4 profiles. The ceiling does not establish hardware qualification. |
+| `service_vpc_enabled_address_families` | no | `[]` | Service VPC address families (`ipv4`, `ipv6`) whose Container Network Interface (CNI) runtime and shared NetworkAttachmentDefinition (NAD) are installed and qualified for this deployment. Duplicate or unknown values fail startup parsing. A nonempty list requires a positive `service_vpc_slot_count`. [Service VPC and additional SF capacity](#service-vpc-and-additional-sf-capacity) describes scope and activation. |
 | `services` | no | inherit `[dpf.services]` | Optional per-deployment mandatory-services override (see below). |
 | `extra_services` | no | none | Optional deployment-local field overrides for extra services. Only extras supported by this deployment type are used. |
 | `enable_delay_host_init` | no | `false` | When enabled, delay host initialization until the DPU's `DPUServiceCriticalPodsReady` condition is true. |
 
+For a BF4 host, NICo selects the Astra deployment when any Expected Machine `interfaces` entry has `nic_type` set to exactly `"CX9"` (case-sensitive), and generic BF4 otherwise. Changing an existing DPF-ingested BF4 host between generic BF4 and Astra is [unsupported](../provisioning/expected-machine-interfaces.md#change-bf4-deployment-class), even when the Service VPC address family lists are empty. Preserve whether the host's declaration has such an entry. Managed-host reset does not reconcile Astra NIC hardware configuration or persisted Astra DPA interfaces. Ordinary DPU reprovisioning does not migrate BF4 DPUNode deployment labels.
+
 ##### Service VPC and additional SF capacity
 
-Two global `[dpu_config]` fields reserve SFs for BF3 and generic BF4:
+Follow [Service VPCs](dpu_extension_service.md#service-vpcs) before applying positive counts or enabling family admission. Count changes require DPU reprovisioning even when the flavor hash is unchanged, because reservations can consume a fixed pool without changing the flavor. Slot changes also require HBN and DHCP redeployment. Astra requires explicit `DPUFlavorTemplate` reprovisioning and installed-inventory verification because NICo does not detect template-only drift.
 
-- `service_vpc_slot_count` generates stable HBN interface names from
-  `iface_svc_0` through `iface_svc_{N-1}`. These interfaces are added to HBN's
-  `DPUServiceConfiguration`, startup configuration, and `nvidia.com/bf_sf`
-  request. The generated and topology-derived HBN interfaces must total no more
-  than 32.
-- `additional_managed_sf` reserves SF capacity without generating an HBN
-  interface.
+Three global `[dpu_config]` fields reserve Service VPC capacity for BF3, BF3 GB200, generic BF4, and BF4 Astra:
 
-NICo adds both values to the managed SF count. With intercept bridging, they
-increase `PF_TOTAL_SF`, change the `DPUFlavor`, and require controlled DPU
-reprovisioning. Without intercept bridging, they consume the unchanged legacy
-`pf_total_sf_reserved` pool; carbide-api rejects an overcommit at startup. BF4
-Astra ignores both fields.
+- `service_vpc_slot_count` (`S`, default `0`) provisions one HBN SF, one DHCP SF, an isolated `br-svc-<index>` bridge, and fixed HBN patch and chain references per slot. HBN interfaces are named `iface_svc_<index>` and populate HBN's `DPUServiceConfiguration`, startup YAML, and `nvidia.com/bf_sf` request. DHCP listeners are named `d_iface_svc_<index>` and use SF NADs with IP address management (IPAM) disabled, at MTU 9000. Base HBN demand plus slots must not exceed 32. A positive count requires `tenant_prefix_overlap_enabled = false` and an unset `site_global_vpc_vni`, even when DPF is disabled.
+- `max_active_service_vpc_interfaces_per_dpu` (`A_max`, default `0`) reserves one SF per active or terminating Service VPC interface, including services sharing a VPC slot. A positive value requires slots. Positive slots with zero Service VPC interface capacity can provision dormant infrastructure.
+- `additional_managed_sf` (`X`, default `0`) reserves independent SF headroom without generating interfaces.
 
-NICo does not create a bridge for now, or a `DPUServiceInterface`, service
-chain, IPAM, or application-service CR for these slots. An external controller
-must coordinate which service uses each deterministic interface. The values are
-read when carbide-api starts, so restart the API after changing them.
+NICo counts fixed slot demand as `2*S` and adds `A_max` and `X` exactly once. Without intercept topology, BF3 and generic BF4 commitments must fit their unchanged `pf_total_sf_reserved` pool. With intercept topology, that setting is additional reserve. BF3 GB200 always emits its fixed 128-SF profile, so its commitment must fit 128 SFs. Without intercept topology, that commitment must also fit `pf_total_sf_reserved`. With intercept topology and a positive `S`, `A_max`, or `X`, the commitment plus `pf_total_sf_reserved` must fit 128 SFs. BF3 and BF3 GB200 allocate a 1 MiB BAR per SF, and both BF4 profiles allocate 16 MiB per SF on each parent PF.
+
+Astra derives its base commitment from the effective interface inventory plus its fixed Weave allocation and headroom. It ignores `pf_total_sf_reserved` and adds `2*S + A_max + X` to that base, plus any additional direct SF demand. The base is 40 SFs without intercept topology or `17 + 2V` with one configured PF and `V` VF entries selected by the configured intercept-bridging inventory. Its full pool must fit `dpf.deployments.bf4_astra.max_sf_per_pf` whenever slots, independent headroom, or additional direct SF demand are positive. Omission retains the default ceiling of 126. Qualify that effective ceiling and its SF and BAR envelope for the exact Astra platform and firmware, or configure a different qualified ceiling. Complete SF and BAR qualification before deploying positive slots, interface reservations, independent headroom, or additional direct SF demand, even with an empty Astra family list. NICo checks calculated capacity against the ceiling but does not verify hardware qualification. A default or generated resource is not hardware qualification. Fixed slot DHCP listeners remain included in `2*S`. Other direct consumers of declared local SF NADs outside service chains are supported and add one SF each.
+
+BF3, generic BF4, and BF4 Astra each declare installed, qualified CNI and NAD support through their own `service_vpc_enabled_address_families` list. BF3 GB200 inherits the BF3 declaration. Omission or `[]` enables no family for the deployment (and for BF3, its GB200 derivative), so NICo rejects new Service VPC activation on its DPUs. A family enabled on any configured deployment, including BF4 Astra, enables the global dormant registration resources for that family. IPv4 and IPv6 registrations are both implemented. A new registration stays in `Creating` while no configured deployment enables its family. After a deployment enables the family, the registration also stays in `Creating` while DPF API requests fail with errors that NICo retries, such as missing permissions or an unreachable API server. The `Lifecycle Reason` field of `extension-service show` names the step that is waiting. Activation validates each target DPU's own deployment declaration using persisted inventory and performs no synchronous Kubernetes capability query. Activation also requires every participating host VPC and Service VPC to be live and use FNN virtualization. A deleted or non-FNN VPC is rejected with `FAILED_PRECONDITION`. Astra requires `deployment_scoped_service_interfaces=true`.
+
+The family setting does not create, inspect, or delete the shared NAD resources `dpf-operator-system/nico-service-vpc-ipv4` and `dpf-operator-system/nico-service-vpc-ipv6`. Enable them through the stable `nico-service-vpc` platform release, as described in [Install and Verify the IPv4 Runtime](dpu_extension_service.md#install-and-verify-the-ipv4-runtime). Before declaring IPv4, complete the [raw NAD and CNI enablement checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/bluefield/charts/nico-dhcp-server/README.md#rollout). Verify compatible Open vSwitch (OVS) and DHCP binaries, the installed raw NAD, DHCP CNI DaemonSet readiness, and the daemon socket on every eligible DPU node. Before declaring IPv6, follow the [IPv6 Service VPC procedure](https://github.com/dsx-ai-factory/infra-controller/blob/main/bluefield/charts/nico-dhcp-server/README.md#ipv6-service-vpc-network) for runtime installation, canary admission, qualification, and rollback.
+
+Core reads these settings at startup. Releases that do not include the [Astra Service VPC parity change](https://github.com/dsx-ai-factory/infra-controller/issues/9760), including v2.4.1 and the v2.5.0 release candidates, ignore the global slot and SF values for BF4 Astra. When you upgrade from such a release with nonzero values already configured, Astra starts consuming them, so treat that upgrade as a provisioning change even if the TOML is unchanged. Drain affected instances before changing slots, SF reservations, or direct SF demand, then reprovision their DPUs and redeploy HBN and DHCP as their changed configurations require. Astra uses `DPUFlavorTemplate` and requires explicit reprovisioning because NICo does not detect template-only drift. With `service_vpc_slot_count=0`, `max_active_service_vpc_interfaces_per_dpu=0`, `additional_managed_sf=0`, and no additional direct SF consumers, Astra retains its existing template and hash. Complete the deployment-scoped `ServiceInterface` migration before activation. Its finalizers must finish before NICo publishes replacement interfaces, services, and deployments.
+
+For existing Astra DPUs that lack newly configured slot bridges, complete the following hold procedure before any Core replica publishes slot-bearing resources. Finish or stop initialization by every Core replica running the previous release, and keep those replicas from starting or restarting until reprovisioning and verification are complete. Core startup reapplies the HBN and DHCP configurations and the Astra `DPUDeployment` flavor-template reference even with synchronization disabled, so verify that those resources carry the incoming configuration before reprovisioning and again during final verification. Complete or recover every Astra provisioning or reprovisioning operation that already uses the previous template. Provisioning releases its own holds regardless of `dpu_service_sync_enabled`, so a resumed operation can release them before the new slot bridges exist. If publication already overlapped such an operation, keep the host unavailable for allocation, then recover or explicitly reprovision it against the new template and verify its installed inventory before returning it to service.
+
+Set `dpf.dpu_service_sync_enabled=false` (default `true`) on every running Core replica, including replicas running the previous release, and restart them, or stop every replica still using `true`. Start incoming replicas with synchronization disabled too. The setting pauses background service synchronization across deployments. Deliberate provisioning still releases its own required holds. Keep synchronization disabled through explicit reprovisioning and verification of installed inventory, mandatory service convergence, and DHCP listener binding, then restore the intended setting and restart every replica. Otherwise, NICo can release the service-update hold of an unassigned `Ready` host before its new slot bridges exist. With DPF v30.0.0, the OVS CNI plugin then rejects CNI ADD for replacement DHCP pods because the target bridge does not exist. Empty family lists and absent attachments do not prevent that failure. The missing-slot-bridge risk is absent with zero configured slots.
+
+Before publishing positive Astra slot inventory, configure the DPU agent to use compatible DHCP gRPC control, even with an empty Astra family list. The [DHCP rollout checks](https://github.com/dsx-ai-factory/infra-controller/blob/main/bluefield/charts/nico-dhcp-server/README.md#rollout) describe transport prerequisites and DPU-local verification of listener binding after reprovisioning.
+
+With DHCP gRPC control, the first populated Astra slot inventory can replace the whole DHCP listener generation, including host listeners. Core replicas of different releases, one with Astra Service VPC support and one without, can repeat those replacements through alternating empty and populated inventories even with identical TOML. Prefer a non-overlapping Core cutover: stop every replica of the earlier release before starting any replica of the new release.
+
+Before deploying positive Astra `S`, `A_max`, or `X`, record and qualify the exact DPF and CRD version, DPU model, firmware, OS, HBN and Weave versions, `S`, `A_max`, `X`, calculated SF count, effective `max_sf_per_pf`, per-SF and total qualified BAR envelope, and template revision.
+
+NICo generates each slot's OVS bridge setup and applies an IPAM-disabled `DPUServiceNAD` for its DHCP listener. Networked DPF Helm registrations reconcile `DPUService`, `DPUServiceInterface`, and `DPUServiceChain` resources. When NICo admits an Instance attachment, it assigns each Service VPC interface a fixed slot on its DPU, reusing the slot already assigned to the same VPC on that DPU.
+
+Keep Astra's family list empty on every Core replica while applying slot and reservation settings, completing scoped-interface cleanup, and explicitly reprovisioning affected DPUs. Verify installed inventory before enabling Astra IPv4. Keep registration writes paused until every replica uses the same configuration and registration reconciliation converges.
+
+Before enabling Astra IPv4, record its raw NAD identity and configuration, CNI plugin versions, DHCP daemon and socket contract, and 9000-byte MTU. Exercise fixed-slot creation, reprovisioning, CNI ADD and DEL, local DHCP, HBN traffic, controller restart, finalizer cleanup, and rollback on authorized Astra hardware. Generic BF4 qualification does not qualify Astra. The [Core configuration reference](https://github.com/dsx-ai-factory/infra-controller/blob/main/crates/api-core/src/cfg/README.md#dpuconfig) describes the shared capacity and rollout contracts.
+
+Before rolling back to a release without Astra Service VPC support, clear Astra's family list and restart every Core replica to stop new activation without reducing slots or reservations. Detach affected services and confirm Service VPC interface and DPF cleanup while the current Core release still runs. A release without Astra Service VPC support rejects a nonempty Astra family list. The v2.5.0 release candidates also advertise zero Astra slots, so a retained active routed Astra Service VPC interface can fail the whole DPU network configuration RPC (`GetManagedHostNetworkConfig`) for that DPU. Release v2.4.1 instead returns no slot inventory and an empty Service VPC interface list, so the retained interface does not fail the RPC but is omitted from the response. After cleanup, roll back the Core binary and restart every replica with Astra's family list empty and the qualified provisioning configuration of the earlier release. Then explicitly reprovision affected DPUs. Preserve shared NAD and CNI runtime resources while other deployments have consumers. Follow the [runtime disablement and downgrade procedure](https://github.com/dsx-ai-factory/infra-controller/blob/main/bluefield/charts/nico-dhcp-server/README.md#disablement-and-downgrade) before removing those resources.
+
+Service VPC interface cleanup before the binary rollback does not include Astra's fixed slot `DPUServiceInterface` parents or slot NADs. Retain those fixed resources through DPU reprovisioning. NICo does not prune obsolete fixed slot resources. After every affected DPU has stopped using them, remove only the obsolete Astra slot resources, wait for finalizers, and verify dependent child deletion.
+
+The following partial configuration reserves five slots, capacity for five Service VPC interfaces per DPU, and two independent SFs. The SF counts assume the default 16-VF inventory, no intercept topology, the default `dpf.dhcp_on_all_static_vfs = false`, and no additional direct SF consumers:
+
+- BF4 Astra needs 57 SFs, within its default ceiling of 126. Qualify its SF and BAR envelope before deploying these positive settings, even with no enabled Astra family.
+- BF3 and BF3 GB200 need a `pf_total_sf_reserved` pool of at least 44 SFs. The BF3 deployment is configured by default, so this requirement applies even without BF3 hardware.
+- Generic BF4, when configured, needs 45 SFs, so the example sets the pool to 45. The default pool of 30 fails startup.
 
 ```toml
 [dpu_config]
 service_vpc_slot_count = 5
+max_active_service_vpc_interfaces_per_dpu = 5
 additional_managed_sf = 2
+
+[dpf]
+pf_total_sf_reserved = 45
 ```
 
-**Per-deployment services override.** By default every deployment inherits the
-top-level `[dpf.services]` mandatory services. A deployment can pin its own
-versions by adding a `[dpf.deployments.<name>.services]` block with the same six
-sub-tables as `[dpf.services]` (`dts`, `doca_hbn`, `dpu_agent`, `dhcp_server`,
-`fmds`, `otel`). This override **replaces** the inherited set for that
-deployment; any service sub-table you omit falls back to its **built-in
-default**, *not* to the top-level `[dpf.services]` value. Fields omitted from a
-configured service also use that service's built-in defaults. The top-level
-`docker_image_pull_secret` still overrides every resolved mandatory service
-except `dts` and `doca_hbn`; it is a fallback rather than an override for
-resolved Astra extra services.
+Core reads Service VPC family and slot settings only at startup. Before you change enabled families or the slot inventory, pause requests that create or update extension-service registrations. Wait for in-flight creates and updates for already enabled families to finish. You do not need to wait for declarations that remain in `Creating` only because their family is disabled. Restarting with the family enabled resumes those declarations.
+
+Before reducing `service_vpc_slot_count`, detach affected Service VPC attachments and observe Service VPC interface cleanup. Retain obsolete fixed `DPUServiceInterface` parents and slot NADs until every affected DPU has stopped using them. Then remove the obsolete resources, wait for finalizers, and verify dependent child deletion. A `service_vpc_slot_count` change converges after every Core replica uses the new inventory. During a rolling restart, `Ready` reconciliation on replicas with different inventories can repeatedly create and remove registration `DPUServiceInterface` and `DPUServiceChain` resources. Use a non-overlapping restart to avoid this churn. If you use a rolling restart, keep registration writes paused until every replica uses the same configuration and reconciliation has converged.
+
+#### Per-Deployment Services Override
+
+By default every deployment inherits the top-level `[dpf.services]` mandatory services. A deployment can pin its own versions by adding a `[dpf.deployments.<name>.services]` block with the same six sub-tables as `[dpf.services]` (`dts`, `doca_hbn`, `dpu_agent`, `dhcp_server`, `fmds`, `otel`). This override **replaces** the inherited set for that deployment. Any service sub-table you omit falls back to its **built-in default**, *not* to the top-level `[dpf.services]` value. Fields omitted from a configured service also use that service's built-in defaults. The top-level `docker_image_pull_secret` still overrides every resolved mandatory service except `dts` and `doca_hbn`. It is a fallback rather than an override for resolved Astra extra services.
 
 ```toml
 # Pin HBN for this deployment while keeping the other services on defaults.
@@ -1252,11 +1279,9 @@ per-deployment override.
 
 #### DPUService rollout gating
 
-A DPUService change, meaning a new Helm chart or container image version for a
-service running on the DPU, does not reach a DPU as soon as it is declared. NICo
-configures these updates as **disruptive**, which parks each affected DPU in the
-`NodeEffect` phase behind a DPF maintenance hold. The hold is lifted only once
-the DPU is confirmed to be running the software its `DPUDeployment` declares.
+The DPUService rollout gate holds `DPUDeployment`-owned DPUService and service-chain revisions with `upgradePolicy.applyNodeEffect=true`, including new Helm chart or container image versions and interface configuration changes, so a declared change does not reach a DPU immediately. NICo configures these updates as **disruptive**, which parks each affected DPU in the `NodeEffect` phase behind a DPF maintenance hold. Service synchronization lifts the hold only after the DPU currency check passes, while DPU provisioning releases its own hold without that check. The check requires a reconciled `DPUDeployment` and compares it with the DPU's provisioning source and flavor references. For a BFB source, it compares the installed image that `DPU.status.bfbFile` reports. For a `BlueFieldSoftware` source, it compares the `DPU.spec.blueFieldSoftware` reference, so a passing check does not confirm the installed BlueField software. It also compares `DPU.spec.dpuFlavor` with the deployment's `DPUFlavor`, except for Astra, which uses `DPUFlavorTemplate`.
+
+Setting `dpu_service_sync_enabled=false` does not pause detached Service VPC registration reconciliation or reconciliation of the shared `nico-service-vpc` platform release.
 
 The hold exists because a DPU still waiting to be reprovisioned is about to have
 its OS replaced, and the services paired with the new OS are not necessarily the
@@ -1278,35 +1303,31 @@ reject the test builds that qualifying a new service version depends on.
 ```toml
 [dpf]
 enabled = true
-# Default. Set false to hold every rollout for a deliberate operator release.
+# Default. Set false so that service-update holds wait for deliberate release.
 dpu_service_sync_enabled = true
 ```
 
-`dpu_service_sync_enabled` selects **who** opens the gate, never whether one
-exists:
+`dpu_service_sync_enabled` selects **who** opens the gate for background service synchronization, never whether one exists. Deliberate provisioning still releases its own required holds regardless of this setting. The following table shows who releases a service-update hold under each setting:
 
 | Setting | Who releases the hold |
 | --- | --- |
-| `true` (default) | NICo releases it on its own, but only for a host that is `Ready`, carries no tenant instance, and whose DPUs all match their `DPUDeployment`. |
-| `false` | Nothing is released automatically. Every held DPU waits for an operator to run [`dpf service-sync release`](#dpf-service-sync-alias-ss--list-and-release-dpuservice-holds). |
+| `true` (default) | NICo releases it on its own, but only for a host that is `Ready`, carries no tenant instance, and whose DPU currency checks all pass. |
+| `false` | Background service synchronization does not release holds. Use [`dpf service-sync release`](#dpf-service-sync-alias-ss--list-and-release-dpuservice-holds) for a deliberate service update, or complete required DPU reprovisioning. |
 
-Hosts still awaiting reprovisioning, and hosts carrying a live tenant instance,
-keep their hold under either setting. The DPU currency check is never bypassed,
-however the release is asked for.
+Hosts whose DPU currency checks report drift keep their service-update hold under either setting. Background service synchronization also retains holds for hosts carrying a live tenant instance. You can request release with `--instance-id`, accepting tenant disruption, provided the host still carries the named instance and all its DPUs pass the currency checks. The currency check does not compare Astra flavor templates. Follow the [Astra rollout hold procedure](#service-vpc-and-additional-sf-capacity) before publishing new positive slots to existing Astra DPUs. For Astra DPUs missing newly configured slot bridges, complete explicit reprovisioning and installed-inventory verification before manual release. No form of service-sync release bypasses the DPU currency check.
 
 <Warning>
 This behavior ships on and changes rollout timing **without any operator action**. On upgrade, existing `DPUServiceConfiguration` and `DPUDeployment` objects are re-applied as disruptive, so DPUs enter `NodeEffect` and NICo begins releasing holds for idle, up-to-date hosts. Sites that want to schedule that themselves should set `dpu_service_sync_enabled = false` **before** upgrading.
 </Warning>
 
-Two situations need the operator release path, because NICo cannot open the gate
-for them on its own:
+Examples of situations that prevent background service synchronization from opening the gate include:
 
-- **The site has set `dpu_service_sync_enabled = false`.** Nothing else can
-  release the held DPUs, so a rollout is finished by hand.
+- **The site has set `dpu_service_sync_enabled = false`.** Background service synchronization cannot release the held DPUs, so service updates require deliberate release or the required DPU reprovisioning.
 - **A host never reaches `Ready`.** A DPUService version that breaks host
   provisioning strands hosts in `HostInit`, and the fix is a new DPUService
   version those hosts cannot receive while they are held. Releasing by hand is
   how such a host is recovered.
+- **A host carries a live tenant instance.** Use `--instance-id` to request release for the named instance, accepting tenant disruption.
 
 The `carbide_hosts_dpu_service_sync_pending_count` gauge counts hosts with outstanding records on the [`dpf service-sync list`](#dpf-service-sync-list) worklist as of the replica's last successful read. The `carbide_hosts_dpu_service_sync_oldest_pending_age_seconds` gauge reports the age in seconds of the oldest outstanding hold, measured from its initial request.
 
@@ -1316,8 +1337,7 @@ On a site that has applied the NICo alert rules, the `NicoHostsAboveSLAWithDpuSe
 
 #### DPU Agent Bootstrap CA
 
-The containerized DPU agent has its own bootstrap policy. If the table is
-absent, its init container preserves the historical PXE download:
+The containerized DPU agent has its own bootstrap policy. If the table is absent and no DPU agent `extra_helm_values` overlay sets `bootstrapCa`, its init container preserves the historical PXE download:
 
 ```toml
 [dpf.dpu_agent_bootstrap_ca]
@@ -1351,15 +1371,9 @@ name = "nico-bootstrap-ca-v1"
 key = "ca.crt"
 ```
 
-The shared published DPU agent image does not contain a site-specific trust
-anchor, so DPF does not expose an `embedded` source. The `mounted` source
-validates and installs the projected bundle. It fails closed when the bundle is
-absent or invalid and never falls back to the legacy download. Upgrade the DPU
-agent image and NICo API before selecting `mounted`. If the table is absent,
-the chart renders the historical `init-container` invocation for rolling
-compatibility. Mounted mode requires the DPU agent chart's `certsDir` to remain
-at its default `/opt/forge`. The main container uses this fixed CA installation
-path too.
+The shared published DPU agent image does not contain a site-specific trust anchor, so DPF does not expose an `embedded` source. The `mounted` source validates and installs the projected bundle. It fails closed when the bundle is absent or invalid and never falls back to the legacy download. Upgrade the DPU agent image and NICo API before selecting `mounted`. If the table is absent, NICo generates no `bootstrapCa` Helm value, and the chart retains the legacy download unless a DPU agent `extra_helm_values` overlay sets `bootstrapCa`. NICo merges that overlay key by key over its generated values, so an overlay can select a mounted bundle or a custom download URL. Keys the overlay omits keep the values generated from the table. Remove such an overlay before relying on the table or its absence. Mounted mode requires the DPU agent chart's `certsDir` to remain at its default `/opt/forge`. The main container uses this fixed CA installation path too.
+
+The init container also installs the packaged `nico-service-vpc-ipam` executable into the host CNI directory (`/opt/cni/bin` by default). The chart always passes this installation option, so deploy the DPU agent image from the same release as the chart.
 
 The referenced object must exist in the `dpu-agent` workload namespace in every
 target DPU cluster. DPF does not propagate ConfigMaps, so create one in each
@@ -1795,9 +1809,7 @@ Sets `machines.dpf.enabled = false` on the host's runtime row. **Refused when
 the host was ingested via DPF** (`Used For Ingestion` is true, both
 client-side and server-side): disabling DPF on a DPF-ingested host would
 leave its DPF CRs (`DPUNode`, `DPUDevice`, `DPU`) orphaned and inconsistent.
-Force-delete the host first if you really need to move it off DPF (see
-`machine force-delete --allow-delete-with-orphaned-dpf-crds` for the
-site-disabled case).
+To move the host off DPF, force-delete it first. Add `--allow-delete-with-orphaned-dpf-crds` to `machine force-delete` when DPF is disabled for the site, DPF cleanup fails, or retained Service VPC interfaces must be discarded.
 
 ### `dpf show` — inspect DPF state for one or all hosts
 
@@ -1859,9 +1871,7 @@ configured versions onto the cluster.
 ### `dpf service-sync` (alias: `ss`) — list and release DPUService holds
 
 Inspects and releases the DPF maintenance holds described in
-[DPUService rollout gating](#dpuservice-rollout-gating). Use it when NICo cannot
-open the gate itself, which is either a site running with
-`dpu_service_sync_enabled = false` or a host that never reaches `Ready`.
+[DPUService rollout gating](#dpuservice-rollout-gating). Use it when NICo cannot open the gate itself: a site running with `dpu_service_sync_enabled = false`, a host that never reaches `Ready`, or a host carrying a live tenant instance.
 
 #### `dpf service-sync list`
 
@@ -1937,7 +1947,7 @@ host is acted on. Treat an empty result table as "nothing was released", not as
 "nothing was owed".
 
 <Note>
-Releasing by hand relaxes the **host-state** requirement and nothing else. Every DPU is still checked against its `DPUDeployment` first, so a service update never lands on a DPU whose OS is about to be replaced. The whole request is also validated before anything is released, so a mistyped ID cannot leave half a batch released behind it.
+Releasing by hand relaxes the **host-state** requirement, and `--instance-id` also permits release for a host carrying the named instance. Every DPU is still checked against its `DPUDeployment` first, but the currency check does not compare Astra flavor templates. Follow the [Astra rollout hold procedure](#service-vpc-and-additional-sf-capacity) before manually releasing hosts whose DPUs lack newly configured slot bridges. The whole request is also validated before anything is released, so a mistyped ID cannot leave half a batch released behind it.
 </Note>
 
 Both subcommands are operator-only. The underlying RPCs are granted to the admin

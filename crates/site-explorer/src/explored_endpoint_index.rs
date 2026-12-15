@@ -45,8 +45,8 @@ pub(crate) struct LoadMetrics {
     pub(crate) missing_expected_machine_count: usize,
 }
 
-/// An index into explored endpoints, allowing looking up expected endpoints by their MAC address,
-/// and by the IP address of the explored endpoint, if one was found.
+/// An index of explored reports and expected devices, matched by BMC MAC and
+/// addresses in the scannable interface snapshot, including addresses without reports.
 pub struct ExploredEndpointIndex {
     explored_underlay_interfaces: HashMap<MacAddress, MachineInterfaceSnapshot>,
     explored_endpoints: HashMap<IpAddr, ExploredEndpoint>,
@@ -275,6 +275,18 @@ impl ExploredEndpointIndex {
                 None
             }
         })
+    }
+
+    /// Expected power shelf addresses in the scannable interface snapshot,
+    /// including addresses without reports.
+    pub(crate) fn expected_power_shelf_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.explored_power_shelves_addr_index.keys().copied()
+    }
+
+    /// Expected switch addresses in the scannable interface snapshot,
+    /// including addresses without reports.
+    pub(crate) fn expected_switch_addresses(&self) -> impl Iterator<Item = IpAddr> + '_ {
+        self.explored_switches_addr_index.keys().copied()
     }
 
     /// Get [`MachineInterfaceSnapshot`]s from `explored_underlay_interfaces` that do not have
@@ -574,6 +586,60 @@ mod tests {
         assert_eq!(
             index.expected_hosts_per_rack(),
             HashMap::from([(&rack_a, 2)])
+        );
+    }
+
+    /// Each expected type retains its interface's aliases before reports exist;
+    /// unrelated interfaces and declarations without an interface add no addresses.
+    #[test]
+    fn expected_device_addresses_include_unexplored_aliases() {
+        let [switch_mac, shelf_mac, unrelated_mac, unallocated_mac] =
+            [1, 2, 3, 4].map(|suffix| MacAddress::new([0x02, 0, 0, 0, 0, suffix]));
+        let [switch_v4, switch_v6, shelf_v4, shelf_v6, unrelated_ip] = [
+            "192.0.2.1",
+            "2001:db8::1",
+            "192.0.2.2",
+            "2001:db8::2",
+            "192.0.2.3",
+        ]
+        .map(|address| address.parse::<IpAddr>().unwrap());
+        let interfaces = [
+            (switch_mac, vec![switch_v4, switch_v6]),
+            (shelf_mac, vec![shelf_v4, shelf_v6]),
+            (unrelated_mac, vec![unrelated_ip]),
+        ]
+        .into_iter()
+        .map(|(mac, addresses)| MachineInterfaceSnapshot {
+            addresses,
+            ..MachineInterfaceSnapshot::mock_with_mac(mac)
+        })
+        .collect();
+        let index = ExploredEndpointIndex::builder(Vec::new(), interfaces)
+            .with_expected_switches(vec![
+                ExpectedSwitch {
+                    bmc_mac_address: switch_mac,
+                    ..Default::default()
+                },
+                ExpectedSwitch {
+                    bmc_mac_address: unallocated_mac,
+                    ..Default::default()
+                },
+            ])
+            .with_expected_power_shelves(vec![ExpectedPowerShelf {
+                bmc_mac_address: shelf_mac,
+                ..Default::default()
+            }])
+            .build();
+
+        assert_eq!(
+            index.expected_switch_addresses().collect::<HashSet<_>>(),
+            HashSet::from([switch_v4, switch_v6]),
+        );
+        assert_eq!(
+            index
+                .expected_power_shelf_addresses()
+                .collect::<HashSet<_>>(),
+            HashSet::from([shelf_v4, shelf_v6]),
         );
     }
 }

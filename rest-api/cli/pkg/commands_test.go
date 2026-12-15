@@ -1169,6 +1169,109 @@ func testNewApp_DpuExtensionServiceCreate_DoesNotPanic(t *testing.T) {
 	})
 }
 
+// testNewApp_DpuExtensionServiceServiceVpcInterfaces verifies JSON bodies preserve
+// interface requirements and empty removal without exposing a scalar flag that
+// would encode the array as a string.
+func testNewApp_DpuExtensionServiceServiceVpcInterfaces(t *testing.T) {
+	t.Helper()
+
+	// Supply complete Helm data so each request can change interface requirements.
+	const helmData = `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false}}`
+	const serviceID = "497f6eca-6276-4993-bfeb-53cbbbba6f08"
+	tests := []struct {
+		name           string
+		action         string
+		method         string
+		responseStatus int
+		path           string
+		body           string
+		fromFile       bool
+	}{
+		// Creation must retain the selected family as an object inside an array.
+		{
+			name:           "create IPv4 inline",
+			action:         "create",
+			method:         http.MethodPost,
+			responseStatus: http.StatusCreated,
+			path:           "/v2/org/test-org/nico/dpu-extension-service",
+			body:           fmt.Sprintf(`{"name":"storage-client","serviceType":"DpfHelmChart","deploymentType":"DemandDriven","dpuTarget":"AllActive","siteId":"60189e9c-7d12-438c-b9ca-6998d9c364b1","data":%q,"serviceVpcInterfaces":[{"addressFamily":"IPv4"}]}`, helmData),
+		},
+		// File input must preserve an IPv6 replacement through the update command.
+		{
+			name:           "update IPv6 file",
+			action:         "update",
+			method:         http.MethodPatch,
+			responseStatus: http.StatusOK,
+			path:           "/v2/org/test-org/nico/dpu-extension-service/" + serviceID,
+			body:           fmt.Sprintf(`{"data":%q,"serviceVpcInterfaces":[{"addressFamily":"IPv6"}]}`, helmData),
+			fromFile:       true,
+		},
+		// Removing interfaces requires an explicit empty array rather than omission.
+		{
+			name:           "remove interfaces inline",
+			action:         "update",
+			method:         http.MethodPatch,
+			responseStatus: http.StatusOK,
+			path:           "/v2/org/test-org/nico/dpu-extension-service/" + serviceID,
+			body:           fmt.Sprintf(`{"data":%q,"serviceVpcInterfaces":[]}`, helmData),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// Capture the request generated from the embedded OpenAPI operation.
+			receivedBodies := make(chan []byte, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				assert.Equal(t, test.method, request.Method)
+				assert.Equal(t, test.path, request.URL.Path)
+				assert.Equal(t, "application/json", request.Header.Get("Content-Type"))
+				body, err := io.ReadAll(request.Body)
+				assert.NoError(t, err)
+				select {
+				case receivedBodies <- body:
+				default:
+					t.Error("unexpected duplicate request")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(test.responseStatus)
+				_, err = fmt.Fprintf(w, `{"id":%q,"name":"storage-client","status":"Ready","serviceVpcInterfaces":[]}`, serviceID)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			resource := app.Command("dpu-extension-service")
+			require.NotNil(t, resource)
+			command := resource.Command(test.action)
+			require.NotNil(t, command)
+			require.NotNil(t, command.Action)
+
+			// Object arrays use JSON bodies rather than generated scalar flags.
+			for _, flag := range command.Flags {
+				assert.NotContains(t, flag.Names(), "service-vpc-interfaces")
+			}
+
+			// Keep request flags before the update command's positional service ID.
+			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token", "dpu-extension-service", test.action}
+			if test.fromFile {
+				requestPath := filepath.Join(t.TempDir(), "request.json")
+				require.NoError(t, os.WriteFile(requestPath, []byte(test.body), 0600))
+				args = append(args, "--data-file", requestPath)
+			} else {
+				args = append(args, "--data", test.body)
+			}
+			if test.action == "update" {
+				args = append(args, serviceID)
+			}
+			require.NoError(t, app.Run(args))
+
+			// Verify the HTTP body retains the selected family or explicit removal.
+			require.Len(t, receivedBodies, 1)
+			assert.JSONEq(t, test.body, string(<-receivedBodies))
+		})
+	}
+}
+
 // TestBuildActionCommand_UsageTextUsesBinaryName guards against regressing the
 // dynamic usage string back to the literal "cli" prefix. Per-command --help
 // output renders UsageText, so a wrong prefix shows up as
@@ -2333,6 +2436,8 @@ func TestNewApp(t *testing.T) {
 		{name: "VPC prefix create selectors", run: testNewApp_VpcPrefixCreateSelectors},
 		{name: "VPC prefix selector validation", run: testNewApp_VpcPrefixCreateSelectorValidation},
 		{name: "DPU extension service create", run: testNewApp_DpuExtensionServiceCreate_DoesNotPanic},
+		// Exercise service VPC JSON bodies through the public generated commands.
+		{name: "DPU extension service interface bodies", run: testNewApp_DpuExtensionServiceServiceVpcInterfaces},
 		{name: "rack get usage", run: testNewApp_RackGetUsageShowsOptionsBeforeID},
 		{name: "singleton command surface", run: testNewApp_CurrentSingletonCommandSurface},
 		{name: "UEFI credential create command", run: testNewApp_UEFICredentialCreateCommand},

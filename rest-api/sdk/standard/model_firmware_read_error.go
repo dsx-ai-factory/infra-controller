@@ -83,15 +83,8 @@ func (v *FirmwareReadError) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := FirmwareReadError(value)
-	for _, existing := range AllowedFirmwareReadErrorEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid FirmwareReadError", value)
+	*v = FirmwareReadError(value)
+	return nil
 }
 
 // NewFirmwareReadErrorFromValue returns a pointer to a valid FirmwareReadError

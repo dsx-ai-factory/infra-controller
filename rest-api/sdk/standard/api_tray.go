@@ -228,10 +228,12 @@ The component type is derived from its Core ID: `fm100` identifies a
 400; an absent component returns 404.
 
 You must be a Provider Admin in the Org that owns the Site, and the Site
-must be Registered. Core requires the component to be `Ready`.
-For `Compute`, the host must not be assigned to an Instance, and every attached DPU must
-support BFB installation through Redfish. For `NVSwitch` and `PowerShelf`,
-no managed host in the component's rack may be assigned to an instance.
+must be Registered.
+For a `Compute` tray, the host must have no attached Instance and must
+be outside Core's `ForceDeletion` state. Every attached DPU must support
+BFB installation through Redfish. An `NVSwitch` or `PowerShelf` must be
+in `Ready`, and no managed host in the component's rack may be assigned
+to an instance.
 `NVSwitch` also requires Core's RMS component-manager backend.
 Failed preconditions return 412.
 
@@ -240,14 +242,29 @@ factory-resets their BMCs, and deletes managed credentials. For `NVSwitch`, it f
 the managed NVOS and BMC credentials. For `PowerShelf`, it factory-resets
 the BMC and deletes its managed BMC credentials.
 
+For a `Compute` tray, after releasing an instance, wait for the host to
+return to `Ready` so tenant cleanup can finish. If you decommission
+earlier, tenant data can remain on disk even after the host reaches
+`Decommissioned`. Complete and verify required sanitization before
+removing host records, transferring the hardware, or reusing it.
+
+For `Compute`, earlier hardware operations can continue or retry
+after takeover. If a host UEFI password change was in progress,
+confirm that the BMC job has finished and verify directly on the host
+that the password is clear before removing host records, transferring
+the hardware, or reusing it.
+
 A 202 response confirms acceptance, not completion. For `Compute`, use
 Machine status to observe workflow progress. For `NVSwitch` and
 `PowerShelf`, inspect the Core controller state; the terminal success
 state is `decommissioning` with substate `decommissioned`. This endpoint
 returns no Flow Task or component progress.
 Requests are not retried automatically. After a timeout, the result is
-unknown; Core can still be processing the request. Repeating the request
-after Core leaves `Ready` returns 412.
+unknown because Core can still be processing the request. A repeated `Compute`
+request preserves the current step while the host is in Core's `Decommissioning`
+state. A new request from `Failed` starts again at `SuppressingSiteExplorer`.
+For `NVSwitch` and `PowerShelf`, repeating the request after the component
+leaves `Ready` returns 412.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -1361,6 +1378,17 @@ func (a *TrayAPIService) GetAllTrayExecute(r ApiGetAllTrayRequest) ([]Tray, *htt
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
 		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
@@ -1690,6 +1718,17 @@ func (a *TrayAPIService) GetTrayExecute(r ApiGetTrayRequest) (*Tray, *http.Respo
 		newErr := &GenericOpenAPIError{
 			body:  localVarBody,
 			error: localVarHTTPResponse.Status,
+		}
+		if localVarHTTPResponse.StatusCode == 400 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
 			var v NICoAPIError
