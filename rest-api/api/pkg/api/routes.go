@@ -1532,6 +1532,11 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		},
 		{
 			Path:    apiPathPrefix + "/tray/:id/firmware",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetTrayFirmwareStateHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tray/:id/firmware",
 			Method:  http.MethodPatch,
 			Handler: apiHandler.NewUpdateTrayFirmwareHandler(dbSession, tc, scp, cfg),
 		},

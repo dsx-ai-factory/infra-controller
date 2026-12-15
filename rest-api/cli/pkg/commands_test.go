@@ -2451,6 +2451,7 @@ func TestNewApp(t *testing.T) {
 		{name: "preserves repeated query flags", run: testNewAppPreservesRepeatedQueryFlags},
 		{name: "preserves repeated filters across pages", run: testNewAppListAllPreservesRepeatedFilters},
 		{name: "power commands", run: testNewAppPowerCommands},
+		{name: "firmware commands", run: testNewAppFirmwareCommands},
 		{
 			name: "array enum values in help",
 			run:  testNewAppArrayEnumHelp,
@@ -2603,6 +2604,83 @@ func testNewAppArrayEnumHelp(t *testing.T) {
 			err = app.Run(test.args)
 			require.NoError(t, err)
 			assert.Contains(t, output.String(), test.want)
+		})
+	}
+}
+
+// testNewAppFirmwareCommands proves the generated getter is executable and
+// renders nested firmware evidence, without changing the existing update command.
+func testNewAppFirmwareCommands(t *testing.T) {
+	const siteID = "550e8400-e29b-41d4-a716-446655440000"
+	for _, tc := range []struct {
+		name                          string
+		command, flags                []string
+		method, query, body, response string
+	}{
+		{
+			// The default output must retain populated nested firmware evidence.
+			name: "read populated firmware", command: []string{"tray", "firmware-state", "get"},
+			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":"tray-01","type":"Compute","rackId":"rack-01","actual":{"observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}`,
+		},
+		{
+			// Empty lists and their availability errors must survive CLI output.
+			name: "read empty firmware", command: []string{"tray", "firmware-state", "get"},
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodGet, query: "siteId=" + siteID,
+			response: `{"id":null,"type":"NVSwitch","rackId":null,"actual":{"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":"NotLinked"}}`,
+		},
+		{
+			// The existing update alias still dispatches PATCH with a body at the same URL.
+			name: "update firmware", command: []string{"tray", "firmware"},
+			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodPatch,
+			body: `{"siteId":"550e8400-e29b-41d4-a716-446655440000"}`, response: `{"taskIds":[]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				assert.Equal(t, tc.method, r.Method)
+				assert.Equal(t, "/v2/org/test-org/nico/tray/tray-01/firmware", r.URL.Path)
+				assert.Equal(t, tc.query, r.URL.RawQuery)
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				if tc.body == "" {
+					assert.Empty(t, body)
+				} else {
+					assert.JSONEq(t, tc.body, string(body))
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, err = io.WriteString(w, tc.response)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			app, err := NewApp(openapi.Spec)
+			require.NoError(t, err)
+			children := app.Commands
+			var command *cli.Command
+			for _, name := range tc.command {
+				command = nil
+				for _, candidate := range children {
+					if candidate.HasName(name) {
+						command = candidate
+						break
+					}
+				}
+				require.NotNilf(t, command, "missing command %q", name)
+				children = command.Subcommands
+			}
+			require.NotNil(t, command.Action, "the leaf must execute, not only print help")
+			args := []string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token"}
+			args = append(args, tc.command...)
+			args = append(args, tc.flags...)
+			args = append(args, "tray-01")
+
+			output := captureStdout(t, func() { err = app.Run(args) })
+
+			require.NoError(t, err)
+			assert.EqualValues(t, 1, calls.Load())
+			assert.JSONEq(t, tc.response, output)
 		})
 	}
 }
