@@ -14413,7 +14413,7 @@ paths:
         - machine
         - validation
       description: |-
-        Retrieve the results of one validation run for a specific Machine.
+        Retrieve the results of one validation run for a specific Machine. The list is empty if the Machine has no run with this ID, or if the run has no results yet.
 
         Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
   '/v2/org/{org}/nico/machine/{machineId}/status-history':

@@ -235,6 +235,8 @@ TAG_TO_RESOURCE = {
 # resources, so Terraform excludes endpoints the Ansible collection models
 # as action or batch modules.
 SKIP_PATHS = {
+    # Results of one validation run — would replace the Machine's result list in
+    # the machine_validation_result data source and make validation_id required
     '/v2/org/{org}/nico/machine/{machineId}/validation/{validationId}/result',
     # Standard OIDC/PKI discovery endpoints — read-only, not provider surfaces
     '/v2/org/{org}/nico/site/{siteID}/.well-known/jwks.json',

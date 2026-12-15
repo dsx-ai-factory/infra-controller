@@ -3284,7 +3284,7 @@ func (r ApiGetMachineValidationRunResultsRequest) Execute() ([]MachineValidation
 /*
 GetMachineValidationRunResults Retrieve results of one Machine validation run
 
-Retrieve the results of one validation run for a specific Machine.
+Retrieve the results of one validation run for a specific Machine. The list is empty if the Machine has no run with this ID, or if the run has no results yet.
 
 Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
