@@ -539,7 +539,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  Pass: every variable `setup.sh` requires for what the command installs is \
                  present by name (`NICO_IMAGE_REGISTRY`, `NICO_CORE_IMAGE_TAG`, \
                  `NICO_REST_IMAGE_TAG`, `NICO_RMS_IMAGE_TAG`, `NICO_DPF_DPU_INTERFACE`, \
-                 `NICO_DPF_DPU_CLUSTER_VIP`; `REGISTRY_PULL_SECRET` with credentialed pulls); a \
+                 `NICO_DPF_DPU_CLUSTER_VIP`, the last two unless \
+                 `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` is set, which leaves the DPU cluster VIP and \
+                 its MetalLB pool unused; `REGISTRY_PULL_SECRET` with credentialed pulls); a \
                  `{ from: ... }` source counts as present; `NICO_DPF_DPU_CLUSTER_VIP` is an IP \
                  address none of `network.serviceVips` holds, its Service being one of its own; \
                  `NICO_CORE_IMAGE_TAG` equals \
@@ -565,7 +567,9 @@ pub(crate) const CHECKS: &[Check] = &[
                  Test: `setup.env` spliced, with `examples/helm-prereqs/values/nico-core.yaml`; \
                  cases: the example passes; `NICO_CORE_IMAGE_TAG` changed fails naming both tags; \
                  `NICO_DPF_DPU_INTERFACE` removed fails; the same with `--skip-dpf` in the command \
-                 passes; the DPF repository changed in the TOML fails naming it.",
+                 passes; both DPU cluster variables replaced by \
+                 `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` pass; the DPF repository changed in the \
+                 TOML fails naming it.",
         run: Some(setup_env),
     },
     Check {
@@ -1617,7 +1621,7 @@ fn pools(ctx: &Ctx) -> eyre::Result<Outcome> {
     // The DPF DPU cluster VIP is a LoadBalancer Service of its own when it lies in the
     // prefix (setup.sh renders `dpu-cluster-vip-service` for it).
     if cmd.runs_setup_sh()
-        && cmd.installs_dpf()
+        && cmd.installs_dpf_on_kamaji(&ctx.sd.setup)
         && matches!(cmd.variable("NICO_DPF_METALLB_POOL", &ctx.sd.setup), Resolved::Plain(p) if !p.trim().is_empty())
         && let Resolved::Plain(v) = cmd.variable("NICO_DPF_DPU_CLUSTER_VIP", &ctx.sd.setup)
         && v.parse::<IpAddr>()
@@ -2376,6 +2380,14 @@ mod pools_tests {
                 fix_has: "",
             },
             Case {
+                name: "the DPF cluster VIP does not count with an existing DPU cluster",
+                from: "    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204",
+                to: "    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n    NICO_DPF_METALLB_POOL: vip-pool-internal\n    NICO_DPF_EXISTING_CLUSTER_KUBECONFIG: ~/.kube/dpu-cluster",
+                want: |o| matches!(o, Outcome::Pass(_)),
+                observed_has: "service VIPs: 32 for 13 VIPs",
+                fix_has: "",
+            },
+            Case {
                 name: "a hostInband segment is spare when no kind in the fleet boots there",
                 from: "prefix: 10.10.72.0/23, gateway: 10.10.72.1",
                 to: "prefix: 10.10.72.0/26, gateway: 10.10.72.1",
@@ -3026,8 +3038,10 @@ fn setup_env(ctx: &Ctx) -> eyre::Result<Outcome> {
     if cmd.installs_rms() {
         required.push("NICO_RMS_IMAGE_TAG");
     }
-    if cmd.installs_dpf() {
+    if cmd.installs_dpf_on_kamaji(setup) {
         required.extend(["NICO_DPF_DPU_INTERFACE", "NICO_DPF_DPU_CLUSTER_VIP"]);
+    } else if cmd.installs_dpf() {
+        required.push("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG");
     }
     if ctx.decided("registry-authentication", "Credentialed pulls") {
         required.push("REGISTRY_PULL_SECRET");
@@ -3060,7 +3074,7 @@ fn setup_env(ctx: &Ctx) -> eyre::Result<Outcome> {
     // so it needs an address no planned Service VIP holds. A word this tool cannot read
     // may skip DPF, and the Service with it: the findings are then not certain.
     let mut dpf_vip: Vec<String> = Vec::new();
-    if cmd.installs_dpf()
+    if cmd.installs_dpf_on_kamaji(setup)
         && let Resolved::Plain(v) = cmd.variable("NICO_DPF_DPU_CLUSTER_VIP", setup)
     {
         match v.parse::<IpAddr>() {
@@ -3915,6 +3929,48 @@ mod setup_tests {
                 observed_has: "NICO_DPF_DPU_INTERFACE not set",
             },
             Case {
+                name: "an existing DPU cluster needs no Kamaji interface or VIP",
+                splices: &[(
+                    "    NICO_DPF_DPU_INTERFACE: ens1f0np0\n    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n",
+                    "    NICO_DPF_EXISTING_CLUSTER_KUBECONFIG: ~/.kube/dpu-cluster\n",
+                )],
+                pass: true,
+                observed_has: "variables; 2 tags compared with versions; 1 DPF repositories match",
+            },
+            Case {
+                name: "a leftover VIP is not checked with an existing DPU cluster",
+                splices: &[(
+                    "    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n",
+                    "    NICO_DPF_DPU_CLUSTER_VIP: not-an-ip\n    NICO_DPF_EXISTING_CLUSTER_KUBECONFIG: ~/.kube/dpu-cluster\n",
+                )],
+                pass: true,
+                observed_has: "variables;",
+            },
+            Case {
+                name: "an existing DPU cluster kubeconfig given as a shell expression warns",
+                splices: &[
+                    (
+                        "    NICO_DPF_DPU_INTERFACE: ens1f0np0\n    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n",
+                        "",
+                    ),
+                    (
+                        COMMAND,
+                        "command: NICO_DPF_EXISTING_CLUSTER_KUBECONFIG=\"${DPU_KUBECONFIG:-}\" ./setup.sh -y --core-values values/nico-core.yaml --metallb-config values/metallb-config.yaml --skip-rms",
+                    ),
+                ],
+                pass: false,
+                observed_has: "NICO_DPF_EXISTING_CLUSTER_KUBECONFIG is a shell expression on the command line, so whether it is set at run time is not verified here",
+            },
+            Case {
+                name: "an empty existing DPU cluster kubeconfig is Kamaji, as setup.sh reads it",
+                splices: &[(
+                    "    NICO_DPF_DPU_INTERFACE: ens1f0np0\n    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n",
+                    "    NICO_DPF_EXISTING_CLUSTER_KUBECONFIG: \"\"\n",
+                )],
+                pass: false,
+                observed_has: "NICO_DPF_DPU_INTERFACE not set",
+            },
+            Case {
                 name: "the same variable missing with --skip-dpf passes",
                 splices: &[
                     ("    NICO_DPF_DPU_INTERFACE: ens1f0np0\n", ""),
@@ -4147,7 +4203,7 @@ fn metallb_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
     let cmd = SetupCommand::parse(&ctx.sd.setup);
     let mut dpf_pool_problem: Option<String> = None;
     if cmd.runs_setup_sh()
-        && cmd.installs_dpf()
+        && cmd.installs_dpf_on_kamaji(&ctx.sd.setup)
         && let Resolved::Plain(pool) = cmd.variable("NICO_DPF_METALLB_POOL", &ctx.sd.setup)
         && !pool.trim().is_empty()
     {
@@ -5205,6 +5261,16 @@ mod metallb_tests {
                 )],
                 pass: false,
                 observed_has: "NICO_DPF_METALLB_POOL names IPAddressPool no-such-pool, which the MetalLB configuration does not define",
+            },
+            Case {
+                name: "a leftover DPF pool is not checked with an existing DPU cluster",
+                splices: &[(
+                    "site-def.yaml",
+                    "    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n",
+                    "    NICO_DPF_DPU_CLUSTER_VIP: 10.10.126.204\n    NICO_DPF_METALLB_POOL: no-such-pool\n    NICO_DPF_EXISTING_CLUSTER_KUBECONFIG: ~/.kube/dpu-cluster\n",
+                )],
+                pass: true,
+                observed_has: "10 VIPs in 2 pools",
             },
             Case {
                 name: "a peer selecting a controller the layout gives another session fails naming both",

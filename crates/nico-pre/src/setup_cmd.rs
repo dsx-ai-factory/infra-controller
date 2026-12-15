@@ -1941,6 +1941,14 @@ impl SetupCommand {
     pub(crate) fn installs_dpf(&self) -> bool {
         self.last_of("--skip-dpf", "--install-dpf", self.env_skip_dpf)
     }
+    /// DPF runs the DPU cluster on Kamaji unless `setup.sh` is given an existing cluster.
+    pub(crate) fn installs_dpf_on_kamaji(&self, setup: &Setup) -> bool {
+        self.installs_dpf()
+            && matches!(
+                self.variable("NICO_DPF_EXISTING_CLUSTER_KUBECONFIG", setup),
+                Resolved::Absent | Resolved::Plain("")
+            )
+    }
     pub(crate) fn installs_rms(&self) -> bool {
         self.last_of("--skip-rms", "--install-rms", self.env_skip_rms)
     }
