@@ -17,11 +17,17 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	sdkactivity "go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/testsuite"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/elektratypes"
+	"github.com/NVIDIA/infra-controller/rest-api/site-agent/pkg/datatypes/managertypes"
 )
 
-func TestGrpcClientMetrics_RecordRpcResponse(t *testing.T) {
+// TestRPCLogCorrelation checks every log line a failed RPC produces: the
+// response line from RecordRpcResponse and the failure lines from
+// UpdateGrpcClientState.
+func TestRPCLogCorrelation(t *testing.T) {
 	spanContext := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}})
 	tests := []struct {
 		name string
@@ -36,7 +42,7 @@ func TestGrpcClientMetrics_RecordRpcResponse(t *testing.T) {
 			previousAccess := ManagerAccess
 			t.Cleanup(func() { ManagerAccess = previousAccess })
 			var logs bytes.Buffer
-			NewFlowGrpcManager(&elektratypes.Elektra{Log: zerolog.New(&logs)}, nil, nil)
+			NewFlowGrpcManager(&elektratypes.Elektra{Managers: managertypes.NewManagerType(), Log: zerolog.New(&logs)}, nil, nil)
 			metrics := &grpcClientMetrics{responseLatency: prometheus.NewHistogramVec(
 				prometheus.HistogramOpts{Name: "test_latency_seconds"}, []string{"grpc_method", "grpc_status_code"})}
 
@@ -45,7 +51,9 @@ func TestGrpcClientMetrics_RecordRpcResponse(t *testing.T) {
 				if sdkactivity.IsActivity(ctx) {
 					info = sdkactivity.GetInfo(ctx)
 				}
-				metrics.RecordRpcResponse(trace.ContextWithSpanContext(ctx, spanContext), "/test.Test/Call", "OK", time.Millisecond)
+				ctx = trace.ContextWithSpanContext(ctx, spanContext)
+				metrics.RecordRpcResponse(ctx, "/test.Test/Call", "Unavailable", time.Millisecond)
+				(&API{}).UpdateGrpcClientState(ctx, status.Error(codes.Unavailable, "connection refused"))
 				return nil
 			}
 			if tt.inActivity {
@@ -54,25 +62,34 @@ func TestGrpcClientMetrics_RecordRpcResponse(t *testing.T) {
 				env.RegisterActivity(record)
 				_, err := env.ExecuteActivity(record)
 				require.NoError(t, err)
+				require.NotEmpty(t, info.WorkflowExecution.ID)
+				require.NotEmpty(t, info.WorkflowExecution.RunID)
+				require.Positive(t, info.Attempt)
 			} else {
 				require.NoError(t, record(context.Background()))
 			}
 
-			var entry map[string]any
-			require.NoError(t, json.Unmarshal(logs.Bytes(), &entry))
-			assert.Equal(t, spanContext.TraceID().String(), entry["trace_id"])
-			if !tt.inActivity {
-				assert.NotContains(t, entry, "WorkflowID")
-				assert.NotContains(t, entry, "RunID")
-				assert.NotContains(t, entry, "Attempt")
-				return
+			decoder := json.NewDecoder(&logs)
+			for _, message := range []string{
+				"method=/test.Test/Call, code=Unavailable, duration=1ms",
+				"Flow gRPC: Failed to send request to server",
+				"Flow gRPC: Connection down",
+			} {
+				var entry map[string]any
+				require.NoError(t, decoder.Decode(&entry))
+				assert.Equal(t, message, entry["message"])
+				assert.Equal(t, spanContext.TraceID().String(), entry["trace_id"])
+				if !tt.inActivity {
+					assert.NotContains(t, entry, "WorkflowID")
+					assert.NotContains(t, entry, "RunID")
+					assert.NotContains(t, entry, "Attempt")
+					continue
+				}
+				assert.Equal(t, info.WorkflowExecution.ID, entry["WorkflowID"])
+				assert.Equal(t, info.WorkflowExecution.RunID, entry["RunID"])
+				assert.EqualValues(t, info.Attempt, entry["Attempt"])
 			}
-			require.NotEmpty(t, info.WorkflowExecution.ID)
-			require.NotEmpty(t, info.WorkflowExecution.RunID)
-			require.Positive(t, info.Attempt)
-			assert.Equal(t, info.WorkflowExecution.ID, entry["WorkflowID"])
-			assert.Equal(t, info.WorkflowExecution.RunID, entry["RunID"])
-			assert.EqualValues(t, info.Attempt, entry["Attempt"])
+			assert.False(t, decoder.More(), "unexpected extra log lines")
 		})
 	}
 }
