@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -594,6 +595,9 @@ type OperatingSystemDAO interface {
 	Create(ctx context.Context, tx *db.Tx, input OperatingSystemCreateInput) (*OperatingSystem, error)
 	//
 	GetByID(ctx context.Context, tx *db.Tx, id uuid.UUID, includeRelations []string) (*OperatingSystem, error)
+	// GetByIDForUpdate locks a non-deleted OS matching expectedStatus without
+	// waiting. A transaction is required; no match returns db.ErrDoesNotExist.
+	GetByIDForUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID, expectedStatus string) (*OperatingSystem, error)
 	//
 	GetAll(ctx context.Context, tx *db.Tx, filter OperatingSystemFilterInput, page paginator.PageInput, includeRelations []string) ([]OperatingSystem, int, error)
 	//
@@ -696,6 +700,32 @@ func (ossd OperatingSystemSQLDAO) GetByID(ctx context.Context, tx *db.Tx, id uui
 	}
 
 	return it, nil
+}
+
+// GetByIDForUpdate returns a non-deleted OS matching expectedStatus and holds a
+// NO KEY UPDATE lock until tx ends. A conflicting row lock returns PostgreSQL
+// 55P03 immediately. A nil transaction returns db.ErrInvalidParams; an absent,
+// soft-deleted, or status-mismatched OS returns db.ErrDoesNotExist.
+func (ossd OperatingSystemSQLDAO) GetByIDForUpdate(ctx context.Context, tx *db.Tx, id uuid.UUID, expectedStatus string) (_ *OperatingSystem, retErr error) {
+	if tx == nil {
+		return nil, db.ErrInvalidParams
+	}
+
+	ctx, span := cotel.StartSpan(ctx, "OperatingSystemDAO.GetByIDForUpdate")
+	defer func() { cotel.EndSpan(span, retErr) }()
+	cotel.SetAttribute(span, attribute.String("id", id.String()))
+
+	os := &OperatingSystem{}
+	err := db.GetIDB(tx, ossd.dbSession).NewSelect().Model(os).
+		Where("os.id = ?", id).Where("os.status = ?", expectedStatus).
+		For("NO KEY UPDATE NOWAIT").Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, db.ErrDoesNotExist
+	}
+	if err != nil {
+		return nil, err
+	}
+	return os, nil
 }
 
 // GetAll returns all OperatingSystems for an InfrastructureProvider

@@ -109,6 +109,10 @@ type OperatingSystemSiteAssociationUpdateInput struct {
 	Status                           *string
 	ControllerState                  *string
 	IsMissingOnSite                  *bool
+	// ExpectedStatus and ExpectedIsMissingOnSite constrain writes when non-nil.
+	// No-field calls ignore these preconditions.
+	ExpectedStatus          *string
+	ExpectedIsMissingOnSite *bool
 }
 
 // OperatingSystemSiteAssociationClearInput identifies nullable fields to clear.
@@ -160,10 +164,9 @@ type OperatingSystemSiteAssociationDAO interface {
 	GetAll(ctx context.Context, tx *db.Tx, filter OperatingSystemSiteAssociationFilterInput, page paginator.PageInput, includeRelations []string) ([]OperatingSystemSiteAssociation, int, error)
 	//
 	GenerateAndUpdateVersion(ctx context.Context, tx *db.Tx, ID uuid.UUID) (*OperatingSystemSiteAssociation, error)
-	//
+	// Update applies supplied fields and optional preconditions. No match returns
+	// db.ErrDoesNotExist. Without fields it returns the row without checking preconditions.
 	Update(ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationUpdateInput) (*OperatingSystemSiteAssociation, error)
-	//
-	UpdateInventoryState(ctx context.Context, tx *db.Tx, observed *OperatingSystemSiteAssociation, status string, missing bool) (bool, error)
 	//
 	Clear(ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationClearInput) (*OperatingSystemSiteAssociation, error)
 	//
@@ -374,7 +377,9 @@ func (ossasd OperatingSystemSiteAssociationSQLDAO) GenerateAndUpdateVersion(ctx 
 	return uossa, nil
 }
 
-// Update updates specified fields of an existing OperatingSystemSiteAssociation
+// Update updates supplied fields, returning db.ErrDoesNotExist when the row is
+// absent, soft-deleted, or does not match the supplied preconditions.
+// Without fields it returns the stored row without checking preconditions.
 func (ossasd OperatingSystemSiteAssociationSQLDAO) Update(
 	ctx context.Context, tx *db.Tx, input OperatingSystemSiteAssociationUpdateInput,
 ) (_ *OperatingSystemSiteAssociation, retErr error) {
@@ -422,9 +427,23 @@ func (ossasd OperatingSystemSiteAssociationSQLDAO) Update(
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, ossasd.dbSession).NewUpdate().Model(ossa).Column(updatedFields...).Where("ossa.id = ?", input.OperatingSystemSiteAssociationID).Exec(ctx)
+		query := db.GetIDB(tx, ossasd.dbSession).NewUpdate().Model(ossa).Column(updatedFields...).Where("ossa.id = ?", input.OperatingSystemSiteAssociationID)
+		if input.ExpectedStatus != nil {
+			query = query.Where("ossa.status = ?", *input.ExpectedStatus)
+		}
+		if input.ExpectedIsMissingOnSite != nil {
+			query = query.Where("ossa.is_missing_on_site = ?", *input.ExpectedIsMissingOnSite)
+		}
+		result, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return nil, err
+		}
+		if count == 0 {
+			return nil, db.ErrDoesNotExist
 		}
 	}
 
@@ -434,28 +453,6 @@ func (ossasd OperatingSystemSiteAssociationSQLDAO) Update(
 		return nil, err
 	}
 	return nv, nil
-}
-
-// UpdateInventoryState sets the status and missing flag if both still match the
-// inventory snapshot. A changed, missing, or soft-deleted row returns (false, nil).
-func (ossasd OperatingSystemSiteAssociationSQLDAO) UpdateInventoryState(ctx context.Context, tx *db.Tx, observed *OperatingSystemSiteAssociation, status string, missing bool) (_ bool, retErr error) {
-	ctx, span := cotel.StartSpan(ctx, "OperatingSystemSiteAssociationDAO.UpdateInventoryState")
-	defer func() { cotel.EndSpan(span, retErr) }()
-	cotel.SetAttribute(span, attribute.String("id", observed.ID.String()))
-	cotel.SetAttribute(span, attribute.String("status", status))
-
-	result, err := db.GetIDB(tx, ossasd.dbSession).NewUpdate().
-		Model(&OperatingSystemSiteAssociation{Status: status, IsMissingOnSite: missing}).
-		Column("status", "is_missing_on_site", "updated").
-		Where("ossa.id = ?", observed.ID).
-		Where("ossa.status = ?", observed.Status).
-		Where("ossa.is_missing_on_site = ?", observed.IsMissingOnSite).
-		Exec(ctx)
-	if err != nil {
-		return false, err
-	}
-	count, err := result.RowsAffected()
-	return count > 0, err
 }
 
 // Clear sets selected nullable fields on an OperatingSystemSiteAssociation to NULL.
