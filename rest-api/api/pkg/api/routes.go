@@ -161,7 +161,22 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 		{
 			Path:    apiPathPrefix + "/tenant/current/routing-profile",
 			Method:  http.MethodGet,
-			Handler: apiHandler.NewGetCurrentTenantRoutingProfileHandler(dbSession, scp),
+			Handler: apiHandler.NewGetTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/current/routing-profile",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetTenantRoutingProfileHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/tenant/:id/routing-profile",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateTenantRoutingProfileHandler(dbSession, scp),
 		},
 		// Tenant Instance Type Stats endpoint
 		{
@@ -205,6 +220,16 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Path:    apiPathPrefix + "/site",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetAllSiteHandler(dbSession, tc, cfg),
+		},
+		{
+			Path:    apiPathPrefix + "/site/routing-profile",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllSiteRoutingProfileDefinitionHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/site/routing-profile/:profileName",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetSiteRoutingProfileDefinitionHandler(dbSession, scp),
 		},
 		{
 			Path:    apiPathPrefix + "/site/:id",

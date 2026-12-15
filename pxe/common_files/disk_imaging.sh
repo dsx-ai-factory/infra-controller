@@ -1507,9 +1507,21 @@ function parse_kernel_cmdline_argument() {
 		image_distro_release=*)
 			distro_release=${argument#image_distro_release=}
 			;;
-		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
-			cloud_init_url=${argument#*;s=}
-			cloud_init_url=${cloud_init_url%%;*}
+		"ds=nocloud;"*|"ds=nocloud-net;"*)
+			local nocloud_options="${argument#*;};" nocloud_option seed_url=
+			while [ -n "$nocloud_options" ]; do
+				nocloud_option=${nocloud_options%%;*}
+				nocloud_options=${nocloud_options#*;}
+				case "$nocloud_option" in
+					s=*|seedfrom=*)
+						seed_url=${nocloud_option#*=}
+						;;
+				esac
+			done
+			if [ -z "$seed_url" ]; then
+				return 1
+			fi
+			cloud_init_url=$seed_url
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}

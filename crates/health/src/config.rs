@@ -1246,6 +1246,9 @@ pub enum ReachabilityLogMode {
 /// remains the source of truth for whether its target and port exist. Each
 /// completed probe is sent to configured metric sinks; configured log sinks
 /// receive policy-selected records.
+/// Each probe reports both reachability and elapsed seconds, including time
+/// spent waiting for a refusal or timeout. Filter by reachable state 1 to
+/// measure successful connections only.
 /// Results never create health reports. It is disabled by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

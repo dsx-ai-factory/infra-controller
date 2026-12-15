@@ -1672,11 +1672,18 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 	cmds := BuildCommands(spec)
 
 	tests := []struct {
-		name string
-		path []string
+		name                  string
+		path                  []string
+		wantInventoryOverride bool
 	}{
 		{name: "tray factory reset", path: []string{"tray", "factory-reset"}},
 		{name: "domain factory reset", path: []string{"domain", "nvlink", "factory-reset"}},
+		{name: "site routing profile definition detail", path: []string{"site", "routing-profile-definition", "get"}},
+		{name: "site routing profile definition list", path: []string{"site", "routing-profile-definition", "list"}},
+		{name: "tenant routing profile detail", path: []string{"tenant", "routing-profile", "get"}},
+		{name: "current tenant routing profile detail", path: []string{"tenant", "routing-profile", "current"}},
+		{name: "tenant routing profile update", path: []string{"tenant", "routing-profile", "update"}},
+		{name: "current tenant routing profile update", path: []string{"tenant", "routing-profile", "update-current"}},
 		{name: "DNS Domain create", path: []string{"dns-domain", "create"}},
 		{name: "DNS Domain list", path: []string{"dns-domain", "list"}},
 		{name: "DNS Domain get", path: []string{"dns-domain", "get"}},
@@ -1705,6 +1712,9 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 		{name: "tray health report delete", path: []string{"tray", "health-report", "delete"}},
 		{name: "tray health report list", path: []string{"tray", "health-report", "list"}},
 		{name: "tray health report update", path: []string{"tray", "health-report", "update"}},
+		{name: "expected machine delete", path: []string{"expected-machine", "delete"}, wantInventoryOverride: true},
+		{name: "expected machine replace all", path: []string{"expected-machine", "replace-all", "replace-all-expected-machine"}, wantInventoryOverride: true},
+		{name: "expected machine delete all", path: []string{"expected-machine", "all", "delete"}, wantInventoryOverride: true},
 	}
 
 	for _, test := range tests {
@@ -1723,6 +1733,17 @@ func TestBuildCommands_RunnablePaths(t *testing.T) {
 				children = command.Subcommands
 			}
 			require.NotNilf(t, command.Action, "command path %q must be executable", strings.Join(test.path, " "))
+			if test.wantInventoryOverride {
+				var override *cli.BoolFlag
+				for _, flag := range command.Flags {
+					if flag.Names()[0] == "allow-delete-with-actual-inventory" {
+						override, _ = flag.(*cli.BoolFlag)
+						break
+					}
+				}
+				require.NotNil(t, override, "must expose --allow-delete-with-actual-inventory as a boolean flag")
+				require.False(t, override.Value)
+			}
 		})
 	}
 }
