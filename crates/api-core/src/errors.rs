@@ -483,7 +483,8 @@ impl From<DatabaseError> for CarbideError {
                 ExpectedSwitchDuplicateNvosMacAddress(e)
             }
             DatabaseError::FailedPrecondition(e) => FailedPrecondition(e),
-            error @ DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+            error @ (DatabaseError::SviAddressBusy(_)
+            | DatabaseError::UnconfirmedMeasurementProfile { .. }) => {
                 FailedPrecondition(error.to_string())
             }
             DatabaseError::FindOneReturnedManyResultsError(e) => FindOneReturnedManyResultsError(e),

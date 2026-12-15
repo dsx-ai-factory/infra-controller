@@ -948,52 +948,6 @@ impl AssignIpsFrom<OverlayAddressAllocation> for InstanceInterfaceConfig {
     }
 }
 
-/// Select an SVI without overlapping the segment's stored instance prefixes.
-/// HostInband uses this allocator but shares the physical address namespace,
-/// so it must also skip MAC-reserved physical addresses. Tenant VPCs remain independent.
-pub async fn allocate_svi_ip(
-    // Note: This is a crate::Transaction, not a PgConnection, because we will be doing table locking,
-    // which must happen in a transaction.
-    txn: &mut crate::Transaction<'_>,
-    segment: &NetworkSegment,
-) -> DatabaseResult<(NetworkPrefixId, IpAddr)> {
-    let mut busy_ips = Vec::new();
-    if segment.config.segment_type == NetworkSegmentType::HostInband {
-        for prefix in &segment.prefixes {
-            busy_ips.extend(
-                crate::machine_interface_address::reserved_addresses_in_prefix(
-                    txn.as_mut(),
-                    prefix.prefix,
-                )
-                .await?,
-            );
-        }
-    }
-    let dhcp_handler = UsedOverlayNetworkIpResolver {
-        segment_id: segment.id,
-        busy_ips,
-    };
-
-    // If either requested addresses are auto-generated, we lock the entire table.
-    lock_table_for_allocation(txn.as_mut()).await?;
-
-    let mut addresses_allocator = IpAllocator::new(
-        txn.as_mut(),
-        segment,
-        dhcp_handler,
-        AddressSelectionStrategy::NextAvailableIp,
-    )
-    .await?;
-    match addresses_allocator.next() {
-        Some((id, Ok(address))) => Ok((id, address.ip())),
-        Some((_, Err(err))) => Err(err),
-        _ => Err(DatabaseError::ResourceExhausted(format!(
-            "Unable to allocate SVI IP for : No free IPs in segment {}.",
-            segment.id
-        ))),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1267,7 +1221,9 @@ mod tests {
                 .await
                 .unwrap();
 
-        let (_, address) = allocate_svi_ip(&mut txn, &segment).await.unwrap();
+        let address = crate::network_segment::allocate_svi_ip(&segment, &mut txn)
+            .await
+            .unwrap();
         assert_eq!(address, "192.0.2.5".parse::<IpAddr>().unwrap());
         assert_eq!(
             crate::machine_interface_address::find_reserved(txn.as_mut(), None, Some(parked),)
