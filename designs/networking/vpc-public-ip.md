@@ -57,6 +57,7 @@ Out of scope for v1: IPv6 (open question 6), tenant-owned public blocks (open qu
 
 - HBN translates only on uplink interfaces and their sub-interfaces, and only when the uplink is marked as an HBN uplink. [#9796](https://github.com/dsx-ai-factory/infra-controller/pull/9796) added that marking to NICo's DPF flavor.
 - HBN evaluates one-to-one rules before port-translation rules.
+- HBN's translation is not VRF-aware. Its connection tracking is one table for all of a DPU's VRFs, so a flow from one VRF can match an entry that a flow from another VRF created and leave with that VRF's public address. A DPU's VPCs with bindings therefore need prefixes that don't overlap (section 3.3).
 - Each tray-facing leaf carries the same short list of VLAN sub-interfaces on every tray port, in the internet VRF, with eBGP toward the DPU. The network team configures this once per leaf. A leaf with 32 tray ports and four VLANs configures 128 neighbors with BFD, idle until a DPU has a link. A site whose leaves cannot carry that leaves `fnn.internet_links` unset and sees no change.
 - The site's border gives the internet VRF a default route and announces the public pools to the internet.
 - Core learns which leaf port each DPU uplink is cabled to from the LLDP neighbors the agent already reports.
@@ -254,6 +255,7 @@ Core refuses a binding when:
 5. The private address already has a one-to-one binding and the new binding is a listener binding, or the reverse. HBN does not keep the order of one-to-one rules, so the two could match each other's replies (see the load-balancer design).
 6. The DPU would need more internet links than the site's VLAN list allows.
 7. The bound instance has no effective security group (open question 3).
+8. The DPU already has bindings in another VPC whose prefixes overlap this VPC's. HBN's translation doesn't separate VRFs (section 1.3.1). Core also refuses a new VPC prefix that would create such an overlap while both VPCs have bindings on one DPU.
 
 A binding is deleted with the instance it is bound to. Its public IP stays reserved to the tenant.
 
@@ -362,7 +364,7 @@ In the VPC's BGP instance on the DPU:
 - Each leaf session accepts only `0.0.0.0/0` and sets local preference 200 on it, so it also beats the default of the optional shared NAT gateway, which arrives over EVPN (load-balancer design). The profile brings no default (section 3.1), so the leaf's default is the host's only one. There is no static default. If both sessions drop, the default is withdrawn and the host has no internet path until one returns. BFD makes that take about a second.
 - Addresses of the host without a translation on the link had no internet path before the binding and have none after. If they send to the internet anyway, the packets leave with a private source and the leaf's reverse-path filter drops them (check V6).
 - The DPU announces the public addresses of its own bindings and nothing else, each with a BGP `network` statement backed by a blackhole static in the VRF. It never uses `redistribute static`: the VRF already holds the site's null routes as blackhole statics, and redistributing them would leak them to the leaf and into EVPN. A `whileHealthy` binding's statement exists only while its check passes.
-- Both uplinks carry the same rules. One-to-one and listener rules are stateless, and port translation state lives in the DPU's connection tracking, which both uplinks share (validation check V3).
+- Both uplinks carry the same rules. Translation state lives in the DPU's connection tracking, which both uplinks share (validation check V3).
 
 ### 3.6 What Stays on the Host
 
@@ -563,11 +565,12 @@ Each check belongs to the milestone that introduces the behavior and must pass o
 - **V1.** HBN translates on a VLAN sub-interface of the uplink in a tenant VRF, both directions, with one-to-one rules offloaded to hardware. Runs on a DPF-managed DPU and on one NICo provisions without DPF.
 - **V2.** One-to-one rules match before port-translation rules on the same link.
 - **V3.** Port translation survives replies that arrive on the other uplink.
-- **V4.** Connection tracking: whether one-to-one flows use entries once port translation puts HBN in dynamic mode, and what happens when the table is full.
+- **V4.** Connection tracking: whether one-to-one flows use entries once port translation puts HBN in dynamic mode, and the forwarding rate of flows beyond the hardware table, which HBN handles in software.
 - **V5.** Losing a leaf session withdraws the /32s and the default on that uplink within the BFD time, and traffic moves to the other uplink. With both sessions down the host has no default.
 - **V6.** Strict reverse-path filtering on the leaf's tray sub-interfaces drops a spoofed source and accepts replies from any of several ECMP paths.
 - **V7.** No other DPU, in the VPC or in a peered VPC, learns a link prefix, a public /32 or the leaf default. No null route reaches the leaf or EVPN. A VRF without a link renders byte for byte as before.
 - **V8.** A public IP moved between instances is never announced by two DPUs at once.
+- **V9.** Bindings in two VPCs on one DPU, with prefixes that don't overlap, translate independently on their own links.
 
 ### 3.15 Compatibility and Migration
 
@@ -581,7 +584,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 2. Schema: public IP, binding and internet link tables, and the VPC's `internet_egress` column.
 3. Core: `PublicIp`, pool allocation, RPCs, RBAC and admin-cli.
 4. Core: site configuration, link allocation per DPU from LLDP and the link plan, the one-to-one binding, and the network config fields.
-5. Agent: the link, its rules, sessions, announcements and EVPN exclusion, and the observation, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V2, V5, V6, V7.
+5. Agent: the link, its rules, sessions, announcements and EVPN exclusion, and the observation, with golden files under `crates/agent/templates/tests` like the existing FNN renderings. Checks V1, V2, V5, V6, V7, V9.
 6. Core: readiness, release gating and the instance's `internet` status. Check V8.
 7. Core and agent: source translation and `internet_egress`. Checks V3, V4.
 8. Listener bindings and `whileHealthy`: milestones 2 to 4 of the load-balancer design.
@@ -609,7 +612,7 @@ Per binding: state, the rendering DPU, HBN's outcome, announcement and health. P
 
 - Internet links per host: one per uplink for each VLAN in the list, four VPCs in the example.
 - Rules per DPU: a few per binding. A DPU carries only its own host's rules, so nothing grows with the size of the site.
-- Translated flows: bounded per host by the connection-tracking size in the DPU flavor.
+- Translated flows: the connection-tracking size in the DPU flavor bounds the flows a host has in hardware. Flows beyond it are forwarded in software on the DPU.
 - The leaf holds one /32 per bound address on its ports. Nothing is central.
 
 ### 4.4 Acceptance Criteria
