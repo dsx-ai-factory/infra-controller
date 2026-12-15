@@ -388,7 +388,8 @@ export NICO_REST_IMAGE_TAG="${IMAGE_TAG}"
 # read -r -s -p 'Registry pull secret: ' REGISTRY_PULL_SECRET && export REGISTRY_PULL_SECRET
 
 # DPF (DOCA Platform Framework) DPU provisioning installs by default.
-# Set these two variables, or pass --skip-dpf to opt out:
+# Set these two variables, set NICO_DPF_EXISTING_CLUSTER_KUBECONFIG instead to
+# use an existing DPU cluster (docs/manuals/dpf.md), or pass --skip-dpf to opt out:
 export NICO_DPF_DPU_INTERFACE=ens1f0          # controller NIC facing the DPUs
 export NICO_DPF_DPU_CLUSTER_VIP=192.0.2.10    # free routable IP for the DPU cluster control plane
 

@@ -22,8 +22,10 @@ export NICO_DPF_DPU_CLUSTER_VIP=<free-routable-ip>    # DPU cluster control-plan
 ./setup.sh -y --skip-vault # ... without HashiCorp Vault (Postgres credential store, cert-manager CA issuer)
 ```
 
-> DPF (DOCA Platform Framework) DPU provisioning is on by default; the two
-> required `NICO_DPF_*` vars above must be set unless you pass `--skip-dpf`. See
+> DPF (DOCA Platform Framework) DPU provisioning is on by default. Unless you
+> pass `--skip-dpf`, set the two `NICO_DPF_*` vars above, or set
+> `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` instead to use an
+> [existing DPU cluster](../docs/manuals/dpf.md#33b-existing-cluster). See
 > [DPF](#dpf) and [DPF images and registries](#dpf-images-and-registries).
 
 ## Documentation
@@ -114,7 +116,9 @@ config it edits.
    secret) — see *Environment variables* below.
 8. **DPF (DPU provisioning) — on by default.** Unless you pass `--skip-dpf`,
    export `NICO_DPF_DPU_INTERFACE` (the control-plane NIC facing the DPUs),
-   and `NICO_DPF_DPU_CLUSTER_VIP` (a free, DPU-routable IP). Optionally export
+   and `NICO_DPF_DPU_CLUSTER_VIP` (a free, DPU-routable IP). To use an
+   [existing DPU cluster](../docs/manuals/dpf.md#33b-existing-cluster), export
+   `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` instead of those two. Optionally export
    `NICO_DPF_BMC_ROOT_PASSWORD`; setup stores it in a persistent watched Secret
    before the single Core rollout. Otherwise configure the credential through
    the API after installation and before provisioning a DPU. DPF images pull
@@ -218,7 +222,7 @@ The tables below summarize the keys that must be set per site.
 | `NICO_DPF_COREDNS_UPSTREAM` | Required for DPF if the Kea `nameservers` value is empty | Override for the resolvers that the DPU cluster CoreDNS forwards to: IP addresses separated by spaces or commas. Defaults to `nico-dhcp.config.kea.hookParameters.nameservers` from the core values file, which `setup.sh` reads in every DPF run that does not set the override, including with `--skip-core`. Reading the file needs `python3` with PyYAML. CoreDNS spreads queries across all listed resolvers, so each one must serve the `.forge` zone. Unless `--skip-dpf`, preflight reports an error when neither source has a value. With `--ignore-preflight-errors`, `setup.sh` stops at the start of phase 5b when neither source has a value. |
 | `NICO_DPF_DPU_INTERFACE` | Unless `--skip-dpf` or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | Controller interface on which keepalived advertises the DPU cluster VIP. |
 | `NICO_DPF_DPU_CLUSTER_VIP` | Unless `--skip-dpf` or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | Floating IP the DPUs use to reach their Kamaji control plane. |
-| `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | No | Admin kubeconfig file of an existing Kubernetes cluster to use as the DPU cluster instead of Kamaji, for example vCluster, which runs virtual Kubernetes clusters. Unset by default (Kamaji). When set, `setup.sh` skips Kamaji, stores the file's current context in `dpf-operator-system/carbide-dpf-cluster-existing-kubeconfig` under `super-admin.conf`, turns on DPF's static cluster manager, and applies a `DPUCluster` of `type: static`. `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP`, `NICO_DPF_METALLB_POOL`, and `NICO_DPF_CP_LABEL_VALUE` are then unused. Preflight checks that the current context embeds the API server address, CA, and credentials, has cluster-admin rights, and matches an installed `DPUCluster`. Refer to [DPF](#dpf) and [docs/manuals/dpf.md §3.3.b](../docs/manuals/dpf.md#33b-existing-cluster). |
+| `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` | No | Path to the admin kubeconfig for an [existing DPU cluster](../docs/manuals/dpf.md#33b-existing-cluster), such as a vCluster instance. Leave it unset to use Kamaji. When set, `setup.sh` skips Kamaji, stores the current context under `super-admin.conf` in the `dpf-operator-system/carbide-dpf-cluster-existing-kubeconfig` Secret, enables the static cluster manager, and applies a `DPUCluster` of `type: static`. Omit `NICO_DPF_DPU_INTERFACE`, `NICO_DPF_DPU_CLUSTER_VIP`, `NICO_DPF_METALLB_POOL`, and `NICO_DPF_CP_LABEL_VALUE`. Preflight checks the API server address, embedded CA and credentials, and attempts to verify admin access. For an installed `DPUCluster`, it compares only the mode and Secret name, and a mode switch stops setup even with `--ignore-preflight-errors`. On every rerun, verify that the current context points to the same DPU cluster. See [DPF](#dpf). |
 | `NICO_DPF_BMC_ROOT_PASSWORD` | No (DPF only) | Existing site-wide BMC password used to seed `nico-system/nico-bmc-v0-credentials` after Core deployment is accepted and before Core starts. setup.sh stores username `admin`, mounts the Secret as the authoritative version-0 credential source, and unsets the variable before invoking child tools. A DPF-enabled rerun reuses the Secret and rejects a different value rather than changing a credential managed hardware may use. Declining Core deployment leaves the Secret untouched. A later non-DPF Core deployment preserves this configuration only when the installed release already uses it; a stray Secret is not adopted. Using the variable with `--skip-core` or `--skip-dpf` is an error. Not needed when `siteCredentials` renders the credential file, and not usable with it: setup fails when the Core values already name a different `existingSecret`. Refer to [Site Credentials Secret](#site-credentials-secret). |
 | `NICO_DPF_METALLB_POOL` | No | MetalLB address pool used to advertise the DPU cluster VIP. When unset, the VIP LoadBalancer Service is skipped — the VIP must then be routable from the DPUs by other means. |
 | `NICO_KMIP_CLIENT_DIR` | No | Directory holding `ca.pem`, `client.pem`, and `client.key` for the opt-in KMIP KEK provider. When set, `setup.sh` creates or updates the `nico-system/nico-kmip-client` Secret from them before Phase 6 and refuses to overwrite a Secret it did not create. An error with `--skip-core`. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
@@ -1584,8 +1588,13 @@ base infrastructure and NICo Core), then deploys Core once with DPF enabled:
 
 Requirements (unless `--skip-dpf`): `envsubst` on the machine running setup,
 an NGC API key, `NICO_DPF_DPU_INTERFACE` / `NICO_DPF_DPU_CLUSTER_VIP` for
-the DPU cluster VIP (or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` for an
-existing DPU cluster), and a resolver for the DPU cluster CoreDNS: the Kea
+the Kamaji VIP (or `NICO_DPF_EXISTING_CLUSTER_KUBECONFIG` for an
+[existing DPU cluster](../docs/manuals/dpf.md#33b-existing-cluster)), and a resolver
+for `DPFOperatorConfig`. Keep the same mode and cluster on each upgrade.
+If you use an existing cluster, supply its kubeconfig on every run and
+configure that cluster's DNS to resolve `.forge` names separately.
+
+In both modes, setup takes the resolver from the Kea
 `nameservers` value in the core values file, or `NICO_DPF_COREDNS_UPSTREAM`.
 `setup.sh` writes that resolver into the `DPFOperatorConfig`, so run it again
 after changing the resolver. The BMC root is optional at install time in `local_first`
@@ -2031,12 +2040,18 @@ runs a Site Agent. It needs `kubectl`, `curl`, `openssl`, and `python3`.
 
 Removes all components in reverse dependency order: NICo REST → NICo Core → helmfile releases → CRDs → namespaces → PVs → local-path-provisioner → host-directory sweep.
 
-Contour is the exception: `clean.sh` removes it only when NICo installed it. It
+Contour is one exception: `clean.sh` removes it only when NICo installed it. It
 checks for the `app.kubernetes.io/part-of: nico` label from
 `operators/values/contour.yaml`, because `contour` in `projectcontour` is
 upstream Contour's default release name and namespace and so cannot distinguish
 the two. An unlabelled Contour keeps running, along with its namespace,
 IngressClass, and RBAC.
+
+Kamaji is the other exception: `clean.sh` removes it only when the installed
+`DPUCluster` is of type `kamaji`, or when `dpf-operator-system` carries the
+`nico.nvidia.com/kamaji: helm-prereqs` label that `setup.sh` sets when it
+installs Kamaji. If neither holds and `dpf-operator-system` has a `kamaji`
+release, that release and its namespace stay.
 
 The final step reclaims the on-disk PV data under `/opt/local-path-provisioner`
 on every node. `local-path-persistent` PVs use `reclaimPolicy: Retain`, so their
