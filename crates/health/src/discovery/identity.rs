@@ -23,14 +23,7 @@ use crate::endpoint::{BmcEndpoint, EndpointMetadata};
 struct SystemIdentity {
     id: String,
     uuid: Option<uuid::Uuid>,
-    uuid_is_malformed: bool,
     bios_version: Option<String>,
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("primary ComputerSystem {system_id} reported a malformed UUID")]
-struct MalformedPrimarySystemUuid {
-    system_id: String,
 }
 
 fn select_primary_system(systems: &[SystemIdentity]) -> Option<&SystemIdentity> {
@@ -49,8 +42,8 @@ fn select_primary_system(systems: &[SystemIdentity]) -> Option<&SystemIdentity> 
 ///
 /// A system with a non-empty BIOS version is preferred because BMCs may expose
 /// auxiliary systems alongside the host. When no system has BIOS metadata, the
-/// first collection member is used. A malformed UUID leaves the cache
-/// unresolved so discovery can retry the lookup.
+/// first collection member is used. A malformed UUID is logged and treated as
+/// absent.
 pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result<(), HealthError> {
     let Some(EndpointMetadata::Machine(machine)) = endpoint.metadata.as_ref() else {
         return Ok(());
@@ -76,12 +69,26 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 .map(|system| {
                     let raw = system.raw();
                     let guid = raw.uuid.as_ref().and_then(Option::as_ref);
-                    let uuid = guid.and_then(|guid| guid.as_uuid()).copied();
+
+                    let uuid = guid.and_then(|guid| {
+                        let uuid = guid.as_uuid().copied();
+
+                        if uuid.is_none() {
+                            tracing::warn!(
+                                bmc_address = ?endpoint.addr,
+                                system_id = %raw.id,
+                                rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
+                                uuid = ?guid,
+                                "ComputerSystem reported a malformed UUID"
+                            );
+                        }
+
+                        uuid
+                    });
 
                     SystemIdentity {
                         id: raw.id.clone(),
                         uuid,
-                        uuid_is_malformed: guid.is_some() && uuid.is_none(),
                         bios_version: raw.bios_version.clone().flatten(),
                     }
                 })
@@ -96,24 +103,16 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 return Ok(None);
             };
 
-            if primary.uuid_is_malformed {
-                return Err(HealthError::BmcError(Box::new(
-                    MalformedPrimarySystemUuid {
-                        system_id: primary.id.clone(),
-                    },
-                )));
-            }
-
             if primary.uuid.is_none() {
                 tracing::warn!(
                     bmc_address = ?endpoint.addr,
                     system_id = %primary.id,
                     rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
-                    "Primary ComputerSystem does not expose a UUID"
+                    "Primary ComputerSystem UUID is unavailable"
                 );
             }
 
-            Ok(primary.uuid)
+            Ok::<_, HealthError>(primary.uuid)
         })
         .await?;
 
@@ -140,13 +139,11 @@ mod tests {
             SystemIdentity {
                 id: "auxiliary".to_string(),
                 uuid: Some(FIRST_UUID),
-                uuid_is_malformed: false,
                 bios_version: None,
             },
             SystemIdentity {
                 id: "host".to_string(),
                 uuid: Some(BIOS_UUID),
-                uuid_is_malformed: false,
                 bios_version: Some("1.2.3".to_string()),
             },
         ];
@@ -163,13 +160,11 @@ mod tests {
             SystemIdentity {
                 id: "first".to_string(),
                 uuid: Some(FIRST_UUID),
-                uuid_is_malformed: false,
                 bios_version: None,
             },
             SystemIdentity {
                 id: "second".to_string(),
                 uuid: Some(BIOS_UUID),
-                uuid_is_malformed: false,
                 bios_version: Some("  ".to_string()),
             },
         ];
@@ -186,13 +181,11 @@ mod tests {
             SystemIdentity {
                 id: "HGX_Baseboard".to_string(),
                 uuid: Some(FIRST_UUID),
-                uuid_is_malformed: false,
                 bios_version: None,
             },
             SystemIdentity {
                 id: "host".to_string(),
                 uuid: None,
-                uuid_is_malformed: false,
                 bios_version: Some("1.2.3".to_string()),
             },
         ];
@@ -204,7 +197,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn primary_system_uuid_retries_after_malformed_response() {
+    async fn primary_system_uuid_caches_malformed_response_as_absent() {
         let (router, bmc) = host_router_with_auth(HardwareType::NvidiaDgxVr);
         let password = "rotated-test-password";
         bmc.account_service_state
@@ -248,15 +241,14 @@ mod tests {
         };
 
         respond_with_uuid("not-a-uuid");
-        let first_lookup = ensure_primary_system_uuid(&endpoint).await;
+        ensure_primary_system_uuid(&endpoint).await.unwrap();
 
         assert_eq!(shared_uuid.get(), None);
 
         respond_with_uuid(&BIOS_UUID.to_string());
         ensure_primary_system_uuid(&endpoint).await.unwrap();
 
-        assert_eq!(shared_uuid.get(), Some(BIOS_UUID));
-        assert!(first_lookup.is_err());
+        assert_eq!(shared_uuid.get(), None);
     }
 
     #[test]
