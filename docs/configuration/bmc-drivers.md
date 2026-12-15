@@ -14,10 +14,10 @@ Preview driver selection, then verify BMC connectivity with `bmc_backend = "driv
 
 Two top-level `nico-api` configuration keys control the BMC Driver Platform:
 
-| Key                | Type                                       | Default        | Description                                                             |
-| ------------------ | ------------------------------------------ | -------------- | ----------------------------------------------------------------------- |
-| `bmc_backend`      | `BmcBackend` (`"libredfish"` or `"drivers"`) | `"libredfish"` | Selects the client for migrated operations.                             |
-| `bmc_driver_rules` | Array of rule tables                       | `[]`           | Overrides compiled driver selections or adds quirks for matching BMCs. |
+| Key | Type | Default | Description |
+| :-- | :--- | :------ | :---------- |
+| `bmc_backend` | `BmcBackend` (`"libredfish"` or `"drivers"`) | `"libredfish"` | Selects the client for migrated operations. |
+| `bmc_driver_rules` | Array of rule tables | `[]` | Overrides compiled driver selections or adds quirks for matching BMCs. |
 
 `nico-api` reads both settings at startup. Restart it after changing either setting. Invalid rules prevent startup even when `bmc_backend = "libredfish"`.
 
@@ -28,8 +28,8 @@ Switching backends does not update either library. If new BIOS or BMC firmware r
 `nico-api` merges configuration sources in the following order (later sources win):
 
 1. Base configuration TOML file (`--config-path`).
-2. Optional site TOML file (`--site-config-path`). In the NICo Helm chart, `nico-api.siteConfig.nicoApiSiteConfig` supplies the contents of this file, not an additional configuration layer.
-3. Environment variables prefixed with `CARBIDE_API_` (for example, `CARBIDE_API_BMC_BACKEND=drivers`).
+1. Optional site TOML file (`--site-config-path`). In the NICo Helm chart, `nico-api.siteConfig.nicoApiSiteConfig` supplies the contents of this file as the site TOML layer.
+1. Environment variables prefixed with `CARBIDE_API_` (for example, `CARBIDE_API_BMC_BACKEND=drivers`).
 
 If a later layer defines `bmc_driver_rules`, that list replaces any `bmc_driver_rules` list defined in an earlier layer.
 
@@ -67,7 +67,7 @@ If a BMC does not advertise Redfish `SessionService`, `GetBmcCredentials` return
 
 Initial credential setup and component-manager compute-tray operations use explicit credentials and bypass `nico-bmc-proxy`. IPMI fallbacks also bypass it under either backend. Verify direct connectivity for these operations.
 
-**Coverage.** `bmc_backend` selects the backend for migrated server operations. Inventory exploration and standalone vendor probing (`ProbeBmcVendor`) use `nv-redfish` directly under both settings, while direct utilities such as `nico-admin-cli redfish` and any operations not yet moved to `bmc-backend` still use `libredfish`. Test the affected operations in a deployment as well as on standalone hardware. Refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate).
+**Coverage.** `bmc_backend` selects the backend for migrated server operations, including the initial anonymous Service Root probe. Full inventory collection uses `nv-redfish` with either setting. In NICo v2.5, the standalone `ProbeBmcVendor` call uses `libredfish` with either setting. Direct utilities such as `nico-admin-cli redfish` and operations that still use legacy clients also use `libredfish`. Test the affected operations in a deployment as well as on standalone hardware. Refer to [Validating Drivers Against a Live BMC with `bmc-validate`](../development/new_hardware_support.md#validating-drivers-against-a-live-bmc-with-bmc-validate).
 
 ### Site Configuration
 
@@ -81,7 +81,7 @@ bmc_backend = "drivers"
 ### Applying Configuration Changes
 
 - **Helm deployments (chart-managed site ConfigMap):** With `nico-api.siteConfig.enabled: true` (the chart default), add the setting to the existing `nico-api.siteConfig.nicoApiSiteConfig` string. Preserve the site's pool definitions and other settings. Apply the updated release. Changing `siteConfig` changes the Deployment checksum and triggers a rollout.
-- **Helm deployments (externally managed site ConfigMap):** With `nico-api.siteConfig.enabled: false`, update both filenames in the mounted site ConfigMap and restart `nico-api` manually. Refer to [Rollouts in Secrets Storage](secrets-storage.md#before-you-start).
+- **Helm deployments (externally managed site ConfigMap):** With `nico-api.siteConfig.enabled: false`, update both `nico-api-site-config.toml` and `carbide-api-site-config.toml` in the mounted ConfigMap. Restart the `nico-api` Deployment manually if a reloader does not start the rollout. Refer to [Rollouts in Secrets Storage](secrets-storage.md#before-you-start).
 - **Directly managed TOML:** Edit the file passed to `--site-config-path` and restart `nico-api`.
 
 After rollout, repeat the preview and exercise the affected operations on test hardware. If the backend change fails, restore the previous effective `bmc_backend` value and restart `nico-api`, then inspect hardware state and any pending BMC operations separately—reverting the configuration setting does not roll back changes already sent to BMCs. If a rule prevents startup, correct or remove the rule first; changing only `bmc_backend` does not bypass rule validation.

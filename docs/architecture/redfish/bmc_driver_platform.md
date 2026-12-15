@@ -8,13 +8,13 @@ NICo selects a driver for each group of BMC operations independently. For exampl
 
 NICo splits BMC driver responsibilities across five workspace crates:
 
-| Crate                  | Path                           | Responsibility                                                                                                                                                                                                       |
-| ---------------------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bmc-platform`         | `crates/bmc-platform/`         | Capability traits, identity and matcher types, quirks, operation outcomes, and errors. Contains no transport implementation, credentials, or API-model types.                                                        |
-| `bmc-drivers`          | `crates/bmc-drivers/`          | Compiled standard and vendor capability drivers, the `drivers!` catalogue (`Driver`, `Drivers`, `SelectedDrivers`), built-in platform rules, and deterministic rule resolution with BLAKE3 hashing.                  |
-| `bmc-runtime`          | `crates/bmc-runtime/`          | Runtime endpoint wiring (`BmcRef`, `ConnectedBmc`), `PlatformIdentity` projection from stored `EndpointExplorationReport` records, `ConnectionManager` and `DriverConnector` connection pools, credential leasing, `ConsoleSpec` resolution, and IPMI fallback hooks. |
-| `bmc-backend`          | `crates/bmc-backend/`          | Routes migrated operations to the selected backend through `BmcConnector` and `BackendBmc`.                                                                                                                          |
-| `bmc-driver-validator` | `crates/bmc-driver-validator/` | Standalone live-BMC validation binary (`bmc-validate`) that exercises the compiled drivers through `bmc-runtime` against real hardware.                                                                                |
+| Crate | Path | Responsibility |
+| :---- | :--- | :------------- |
+| `bmc-platform` | `crates/bmc-platform/` | Capability traits, identity and matcher types, quirks, operation outcomes, and errors. Contains no transport implementation, credentials, or API-model types. |
+| `bmc-drivers` | `crates/bmc-drivers/` | Compiled standard and vendor capability drivers, the `drivers!` catalogue (`Driver`, `Drivers`, `SelectedDrivers`), built-in platform rules, and deterministic rule resolution with BLAKE3 hashing. |
+| `bmc-runtime` | `crates/bmc-runtime/` | Runtime endpoint wiring (`BmcRef`, `ConnectedBmc`), `PlatformIdentity` projection from stored `EndpointExplorationReport` records, `ConnectionManager` and `DriverConnector` connection pools, credential leasing, `ConsoleSpec` resolution, and IPMI fallback hooks. |
+| `bmc-backend` | `crates/bmc-backend/` | Routes migrated operations to the selected backend through `BmcConnector` and `BackendBmc`. |
+| `bmc-driver-validator` | `crates/bmc-driver-validator/` | Standalone live-BMC validation binary (`bmc-validate`) that exercises the compiled drivers through `bmc-runtime` against real hardware. |
 
 ### Request Flow
 
@@ -22,8 +22,8 @@ For a migrated mutation on an explored BMC with `bmc_backend = "drivers"`, the r
 
 ```text
 Caller -> bmc_backend::BmcConnector (routes to DriverConnector when bmc_backend = "drivers")
-  -> bmc_runtime::DriverConnector
-       -> loads stored EndpointExplorationReport
+  -> loads the stored EndpointExplorationReport
+  -> bmc_runtime::DriverConnector (receives the report)
        -> bmc_runtime::platform_identity() -> PlatformIdentity
        -> bmc_drivers::Drivers::select(rules, identity) -> ResolvedSelection
             (per-capability DriverMap + additive quirks + BLAKE3 SelectionHash)
@@ -39,21 +39,21 @@ Drivers normally navigate Redfish resources through typed `nv-redfish` wrappers 
 
 A capability represents one cohesive BMC operation domain with its own Rust trait in `crates/bmc-platform/src/capabilities/` and its own slot in `DriverMap`. Every capability resolves independently, so a platform rule overrides only the capabilities where a vendor or model deviates from standard Redfish.
 
-| Capability (`wire name`) | Default When No Rule Matches | Scope                                                                                                                                    |
-| ------------------------ | ---------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `power`                  | `standard`                   | Power state, boot progress, reset actions, AC power cycle support, chassis reset                                                         |
-| `bmc_control`            | `standard`                   | BMC reset, factory reset, NTP and UTC time configuration, IPMI over LAN, host management network access, manager settings                |
-| `bios`                   | `standard`                   | BIOS and UEFI attribute inspection and updates, infinite boot, UEFI password changes, BIOS reset                                         |
-| `boot_order`             | `standard`                   | Boot interface ordering, persistent and one-time boot overrides                                                                          |
-| `secure_boot`            | `standard`                   | UEFI Secure Boot status, enable/disable toggles, platform key enrollment                                                                 |
-| `lockdown`               | `unsupported`                | Host and BMC lockdown status and enable/disable controls                                                                                 |
-| `accounts`               | `standard`                   | BMC account listing, creation, deletion, password changes, lockout policy                                                                |
-| `firmware`               | `standard`                   | Firmware inventory reads, multipart and SimpleUpdate firmware flashing                                                                   |
-| `storage`                | `unsupported`                | Boot storage controller inspection, drive sanitization, boot volume creation (for example, Dell BOSS)                                    |
-| `dpu`                    | `unsupported`                | DPU NIC mode, host and BMC rshim control, host privilege level                                                                           |
-| `attestation`            | `standard`                   | SPDM `ComponentIntegrity` discovery, certificate chains, signed measurement collection                                                   |
-| `console`                | `unsupported`                | Serial-over-LAN (SOL) setup and `ConsoleSpec` transport descriptors for `ssh-console`                                                    |
-| `super_nic`              | `unsupported`                | SuperNIC east-west control inspection and configuration, and MAC address lookup                                                          |
+| Capability (`wire name`) | Default When No Rule Matches | Scope |
+| :----------------------- | :--------------------------- | :---- |
+| `power` | `standard` | Power state, boot progress, reset actions, AC power cycle support, chassis reset |
+| `bmc_control` | `standard` | BMC reset, factory reset, NTP and UTC time configuration, IPMI over LAN, host management network access, manager settings |
+| `bios` | `standard` | BIOS and UEFI attribute inspection and updates, infinite boot, UEFI password changes, BIOS reset |
+| `boot_order` | `standard` | Boot interface ordering, persistent and one-time boot overrides |
+| `secure_boot` | `standard` | UEFI Secure Boot status, enable/disable toggles, platform key enrollment |
+| `lockdown` | `unsupported` | Host and BMC lockdown status and enable/disable controls |
+| `accounts` | `standard` | BMC account listing, creation, deletion, password changes, lockout policy |
+| `firmware` | `standard` | Firmware inventory reads, multipart and SimpleUpdate firmware flashing |
+| `storage` | `unsupported` | Boot storage controller inspection, drive sanitization, boot volume creation (for example, Dell BOSS) |
+| `dpu` | `unsupported` | DPU NIC mode, host and BMC rshim control, host privilege level |
+| `attestation` | `standard` | SPDM `ComponentIntegrity` discovery, certificate chains, signed measurement collection |
+| `console` | `unsupported` | Serial-over-LAN (SOL) setup and `ConsoleSpec` transport descriptors for `ssh-console` |
+| `super_nic` | `unsupported` | SuperNIC east-west control inspection and configuration, and MAC address lookup |
 
 Looking up an `unsupported` capability returns `CatalogError::Unsupported` without sending the operation. Connection setup can still fetch the service root. The caller decides whether to fail or skip the operation. For example, the machine controller tolerates unsupported console setup during host platform configuration. A selected driver can also return `PlatformError::Unsupported` for an individual operation.
 
@@ -79,14 +79,14 @@ Compiled rules live in `crates/bmc-drivers/src/rules.rs`. Site-local overrides c
 
 A rule does not declare a manual priority number. For compiled rules, `derived_precedence()` computes rank from the most specific `IdentityField` the rule examines. Deployment overrides always outrank every compiled rule:
 
-| Rank (lowest to highest) | Precedence Level          | Fields That Produce This Rank                                                                                                                 |
-| ------------------------ | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1                        | `standard_default`        | Empty matcher list (catch-all) or only version matchers                                                                                       |
-| 2                        | `vendor_manufacturer`     | `service_root_vendor`, `service_root_oem_key`, `system_manufacturer`, `chassis_manufacturer`                                                  |
-| 3                        | `bmc_product_manager`     | `service_root_product`, `manager_model`                                                                                                       |
-| 4                        | `exact_system_identity`   | `system_id`, `manager_id`, `system_model`, `system_sku`, `system_part_number`, `chassis_id`, `chassis_model`, `chassis_part_number`           |
-| 5                        | `deployment_override`     | Any configured `bmc_driver_rules` entry without `manager_mac_address`                                                                         |
-| 6                        | `deployment_bmc_override` | Any configured `bmc_driver_rules` entry matching `manager_mac_address`                                                                        |
+| Rank (lowest to highest) | Precedence Level | Fields That Produce This Rank |
+| :----------------------- | :--------------- | :---------------------------- |
+| 1 | `standard_default` | Empty matcher list (catch-all) or only version matchers |
+| 2 | `vendor_manufacturer` | `service_root_vendor`, `service_root_oem_key`, `system_manufacturer`, `chassis_manufacturer` |
+| 3 | `bmc_product_manager` | `service_root_product`, `manager_model` |
+| 4 | `exact_system_identity` | `system_id`, `manager_id`, `system_model`, `system_sku`, `system_part_number`, `chassis_id`, `chassis_model`, `chassis_part_number` |
+| 5 | `deployment_override` | Any configured `bmc_driver_rules` entry without `manager_mac_address` |
+| 6 | `deployment_bmc_override` | Any configured `bmc_driver_rules` entry matching `manager_mac_address` |
 
 Version fields (`manager_firmware`, `system_bios_version`, and `firmware_inventory`) contribute to matcher count without raising a rule's precedence tier on their own.
 

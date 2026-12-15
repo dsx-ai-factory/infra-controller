@@ -33,9 +33,11 @@ For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For mig
 
 ### Key Response Fields
 
+Site Explorer needs enough information in a successful Service Root response to recognize the vendor for ordinary discovery. If the probe cannot identify the vendor, Site Explorer can use the chassis manufacturer as a fallback for expected Lite-On and Delta power shelves.
+
 | Field | Importance | NICo Usage |
-|-------|-----------|---------------|
-| `Vendor` | Optional | Vendor detection and rule matching when present; supported power shelves can omit `Vendor` and `Product` |
+| :---- | :--------- | :--------- |
+| `Vendor` | Optional | Vendor detection and rule matching when present |
 | `Product` | Optional | Platform and product identification (for example, BlueField and NVIDIA OpenBMC systems) |
 | `Oem` | Optional | Recognized OEM keys (for example, `Ami`, `Dell`, `Nvidia`) used for vendor detection and driver selection |
 | `Systems` | Required | Link to systems collection |
@@ -60,7 +62,7 @@ For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For mig
 
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
-| `SerialNumber` | **Critical** | Used for machine identity and DPU-host pairing when present. NICo can use a recognized DPU product chassis serial when the system serial is unavailable. |
+| `SerialNumber` | **Critical** when there is no alternate serial | Used for machine identity and DPU-host pairing when present. NICo can use a recognized DPU product chassis serial when the system serial is unavailable. |
 | `Id` | Required | DPU detection (checks for "bluefield" substring) |
 | `PowerState` | Required | Health reporting, preingestion state validation. Values: On, Off, PoweringOn, PoweringOff, Paused, Reset |
 | `Boot.BootOrder` | Required | Boot order reporting and verification |
@@ -133,7 +135,7 @@ For new hardware, use the [BMC Driver Platform](bmc_driver_platform.md). For mig
 | Field | Importance | NICo Usage |
 |-------|-----------|---------------|
 | `Id` | **Critical** | System classification: "Card1"=DPU, "powershelf"=power shelf, "mgx_nvswitch_0"=NVSwitch, "Chassis_0"=GB200 |
-| `SerialNumber` | **Critical** | Fallback for system serial (including DPU `Card1` and recognized BlueField-4 product chassis serials when the primary system serial is unavailable). Power shelf/switch IDs. Whitespace trimmed. |
+| `SerialNumber` | **Critical** | DPU fallback when the primary system serial is unavailable (`Card1` and recognized BlueField-4 product chassis serials); primary identifier for power shelves and switches. Whitespace trimmed. |
 | `PartNumber` | Required | BlueField DPU identification by part number (for example, `900-9d3b6` or `SN37B36732`) |
 | `NetworkAdapters` | Required | Link to network adapters collection for DPU identification |
 | `Model` | Recommended | Model identification. GB200: Assembly checked for "GB200 NVL" model. |

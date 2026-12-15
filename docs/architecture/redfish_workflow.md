@@ -24,12 +24,14 @@ DHCP Request (BMC)
         → Authenticates, collects inventory
           → Pairs DPUs to hosts by matching serial numbers
             → Provisioning:
-               1. Install DPU OS (DPF, direct Redfish BFB, or iPXE boot of carbide.efi)
-               2. Restart the DPU (ForceRestart or On)
-               3. Start dpu-agent on the DPU
-               4. Apply host BIOS settings
-               5. Put the selected boot interface first
-               6. Restart the host (ForceRestart or On)
+               1. Install the DPU OS:
+                  - DPF-managed ingestion: DPF installs the OS
+                  - Direct Redfish BFB: NICo sends the BFB to the DPU BMC
+                  - iPXE: configure one-time UEFI HTTP boot and restart or power on the DPU to load carbide.efi
+               2. Start dpu-agent on the DPU
+               3. Apply host BIOS settings
+               4. Put the selected boot interface first
+               5. Restart the host when needed
             → Ongoing monitoring:
                - Firmware inventory (periodic)
                - Sensor collection (60s interval)
@@ -48,9 +50,9 @@ Refer to [Shared HostInband for a Host BMC and Host OS](../provisioning/ip-and-n
 The Kea hook is implemented as a Rust library with C FFI bindings. When a DHCP packet arrives, the hook:
 
 1. Extracts the MAC address, vendor class string, relay address, circuit ID, and remote ID from the DHCP packet
-2. Builds a `Discovery` struct with these fields
-3. Sends a gRPC `discover_dhcp()` request to NICo Core with the MAC and vendor string
-4. Receives back a `Machine` response containing the network configuration (IP address, gateway, etc.) to return to the BMC
+1. Builds a `Discovery` struct with these fields
+1. Sends a gRPC `discover_dhcp()` request to NICo Core with the MAC and vendor string
+1. Receives back a `Machine` response containing the network configuration (IP address, gateway, etc.) to return to the BMC
 
 The vendor class string is parsed to identify the BMC type and capabilities. DHCP entries are tracked in the database by MAC address and associated with machine interfaces.
 
@@ -151,12 +153,12 @@ After pairing, NICo provisions managed DPUs with the software they need to serve
 
 ### Boot Configuration
 
-For the iPXE installation path, NICo requests a one-time UEFI HTTP boot for the DPU. DPF-managed ingestion delegates installation to DPF. For other hosts, NICo uses direct Redfish BFB installation when Secure Boot is enabled and every DPU supports that path. For the iPXE path, the PXE server selects boot instructions based on machine type and architecture:
+For the iPXE installation path, NICo requests a one-time UEFI HTTP boot for the DPU. DPF-managed ingestion delegates installation to DPF. For other hosts, NICo uses direct Redfish BFB installation when the site configuration enables DPU Secure Boot and every DPU supports that path. For the iPXE path, the PXE server selects boot instructions based on machine type and architecture:
 
 - **ARM (BlueField DPUs)**: `carbide.efi` and `carbide.root` with `machine_id` and `server_uri` as kernel arguments
 - **x86 (Hosts)**: `scout.efi` with machine discovery parameters (`cli_cmd=auto-detect`)
 
-### Power Cycle
+### DPU Restart
 
 NICo restarts the DPU to trigger network boot. It requests `ForceRestart` for an `On` or `Paused` DPU and `On` for an `Off` DPU. A standard Redfish restart looks like this:
 
@@ -172,8 +174,8 @@ The power control operation supports multiple reset types: `On`, `ForceOff`, `Gr
 On the iPXE path, after UEFI HTTP boot, the DPU:
 
 1. Fetches `carbide.efi` and `carbide.root` from the NICo PXE server over HTTP
-2. Boots with `machine_id` and `server_uri` kernel arguments and its DPU cloud-init user-data URL
-3. Installs and starts the DPU agent (`dpu-agent`), which connects back to NICo Core over gRPC
+1. Boots with `machine_id` and `server_uri` kernel arguments and its DPU cloud-init user-data URL
+1. Installs and starts the DPU agent (`dpu-agent`), which connects back to NICo Core over gRPC
 
 **Key files:**
 
@@ -202,7 +204,7 @@ NICo puts the selected interface's HTTP boot option first in the persistent UEFI
 
 ### Host Reboot
 
-After submitting the boot-order change, the controller waits for any vendor job to reach `AwaitingReset`. If the job completes before a restart is needed, or the boot order already matches, the controller proceeds directly to verification. Otherwise, it restarts the host, waits for any pending vendor job to complete, and verifies the boot order.
+After submitting the boot-order change, the controller waits for any vendor job to reach `AwaitingReset`. If the job completes before a restart is needed, or the boot order already matches, the controller proceeds directly to verification. If a vendor job fails or is missing when the controller expects it, the controller enters recovery. For a change that requires a restart, the controller restarts the host, waits for any pending vendor job to complete, and verifies the boot order.
 
 NICo requests `ForceRestart` for a running host and `On` for an off host. On systems where a Redfish restart cuts DPU power, the `redfish_restart_cuts_dpu_power` quirk directs the standard power driver to restart the host over IPMI.
 
