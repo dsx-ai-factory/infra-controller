@@ -3007,7 +3007,10 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 				PhoneHomeEnabled:         cwutil.GetPtr(osConfig.GetPhoneHomeEnabled()),
 				UserData:                 userData,
 				PowerProfile:             config.PowerProfile,
-				Status:                   &status,
+				// An Instance update can switch the Site's network mode, and child Interface
+				// recovery reads the stored one.
+				AutoNetwork: &network.autoNetwork,
+				Status:      &status,
 			}
 			if name != existingInstance.Name {
 				updateInput.Name = &name

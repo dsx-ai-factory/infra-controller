@@ -5529,6 +5529,24 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			wantRecovered: true,
 		},
 		{
+			// Interface recovery reads the stored mode, so a stale automatic mode would defer the Instance.
+			name: "undeleted Instance takes its network mode from the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				softDeleteStaleInstance(t, ctx, dbSession, f)
+				_, err := dbSession.DB.NewUpdate().Model((*cdbm.Instance)(nil)).WhereAllWithDeleted().Where("id = ?", f.instanceID).
+					Set("auto_network = ?", true).
+					Exec(ctx)
+				require.NoError(t, err)
+			},
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				report()
+				recovered, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, f.instanceID, nil, false)
+				require.NoError(t, err)
+				assert.False(t, recovered.AutoNetwork)
+			},
+			wantRecovered: true,
+		},
+		{
 			name: "suffixes stored name of an undeleted Instance that conflicts with an active Instance",
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
 				softDeleteStaleInstance(t, ctx, dbSession, f)
