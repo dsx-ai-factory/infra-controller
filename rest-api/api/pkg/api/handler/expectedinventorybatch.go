@@ -11,7 +11,6 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
-	auth "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
@@ -41,12 +40,6 @@ func (b expectedInventoryBatchBase) resolveSite(ctx context.Context, logger zero
 }
 
 func (b expectedInventoryBatchBase) resolveSiteForMutation(ctx context.Context, logger zerolog.Logger, org string, dbUser *cdbm.User, siteID string, requireRegistered, requireProviderAdmin bool) (*cdbm.Site, *cutil.APIError) {
-	if requireProviderAdmin {
-		apiErr := requireExpectedInventoryProviderAdmin(dbUser, org)
-		if apiErr != nil {
-			return nil, apiErr
-		}
-	}
 	site, err := common.GetSiteFromIDString(ctx, nil, siteID, b.dbSession)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
@@ -56,50 +49,28 @@ func (b expectedInventoryBatchBase) resolveSiteForMutation(ctx context.Context, 
 		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
 	}
 
+	var infrastructureProvider *cdbm.InfrastructureProvider
+	var tenant *cdbm.Tenant
+	var apiErr *cutil.APIError
 	if requireProviderAdmin {
-		apiErr := requireExpectedInventoryProviderOwnership(ctx, logger, b.dbSession, org, site)
-		if apiErr != nil {
-			return nil, apiErr
-		}
+		infrastructureProvider, apiErr = common.IsProvider(ctx, logger, b.dbSession, org, dbUser, false)
 	} else {
-		infrastructureProvider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, b.dbSession, org, dbUser, false, &common.TenantPrivilegeScope{SiteID: &site.ID})
-		if apiErr != nil {
-			return nil, apiErr
-		}
-		hasAccess, apiErr := ValidateProviderOrTenantSiteAccess(ctx, logger, b.dbSession, site, infrastructureProvider, tenant)
-		if apiErr != nil {
-			return nil, apiErr
-		}
-		if !hasAccess {
-			return nil, cutil.NewAPIError(http.StatusForbidden, "Current org is not associated with the Site", nil)
-		}
+		infrastructureProvider, tenant, apiErr = common.IsProviderOrTenant(ctx, logger, b.dbSession, org, dbUser, false, &common.TenantPrivilegeScope{SiteID: &site.ID})
+	}
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	hasAccess, apiErr := ValidateProviderOrTenantSiteAccess(ctx, logger, b.dbSession, site, infrastructureProvider, tenant)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if !hasAccess {
+		return nil, cutil.NewAPIError(http.StatusForbidden, "Current org is not associated with the Site", nil)
 	}
 	if requireRegistered && site.Status != cdbm.SiteStatusRegistered {
 		return nil, cutil.NewAPIError(http.StatusBadRequest, "Site is not in Registered state, cannot perform operation", nil)
 	}
 	return site, nil
-}
-
-func requireExpectedInventoryProviderAdmin(user *cdbm.User, org string) *cutil.APIError {
-	if !auth.ValidateUserRoles(user, org, nil, auth.ProviderAdminRole) {
-		return cutil.NewAPIError(http.StatusForbidden, "User doesn't have Provider Admin role with org", nil)
-	}
-	return nil
-}
-
-func requireExpectedInventoryProviderOwnership(ctx context.Context, logger zerolog.Logger, session *cdb.Session, org string, site *cdbm.Site) *cutil.APIError {
-	provider, err := common.GetInfrastructureProviderForOrg(ctx, nil, session, org)
-	if err != nil {
-		if errors.Is(err, common.ErrOrgInstrastructureProviderNotFound) {
-			return cutil.NewAPIError(http.StatusForbidden, "Site is not owned by org's Infrastructure Provider", nil)
-		}
-		logger.Error().Err(err).Msg("error retrieving Infrastructure Provider for org")
-		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Infrastructure Provider for org", nil)
-	}
-	if provider.ID != site.InfrastructureProviderID {
-		return cutil.NewAPIError(http.StatusForbidden, "Site is not owned by org's Infrastructure Provider", nil)
-	}
-	return nil
 }
 
 func validateDeleteAllSiteID(c echo.Context) (string, *cutil.APIError) {
@@ -144,11 +115,16 @@ func acquireExpectedInventoryMutationLock(ctx context.Context, logger zerolog.Lo
 	return cutil.NewAPIError(http.StatusInternalServerError, "Failed to lock Expected Inventory for update", nil)
 }
 
-func (b expectedInventoryBatchBase) deleteAll(c echo.Context, resource, method string, deleteDB func(context.Context, *cdb.Tx, uuid.UUID) error) error {
-	return b.deleteAllWithRequest(c, resource, method, &emptypb.Empty{}, false, deleteDB)
+type expectedInventoryDeleteAllOverride struct {
+	method  string
+	request proto.Message
 }
 
-func (b expectedInventoryBatchBase) deleteAllWithRequest(c echo.Context, resource, method string, request proto.Message, requireProviderAdmin bool, deleteDB func(context.Context, *cdb.Tx, uuid.UUID) error) error {
+func (b expectedInventoryBatchBase) deleteAll(c echo.Context, resource, method string, deleteDB func(context.Context, *cdb.Tx, uuid.UUID) error) error {
+	return b.deleteAllWithOverride(c, resource, method, nil, deleteDB)
+}
+
+func (b expectedInventoryBatchBase) deleteAllWithOverride(c echo.Context, resource, method string, override *expectedInventoryDeleteAllOverride, deleteDB func(context.Context, *cdb.Tx, uuid.UUID) error) error {
 	org, dbUser, ctx, logger, span := common.SetupHandler(resource, "DeleteAll", c)
 	if span != nil {
 		defer span.End()
@@ -156,11 +132,23 @@ func (b expectedInventoryBatchBase) deleteAllWithRequest(c echo.Context, resourc
 	if dbUser == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
+	var request proto.Message = &emptypb.Empty{}
+	var allowDelete bool
+	if override != nil {
+		var apiErr *cutil.APIError
+		allowDelete, apiErr = bindExpectedMachineRemovalOverride(c)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
+		}
+		if allowDelete {
+			method, request = override.method, override.request
+		}
+	}
 	siteID, apiErr := validateDeleteAllSiteID(c)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
-	site, apiErr := b.resolveSiteForMutation(ctx, logger, org, dbUser, siteID, false, requireProviderAdmin)
+	site, apiErr := b.resolveSiteForMutation(ctx, logger, org, dbUser, siteID, false, allowDelete)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}

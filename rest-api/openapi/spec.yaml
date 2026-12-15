@@ -5451,7 +5451,16 @@ paths:
 
         Org must have an Infrastructure Provider entity and the caller must have Provider Admin access, or the caller must be a Tenant Admin with effective `TargetedInstanceCreation` access to the Site.
       parameters:
-        - $ref: '#/components/parameters/allowDeleteWithActualInventory'
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       requestBody:
         required: true
         content:
@@ -5468,9 +5477,10 @@ paths:
                 items:
                   $ref: '#/components/schemas/ExpectedMachine'
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
-          description: Access is denied, or the override was requested without Provider Admin access for the Site.
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete replacement is rejected before mutation because it would also replace pending machines. Retry after the conflicting operation or batch reconciliation finishes.
@@ -5504,14 +5514,24 @@ paths:
           in: query
           required: true
           description: ID of the Site whose Expected Machines should be deleted
-        - $ref: '#/components/parameters/allowDeleteWithActualInventory'
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       responses:
         '204':
           description: All Expected Machines deleted successfully
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
-          description: Access is denied, or the override was requested without Provider Admin access for the Site.
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete deletion is rejected before mutation because it would also delete pending machines. Retry after the conflicting operation or batch reconciliation finishes.
@@ -5812,14 +5832,24 @@ paths:
 
         Alternatively, Tenant Admins with `TargetedInstanceCreation` capability can also delete Expected Machines if they have an account with the Site's Infrastructure Provider.
       parameters:
-        - $ref: '#/components/parameters/allowDeleteWithActualInventory'
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       responses:
         '204':
           description: Expected Machine deleted successfully
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
-          description: Access is denied, or the override was requested without Provider Admin access for the Site.
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
@@ -43675,18 +43705,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/NICoAPIError'
-  parameters:
-    allowDeleteWithActualInventory:
-      name: allowDeleteWithActualInventory
-      in: query
-      required: false
-      description: >-
-        Skip the expected-machine removal guard. Requires Provider Admin access for
-        the Site. This option does not delete machines or explored endpoints and
-        does not bypass other validation.
-      schema:
-        type: boolean
-        default: false
+  parameters: {}
   requestBodies: {}
 security:
   - JWTBearerToken: []
