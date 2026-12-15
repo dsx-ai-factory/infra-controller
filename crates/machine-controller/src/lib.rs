@@ -48,6 +48,8 @@ pub mod platform_config;
 pub mod redfish;
 pub(crate) mod rpc;
 pub(crate) mod scout_firmware_scripts;
+#[cfg(test)]
+mod test_support;
 pub mod uefi_password;
 pub mod write_ops;
 

@@ -48,6 +48,19 @@ use crate::libredfish::{RedfishAuth, RedfishClientCreationError, RedfishClientPo
 
 const TRIGGER_EVIDENCE_TASK_ID: &str = "SpdmTriggerEvidenceTaskId";
 
+/// Wraps a test client with the production decorator so callers can check the
+/// operation and result reported by their libredfish adapter.
+pub fn instrument_client(
+    client: Box<dyn Redfish>,
+    instrumentation: carbide_instrument::Instrumentation,
+) -> Box<dyn Redfish> {
+    Box::new(super::instrumented::InstrumentedRedfish::new(
+        client,
+        Vec::new(),
+        instrumentation,
+    ))
+}
+
 /// An intercepted reset request whose response is supplied by the test.
 #[derive(Debug)]
 pub struct BmcFactoryResetRequest {
