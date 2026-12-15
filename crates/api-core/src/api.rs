@@ -337,9 +337,11 @@ impl Forge for Api {
 
     async fn cancel_vpc_creation(
         &self,
-        request: Request<rpc::CancelVpcCreationRequest>,
+        _request: Request<rpc::CancelVpcCreationRequest>,
     ) -> Result<Response<rpc::CancelVpcCreationResponse>, Status> {
-        crate::handlers::vpc::cancel_creation(self, request).await
+        Err(Status::unimplemented(
+            "VPC creation cancellation is deprecated",
+        ))
     }
 
     async fn update_vpc(
