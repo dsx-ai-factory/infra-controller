@@ -3246,7 +3246,12 @@ pub(crate) fn allocate_spx_port_mac(
                         "SPX interface has no functional planes",
                     );
                     return Err(CarbideError::InvalidArgument(format!(
-                        "SPX interface {} has no functional planes",
+                        "SPX interface {} has no functional planes. \
+                         Use nico-admin-cli spx-maintenance --machine <mid> show \
+                         to display the maintenance status of the planes. \
+                         Use nico-admin-cli spx-maintenance --machine <mid> \
+                         multiplane --plane <plane> --rail <rail> off\
+                         to take a plane out of maintenance.",
                         spx_interface.id,
                     )));
                 }
