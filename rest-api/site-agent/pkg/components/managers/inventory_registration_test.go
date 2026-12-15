@@ -116,7 +116,8 @@ func TestExpectedInventorySubscribersRegisterLegacyFlowActivities(t *testing.T) 
 func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 	e := elektratypes.NewElektraTypes()
 	e.Conf.Temporal.ClusterID = uuid.NewString()
-	// Not 25 or 100, so a row that wants either proves its publisher does not read the setting.
+	// Not 25 or 100, so a row that wants 40 proves its publisher reads the setting, and a row that
+	// wants 25 or 100 proves it does not.
 	e.Conf.Temporal.InventoryCloudPageSize = 40
 	manager, err := managers.NewInstance(e)
 	require.NoError(t, err)
@@ -129,21 +130,21 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 	tests := []struct {
 		name     string
 		register func() error
-		// cloudWorkflow is set on rows that also run the registered activity on an empty Site.
-		// It names the Cloud workflow that must receive a page reporting wantPageSize.
+		// cloudWorkflow names the Cloud workflow that must receive a page reporting wantPageSize
+		// when the registered activity runs on an empty Site.
 		cloudWorkflow string
 		wantPageSize  int32
 	}{
-		{name: "VPC", register: manager.API.VPC.RegisterPublisher},
-		{name: "VpcPrefix", register: manager.API.VpcPrefix.RegisterPublisher},
-		{name: "VpcPeering", register: manager.API.VpcPeering.RegisterPublisher},
-		{name: "Subnet", register: manager.API.Subnet.RegisterPublisher},
-		{name: "InfiniBandPartition", register: manager.API.InfiniBandPartition.RegisterPublisher},
-		{name: "SSHKeyGroup", register: manager.API.SSHKeyGroup.RegisterPublisher},
-		{name: "Instance", register: manager.API.Instance.RegisterPublisher},
-		{name: "Tenant", register: manager.API.Tenant.RegisterPublisher},
-		{name: "InstanceType", register: manager.API.InstanceType.RegisterPublisher},
-		{name: "NetworkSecurityGroup", register: manager.API.NetworkSecurityGroup.RegisterPublisher},
+		{name: "VPC", register: manager.API.VPC.RegisterPublisher, cloudWorkflow: "UpdateVpcInventory", wantPageSize: 40},
+		{name: "VpcPrefix", register: manager.API.VpcPrefix.RegisterPublisher, cloudWorkflow: "UpdateVpcPrefixInventory", wantPageSize: 40},
+		{name: "VpcPeering", register: manager.API.VpcPeering.RegisterPublisher, cloudWorkflow: "UpdateVpcPeeringInventory", wantPageSize: 40},
+		{name: "Subnet", register: manager.API.Subnet.RegisterPublisher, cloudWorkflow: "UpdateSubnetInventory", wantPageSize: 40},
+		{name: "InfiniBandPartition", register: manager.API.InfiniBandPartition.RegisterPublisher, cloudWorkflow: "UpdateInfiniBandPartitionInventory", wantPageSize: 40},
+		{name: "SSHKeyGroup", register: manager.API.SSHKeyGroup.RegisterPublisher, cloudWorkflow: "UpdateSSHKeyGroupInventory", wantPageSize: 40},
+		{name: "Instance", register: manager.API.Instance.RegisterPublisher, cloudWorkflow: "UpdateInstanceInventory", wantPageSize: 40},
+		{name: "Tenant", register: manager.API.Tenant.RegisterPublisher, cloudWorkflow: "UpdateTenantInventory", wantPageSize: 40},
+		{name: "InstanceType", register: manager.API.InstanceType.RegisterPublisher, cloudWorkflow: "UpdateInstanceTypeInventory", wantPageSize: 40},
+		{name: "NetworkSecurityGroup", register: manager.API.NetworkSecurityGroup.RegisterPublisher, cloudWorkflow: "UpdateNetworkSecurityGroupInventory", wantPageSize: 40},
 		// Expected Machine, Expected Power Shelf, and Expected Switch stay at 100 and do not read the configured page size.
 		{name: "ExpectedMachine", register: manager.API.ExpectedMachine.RegisterPublisher, cloudWorkflow: "UpdateExpectedMachineInventory", wantPageSize: 100},
 		{name: "ExpectedPowerShelf", register: manager.API.ExpectedPowerShelf.RegisterPublisher, cloudWorkflow: "UpdateExpectedPowerShelfInventory", wantPageSize: 100},
@@ -151,9 +152,11 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 		{name: "ExpectedRack", register: manager.API.ExpectedRack.RegisterPublisher, cloudWorkflow: "UpdateExpectedRackInventory", wantPageSize: 25},
 		{name: "ExpectedRackGroup", register: manager.API.ExpectedRackGroup.RegisterPublisher, cloudWorkflow: "UpdateExpectedRackGroupInventory", wantPageSize: 25},
 		{name: "ExpectedSwitch", register: manager.API.ExpectedSwitch.RegisterPublisher, cloudWorkflow: "UpdateExpectedSwitchInventory", wantPageSize: 100},
-		{name: "SKU", register: manager.API.SKU.RegisterPublisher},
-		{name: "DpuExtensionService", register: manager.API.DpuExtensionService.RegisterPublisher},
-		{name: "NVLinkLogicalPartition", register: manager.API.NVLinkLogicalPartition.RegisterPublisher},
+		{name: "SKU", register: manager.API.SKU.RegisterPublisher, cloudWorkflow: "UpdateSkuInventory", wantPageSize: 40},
+		{name: "DpuExtensionService", register: manager.API.DpuExtensionService.RegisterPublisher, cloudWorkflow: "UpdateDpuExtensionServiceInventory", wantPageSize: 40},
+		{name: "NVLinkLogicalPartition", register: manager.API.NVLinkLogicalPartition.RegisterPublisher, cloudWorkflow: "UpdateNVLinkLogicalPartitionInventory", wantPageSize: 40},
+		{name: "SpectrumXPartition", register: manager.API.SpectrumXPartition.RegisterPublisher, cloudWorkflow: "UpdateSpectrumXPartitionInventory", wantPageSize: 40},
+		{name: "DhcpOptionSet", register: manager.API.DhcpOptionSet.RegisterPublisher, cloudWorkflow: "UpdateDhcpOptionSetInventory", wantPageSize: 40},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -172,9 +175,6 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 			}
 			require.NoError(t, json.Unmarshal(logs.Bytes(), &event), "expected a single error log")
 			require.Equal(t, startErr.Error(), event.Error)
-			if tt.cloudWorkflow == "" {
-				return
-			}
 
 			publisher.On("ExecuteWorkflow", mock.Anything, mock.Anything, tt.cloudWorkflow, uuid.MustParse(e.Conf.Temporal.ClusterID),
 				mock.MatchedBy(func(inventory interface{ GetInventoryPage() *corev1.InventoryPage }) bool {
