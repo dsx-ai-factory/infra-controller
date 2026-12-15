@@ -134,7 +134,7 @@ tenant-free state before any reuse:
   the tenant VPC/overlay. NICo returns the DPU and any DPA/Spectrum-X interfaces
   to the admin overlay. This fail-closed default prevents the host from carrying
   tenant traffic.
-- **Routes withdrawn and addresses reclaimed.** When NICo tears down the tenant
+- **Routes withdrawn.** When NICo tears down the tenant
   VRF, the DPU stops advertising its BGP EVPN routes. The fabric withdraws the
   released interface's type-5 prefixes.
 - **DHCP and metadata redirected.** NICo reconfigures the DPU-side DHCP and
