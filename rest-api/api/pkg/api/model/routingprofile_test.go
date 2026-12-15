@@ -398,28 +398,36 @@ func TestSiteRoutingProfileDefinitionConfig_UnmarshalJSON(t *testing.T) {
 	cases := []struct {
 		name    string
 		payload string
-		field   string
+		want    standard.SiteRoutingProfileDefinitionConfig
 	}{
 		{
 			name:    "missing internal",
 			payload: `{"accessTier":0,"tenantPrefixOverlapEligible":false}`,
-			field:   "internal",
+			want: standard.SiteRoutingProfileDefinitionConfig{
+				AccessTier: *standard.NewNullableInt64(cutil.GetPtr(int64(0))),
+			},
 		},
 		{
 			name:    "missing access tier",
 			payload: `{"internal":false,"tenantPrefixOverlapEligible":false}`,
-			field:   "accessTier",
+			want: standard.SiteRoutingProfileDefinitionConfig{
+				Internal: *standard.NewNullableBool(cutil.GetPtr(false)),
+			},
 		},
 		{
 			name:    "null nonnullable property",
 			payload: `{"internal":null,"accessTier":null,"tenantPrefixOverlapEligible":null}`,
-			field:   "tenantPrefixOverlapEligible",
+			want: standard.SiteRoutingProfileDefinitionConfig{
+				Internal:   *standard.NewNullableBool(nil),
+				AccessTier: *standard.NewNullableInt64(nil),
+			},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var config standard.SiteRoutingProfileDefinitionConfig
-			assert.EqualError(t, json.Unmarshal([]byte(tc.payload), &config), "no value given for required property "+tc.field)
+			require.NoError(t, json.Unmarshal([]byte(tc.payload), &config))
+			assert.Equal(t, tc.want, config)
 		})
 	}
 }
