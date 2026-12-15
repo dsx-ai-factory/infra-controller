@@ -2855,7 +2855,6 @@ async fn initialize_and_start_controllers<'a>(
             .as_ref()
             .and_then(|fnn| fnn.admin_vpc.as_ref())
             .is_some_and(|admin| admin.enabled);
-        config.ntp_servers = carbide_config.ntp_servers.clone();
         if let Some(window) = config.retained_boot_interface_window {
             tracing::info!(
                 window_seconds = window.num_seconds(),

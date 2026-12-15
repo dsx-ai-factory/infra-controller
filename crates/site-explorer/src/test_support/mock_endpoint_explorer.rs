@@ -92,7 +92,6 @@ pub struct MockEndpointExplorer {
     /// right arguments.
     pub set_nic_mode_calls: Arc<Mutex<Vec<(SocketAddr, BlueFieldOperatingMode)>>>,
     next_set_nic_mode_error: Arc<Mutex<Option<EndpointExplorationError>>>,
-    pub sent_ntp_servers: Arc<Mutex<Vec<(SocketAddr, String)>>>,
     /// Records each call to `explore_endpoint`.
     pub explore_endpoint_calls: Arc<Mutex<Vec<EndpointExplorationCall>>>,
     next_exploration_blocker: Arc<Mutex<Option<MockEndpointExplorationBlocker>>>,
@@ -118,7 +117,6 @@ impl Default for MockEndpointExplorer {
             power_control_failures: Arc::default(),
             set_nic_mode_calls: Arc::default(),
             next_set_nic_mode_error: Arc::default(),
-            sent_ntp_servers: Arc::default(),
             explore_endpoint_calls: Arc::default(),
             next_exploration_blocker: Arc::default(),
             redfish_backend: None,
@@ -326,20 +324,6 @@ impl AuthenticatedBmc for MockEndpointExplorer {
 
     async fn have_credentials(&self, _interface: &MachineInterfaceSnapshot) -> bool {
         true
-    }
-
-    async fn set_ntp_servers(
-        &self,
-        address: SocketAddr,
-        _interface: &MachineInterfaceSnapshot,
-        _report: Option<&EndpointExplorationReport>,
-        servers: &[String],
-    ) -> Result<(), EndpointExplorationError> {
-        self.sent_ntp_servers
-            .lock()
-            .unwrap()
-            .extend(servers.iter().map(|server| (address, server.clone())));
-        Ok(())
     }
 
     async fn disable_secure_boot(

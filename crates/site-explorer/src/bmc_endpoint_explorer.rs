@@ -1286,28 +1286,6 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
             .await
     }
 
-    async fn set_ntp_servers(
-        &self,
-        bmc_ip_address: SocketAddr,
-        interface: &MachineInterfaceSnapshot,
-        report: Option<&EndpointExplorationReport>,
-        servers: &[String],
-    ) -> Result<(), EndpointExplorationError> {
-        let bmc_mac_address = interface.mac_address;
-        let credentials = self.get_bmc_root_credentials(bmc_mac_address).await?;
-        self.redfish_client
-            .set_ntp_servers(
-                bmc_ip_address,
-                EstablishedBmc {
-                    bmc_mac_address,
-                    credentials,
-                },
-                report,
-                servers,
-            )
-            .await
-    }
-
     async fn disable_secure_boot(
         &self,
         bmc_ip_address: SocketAddr,

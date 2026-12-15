@@ -150,14 +150,6 @@ pub trait AuthenticatedBmc: Send + Sync + 'static {
 
     async fn have_credentials(&self, interface: &MachineInterfaceSnapshot) -> bool;
 
-    async fn set_ntp_servers(
-        &self,
-        address: SocketAddr,
-        interface: &MachineInterfaceSnapshot,
-        report: Option<&EndpointExplorationReport>,
-        servers: &[String],
-    ) -> Result<(), EndpointExplorationError>;
-
     /// Turns secure boot off for the next boot. `report` selects the drivers;
     /// without one that identifies the BMC the drivers backend fails.
     async fn disable_secure_boot(

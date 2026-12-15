@@ -309,15 +309,11 @@ impl EndpointExplorationReport {
         })
     }
 
-    pub fn bmc_clock_out_of_sync(&self) -> Option<i64> {
+    pub fn bmc_clock_alert(&self, address: IpAddr) -> Option<health_report::HealthProbeAlert> {
         self.managers
             .iter()
             .find_map(|manager| manager.clock_skew_seconds)
-            .filter(|skew| skew.abs() > BMC_CLOCK_SKEW_LIMIT_SECONDS)
-    }
-
-    pub fn bmc_clock_alert(&self, address: IpAddr) -> Option<health_report::HealthProbeAlert> {
-        self.bmc_clock_out_of_sync()?;
+            .filter(|skew| skew.abs() > BMC_CLOCK_SKEW_LIMIT_SECONDS)?;
         Some(health_report::HealthProbeAlert {
             id: "BmcClockOutOfSync".parse().unwrap(),
             target: Some(address.to_string()),

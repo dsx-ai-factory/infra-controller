@@ -3588,7 +3588,6 @@ async fn test_site_explorer_audit_exploration_results(
         enabled: Arc::new(true.into()),
         retained_boot_interface_window: None,
         admin_fnn_enabled: false,
-        ntp_servers: vec![],
         explorations_per_run: 7,
         exploration_timeouts_before_prevent_allocations: 1,
         concurrent_explorations: 1,
