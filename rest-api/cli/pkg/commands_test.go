@@ -2304,13 +2304,16 @@ func testNewApp_MachineValidationCommandSurface(t *testing.T) {
 	require.NotNil(t, machine, "Machine must be exposed by the embedded OpenAPI spec")
 	for _, command := range machine.Subcommands {
 		assert.NotContains(t,
-			[]string{"reprovision-machine-dpu", "reset-machine-bmc", "validation-results", "validation-runs"},
+			[]string{
+				"reprovision-machine-dpu", "reset-machine-bmc", "validation-results", "validation-runs", "validation-test",
+				"update-machine-validation-test", "verify-machine-validation-test",
+				"approve-machine-validation-test-full-host",
+			},
 			command.Name,
 			"Machine must not expose a synthetic command path alongside its reviewed resource path",
 		)
 		if command.Name == "validation" {
 			machineValidation = command
-			break
 		}
 	}
 	require.NotNil(t, machineValidation, "Machine must expose validation operations")
@@ -2343,6 +2346,24 @@ func testNewApp_MachineValidationCommandSurface(t *testing.T) {
 			}
 		}
 		require.NotNil(t, list, "Machine validation %s must expose a list command", resourceName)
+	}
+
+	var test *cli.Command
+	for _, command := range machineValidation.Subcommands {
+		if command.Name == "test" {
+			test = command
+			break
+		}
+	}
+	require.NotNil(t, test, "Machine validation must expose a test sub-resource")
+	actions := make(map[string]*cli.Command)
+	for _, command := range test.Subcommands {
+		actions[command.Name] = command
+	}
+	for _, actionName := range []string{"create", "get", "update", "verify", "approve-full-host"} {
+		action := actions[actionName]
+		require.NotNil(t, action, "Machine validation test must expose a %s command", actionName)
+		assert.NotNil(t, action.Action, "Machine validation test %s must be runnable", actionName)
 	}
 }
 
