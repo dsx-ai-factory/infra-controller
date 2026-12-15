@@ -47,6 +47,7 @@ use crate::collectors::runtime::{
     CloseReason, EventStream, OpenedDestination, SseOpenError, StreamingCollector,
     StreamingConnectResult, open_sse_stream,
 };
+use crate::config::SseLogConfig;
 use crate::endpoint::BmcEndpoint;
 use crate::metrics::MetricLabel;
 use crate::sink::{CollectorEvent, LogRecord};
@@ -54,15 +55,6 @@ use crate::sink::{CollectorEvent, LogRecord};
 const EVENT_RECORD_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_RECORD_RETRY_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
 const EVENT_RECORD_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(1);
-
-/// The collector checks the subscription after this idle interval. The timer
-/// starts when the collector accepts the stream. A payload or a check that
-/// leaves the stream open restarts the timer.
-const SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(300);
-
-/// The verification deadline covers the GET and time spent waiting for a BMC
-/// request slot or a read lock on the installed credentials.
-const SUBSCRIPTION_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A stream that ends empty this soon after an open that created no destination
 /// reads as a BMC at its SSE subscription cap.
@@ -205,6 +197,12 @@ pub struct SseLogCollectorConfig<B: Bmc> {
     /// for each cap diagnosis, including its `reap_on_cap` sweep.
     pub close_timeout: Duration,
 
+    /// Idle time before checking an identified subscription.
+    pub(crate) subscription_idle_interval: Duration,
+
+    /// Deadline for verification, including admission.
+    pub(crate) subscription_verification_timeout: Duration,
+
     /// Delete every SSE destination on a BMC at its cap, at most once per 30 minutes.
     pub reap_on_cap: bool,
 }
@@ -216,9 +214,8 @@ enum SseDestination<B: Bmc> {
 
 /// Collects Redfish event logs over server-sent events (SSE).
 ///
-/// With a [`BmcClient`], checks an identified subscription after five minutes
-/// without a payload. The five-second check includes admission and uses the
-/// installed credentials. A missing subscription ends the stream for reconnect.
+/// With a [`BmcClient`], checks an identified subscription after the configured
+/// idle interval. A missing subscription ends the stream for reconnect.
 pub struct SseLogCollector<B: Bmc> {
     instrumentation: carbide_instrument::Instrumentation,
     bmc: Arc<B>,
@@ -227,6 +224,8 @@ pub struct SseLogCollector<B: Bmc> {
     request_concurrency: usize,
     gpu_inventory: Option<SharedInventory<B>>,
     close_timeout: Duration,
+    subscription_idle_interval: Duration,
+    subscription_verification_timeout: Duration,
     reap_on_cap: bool,
     destination: Option<SseDestination<B>>,
     none_created: bool,
@@ -328,6 +327,12 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
         endpoint: Arc<BmcEndpoint>,
         config: Self::Config,
     ) -> Result<Self, HealthError> {
+        SseLogConfig::validate_subscription_timers(
+            config.subscription_idle_interval,
+            config.subscription_verification_timeout,
+        )
+        .map_err(HealthError::GenericError)?;
+
         Ok(Self {
             bmc,
             endpoint,
@@ -336,6 +341,8 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
             request_concurrency: config.request_concurrency.get(),
             gpu_inventory: config.gpu_inventory,
             close_timeout: config.close_timeout,
+            subscription_idle_interval: config.subscription_idle_interval,
+            subscription_verification_timeout: config.subscription_verification_timeout,
             reap_on_cap: config.reap_on_cap,
             destination: None,
             none_created: false,
@@ -383,7 +390,13 @@ impl<B: Bmc + 'static> StreamingCollector<B> for SseLogCollector<B> {
         }
 
         let event_stream = map_event_stream(
-            watch_subscription(sse_stream, self.bmc.as_ref(), &mut self.destination),
+            watch_subscription(
+                sse_stream,
+                self.bmc.as_ref(),
+                &mut self.destination,
+                self.subscription_idle_interval,
+                self.subscription_verification_timeout,
+            ),
             Arc::clone(&self.bmc),
             self.include_diagnostics,
             self.request_concurrency,
@@ -454,13 +467,15 @@ fn watch_subscription<'a, B, S>(
     stream: S,
     bmc: &'a B,
     destination: &'a mut Option<SseDestination<B>>,
+    idle_interval: Duration,
+    verification_timeout: Duration,
 ) -> impl Stream<Item = Result<EventStreamPayload, HealthError>> + Send + 'a
 where
     B: Bmc + 'static,
     S: Stream<Item = Result<EventStreamPayload, HealthError>> + Send + Unpin + 'a,
 {
     let bmc = (bmc as &dyn Any).downcast_ref::<BmcClient>();
-    let verify_at = Instant::now() + SUBSCRIPTION_IDLE_INTERVAL;
+    let verify_at = Instant::now() + idle_interval;
 
     futures::stream::try_unfold(
         (stream, destination, verify_at),
@@ -476,11 +491,9 @@ where
                 let id = raw.odata_id();
                 let verify = async {
                     tokio::time::sleep_until(verify_at).await;
-                    bmc.is_sse_subscription_missing(
-                        id,
-                        Instant::now() + SUBSCRIPTION_VERIFICATION_TIMEOUT,
-                    )
-                    .await
+
+                    bmc.is_sse_subscription_missing(id, Instant::now() + verification_timeout)
+                        .await
                 };
 
                 // Poll the stream first so activity cancels even an in-flight check.
@@ -498,13 +511,13 @@ where
                     )));
                 }
 
-                verify_at = Instant::now() + SUBSCRIPTION_IDLE_INTERVAL;
+                verify_at = Instant::now() + idle_interval;
             };
 
             // Preserve upstream errors as items. The verification error ends the stream.
             Ok(item.map(|item| {
                 if item.is_ok() {
-                    verify_at = Instant::now() + SUBSCRIPTION_IDLE_INTERVAL;
+                    verify_at = Instant::now() + idle_interval;
                 }
 
                 (item, (stream, destination, verify_at))
@@ -883,7 +896,7 @@ fn record_to_log(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -987,6 +1000,8 @@ mod tests {
                 None,
             ));
 
+            let defaults = SseLogConfig::default();
+
             let mut collector = SseLogCollector::new_runner(
                 Arc::clone(endpoint.bmc()),
                 endpoint,
@@ -996,6 +1011,8 @@ mod tests {
                     request_concurrency: NonZeroUsize::MIN,
                     gpu_inventory: None,
                     close_timeout: Duration::from_secs(5),
+                    subscription_idle_interval: defaults.subscription_idle_interval,
+                    subscription_verification_timeout: defaults.subscription_verification_timeout,
                     reap_on_cap: false,
                 },
             )
@@ -1065,6 +1082,8 @@ mod tests {
             None,
         ));
 
+        let defaults = SseLogConfig::default();
+
         let mut collector = SseLogCollector::new_runner(
             Arc::clone(endpoint.bmc()),
             endpoint,
@@ -1074,6 +1093,8 @@ mod tests {
                 request_concurrency: NonZeroUsize::MIN,
                 gpu_inventory: None,
                 close_timeout: Duration::from_secs(5),
+                subscription_idle_interval: defaults.subscription_idle_interval,
+                subscription_verification_timeout: defaults.subscription_verification_timeout,
                 reap_on_cap: false,
             },
         )
@@ -1111,6 +1132,8 @@ mod tests {
 
     const CAPACITY_EXHAUSTED: &str = "carbide_health_redfish_sse_capacity_exhausted_total";
     const REAPED: &str = "carbide_health_redfish_sse_subscriptions_reaped_total";
+    const TEST_SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(30);
+    const TEST_SUBSCRIPTION_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(1);
 
     #[tokio::test]
     async fn deleted_idle_subscription_errors_with_the_response_body_open() {
@@ -1126,13 +1149,26 @@ mod tests {
         let events = state.event_service.as_ref().unwrap();
         let deletes = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&deletes);
+        let delay_first_check = Arc::new(AtomicBool::new(false));
+        let delay = Arc::clone(&delay_first_check);
+
         let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
             if req.method() == Method::DELETE {
                 count.fetch_add(1, Ordering::Relaxed);
             }
 
-            let sse = req.uri().path() == "/redfish/v1/EventService/SSE";
+            let path = req.uri().path();
+            let sse = path == "/redfish/v1/EventService/SSE";
+
+            let slow_check = req.method() == Method::GET
+                && path.starts_with("/redfish/v1/EventService/Subscriptions/")
+                && delay.swap(false, Ordering::Relaxed);
+
             async move {
+                if slow_check {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+
                 let response = next.run(req).await;
 
                 if sse {
@@ -1157,12 +1193,30 @@ mod tests {
             panic!("collector connects");
         };
 
+        let connected_at = Instant::now();
+
         assert_eq!(events.stats().subscribers, 1);
         events.close_subscribers();
+
         assert_eq!(events.stats().subscribers, 0);
+        delay_first_check.store(true, Ordering::Relaxed);
 
         tokio::time::pause();
-        tokio::time::advance(SUBSCRIPTION_IDLE_INTERVAL).await;
+        tokio::time::advance(TEST_SUBSCRIPTION_IDLE_INTERVAL).await;
+        tokio::time::resume();
+
+        // The first GET times out before the BMC returns 404. The watcher
+        // keeps the same stream open until the next check.
+        assert!(
+            tokio::time::timeout(Duration::from_secs(4), stream.next())
+                .await
+                .is_err()
+        );
+
+        assert!(!delay_first_check.load(Ordering::Relaxed));
+
+        tokio::time::pause();
+        tokio::time::advance(TEST_SUBSCRIPTION_IDLE_INTERVAL).await;
         tokio::time::resume();
 
         assert!(matches!(
@@ -1174,7 +1228,7 @@ mod tests {
         collector
             .disconnect(CloseReason::Ended {
                 received: false,
-                connected_for: SUBSCRIPTION_IDLE_INTERVAL,
+                connected_for: connected_at.elapsed(),
             })
             .await;
         assert_eq!(deletes.load(Ordering::Relaxed), 0);
@@ -1232,6 +1286,8 @@ mod tests {
                 request_concurrency: NonZeroUsize::MIN,
                 gpu_inventory: None,
                 close_timeout,
+                subscription_idle_interval: TEST_SUBSCRIPTION_IDLE_INTERVAL,
+                subscription_verification_timeout: TEST_SUBSCRIPTION_VERIFICATION_TIMEOUT,
                 reap_on_cap: false,
             },
         )
