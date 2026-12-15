@@ -74259,7 +74259,7 @@ type ProviderIpGrantRequest struct {
 	// by this grant in REST. Their tenant and CIDR must match this grant.
 	ExistingSubnetIds    []*NetworkSegmentId `protobuf:"bytes,5,rep,name=existing_subnet_ids,json=existingSubnetIds,proto3" json:"existing_subnet_ids,omitempty"`
 	ExistingVpcPrefixIds []*VpcPrefixId      `protobuf:"bytes,6,rep,name=existing_vpc_prefix_ids,json=existingVpcPrefixIds,proto3" json:"existing_vpc_prefix_ids,omitempty"`
-	// Import can supply a previously unknown type. Once known, it is immutable.
+	// A matching create or import may supply a previously unknown type. Once known, it is immutable.
 	ConstraintType ProviderIpConstraintType `protobuf:"varint,7,opt,name=constraint_type,json=constraintType,proto3,enum=forge.ProviderIpConstraintType" json:"constraint_type,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache

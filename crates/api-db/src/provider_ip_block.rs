@@ -455,7 +455,7 @@ async fn persist_allocation(
                         && b.allocation_constraint_id == Some(r.constraint_id)
                         && (r.constraint_type.is_none()
                             || b.constraint_type == r.constraint_type
-                            || (admission == Admission::Retained && b.constraint_type.is_none()))
+                            || b.constraint_type.is_none())
                         && b.tenant_organization_id.as_deref() == Some(tenant)
                         && match r.selection {
                             PrefixSelection::Length(n) => n == b.prefix.prefix(),
@@ -469,7 +469,7 @@ async fn persist_allocation(
                 id: allocation.to_string(),
             });
         }
-        // An exact import can complete a grant written before types were recorded.
+        // A retry can reach a newer Core replica after an older writer omitted the type.
         for row in &mut existing {
             if row.constraint_type.is_none()
                 && let Some(ty) = grants

@@ -110,6 +110,17 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
             .is_empty()
     );
 
+    let mut legacy = request.clone();
+    legacy.grants[0].constraint_type = pb::ProviderIpConstraintType::Unspecified.into();
+    let unclassified = api
+        .create_provider_ip_allocation(Request::new(legacy))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        unclassified.blocks[0].constraint_type(),
+        pb::ProviderIpConstraintType::Unspecified
+    );
     let first = api
         .create_provider_ip_allocation(Request::new(request.clone()))
         .await
@@ -182,17 +193,19 @@ async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
     tenant(api, parent_tenant).await;
     tenant(api, child_tenant).await;
     let root = source(api, "192.0.4.0/24").await;
+    let mut parent_request = allocation(parent_tenant, &root, Value::PrefixLength(25));
+    parent_request.grants[0].constraint_type = pb::ProviderIpConstraintType::Reserved.into();
     let parent = api
-        .create_provider_ip_allocation(Request::new(allocation(
-            parent_tenant,
-            &root,
-            Value::PrefixLength(25),
-        )))
+        .create_provider_ip_allocation(Request::new(parent_request))
         .await
         .unwrap()
         .into_inner()
         .blocks
         .remove(0);
+    assert_eq!(
+        parent.constraint_type(),
+        pb::ProviderIpConstraintType::Reserved
+    );
     let parent_id = parent.id.unwrap();
     let child = api
         .create_provider_ip_allocation(Request::new(allocation(
@@ -205,6 +218,10 @@ async fn provider_can_delegate_a_managed_grant_to_another_tenant(pool: PgPool) {
         .into_inner()
         .blocks
         .remove(0);
+    assert_eq!(
+        child.constraint_type(),
+        pb::ProviderIpConstraintType::Unspecified
+    );
     assert_eq!(child.parent_id, Some(parent_id.clone()));
     assert_eq!(child.tenant_organization_id.as_deref(), Some(child_tenant));
     assert_eq!(child.prefix, "192.0.4.0/26");
@@ -776,7 +793,7 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
     typed.allocations[0].grants[0].constraint_type =
         pb::ProviderIpConstraintType::Preemptible.into();
     let completed = api
-        .import_provider_ip_allocations(Request::new(typed))
+        .import_provider_ip_allocations(Request::new(typed.clone()))
         .await
         .unwrap()
         .into_inner();
@@ -784,6 +801,20 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
         completed.blocks[0].constraint_type(),
         pb::ProviderIpConstraintType::Preemptible
     );
+    typed.allocations[0].grants[0].constraint_type = pb::ProviderIpConstraintType::Reserved.into();
+    let err = api
+        .import_provider_ip_allocations(Request::new(typed))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    let persisted = api
+        .find_provider_ip_blocks_by_ids(Request::new(pb::ProviderIpBlockIdList {
+            ids: vec![leaf.grants[0].id.clone().unwrap()],
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(persisted.blocks, completed.blocks);
     let grant = restored
         .blocks
         .into_iter()

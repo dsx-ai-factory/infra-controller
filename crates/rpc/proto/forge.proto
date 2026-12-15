@@ -13610,7 +13610,7 @@ message ProviderIpGrantRequest {
   // by this grant in REST. Their tenant and CIDR must match this grant.
   repeated common.NetworkSegmentId existing_subnet_ids = 5;
   repeated common.VpcPrefixId existing_vpc_prefix_ids = 6;
-  // Import can supply a previously unknown type. Once known, it is immutable.
+  // A matching create or import may supply a previously unknown type. Once known, it is immutable.
   ProviderIpConstraintType constraint_type = 7;
 }
 

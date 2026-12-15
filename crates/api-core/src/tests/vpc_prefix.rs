@@ -3468,6 +3468,7 @@ async fn provider_grant_preserves_tenant_managed_prefix_ownership(
                 id: grant,
                 source_id: source,
                 constraint_id: uuid::Uuid::new_v4(),
+                constraint_type: None,
                 selection: PrefixSelection::Exact(prefix),
                 existing_subnet_ids: Vec::new(),
                 existing_vpc_prefix_ids: Vec::new(),
