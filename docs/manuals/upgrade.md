@@ -464,13 +464,15 @@ kubectl get crd kubeconfiggenerators.kamaji.clastix.io
 
 ```bash
 crd_dir="$(mktemp -d)"
-helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${crd_dir}"
-kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds"
-kubectl wait --for=condition=Established --timeout=60s -f "${crd_dir}/kamaji/crds"
+helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${crd_dir}" &&
+  kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  kubectl wait --for=condition=Established --timeout=60s -f "${crd_dir}/kamaji/crds" &&
+  kubectl diff --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  echo "Kamaji CRDs match the chart"
 rm -rf "${crd_dir}"
 ```
 
-Run the check again. It lists the CRD.
+Each command runs only when the one before it succeeded. `kubectl diff` compares all three CRDs on the cluster with the chart and prints nothing when they match. The repair is complete only when the output ends with `Kamaji CRDs match the chart`. If that line is missing, correct the reported error and run the block again.
 
 Do not pipe the output of `helm show crds` to `kubectl`. `kubectl` can read that output as one document and apply only the last CRD.
 
