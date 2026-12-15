@@ -21,7 +21,6 @@ use crate::HealthError;
 use crate::endpoint::{BmcEndpoint, EndpointMetadata};
 
 struct SystemIdentity {
-    id: String,
     uuid: Option<uuid::Uuid>,
     bios_version: Option<String>,
 }
@@ -87,7 +86,6 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                     });
 
                     SystemIdentity {
-                        id: raw.id.clone(),
                         uuid,
                         bios_version: raw.bios_version.clone().flatten(),
                     }
@@ -103,15 +101,6 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 return Ok(None);
             };
 
-            if primary.uuid.is_none() {
-                tracing::warn!(
-                    bmc_address = ?endpoint.addr,
-                    system_id = %primary.id,
-                    rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
-                    "Primary ComputerSystem UUID is unavailable"
-                );
-            }
-
             Ok::<_, HealthError>(primary.uuid)
         })
         .await?;
@@ -124,6 +113,7 @@ mod tests {
     use bmc_mock::injection::{Action, Rule, Selector};
     use bmc_mock::test_support::{host_router_with_auth, serve_https};
     use bmc_mock::{DUMMY_FACTORY_USERNAME, HardwareType};
+    use carbide_instrument::testing::capture_logs_async;
     use serde_json::json;
 
     use super::*;
@@ -137,12 +127,10 @@ mod tests {
     fn primary_system_prefers_first_system_with_bios() {
         let systems = [
             SystemIdentity {
-                id: "auxiliary".to_string(),
                 uuid: Some(FIRST_UUID),
                 bios_version: None,
             },
             SystemIdentity {
-                id: "host".to_string(),
                 uuid: Some(BIOS_UUID),
                 bios_version: Some("1.2.3".to_string()),
             },
@@ -150,7 +138,6 @@ mod tests {
 
         let primary = select_primary_system(&systems).expect("primary system");
 
-        assert_eq!(primary.id, "host");
         assert_eq!(primary.uuid, Some(BIOS_UUID));
     }
 
@@ -158,12 +145,10 @@ mod tests {
     fn primary_system_falls_back_to_first_member() {
         let systems = [
             SystemIdentity {
-                id: "first".to_string(),
                 uuid: Some(FIRST_UUID),
                 bios_version: None,
             },
             SystemIdentity {
-                id: "second".to_string(),
                 uuid: Some(BIOS_UUID),
                 bios_version: Some("  ".to_string()),
             },
@@ -171,7 +156,6 @@ mod tests {
 
         let primary = select_primary_system(&systems).expect("primary system");
 
-        assert_eq!(primary.id, "first");
         assert_eq!(primary.uuid, Some(FIRST_UUID));
     }
 
@@ -179,12 +163,10 @@ mod tests {
     fn primary_system_prefers_host_bios_over_auxiliary_uuid() {
         let systems = [
             SystemIdentity {
-                id: "HGX_Baseboard".to_string(),
                 uuid: Some(FIRST_UUID),
                 bios_version: None,
             },
             SystemIdentity {
-                id: "host".to_string(),
                 uuid: None,
                 bios_version: Some("1.2.3".to_string()),
             },
@@ -192,7 +174,6 @@ mod tests {
 
         let primary = select_primary_system(&systems).expect("primary system");
 
-        assert_eq!(primary.id, "host");
         assert_eq!(primary.uuid, None);
     }
 
@@ -241,8 +222,19 @@ mod tests {
         };
 
         respond_with_uuid("not-a-uuid");
-        ensure_primary_system_uuid(&endpoint).await.unwrap();
+        let (result, logs) = capture_logs_async(ensure_primary_system_uuid(&endpoint)).await;
+        result.unwrap();
 
+        let warnings: Vec<_> = logs
+            .iter()
+            .filter(|log| {
+                log.level == tracing::Level::WARN
+                    && log.target == module_path!().trim_end_matches("::tests")
+            })
+            .map(|log| log.message.as_str())
+            .collect();
+
+        assert_eq!(warnings, ["ComputerSystem reported a malformed UUID"]);
         assert_eq!(shared_uuid.get(), None);
 
         respond_with_uuid(&BIOS_UUID.to_string());
