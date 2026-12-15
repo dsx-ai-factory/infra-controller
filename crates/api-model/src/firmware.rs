@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::fmt::{Debug, Display};
@@ -390,8 +391,49 @@ pub struct FirmwareComponent {
     #[serde(with = "serde_regex")]
     pub current_version_reported_as: Option<Regex>,
     pub preingest_upgrade_when_below: Option<String>,
+    /// How this component's version strings are ordered. When unset, versions
+    /// are ordered as generic dotted decimal versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_format: Option<FirmwareVersionFormat>,
     #[serde(default)]
     pub known_firmware: Vec<FirmwareEntry>,
+}
+
+impl FirmwareComponent {
+    /// Orders two versions of this component in its version format. Returns
+    /// `None` when either version cannot be read in that format.
+    pub fn compare_versions(&self, lhs: &str, rhs: &str) -> Option<Ordering> {
+        match self.version_format {
+            None => version_compare::compare(lhs, rhs)
+                .ok()
+                .and_then(|cmp| cmp.ord()),
+            Some(FirmwareVersionFormat::Vbios) => {
+                Some(parse_vbios_version(lhs)?.cmp(&parse_vbios_version(rhs)?))
+            }
+        }
+    }
+}
+
+/// Version string layouts that need their own ordering rule.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum FirmwareVersionFormat {
+    /// NVIDIA GPU VBIOS version: five dot-separated two-digit hexadecimal
+    /// bytes, such as `97.10.7E.00.03`.
+    Vbios,
+}
+
+fn parse_vbios_version(version: &str) -> Option<[u8; 5]> {
+    let mut bytes = [0; 5];
+    let mut fields = version.split('.');
+    for byte in &mut bytes {
+        let field = fields.next()?;
+        if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        *byte = u8::from_str_radix(field, 16).ok()?;
+    }
+    fields.next().is_none().then_some(bytes)
 }
 
 #[derive(Clone, Deserialize, Serialize, Default)]
@@ -784,7 +826,7 @@ pub struct InstalledFirmwareEntry {
 #[cfg(test)]
 mod tests {
     use carbide_test_support::Outcome::*;
-    use carbide_test_support::{scenarios, value_scenarios};
+    use carbide_test_support::{Check, check_values, scenarios, value_scenarios};
 
     use super::*;
     use crate::site_explorer::Inventory;
@@ -984,6 +1026,76 @@ drive-KCD8DPUG15T3 = "b"
                 drive("KCD8DPUG15T3"),
             ]
         );
+    }
+
+    #[test]
+    fn compare_versions_orders_by_version_format() {
+        const VBIOS: Option<FirmwareVersionFormat> = Some(FirmwareVersionFormat::Vbios);
+
+        check_values(
+            [
+                Check {
+                    scenario: "vbios orders a decimal-looking byte below a hex byte",
+                    input: (VBIOS, "97.10.64.00.0C", "97.10.7E.00.03"),
+                    expect: Some(Ordering::Less),
+                },
+                Check {
+                    scenario: "vbios orders a byte that starts with a letter",
+                    input: (VBIOS, "97.10.A0.00.00", "97.10.64.00.00"),
+                    expect: Some(Ordering::Greater),
+                },
+                Check {
+                    scenario: "vbios ignores hex digit case",
+                    input: (VBIOS, "97.10.7e.00.03", "97.10.7E.00.03"),
+                    expect: Some(Ordering::Equal),
+                },
+                Check {
+                    scenario: "vbios rejects a version with too few bytes",
+                    input: (VBIOS, "97.10.7E", "97.10.7E.00.03"),
+                    expect: None,
+                },
+                Check {
+                    scenario: "vbios rejects a field that is not one byte",
+                    input: (VBIOS, "97.10.7E.00.03", "28.47.2526.00.00"),
+                    expect: None,
+                },
+                Check {
+                    scenario: "unset format keeps the generic decimal ordering",
+                    input: (None, "97.10.64.00.0C", "97.10.7E.00.03"),
+                    expect: Some(Ordering::Greater),
+                },
+                Check {
+                    scenario: "unset format orders numeric versions",
+                    input: (None, "28.47.2526", "28.48.1132"),
+                    expect: Some(Ordering::Less),
+                },
+            ],
+            |(version_format, lhs, rhs)| {
+                FirmwareComponent {
+                    version_format,
+                    ..FirmwareComponent::default()
+                }
+                .compare_versions(lhs, rhs)
+            },
+        );
+    }
+
+    #[test]
+    fn version_format_is_optional_and_rejects_unknown_values() {
+        let component = |extra: &str| {
+            toml::from_str::<FirmwareComponent>(&format!(
+                "current_version_reported_as = \"^ExpBoard_1$\"\n{extra}"
+            ))
+        };
+
+        let vbios = component("version_format = \"vbios\"").unwrap();
+        assert_eq!(vbios.version_format, Some(FirmwareVersionFormat::Vbios));
+
+        let unset = component("").unwrap();
+        assert_eq!(unset.version_format, None);
+        assert!(!toml::to_string(&unset).unwrap().contains("version_format"));
+
+        component("version_format = \"semver\"").unwrap_err();
     }
 
     #[test]

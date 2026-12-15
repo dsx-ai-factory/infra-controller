@@ -178,19 +178,32 @@ func (o FirmwareRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varFirmwareRequest := _FirmwareRequest{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varFirmwareRequest)
+
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareRequest(varFirmwareRequest)
+
+	return err
+}
+
+func (o *FirmwareRequest) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"source",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareRequest")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -209,17 +222,13 @@ func (o *FirmwareRequest) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varFirmwareRequest := _FirmwareRequest{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varFirmwareRequest)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareRequest)
 	if err != nil {
 		return err
 	}
 
 	*o = FirmwareRequest(varFirmwareRequest)
-
-	return err
+	return nil
 }
 
 type NullableFirmwareRequest struct {

@@ -388,7 +388,7 @@ func (em *ExpectedMachine) FromProto(proto *corev1.ExpectedMachine, linkedMachin
 	em.Manufacturer = proto.Manufacturer
 	em.Model = proto.Model
 	em.Description = cutil.GetPtrIfNotZero(proto.Metadata.GetDescription())
-	em.ServerName = proto.ServerName
+	em.ServerName = cutil.GetPtrIfNotZero(proto.GetServerName())
 	em.SlotID = proto.SlotId
 	em.TrayIdx = proto.TrayIdx
 	em.HostID = proto.HostId

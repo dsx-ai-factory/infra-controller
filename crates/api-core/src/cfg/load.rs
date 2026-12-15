@@ -488,6 +488,10 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
         config.firmware_global.downloads.max_download_bytes,
     )
     .wrap_err("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration")?;
+    for (name, firmware) in &config.host_models {
+        carbide_firmware::config::validate_preingest_minimums(name, &firmware.components)
+            .wrap_err_with(|| format!("invalid host_models.{name} configuration"))?;
+    }
 
     if let Some(config) = &config.dsx_exchange_event_bus {
         config.periodic_state_republish.validate()?;
@@ -914,6 +918,33 @@ request_timeout_seconds = 5"#
         })
     }
 
+    /// Verifies site NTP configuration accepts IPv6 and mixed-family lists.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn ntp_servers_configuration_accepts_ipv6_and_mixed() {
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| config.ntp_servers.clone())
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "ntp_servers configuration" {
+                    r#"ntp_servers = ["2001:db8::123"]"# => Yields(vec!["2001:db8::123".parse().unwrap()]),
+                    r#"ntp_servers = ["192.0.2.1", "2001:db8::123"]"# => Yields(vec![
+                        "192.0.2.1".parse().unwrap(),
+                        "2001:db8::123".parse().unwrap(),
+                    ]),
+                }
+            );
+            Ok(())
+        })
+    }
+
     /// A present firmware settings table defaults omitted delivery controls.
     #[test]
     #[allow(clippy::result_large_err)]
@@ -932,6 +963,8 @@ request_timeout_seconds = 5"#
             let config = parse_carbide_config(Path::new("config.toml"), None)
                 .expect("existing firmware settings accept omitted delivery controls");
             assert_eq!(config.firmware_global.max_uploads, 1);
+            assert!(!config.firmware_global.nic_firmware_updates_enabled);
+            assert!(config.firmware_global.nic_firmware_platforms.is_empty());
             assert_eq!(
                 config.firmware_global.downloads,
                 FirmwareDownloadConfig::default()
@@ -944,6 +977,55 @@ request_timeout_seconds = 5"#
                 config.firmware_global.nic_firmware_delivery_mode,
                 FirmwareDeliveryMode::SiteCache
             );
+            Ok(())
+        })
+    }
+
+    /// Core startup loads the qualification table and rejects invalid entries.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn nic_firmware_platforms_load_through_core_startup() {
+        let entry = r#"[[firmware_global.nic_firmware_platforms]]
+sys_vendor = "vendor"
+product_name = "host"
+part_number = "card"
+psid = "first"
+[firmware_global.nic_firmware_platforms.options]
+verify_image = false
+verify_version = true
+[firmware_global.nic_firmware_platforms.options.activation.CardReset]
+reset_level = 3
+"#;
+        figment::Jail::expect_with(|jail| {
+            let load = |entries: &str| {
+                jail.create_file(
+                    "config.toml",
+                    &format!(
+                        "{}\n[firmware_global]\nnic_firmware_updates_enabled = true\n{entries}",
+                        include_str!("test_data/min_config.toml")
+                    ),
+                )
+                .unwrap();
+                parse_carbide_config(Path::new("config.toml"), None)
+            };
+            let config = load(entry).expect("qualified site policy");
+            let global = &config.firmware_global;
+            assert!(global.nic_firmware_updates_enabled);
+            assert_eq!(global.nic_firmware_platforms.len(), 1);
+            assert_eq!(global.nic_firmware_platforms[0].psid, "first");
+
+            for (entries, error) in [
+                // Duplicate identities would make execution depend on list order.
+                (entry.repeat(2), "duplicate NIC firmware platform identity"),
+                // The startup check uses the same timing limits as a saved operation.
+                (
+                    format!("{entry}post_reset_verify_timeout_seconds = 0"),
+                    "1..=1800",
+                ),
+            ] {
+                let diagnostic = format!("{:#}", load(&entries).expect_err("invalid site policy"));
+                assert!(diagnostic.contains(error), "{diagnostic}");
+            }
             Ok(())
         })
     }
@@ -1420,6 +1502,50 @@ route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#
             );
             Ok(())
         })
+    }
+
+    /// A `host_models` minimum that does not match the component's version format stops
+    /// configuration loading; a matching minimum loads.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn host_models_preingest_minimum_must_match_version_format() {
+        for (minimum, loads) in [("97.10.7E.00.03", true), ("97.10.7E.00.3", false)] {
+            figment::Jail::expect_with(|jail| {
+                let config_text = format!(
+                    r#"{}
+[host_models.sr680a]
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[host_models.sr680a.components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+preingest_upgrade_when_below = "{minimum}"
+version_format = "vbios"
+"#,
+                    include_str!("test_data/min_config.toml")
+                );
+                jail.create_file("config.toml", &config_text)?;
+
+                let result = parse_carbide_config(Path::new("config.toml"), None);
+                if loads {
+                    let config = result.expect("a minimum that matches the format must load");
+                    let gpu = &config.host_models["sr680a"].components
+                        [&model::firmware::FirmwareComponentType::Gpu];
+                    assert_eq!(gpu.preingest_upgrade_when_below.as_deref(), Some(minimum));
+                } else {
+                    let error = result.expect_err("a mismatched minimum must be rejected");
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains("invalid host_models.sr680a configuration")
+                            && message.contains(
+                                "preingest_upgrade_when_below does not match version_format"
+                            ),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            });
+        }
     }
 
     #[test]

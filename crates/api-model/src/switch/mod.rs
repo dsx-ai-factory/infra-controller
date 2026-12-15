@@ -379,6 +379,21 @@ pub enum ConfiguringState {
     },
     ConfigureCertificate {
         configure_certificate: ConfigureCertificateState,
+        /// Failed install attempts so far; bounds bring-up retries.
+        #[serde(default)]
+        retry_count: u32,
+        /// Bring-up retry: don't resubmit before this time. Older replicas
+        /// ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<DateTime<Utc>>,
+        /// Existing mTLS bindings were removed (or a job was submitted), so
+        /// installing certificates may not be skipped.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mtls_removed: bool,
+        /// When the job status first became unreadable (`WaitForComplete`) or
+        /// NVOS first became unreachable (`Start`); bounds the wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unknown_since: Option<DateTime<Utc>>,
     },
     RotateOsPassword,
 }
@@ -521,7 +536,13 @@ pub enum SwitchControllerState {
         reprovisioning_state: ReProvisioningState,
     },
     /// There is error in Switch; Switch can not be used if it's in error.
-    Error { cause: String },
+    Error {
+        cause: String,
+        /// Initial certificate configuration gave up; a `ReconfigureCertificate`
+        /// request resumes bring-up instead of returning to `Ready`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        resume_bring_up: bool,
+    },
     /// The Switch is in the process of deleting.
     Deleting,
 }
@@ -888,8 +909,19 @@ mod tests {
             "error carries its cause" {
                 SwitchControllerState::Error {
                     cause: "cause goes here".to_string(),
+                    resume_bring_up: false,
                 } => Yields(
                     r#"{"state":"error","cause":"cause goes here"}"#.to_string(),
+                ),
+            }
+
+            "error that resumes bring-up" {
+                SwitchControllerState::Error {
+                    cause: "cause goes here".to_string(),
+                    resume_bring_up: true,
+                } => Yields(
+                    r#"{"state":"error","cause":"cause goes here","resume_bring_up":true}"#
+                        .to_string(),
                 ),
             }
 
@@ -974,6 +1006,7 @@ mod tests {
             "error" {
                 r#"{"state":"error","cause":"boom"}"# => Yields(SwitchControllerState::Error {
                     cause: "boom".to_string(),
+                    resume_bring_up: false,
                 }),
             }
 
@@ -1114,12 +1147,32 @@ mod tests {
         let state = SwitchControllerState::Configuring {
             config_state: ConfiguringState::ConfigureCertificate {
                 configure_certificate: ConfigureCertificateState::Start,
+                retry_count: 2,
+                retry_at: None,
+                mtls_removed: false,
+                unknown_since: None,
             },
         };
         let serialized = serde_json::to_string(&state).unwrap();
         assert_eq!(
             serialized,
-            "{\"state\":\"configuring\",\"config_state\":{\"ConfigureCertificate\":{\"configure_certificate\":\"Start\"}}}"
+            "{\"state\":\"configuring\",\"config_state\":{\"ConfigureCertificate\":{\"configure_certificate\":\"Start\",\"retry_count\":2}}}"
+        );
+        // States saved before retry_count existed still load.
+        assert_eq!(
+            serde_json::from_str::<SwitchControllerState>(
+                "{\"state\":\"configuring\",\"config_state\":{\"ConfigureCertificate\":{\"configure_certificate\":\"Start\"}}}"
+            )
+            .unwrap(),
+            SwitchControllerState::Configuring {
+                config_state: ConfiguringState::ConfigureCertificate {
+                    configure_certificate: ConfigureCertificateState::Start,
+                    retry_count: 0,
+                    retry_at: None,
+                    mtls_removed: false,
+                    unknown_since: None,
+                },
+            }
         );
         assert_eq!(
             serde_json::from_str::<SwitchControllerState>(&serialized).unwrap(),

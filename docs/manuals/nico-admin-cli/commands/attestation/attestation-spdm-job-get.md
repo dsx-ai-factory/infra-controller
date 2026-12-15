@@ -10,8 +10,8 @@ for a given job id
 ## SYNOPSIS
 
 ```text
-nico-admin-cli attestation spdm job get [--sort-by]
-[-h|--help] <JOB_ID>
+nico-admin-cli attestation spdm job get [-h|--help]
+<JOB_ID>
 ```
 
 ## DESCRIPTION
@@ -19,16 +19,6 @@ nico-admin-cli attestation spdm job get [--sort-by]
 Get SPDM attestation details for a given job id
 
 ## OPTIONS
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

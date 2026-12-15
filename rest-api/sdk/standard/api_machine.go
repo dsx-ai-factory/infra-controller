@@ -206,11 +206,25 @@ func (r ApiDecommissionMachineRequest) Execute() (*MessageResponse, *http.Respon
 /*
 DecommissionMachine Decommission a Machine
 
-Start decommissioning a Machine that is not assigned to an Instance.
-The Machine must be in Core's `Ready`
-state, and every attached DPU must support BFB installation through
-Redfish. The operation is asynchronous; use the Machine status to
-observe workflow progress.
+Start decommissioning a Machine when it has no attached Instance and is
+outside Core's `ForceDeletion` state.
+Every attached DPU must support BFB installation through Redfish.
+A repeated request while the Machine is in Core's `Decommissioning` state
+preserves the current step. A new request from Core's `Failed` state starts
+again at `SuppressingSiteExplorer`. Earlier hardware operations can continue
+or retry after takeover. Use the Machine status to monitor the asynchronous
+workflow.
+
+After releasing an instance, wait for the host to return to `Ready` so
+tenant cleanup can finish. If you decommission earlier, tenant data can
+remain on disk even after the host reaches `Decommissioned`. Complete and
+verify required sanitization before removing host records, transferring
+the hardware, or reusing it.
+
+If a host UEFI password change was in progress, confirm that the BMC
+job has finished and verify directly on the host that the password is
+clear before removing host records, transferring the hardware, or
+reusing it.
 
 Org must have an Infrastructure Provider entity and own the Site that
 the Machine belongs to. User must have authorization role with

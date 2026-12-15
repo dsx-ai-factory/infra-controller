@@ -42,6 +42,7 @@ use crate::nic_firmware::{
 use crate::pci::PciBdfOrderingKey;
 
 pub mod baseline;
+pub mod initial;
 
 #[cfg(test)]
 mod tests;
@@ -186,6 +187,30 @@ pub struct NicFirmwareExecutionOptions {
     pub verify_version: bool,
     /// How each burned card starts running its new firmware.
     pub activation: NicFirmwareActivation,
+}
+
+impl NicFirmwareExecutionOptions {
+    /// Check the supervisor's supported timing before saving an operation or accepting site policy.
+    pub fn validate(&self) -> Result<(), ConfigValidationError> {
+        if let NicFirmwareActivation::CardReset {
+            post_reset_verify_retry_interval_seconds,
+            post_reset_verify_timeout_seconds,
+            ..
+        } = self.activation
+            && [
+                post_reset_verify_retry_interval_seconds,
+                post_reset_verify_timeout_seconds,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|seconds| !(1..=1800).contains(&seconds))
+        {
+            return Err(ConfigValidationError::InvalidValue(
+                "NIC firmware post-reset verification timing must be in 1..=1800 seconds".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// How burned cards start running their new firmware. One choice covers every
@@ -532,23 +557,7 @@ impl NicFirmwareOperation {
                 "NIC firmware phase references a missing target".into(),
             ));
         }
-        if let NicFirmwareActivation::CardReset {
-            post_reset_verify_retry_interval_seconds,
-            post_reset_verify_timeout_seconds,
-            ..
-        } = self.options.activation
-            && [
-                post_reset_verify_retry_interval_seconds,
-                post_reset_verify_timeout_seconds,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|seconds| !(1..=1800).contains(&seconds))
-        {
-            return Err(ConfigValidationError::InvalidValue(
-                "NIC firmware post-reset verification timing must be in 1..=1800 seconds".into(),
-            ));
-        }
+        self.options.validate()?;
         for (index, target) in self.targets.iter().enumerate() {
             target.selector.clone().validate()?;
             if target

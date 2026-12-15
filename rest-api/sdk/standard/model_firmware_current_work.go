@@ -31,8 +31,6 @@ type FirmwareCurrentWork struct {
 	JobId NullableString `json:"jobId"`
 	// Recorded start time, or null without a usable timestamp. Poll times do not substitute for the start.
 	Started NullableTime `json:"started"`
-	// Separate recorded password-recovery job handle, or null when unknown.
-	PasswordRecoveryJobId NullableString `json:"passwordRecoveryJobId"`
 }
 
 type _FirmwareCurrentWork FirmwareCurrentWork
@@ -41,12 +39,11 @@ type _FirmwareCurrentWork FirmwareCurrentWork
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareCurrentWork(target NullableFirmwareActionTarget, jobId NullableString, started NullableTime, passwordRecoveryJobId NullableString) *FirmwareCurrentWork {
+func NewFirmwareCurrentWork(target NullableFirmwareActionTarget, jobId NullableString, started NullableTime) *FirmwareCurrentWork {
 	this := FirmwareCurrentWork{}
 	this.Target = target
 	this.JobId = jobId
 	this.Started = started
-	this.PasswordRecoveryJobId = passwordRecoveryJobId
 	return &this
 }
 
@@ -136,32 +133,6 @@ func (o *FirmwareCurrentWork) SetStarted(v time.Time) {
 	o.Started.Set(&v)
 }
 
-// GetPasswordRecoveryJobId returns the PasswordRecoveryJobId field value
-// If the value is explicit nil, the zero value for string will be returned
-func (o *FirmwareCurrentWork) GetPasswordRecoveryJobId() string {
-	if o == nil || o.PasswordRecoveryJobId.Get() == nil {
-		var ret string
-		return ret
-	}
-
-	return *o.PasswordRecoveryJobId.Get()
-}
-
-// GetPasswordRecoveryJobIdOk returns a tuple with the PasswordRecoveryJobId field value
-// and a boolean to check if the value has been set.
-// NOTE: If the value is an explicit nil, `nil, true` will be returned
-func (o *FirmwareCurrentWork) GetPasswordRecoveryJobIdOk() (*string, bool) {
-	if o == nil {
-		return nil, false
-	}
-	return o.PasswordRecoveryJobId.Get(), o.PasswordRecoveryJobId.IsSet()
-}
-
-// SetPasswordRecoveryJobId sets field value
-func (o *FirmwareCurrentWork) SetPasswordRecoveryJobId(v string) {
-	o.PasswordRecoveryJobId.Set(&v)
-}
-
 func (o FirmwareCurrentWork) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -175,22 +146,34 @@ func (o FirmwareCurrentWork) ToMap() (map[string]interface{}, error) {
 	toSerialize["target"] = o.Target.Get()
 	toSerialize["jobId"] = o.JobId.Get()
 	toSerialize["started"] = o.Started.Get()
-	toSerialize["passwordRecoveryJobId"] = o.PasswordRecoveryJobId.Get()
 	return toSerialize, nil
 }
 
 func (o *FirmwareCurrentWork) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{}
+	varFirmwareCurrentWork := _FirmwareCurrentWork{}
 
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varFirmwareCurrentWork)
 
 	if err != nil {
 		return err
+	}
+
+	*o = FirmwareCurrentWork(varFirmwareCurrentWork)
+
+	return err
+}
+
+func (o *FirmwareCurrentWork) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareCurrentWork")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -207,22 +190,15 @@ func (o *FirmwareCurrentWork) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["started"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "started")
 	}
-	if _, exists := allProperties["passwordRecoveryJobId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "passwordRecoveryJobId")
-	}
 
 	varFirmwareCurrentWork := _FirmwareCurrentWork{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varFirmwareCurrentWork)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareCurrentWork)
 	if err != nil {
 		return err
 	}
 
 	*o = FirmwareCurrentWork(varFirmwareCurrentWork)
-
-	return err
+	return nil
 }
 
 type NullableFirmwareCurrentWork struct {

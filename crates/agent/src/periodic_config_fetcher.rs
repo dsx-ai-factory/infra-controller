@@ -52,6 +52,7 @@ pub(super) struct PeriodicConfigFetcher {
     join_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+#[derive(Clone)]
 pub(super) struct PeriodicConfigFetcherReader {
     state: Arc<PeriodicFetcherState>,
 }

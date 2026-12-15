@@ -13,7 +13,7 @@ nico-admin-cli compute-allocation create [-i|--id]
 <-t|--tenant-organization-id> <--instance-type-id>
 <-c|--count> [-n|--name]
 [-d|--description] [-l|--labels]
-[--extended] [--sort-by] [-h|--help]
+[-h|--help]
 ```
 
 ## DESCRIPTION
@@ -50,24 +50,6 @@ Description of the compute allocation
 
 JSON map of simple key:value pairs to be applied as labels to the
 compute allocation
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -11,8 +11,7 @@ command; NVLink info is populated automatically by NICo
 
 ```text
 nico-admin-cli machine nvlink-info populate [--update-db]
-[--extended] [--sort-by] [-h|--help]
-<MACHINE_ID>
+[-h|--help] <MACHINE_ID>
 ```
 
 ## DESCRIPTION
@@ -21,34 +20,15 @@ Deprecated compatibility command. The NICo NVLink partition manager
 populates and repairs the NVLink info of a managed machine
 automatically, so manual population is no longer required. This command
 always returns an unsupported-operation error and does not contact
-Redfish, NMX-C, or the database. MACHINE_ID, --update-db, --extended,
-and --sort-by are all ignored and retained only for command-line
-compatibility. Use `nico-admin-cli machine nvlink-info show` to
-inspect the current NVLink info.
+Redfish, NMX-C, or the database. MACHINE_ID and --update-db are ignored
+and retained only for command-line compatibility. Use `nico-admin-cli
+machine nvlink-info show` to inspect the current NVLink info.
 
 ## OPTIONS
 
 `--update-db`
 
 Ignored; retained for command-line compatibility
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

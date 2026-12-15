@@ -195,6 +195,11 @@ async fn handle_reconfigure_certificate_start(
         StartConfigureSwitchCertificateResult::EarlyTransition(outcome) => {
             finish_maintenance_outcome(switch_id, request, ctx, outcome).await
         }
+        StartConfigureSwitchCertificateResult::SubmissionFailed(error) => Err(error),
+        // The probe is skipped for `Reconfigure`.
+        StartConfigureSwitchCertificateResult::NvosUnreachable(reason) => Ok(
+            StateHandlerOutcome::wait(format!("waiting for NVOS to be reachable: {reason}")),
+        ),
         StartConfigureSwitchCertificateResult::JobStarted(job_id) => Ok(
             StateHandlerOutcome::transition(SwitchControllerState::Maintenance {
                 operation: SwitchMaintenanceOperation::ReconfigureCertificate,
@@ -220,7 +225,8 @@ async fn handle_reconfigure_certificate_wait_for_complete(
             );
             finish_maintenance(switch_id, request, ctx, SwitchControllerState::Ready).await
         }
-        ConfigureSwitchCertificatePollOutcome::Failed(cause) => {
+        ConfigureSwitchCertificatePollOutcome::Failed(cause)
+        | ConfigureSwitchCertificatePollOutcome::Unknown(cause) => {
             finish_maintenance_with_error(
                 switch_id,
                 request,
@@ -279,7 +285,7 @@ async fn finish_maintenance_outcome(
         StateHandlerOutcome::Transition { next_state, .. }
             if matches!(next_state, SwitchControllerState::Error { .. }) =>
         {
-            let SwitchControllerState::Error { cause } = next_state else {
+            let SwitchControllerState::Error { cause, .. } = next_state else {
                 unreachable!();
             };
             finish_maintenance_with_error(switch_id, request, ctx, cause).await
@@ -491,7 +497,10 @@ async fn finish_maintenance_with_error(
         switch_id,
         request,
         ctx,
-        SwitchControllerState::Error { cause },
+        SwitchControllerState::Error {
+            cause,
+            resume_bring_up: false,
+        },
     )
     .await
 }

@@ -34,9 +34,11 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 use surge_ping::{Client, Config, PingIdentifier, PingSequence};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio::task;
 use tokio::time::{self, Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 use tonic::async_trait;
 
 use crate::hbn;
@@ -116,16 +118,23 @@ impl NetworkMonitor {
         &mut self,
         forge_api: &str,
         client_config: Arc<CarbideClientConfig>,
-        close_receiver: &mut watch::Receiver<bool>,
+        cancellation: &CancellationToken,
     ) {
         // Initial fetch peer dpu list from API
         let mut peer_dpus = Vec::new();
         let mut loopback_ip: Option<IpAddr> = None;
 
-        match self
-            .find_all_dpu_info(&self.machine_id, forge_api, &client_config)
+        let Some(initial) = cancellation
+            .run_until_cancelled(self.find_all_dpu_info(
+                &self.machine_id,
+                forge_api,
+                &client_config,
+            ))
             .await
-        {
+        else {
+            return;
+        };
+        match initial {
             Ok((dpu_info, new_peer_dpus)) => {
                 peer_dpus = new_peer_dpus;
                 loopback_ip = Some(dpu_info.ip);
@@ -144,12 +153,12 @@ impl NetworkMonitor {
 
         loop {
             tokio::select! {
-                _ = close_receiver.changed() => {
-                    tracing::info!("Network monitor stopped");
-                    break;
-                }
+                () = cancellation.cancelled() => break,
                 _ = peer_dpus_fetch_interval.tick() => {
-                    match self.find_all_dpu_info(&self.machine_id, forge_api, &client_config).await {
+                    let Some(refreshed) = cancellation
+                        .run_until_cancelled(self.find_all_dpu_info(&self.machine_id, forge_api, &client_config))
+                        .await else { break; };
+                    match refreshed {
                         Ok((dpu_info, new_peer_dpus)) => {
                             peer_dpus = new_peer_dpus;
                             loopback_ip = Some(dpu_info.ip);
@@ -166,12 +175,15 @@ impl NetworkMonitor {
                 }
                 _ = time::sleep_until(next_monitor_time) => {
                     // Run the monitoring task and dynamically adjust the interval
-                    let elapsed_time = self.run_monitor(&peer_dpus, loopback_ip).await;
+                    let Some(elapsed_time) = cancellation
+                        .run_until_cancelled(self.run_monitor(&peer_dpus, loopback_ip))
+                        .await else { break; };
                     let interval = self.set_loop_interval(&elapsed_time);
                     next_monitor_time = Instant::now() + interval;
                 }
             }
         }
+        tracing::info!("Network monitor stopped");
     }
 
     /// Run network monitor for all peer_dpus, export results as metrics
@@ -255,13 +267,13 @@ impl NetworkMonitor {
         let (tx, mut rx) = mpsc::channel(100);
 
         // Use a channel to collect ping results from concurrent tasks
-        let recv_task = task::spawn(async move {
+        let recv_task = AbortOnDropHandle::new(task::spawn(async move {
             let mut results = Vec::new();
             while let Some(result) = rx.recv().await {
                 results.push(result);
             }
             results
-        });
+        }));
 
         // Concurrent jobs to ping DPUs and get results
         stream::iter(peer_dpus)
@@ -513,7 +525,7 @@ impl Ping for OobNetBindPinger {
             .map(|seq_num| {
                 let client_clone = client.clone();
                 let ip_inner = dpu_info.ip;
-                task::spawn(async move {
+                AbortOnDropHandle::new(task::spawn(async move {
                     let mut pinger = client_clone
                         .pinger(ip_inner, PingIdentifier(rand::random()))
                         .await;
@@ -522,7 +534,7 @@ impl Ping for OobNetBindPinger {
                     pinger
                         .ping(PingSequence(seq_num.try_into().unwrap()), &[])
                         .await
-                })
+                }))
             })
             .collect::<Vec<_>>();
 

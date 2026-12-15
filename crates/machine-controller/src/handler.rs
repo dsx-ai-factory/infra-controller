@@ -40,7 +40,6 @@ use carbide_firmware::{
 };
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::conv::IntoPlatform as _;
-use carbide_redfish::libredfish::error::state_handler_redfish_error as redfish_error;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use carbide_resource_pool::{
     AllocationOwnerIds, IntegratedAllocationOwner, ResourcePoolBackendError, ResourcePoolRegistry,
@@ -65,7 +64,7 @@ use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode,
 };
 use itertools::Itertools;
-use libredfish::{Redfish, RedfishError};
+use libredfish::Redfish;
 use mac_address::MacAddress;
 use machine_validation::{handle_machine_validation_requested, handle_machine_validation_state};
 use measured_boot::records::MeasurementMachineState;
@@ -108,6 +107,7 @@ use model::resource_pool::common::CommonPools;
 use model::site_explorer::ExploredEndpoint;
 use model::vpc::VpcDpuLoopback;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
+use nv_redfish::schema::software_inventory::SoftwareInventory;
 use sku::{
     handle_bom_validation_requested, handle_bom_validation_state, is_sku_verification_requested,
 };
@@ -134,7 +134,7 @@ use crate::platform_config::{self, DpuSettings};
 use crate::redfish::{
     PowerControlError, did_dpu_finish_booting, host_power_control,
     host_power_control_with_location, poll_idrac_job, power_state, power_state_name,
-    reboot_requested_mode, reset_bmc, set_power,
+    reboot_requested_mode, reset_bmc, restarted_since, set_power,
 };
 use crate::uefi_password::{set_dpu_uefi_password, set_host_uefi_password};
 use crate::{
@@ -645,6 +645,17 @@ impl MachineStateHandler {
             .map(|instance| instance.config.tenant.tenant_organization_id.clone());
         ctx.metrics.is_host_bios_password_set =
             state.host_snapshot.bios_password_set_time.is_some();
+        ctx.metrics.attestation_standing_waivers = usize::from(
+            state
+                .host_snapshot
+                .config
+                .attestation_standing_waiver
+                .is_some(),
+        ) + state
+            .dpu_snapshots
+            .iter()
+            .filter(|dpu| dpu.config.attestation_standing_waiver.is_some())
+            .count();
         ctx.metrics.sku = state.host_snapshot.config.hw_sku.clone();
         ctx.metrics.sku_device_type = state.host_snapshot.status.hw_sku_device_type.clone();
 
@@ -924,6 +935,53 @@ impl MachineStateHandler {
         ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     ) -> Result<StateHandlerOutcome<ManagedHostState>, StateHandlerError> {
         let mh_state = mh_snapshot.managed_state.clone();
+
+        if mh_snapshot.host_snapshot.decommission_requested
+            && mh_snapshot.instance.is_none()
+            // Firmware may still be running or restoring lockdown. Only its
+            // safely restored failure can yield to decommission before completion.
+            && !matches!(
+                &mh_state,
+                ManagedHostState::NicFirmwareUpdating { operation }
+                    if !matches!(
+                        operation.phase,
+                        model::machine::nic_firmware::NicFirmwarePhase::Failed { .. }
+                    )
+            )
+            && !matches!(
+                mh_state,
+                ManagedHostState::ForceDeletion | ManagedHostState::Decommissioning { .. }
+            )
+        {
+            let mut txn = ctx
+                .services
+                .db_pool
+                .txn_begin()
+                .await
+                .map_err(StateHandlerError::from_transaction)?;
+            db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
+            if mh_snapshot
+                .host_snapshot
+                .reset_requested
+                .as_ref()
+                .is_some_and(|request| request.started_at.is_some())
+            {
+                db::machine::clear_managed_host_reset_request(&mut txn, host_machine_id, false)
+                    .await?;
+            }
+            // An existing failure would return the host to Failed on the next iteration.
+            db::machine::clear_failure_details(host_machine_id, &mut txn).await?;
+            for dpu in &mh_snapshot.dpu_snapshots {
+                db::machine::clear_failure_details(&dpu.id, &mut txn).await?;
+            }
+            return Ok(
+                StateHandlerOutcome::transition(ManagedHostState::Decommissioning {
+                    decommissioning_state: DecommissioningState::SuppressingSiteExplorer,
+                })
+                .with_txn(txn),
+            );
+        }
 
         // If it's been more than 5 minutes since DPU reported status, consider it unhealthy
         for dpu_snapshot in &mh_snapshot.dpu_snapshots {
@@ -1390,36 +1448,6 @@ impl MachineStateHandler {
                 if let Some(outcome) = maintenance::maintenance_transition_if_requested(mh_snapshot)
                 {
                     return Ok(outcome);
-                }
-
-                // Health and maintenance handling take precedence. A pending request is cleared
-                // in the same transaction that enters Decommissioning. If an instance exists, the
-                // request stays pending and the instance path runs. Decommission then starts after
-                // the instance is released and cleaned up.
-                if mh_snapshot.host_snapshot.decommission_requested {
-                    if let Some(instance) = mh_snapshot.instance.as_ref() {
-                        tracing::warn!(
-                            %host_machine_id,
-                            instance_id = %instance.id,
-                            "Deferring decommission while an instance exists",
-                        );
-                    } else {
-                        let mut txn = ctx
-                            .services
-                            .db_pool
-                            .txn_begin()
-                            .await
-                            .map_err(StateHandlerError::from_transaction)?;
-                        db::machine::clear_decommission_requested(&mut txn, *host_machine_id)
-                            .await?;
-                        return Ok(StateHandlerOutcome::transition(
-                            ManagedHostState::Decommissioning {
-                                decommissioning_state:
-                                    DecommissioningState::SuppressingSiteExplorer,
-                            },
-                        )
-                        .with_txn(txn));
-                    }
                 }
 
                 // An already-committed instance wins before disruptive boot
@@ -3416,17 +3444,13 @@ async fn handle_restart_verification(
     {
         let verification_attempts = last_reboot.verification_attempts.unwrap_or(0);
 
-        let host_redfish_client = match ctx
-            .services
-            .create_redfish_client_from_machine(&mh_snapshot.host_snapshot)
-            .await
-        {
-            Ok(client) => client,
+        let host_bmc = match ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await {
+            Ok(bmc) => bmc,
             Err(err) => {
                 tracing::debug!(
                     machine_id = %mh_snapshot.host_snapshot.id,
                     error = %err,
-                    "Failed to create Redfish client for host during force-restart verification",
+                    "Failed to connect to the host's BMC during force-restart verification",
                 );
                 ctx.pending_db_writes
                     .push(MachineWriteOp::UpdateRestartVerificationStatus {
@@ -3439,25 +3463,24 @@ async fn handle_restart_verification(
             }
         };
 
-        let restart_found =
-            match check_restart_in_logs(host_redfish_client.as_ref(), last_reboot.time).await {
-                Ok(found) => found,
-                Err(err) => {
-                    tracing::debug!(
-                        machine_id = %mh_snapshot.host_snapshot.id,
-                        error = %err,
-                        "Failed to fetch BMC logs for host during force-restart verification",
-                    );
-                    ctx.pending_db_writes
-                        .push(MachineWriteOp::UpdateRestartVerificationStatus {
-                            machine_id: mh_snapshot.host_snapshot.id.into(),
-                            current_reboot: *last_reboot,
-                            verified: None,
-                            attempts: 0,
-                        });
-                    return Ok(None); // Skip verification, continue with state transition
-                }
-            };
+        let restart_found = match restarted_since(&host_bmc, last_reboot.time).await {
+            Ok(restarted) => restarted.is_some(),
+            Err(err) => {
+                tracing::debug!(
+                    machine_id = %mh_snapshot.host_snapshot.id,
+                    error = %err,
+                    "Failed to fetch BMC logs for host during force-restart verification",
+                );
+                ctx.pending_db_writes
+                    .push(MachineWriteOp::UpdateRestartVerificationStatus {
+                        machine_id: mh_snapshot.host_snapshot.id.into(),
+                        current_reboot: *last_reboot,
+                        verified: None,
+                        attempts: 0,
+                    });
+                return Ok(None); // Skip verification, continue with state transition
+            }
+        };
 
         if restart_found {
             ctx.pending_db_writes
@@ -3472,8 +3495,7 @@ async fn handle_restart_verification(
         }
 
         if verification_attempts >= MAX_VERIFICATION_ATTEMPTS {
-            let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-            set_power(&bmc, ResetType::ForceRestart)
+            set_power(&host_bmc, ResetType::ForceRestart)
                 .await
                 .map_err(|e| platform_error("restart host", e))?;
 
@@ -3490,6 +3512,41 @@ async fn handle_restart_verification(
                 mh_snapshot.host_snapshot.id,
                 verification_attempts
             );
+            if let ManagedHostState::HostInit {
+                machine_state: MachineState::CheckingNicFirmware { preparation },
+            } = &mh_snapshot.managed_state
+            {
+                let mut txn = ctx
+                    .services
+                    .db_pool
+                    .txn_begin()
+                    .await
+                    .map_err(StateHandlerError::from_transaction)?;
+                // Lock history before the host row so the processor's queued
+                // reboot write cannot reverse the state transition's lock order.
+                db::machine::lock_controller_state(
+                    &mut txn,
+                    &mh_snapshot.host_snapshot.id,
+                    mh_snapshot.host_snapshot.state.version,
+                )
+                .await?
+                .check_applied()?;
+                // The inventory collected before this restart cannot establish
+                // the running firmware afterward. Ask Scout for another report.
+                let mut preparation = preparation.clone();
+                preparation.retry_inventory_after =
+                    Some(db::machine::database_now(txn.as_mut()).await?);
+                preparation.preflight_inventory_received_at = None;
+                preparation.targets.clear();
+                preparation.observed_dispatch = None;
+                preparation.diagnostic = None;
+                return Ok(Some(
+                    StateHandlerOutcome::transition(ManagedHostState::HostInit {
+                        machine_state: MachineState::CheckingNicFirmware { preparation },
+                    })
+                    .with_txn(txn),
+                ));
+            }
             return Ok(None);
         }
 
@@ -3519,17 +3576,13 @@ async fn handle_restart_verification(
         {
             let verification_attempts = last_reboot.verification_attempts.unwrap_or(0);
 
-            let dpu_redfish_client = match ctx
-                .services
-                .create_redfish_client_from_machine(dpu)
-                .await
-            {
-                Ok(client) => client,
+            let dpu_bmc = match ctx.services.connect_bmc(dpu).await {
+                Ok(bmc) => bmc,
                 Err(err) => {
                     tracing::debug!(
                         machine_id = %dpu.id,
                         error = %err,
-                        "Failed to create Redfish client for DPU during force-restart verification",
+                        "Failed to connect to the DPU's BMC during force-restart verification",
                     );
                     dpu_verification_updated = true;
                     ctx.pending_db_writes
@@ -3543,29 +3596,27 @@ async fn handle_restart_verification(
                 }
             };
 
-            let restart_found =
-                match check_restart_in_logs(dpu_redfish_client.as_ref(), last_reboot.time).await {
-                    Ok(found) => found,
-                    Err(err) => {
-                        tracing::debug!(
-                            machine_id = %dpu.id,
-                            error = %err,
-                            "Failed to fetch BMC logs for DPU during force-restart verification",
-                        );
+            let restart_found = match restarted_since(&dpu_bmc, last_reboot.time).await {
+                Ok(restarted) => restarted.is_some(),
+                Err(err) => {
+                    tracing::debug!(
+                        machine_id = %dpu.id,
+                        error = %err,
+                        "Failed to fetch BMC logs for DPU during force-restart verification",
+                    );
 
-                        dpu_verification_updated = true;
-                        ctx.pending_db_writes.push(
-                            MachineWriteOp::UpdateRestartVerificationStatus {
-                                machine_id: dpu.id.into(),
-                                current_reboot: last_reboot,
-                                verified: None,
-                                attempts: 0,
-                            },
-                        );
+                    dpu_verification_updated = true;
+                    ctx.pending_db_writes
+                        .push(MachineWriteOp::UpdateRestartVerificationStatus {
+                            machine_id: dpu.id.into(),
+                            current_reboot: last_reboot,
+                            verified: None,
+                            attempts: 0,
+                        });
 
-                        continue; // Skip verification, continue with state transition
-                    }
-                };
+                    continue; // Skip verification, continue with state transition
+                }
+            };
 
             if restart_found {
                 dpu_verification_updated = true;
@@ -3641,47 +3692,6 @@ async fn handle_restart_verification(
     } else {
         Ok(None)
     }
-}
-
-pub async fn check_restart_in_logs(
-    redfish_client: &dyn Redfish,
-    restart_time: DateTime<Utc>,
-) -> Result<bool, RedfishError> {
-    lazy_static::lazy_static! {
-        // Vendor specific messages
-        static ref SPECIFIC_RESET_KEYWORDS: HashSet<&'static str> = HashSet::from([
-            "Server reset.",                                       // HPE
-            "Server power restored.",                              // HPE
-            "The server is restarted by chassis control command.", // Lenovo
-            "DPU Warm Reset",                                      // Bluefield
-            "BMC IP Address Deleted",                              // Bluefield
-            "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.", // GB200
-        ]);
-
-        // Generic reset keywords
-        static ref GENERIC_RESET_KEYWORDS: Vec<&'static str> =
-            vec!["reset", "reboot", "restart", "power", "start"];
-    }
-
-    let logs = redfish_client.get_bmc_event_log(Some(restart_time)).await?;
-
-    for log in &logs {
-        tracing::debug!("BMC log message: {}", log.message);
-    }
-
-    let restart_found = logs.iter().any(|log| {
-        // First check exact matches
-        if SPECIFIC_RESET_KEYWORDS.contains(log.message.as_str()) {
-            return true;
-        }
-        // Then generic keywords
-        let lowercase_message = log.message.to_lowercase();
-        GENERIC_RESET_KEYWORDS
-            .iter()
-            .any(|keyword| lowercase_message.contains(keyword))
-    });
-
-    Ok(restart_found)
 }
 
 // Function to wait for some time in state machine.
@@ -4049,14 +4059,13 @@ impl StateHandler for MachineStateHandler {
             continue_state_machine,
             msg,
         } = match mh_snapshot.host_snapshot.state.value {
-            // A pending maintenance request takes precedence over power-manager
+            // Pending decommission and maintenance requests take precedence over power-manager
             // handling: `handle_power` can return `continue_state_machine = false`
             // (e.g. desired state Off), which would keep `attempt_state_transition`
-            // -- and therefore `maintenance_transition_if_requested` -- from ever
-            // running, starving the queued operation. Skipping power handling here
-            // lets the request reach the Maintenance transition.
+            // from consuming the request.
             ManagedHostState::Ready
                 if self.power_options_config.enabled
+                    && !mh_snapshot.host_snapshot.decommission_requested
                     && mh_snapshot
                         .host_snapshot
                         .machine_maintenance_requested
@@ -4154,6 +4163,10 @@ impl StateHandler for MachineStateHandler {
                 msg.unwrap_or_default()
             )))
         };
+
+        if let Ok(outcome) = result {
+            result = nic_firmware::initial::lifecycle_transition(mh_snapshot, outcome, ctx).await;
+        }
 
         if was_ready && let Ok(outcome) = result {
             if matches!(&outcome, StateHandlerOutcome::Transition { .. }) {
@@ -5144,11 +5157,11 @@ async fn handle_dpu_reprovision(
             .await?
             .check_applied()?;
 
-            // Clear reprovisioning requests only after the terminal host reboot is accepted.
-            for dpu_snapshot in &state.dpu_snapshots {
-                db::machine::clear_dpu_reprovisioning_request(&mut txn, &dpu_snapshot.id, false)
-                    .await?;
-            }
+            // `Restart` updates the request without changing the host version.
+            // Reject completion if any request differs from this iteration's snapshot.
+            db::machine::try_clear_dpu_reprovisioning_requests(&mut txn, &state.dpu_snapshots)
+                .await?
+                .check_applied()?;
 
             // We need to wait for the host to reboot and submit its new Hardware information in
             // case of Ready.
@@ -5402,10 +5415,7 @@ async fn check_fw_component_version(
     dpu_snapshot: &DpuMachine,
     hardware_models: &FirmwareConfigSnapshot,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
-    let redfish_client = ctx
-        .services
-        .create_redfish_client_from_machine(dpu_snapshot)
-        .await?;
+    let bmc = ctx.services.connect_bmc(dpu_snapshot).await?;
 
     let redfish_component_name_map = HashMap::from([
         // Note: DPU uses different name for BMC Firmware as
@@ -5416,10 +5426,10 @@ async fn check_fw_component_version(
         (FirmwareComponentType::Uefi, "DPU_UEFI"),
         (FirmwareComponentType::Cec, "Bluefield_FW_ERoT"),
     ]);
-    let inventories = redfish_client
-        .get_software_inventories()
+    let inventories = async { bmc.firmware()?.inventory().await }
         .await
-        .map_err(|e| redfish_error("get_software_inventories", e))?;
+        .map_err(|e| platform_error("firmware_inventory", e))?;
+    let version = |inventory: &SoftwareInventory| inventory.version.clone().flatten();
 
     for component in [
         FirmwareComponentType::Bmc,
@@ -5427,26 +5437,20 @@ async fn check_fw_component_version(
         FirmwareComponentType::Nic,
     ] {
         let component_name = redfish_component_name_map.get(&component).unwrap();
-        let inventory_id = inventories
+        let inventory = inventories
             .iter()
-            .find(|i| i.contains(component_name))
-            .ok_or_else(|| StateHandlerError::FirmwareUpdateError(eyre!(
-                "no inventory found that matches redfish component name: {component_name}; inventory list: {inventories:#?}",
-            )))?;
+            .find(|inventory| inventory.id.contains(component_name))
+            .ok_or_else(|| {
+                let inventory_ids: Vec<&str> = inventories
+                    .iter()
+                    .map(|inventory| inventory.id.as_str())
+                    .collect();
+                StateHandlerError::FirmwareUpdateError(eyre!(
+                    "no inventory found that matches redfish component name: {component_name}; inventory list: {inventory_ids:#?}",
+                ))
+            })?;
 
-        let inventory = match redfish_client.get_firmware(inventory_id).await {
-            Ok(inventory) => inventory,
-            Err(e) => {
-                tracing::error!(
-                    machine_id = %dpu_snapshot.id,
-                    error = %e,
-                    "redfish command get_firmware error"
-                );
-                return Err(redfish_error("get_firmware", e));
-            }
-        };
-
-        if inventory.version.is_none() {
+        let Some(cur_version) = version(inventory) else {
             let msg = format!("Unknown {component_name:?} version");
             tracing::error!(
                 machine_id = %dpu_snapshot.id,
@@ -5455,10 +5459,6 @@ async fn check_fw_component_version(
             );
             return Err(StateHandlerError::FirmwareUpdateError(eyre!(msg)));
         };
-
-        let cur_version = inventory
-            .version
-            .unwrap_or_else(|| "Unknown current installed BMC FW version".to_string());
 
         let model = identify_dpu(dpu_snapshot);
 
@@ -5524,18 +5524,10 @@ async fn check_fw_component_version(
                 .firmware_version
                 .is_some_and(|v| v != cur_version)
         {
-            let bios_version: String = redfish_client
-                .get_firmware("DPU_UEFI")
-                .await
-                .inspect_err(|e| {
-                    tracing::error!(
-                        machine_id = %dpu_snapshot.id,
-                        error = %e,
-                        "redfish command get_firmware error"
-                    );
-                })
-                .ok()
-                .and_then(|uefi| uefi.version)
+            let bios_version: String = inventories
+                .iter()
+                .find(|inventory| inventory.id == "DPU_UEFI")
+                .and_then(|uefi| version(uefi))
                 .unwrap_or_else(|| {
                     dpu_snapshot
                         .status
@@ -9849,6 +9841,9 @@ impl StateHandler for HostMachineStateHandler {
                             }
                         }
                     }
+                }
+                MachineState::CheckingNicFirmware { preparation } => {
+                    nic_firmware::initial::check(mh_snapshot, preparation, ctx).await
                 }
                 MachineState::Discovered {
                     skip_reboot_wait: skip_reboot,
@@ -17014,6 +17009,7 @@ mod tests {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new(r"^CX7_[0-9]+$").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_filename(
                         target_version,
                         "/opt/carbide/firmware/cx7.bin",

@@ -152,7 +152,7 @@ pub(crate) fn cli_make_cred(
 
     // create a file to write the EK key to
     let ek_file_path = tmp_dir_path.join("ek.dat");
-    let mut ek_file = File::create(ek_file_path.clone())
+    let mut ek_file = File::create(&ek_file_path)
         .map_err(|e| CarbideError::AttestBindKeyError(format!("could not create EK file: {e}")))?;
 
     // serialize the public key to a PEM format and write it to the file
@@ -174,7 +174,7 @@ pub(crate) fn cli_make_cred(
         CarbideError::AttestBindKeyError("could not join seession_key_path".to_string())
     })?;
 
-    let mut session_key_file = File::create(session_key_path.clone()).map_err(|e| {
+    let mut session_key_file = File::create(&session_key_path).map_err(|e| {
         CarbideError::AttestBindKeyError(format!("could not create file for session key: {e}"))
     })?;
     session_key_file.write_all(session_key).map_err(|e| {

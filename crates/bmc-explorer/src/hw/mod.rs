@@ -56,6 +56,8 @@ pub enum HwType {
     NvSwitch,
     Sushy,
     VeraRubin,
+    /// NVIDIA LP30 compute trays.
+    Lpx,
 }
 
 impl HwType {
@@ -81,6 +83,7 @@ impl HwType {
             Self::Supermicro => Some(bmc_vendor::BMCVendor::Supermicro),
             Self::Viking => Some(bmc_vendor::BMCVendor::Nvidia),
             Self::VeraRubin => Some(bmc_vendor::BMCVendor::Nvidia),
+            Self::Lpx => Some(bmc_vendor::BMCVendor::Nvidia),
         }
     }
 
@@ -113,6 +116,7 @@ impl HwType {
             Self::Viking => Some(BiosAttr::new_str("NvidiaInfiniteboot", "Enable")),
             // Same EmbeddedUefiShell polarity as GB200 / libredfish NvidiaGBx00.
             Self::VeraRubin => Some(BiosAttr::new_str("EmbeddedUefiShell", "Disabled")),
+            Self::Lpx => None,
         }
     }
 }
@@ -204,6 +208,7 @@ mod tests {
                 HwType::NvSwitch => Some(BMCVendor::Nvidia),
                 HwType::Sushy => Some(BMCVendor::Sushy),
                 HwType::VeraRubin => Some(BMCVendor::Nvidia),
+                HwType::Lpx => Some(BMCVendor::Nvidia),
             }
         );
     }

@@ -341,9 +341,9 @@ CORE_JOBS_BY_PREPARE_OUTPUT: Mapping[str, frozenset[str]] = {
             "build-scale-test-acceptance",
             "test-mat-k8s-controller",
             "test-scale-test",
-            "lint-police",
         }
     ),
+    "lint_sources_changed": frozenset({"lint-police"}),
     "machine_lifecycle_changed": frozenset(
         {
             "test-machine-lifecycle-unit",

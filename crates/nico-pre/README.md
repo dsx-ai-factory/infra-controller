@@ -208,6 +208,27 @@ with the failing host named in its message. A BMC is
 not an `ssh` target: a check reaches its Redfish service by running `curl` on the host that can
 reach it, with the credentials on standard input.
 
+## The fabric checklist before the fabric is up
+
+`nico-pre fabric` reads each segment's probe host over SSH. `--scope` runs the part that does not
+need the fabric, from the host you run it on, and reports the rest as deferred:
+
+```bash
+nico-pre fabric --site-def site.yaml --scope services   # DNS, NTP and the DHCP relay
+nico-pre fabric --site-def site.yaml --scope pre-dpu    # MTU, DNS and NTP on the admin segment
+```
+
+- `services` is for the stage where no site controller is on the fabric yet. The admin segment is
+  probed from this host (the staging host) and the BMC segment from `hosts.bmcProbeHost`, as
+  stated in the site definition.
+- `pre-dpu` is for a site controller's installed OS before its DPU is set up: run it on the
+  controller. Only the admin segment is probed, from that host; the BMC segment is deferred.
+- Every check outside the scope is reported as `deferred: outside --scope <name>`. A check
+  named with `--only` that the scope leaves out is an error that says so; run without `--scope`
+  to include it.
+- A check that runs from this host needs its tool here, as on a probe host: `dig` for DNS,
+  `python3` for NTP and `ping` for the MTU.
+
 ## Writing a check
 
 A checklist is a table in `src/checklists/<name>.rs`; each entry is one check, one entry of the

@@ -60,11 +60,11 @@ opentelemetry-semantic-conventions = "0.32.1"
 tracing-opentelemetry = "0.33.0"
 
 # Redfish and telemetry
-nv-redfish = { version = "0.23.1" }
-nv-redfish-dispatcher = { version = "0.23.1" }
-nv-redfish-server-core = { version = "0.23.1" }
-nv-redfish-csdl-compiler = { version = "0.23.1" }
-nv-redfish-schema = { version = "0.23.1" }
+nv-redfish = { version = "0.24.0" }
+nv-redfish-dispatcher = { version = "0.24.0" }
+nv-redfish-server-core = { version = "0.24.0" }
+nv-redfish-csdl-compiler = { version = "0.24.0" }
+nv-redfish-schema = { version = "0.24.0" }
 nv-telemetry-redfish = { version = "0.3.0" }
 
 ########
@@ -239,7 +239,7 @@ temp-dir = "0.2.0"
 tempfile = "3.8"
 tera = "1.20"
 thiserror = "2.0.14"
-time = "0.3.36"
+time = "0.3.46"
 tokio-socks = "0.5.1"
 tokio-test = "0.4"
 toml = "1.1.2"
@@ -297,3 +297,4 @@ redundant_clone = "warn"
 large_stack_arrays = "warn"
 unused_async = "warn"
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

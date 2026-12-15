@@ -1216,7 +1216,7 @@ pub async fn apply(hbn_root: &Path, config_path: &super::FPath) -> eyre::Result<
             // to remove any previous .error file in the process).
             let path_error = config_path.with_ext("error");
             if path_error.exists()
-                && let Err(e) = fs::remove_file(path_error.clone())
+                && let Err(e) = fs::remove_file(&path_error)
             {
                 tracing::warn!(
                     error_file_path = %path_error.display(),

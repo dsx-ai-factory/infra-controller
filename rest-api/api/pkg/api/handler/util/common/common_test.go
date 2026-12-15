@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
 	temporalEnums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	"go.temporal.io/sdk/temporal"
@@ -43,6 +44,61 @@ import (
 	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
+
+// TestTerminateWorkflowRunOnTimeOutError proves timeout cleanup cannot target a
+// later execution and distinguishes an absent original run from a service error.
+func TestTerminateWorkflowRunOnTimeOutError(t *testing.T) {
+	originalError := context.DeadlineExceeded
+	for _, tc := range []struct {
+		name           string
+		runID          string
+		terminationErr error
+		legacy         bool
+		wantMessage    string
+	}{
+		// A live original execution is the only permitted termination target.
+		{name: "terminate original run", runID: "original-run", wantMessage: "timeout occurred executing workflow on Site: context deadline exceeded"},
+		// Server execution expiry may close A before a same-ID retry starts B.
+		{name: "original run already closed", runID: "original-run", terminationErr: fmt.Errorf("termination: %w", serviceerror.NewNotFound("run closed")), wantMessage: "timeout occurred executing workflow on Site: context deadline exceeded"},
+		// Genuine service failures must retain their existing diagnostic.
+		{name: "termination service failure", runID: "original-run", terminationErr: serviceerror.NewUnavailable("unavailable"), wantMessage: "Cloud and Site data may be de-synced"},
+		// Missing identity must never fall back to Temporal's latest-run semantics.
+		{name: "missing original run", wantMessage: "missing workflow run ID"},
+		// Callers outside this correction keep their existing failure response.
+		{name: "legacy missing run", legacy: true, terminationErr: serviceerror.NewNotFound("run closed"), wantMessage: "Cloud and Site data may be de-synced"},
+		// The optional run-ID interface on main retains its existing terminal-run response.
+		{name: "legacy explicit run", runID: "original-run", legacy: true, terminationErr: serviceerror.NewNotFound("run closed"), wantMessage: "Cloud and Site data may be de-synced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &tmocks.Client{}
+			if tc.runID != "" || tc.legacy {
+				client.On("TerminateWorkflow", mock.MatchedBy(func(ctx context.Context) bool {
+					deadline, bounded := ctx.Deadline()
+					remaining := time.Until(deadline)
+					return bounded && ctx.Err() == nil && remaining > 0 && remaining <= cutil.WorkflowContextNewAfterTimeout
+				}), "same-workflow-id", tc.runID, "timeout occurred executing DeleteVpcPrefix workflow for VPCPrefix").Return(tc.terminationErr).Once()
+			}
+
+			var result *cutil.APIError
+			if tc.legacy {
+				var runIDs []string
+				if tc.runID != "" {
+					runIDs = []string{tc.runID}
+				}
+				result = TerminateWorkflowOnTimeOutError(zerolog.Nop(), client, "same-workflow-id", originalError, "VPCPrefix", "DeleteVpcPrefix", runIDs...)
+			} else {
+				result = TerminateWorkflowRunOnTimeOutError(zerolog.Nop(), client, "same-workflow-id", tc.runID, originalError, "VPCPrefix", "DeleteVpcPrefix")
+			}
+
+			require.Equal(t, http.StatusInternalServerError, result.Code)
+			require.Contains(t, result.Message, tc.wantMessage)
+			client.AssertExpectations(t)
+			if tc.runID == "" && !tc.legacy {
+				client.AssertNotCalled(t, "TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
+		})
+	}
+}
 
 func testCommonInitDB(t *testing.T) *cdb.Session {
 	dbSession := cdbu.GetTestDBSession(t, false)

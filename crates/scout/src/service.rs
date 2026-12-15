@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use carbide_host_support::dpa_cmds::{DpaCommand, OpCode};
 use carbide_host_support::registration;
+use carbide_host_support::run_control::RunControl;
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Days, TimeDelta, Utc};
@@ -41,8 +42,6 @@ use rpc::{
     scout_firmware_upgrade as sfu,
 };
 use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
-use tryhard::RetryFutureConfig;
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -61,6 +60,23 @@ mod firmware_upgrade_action_tests;
 pub(super) const POLL_INTERVAL: Duration = Duration::from_secs(60);
 // A blocked filesystem lookup can outlive the Core offer that started it.
 static SCRIPT_RECEIPT_LOOKUP: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+#[derive(Clone, Copy)]
+struct ScoutTimings {
+    poll_interval: Duration,
+    stream_reconnect_interval: Duration,
+    action_retry_interval: Duration,
+}
+
+impl Default for ScoutTimings {
+    fn default() -> Self {
+        Self {
+            poll_interval: POLL_INTERVAL,
+            stream_reconnect_interval: Duration::from_secs(10),
+            action_retry_interval: Duration::from_secs(30),
+        }
+    }
+}
+
 const LLDP_COLLECTION_INTERVAL: Duration = Duration::from_secs(60);
 const CLOUD_INIT_OUTPUT_LOG: &str = "/var/log/cloud-init-output.log";
 
@@ -224,16 +240,77 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
         None => (None, Instrumentation::global()),
     };
 
+    let control = RunControl::default();
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let service = run_service(
+        config,
+        Arc::new(LinuxScout),
+        instrumentation,
+        control.clone(),
+        ScoutTimings::default(),
+    );
+    tokio::pin!(service);
+    tokio::select! {
+        result = &mut service => result,
+        _ = term.recv() => {
+            control.cancellation().cancel();
+            service.await
+        }
+    }
+}
+
+async fn run_service(
+    config: &Options,
+    platform: Arc<dyn ScoutPlatform>,
+    instrumentation: Instrumentation,
+    control: RunControl,
+    timings: ScoutTimings,
+) -> eyre::Result<()> {
+    let control = control.child();
+    let mut background_tasks = JoinSet::new();
+    let result = service_loop(
+        config,
+        platform,
+        instrumentation,
+        &control,
+        timings,
+        &mut background_tasks,
+    )
+    .await;
+    control.cancellation().cancel();
+    background_tasks.join_all().await;
+    result
+}
+
+async fn service_loop(
+    config: &Options,
+    platform: Arc<dyn ScoutPlatform>,
+    instrumentation: Instrumentation,
+    control: &RunControl,
+    timings: ScoutTimings,
+    background_tasks: &mut JoinSet<()>,
+) -> eyre::Result<()> {
     // Blocks: scout must not describe a machine that is still being set up.
     // Ahead of registration so that a customization failure bad enough to break
     // registration is still reported; that is why ReportForgeScoutError permits
     // the Anonymous principal, since the client cert arrives in the
     // DiscoverMachine response.
-    let platform: Arc<dyn ScoutPlatform> = Arc::new(LinuxScout);
-    report_cloud_init_outcome(config, platform.as_ref()).await;
-
-    // Implement the logic to run as a service here
-    let (machine_interface_id, machine_id) = initial_setup(config, platform.as_ref()).await?;
+    let (machine_interface_id, machine_id) = {
+        let Some(_active) = control.enter().await else {
+            return Ok(());
+        };
+        let Some(identity) = control
+            .cancellation()
+            .run_until_cancelled(async {
+                report_cloud_init_outcome(config, platform.as_ref()).await;
+                initial_setup(config, platform.as_ref()).await
+            })
+            .await
+        else {
+            return Ok(());
+        };
+        identity?
+    };
 
     // set up a task to check once a day if certs are less than two days from expiry
     let client_cert = config.client_cert.clone();
@@ -243,13 +320,18 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
     // Registration must finish before inventory is published. Keep the report
     // pending if an operation from an earlier Scout process still owns hardware.
     let mut device_report_pending = true;
-    mlx_device::publish_device_report_if_pending(
-        config,
-        machine_id,
-        &mut device_report_pending,
-        &instrumentation,
-    )
-    .await;
+    {
+        let Some(_active) = control.enter().await else {
+            return Ok(());
+        };
+        mlx_device::publish_device_report_if_pending(
+            config,
+            machine_id,
+            &mut device_report_pending,
+            &instrumentation,
+        )
+        .await;
+    }
 
     // Report LLDP neighbors on each poll, re-sending only when the snapshot
     // changes. The reporter's cache must live across loop iterations.
@@ -258,11 +340,6 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
         config.api.clone(),
         client::carbide_client_config(config),
     );
-
-    // Spawn any further background task into this set and give it a clone of
-    // this token, so one cancel and one join below shut them all down.
-    let mut background_tasks = JoinSet::new();
-    let cancel_token = CancellationToken::new();
 
     let latest_lldp = carbide_host_support::lldp_collector_task::start_lldp_collector(
         {
@@ -273,15 +350,18 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
             }
         },
         LLDP_COLLECTION_INTERVAL,
-        &mut background_tasks,
-        cancel_token.clone(),
+        background_tasks,
+        control.cancellation().clone(),
     );
 
     let mut discovery_action = discovery::DiscoveryAction::default();
     let mut scout_stream_started = false;
     let mut firmware_lookup = FirmwareScriptLookup::default();
-    let outcome: Result<(), eyre::Report> = async {
-        loop {
+    loop {
+        {
+            let Some(_active) = control.enter().await else {
+                return Ok(());
+            };
             if is_time_to_check_certs_expiry(next_certs_check_time) {
                 next_certs_check_time = get_next_certs_check_datetime()?;
                 tracing::info!(
@@ -296,17 +376,27 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
             if let Some(collected) = latest_lldp.latest() {
                 lldp_report::report_lldp_neighbors(&mut lldp_reporter, collected).await;
             }
+        }
 
-            let result = firmware_lookup
-                .poll(
-                    config,
-                    &machine_id,
-                    POLL_INTERVAL,
-                    Some(&mut discovery_action),
-                )
-                .await;
-            // A deferred firmware lookup already waited for the next poll.
-            let firmware_deferred = matches!(result, Ok(None));
+        let Some(result) = control
+            .cancellation()
+            .run_until_cancelled(firmware_lookup.poll(
+                config,
+                &machine_id,
+                timings,
+                Some(&mut discovery_action),
+                control,
+            ))
+            .await
+        else {
+            return Ok(());
+        };
+        // A deferred firmware lookup already waited for the next poll.
+        let firmware_deferred = matches!(result, Ok(None));
+        {
+            let Some(_active) = control.enter().await else {
+                return Ok(());
+            };
             let polled = match result {
                 Ok(action) => action,
                 Err(error) if discovery_action.awaiting_quote() => {
@@ -345,6 +435,7 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                         },
                         script_poll,
                         Some(&mut discovery_action),
+                        &mut device_report_pending,
                     )
                     .await;
                     instrumentation.emit(match result {
@@ -361,8 +452,8 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
                 }
             }
 
-            // Firmware work can finish while control polling continues. Retry
-            // the deferred inventory on that same cadence until it is published.
+            // Retry a deferred scan, including inventory requested by a missing
+            // firmware receipt. Receipt polling continues while hardware is busy.
             mlx_device::publish_device_report_if_pending(
                 config,
                 machine_id,
@@ -371,26 +462,22 @@ pub(super) async fn run_as_service(config: &Options) -> Result<(), eyre::Report>
             )
             .await;
 
-            // Ensure the first scout API query has run before we establish
-            // a Scout stream connection. There's no technical reason requiring
-            // this, other than it seemed to make sense to do 1 control
-            // request/response action flow before setting up any additional
-            // scaffolding.
+            // Keep the stream behind the first control exchange.
             if !scout_stream_started {
                 scout_stream_started = true;
-                stream::start_scout_stream(machine_id, config, instrumentation.clone());
-            }
-            if !firmware_deferred {
-                tokio::time::sleep(POLL_INTERVAL).await;
+                background_tasks.spawn(stream::run(
+                    machine_id,
+                    config.clone(),
+                    timings.stream_reconnect_interval,
+                    instrumentation.clone(),
+                    control.cancellation().clone(),
+                ));
             }
         }
+        if !firmware_deferred {
+            control.sleep(timings.poll_interval).await;
+        }
     }
-    .await;
-
-    cancel_token.cancel();
-    background_tasks.join_all().await;
-
-    outcome
 }
 
 pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report> {
@@ -442,9 +529,10 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
 
     //TODO Could be better; this for backward compatibility. Refactor required
     let mut firmware_lookup = FirmwareScriptLookup::default();
+    let control = RunControl::default();
     let (controller_response, script_poll) = loop {
         match firmware_lookup
-            .poll(config, &machine_id, POLL_INTERVAL, None)
+            .poll(config, &machine_id, ScoutTimings::default(), None, &control)
             .await
         {
             Ok(Some(action)) => break action,
@@ -500,6 +588,7 @@ pub(super) async fn run_standalone(config: &Options) -> Result<(), eyre::Report>
         },
         script_poll,
         None,
+        &mut false,
     )
     .await?;
     Ok(())
@@ -524,15 +613,21 @@ async fn handle_action(
     }: ActionContext<'_>,
     script_poll: Option<FirmwareScriptPoll>,
     service_discovery: Option<&mut discovery::DiscoveryAction>,
+    device_report_pending: &mut bool,
 ) -> Result<(), CarbideClientError> {
     match action {
-        fac::Action::Discovery(_) => {
+        fac::Action::Discovery(_) | fac::Action::Rediscovery(_) => {
             // Discovery prep must not scrub storage. NVMe/HDD cleanup is owned by RESET so
             // cleanup status is reported to the API and retried through the cleanup state.
             let registration = if service_discovery.is_some() {
                 register::Registration::ServiceDiscovery
             } else {
                 register::Registration::StandaloneDiscovery
+            };
+            let kind = if matches!(action, fac::Action::Discovery(_)) {
+                discovery::DiscoveryKind::Initial
+            } else {
+                discovery::DiscoveryKind::AfterFirmwareUpdate
             };
             let retry = registration::DiscoveryRetry {
                 secs: config.discovery_retry_secs,
@@ -551,7 +646,7 @@ async fn handle_action(
             service_discovery
                 .unwrap_or(&mut standalone)
                 .run(
-                    platform.prepare_discovery(&config.tpm_path),
+                    platform.prepare_discovery(&config.tpm_path, kind),
                     registration.run(
                         platform,
                         &config.api,
@@ -629,11 +724,13 @@ async fn handle_action(
             return ret;
         }
         fac::Action::MlxAction(mlx_action) => {
-            handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
+            *device_report_pending |=
+                handle_mlxreport_action(config, machine_id, mlx_action, instrumentation).await;
             return Ok(());
         }
         fac::Action::MlxDeviceInfoReport(_) => {
-            mlx_device::publish_requested_device_report(config, *machine_id).await?;
+            mlx_device::publish_requested_device_report(config, *machine_id, device_report_pending)
+                .await?;
         }
         fac::Action::FirmwareUpgrade(firmware_upgrade) => {
             handle_firmware_upgrade_action(
@@ -711,25 +808,35 @@ impl FirmwareScriptLookup {
         &mut self,
         config: &Options,
         machine_id: &MachineId,
-        wait: Duration,
+        timings: ScoutTimings,
         discovery_action: Option<&mut discovery::DiscoveryAction>,
+        control: &RunControl,
     ) -> CarbideClientResult<Option<(ForgeAgentControlResponse, Option<FirmwareScriptPoll>)>> {
+        let wait = timings.poll_interval;
         let next_poll = tokio::time::Instant::now() + wait;
         let offer = async {
             let reply = if discovery_action
                 .as_ref()
                 .is_some_and(|state| state.awaiting_quote())
             {
+                let Some(_active) = control.enter().await else {
+                    return Ok(None);
+                };
                 query_api(config, machine_id, 1, 1).await?
             } else {
-                query_api_with_retries(config, machine_id).await?
+                let Some(reply) =
+                    query_api_with_retries(config, machine_id, timings, control).await?
+                else {
+                    return Ok(None);
+                };
+                reply
             };
             // A firmware offer withdraws Discovery even when its receipt is
             // deferred or Core changes its instruction during confirmation.
             if let Some(state) = discovery_action {
                 state.observe_offer(reply.action.as_ref());
             }
-            Ok::<_, CarbideClientError>(reply)
+            Ok::<_, CarbideClientError>(Some(reply))
         };
         let offer = if let Some(pending) = &mut self.pending {
             // A Core retry or a stalled response must not discard a slow read.
@@ -738,7 +845,7 @@ impl FirmwareScriptLookup {
                 result = pending => {
                     self.pending = None;
                     let receipt = result.map_err(std::io::Error::other)?;
-                    return Ok(Self::confirm(config, machine_id, receipt, next_poll, wait).await);
+                    return Ok(Self::confirm(config, machine_id, receipt, next_poll, wait, control).await);
                 }
                 reply = offer => reply,
                 _ = tokio::time::sleep_until(next_poll) => return Ok(None),
@@ -748,7 +855,9 @@ impl FirmwareScriptLookup {
         };
         // Exhausted retries can leave the service waiting while it reports the
         // control error. Release a read that might finish during that wait.
-        let offer = offer.inspect_err(|_| self.pending = None)?;
+        let Some(offer) = offer.inspect_err(|_| self.pending = None)? else {
+            return Ok(None);
+        };
         let use_core_action =
             config.mode == Mode::Service || matches!(config.subcmd, Some(Command::AutoDetect(_)));
         if !use_core_action || !matches!(offer.action, Some(Action::FirmwareUpgrade(_))) {
@@ -759,7 +868,7 @@ impl FirmwareScriptLookup {
         let Ok(receipt) = tokio::time::timeout(wait, self.receipt()).await else {
             return Ok(None);
         };
-        Ok(Self::confirm(config, machine_id, receipt?, next_poll, wait).await)
+        Ok(Self::confirm(config, machine_id, receipt?, next_poll, wait, control).await)
     }
 
     /// Only a reply following this locked snapshot can authorize a script. If Core
@@ -770,18 +879,24 @@ impl FirmwareScriptLookup {
         receipt: FirmwareScriptPoll,
         next_poll: tokio::time::Instant,
         wait: Duration,
+        control: &RunControl,
     ) -> Option<(ForgeAgentControlResponse, Option<FirmwareScriptPoll>)> {
         // Core's transport deadline ends when the headers arrive. Bound the
         // whole unary response while this Scout holds the directory lock.
-        match tokio::time::timeout(wait, query_api(config, machine_id, 0, 1)).await {
-            Ok(Ok(action)) if !matches!(action.action, Some(Action::Retry(_))) => {
+        let confirmation = tokio::time::timeout(wait, async {
+            let _active = control.enter().await?;
+            Some(query_api(config, machine_id, 0, 1).await)
+        });
+        match confirmation.await {
+            Ok(Some(Ok(action))) if !matches!(action.action, Some(Action::Retry(_))) => {
                 let firmware = matches!(action.action, Some(Action::FirmwareUpgrade(_)));
                 return Some((action, firmware.then_some(receipt)));
             }
-            Ok(Ok(_)) => {
+            Ok(None) => return None,
+            Ok(Some(Ok(_))) => {
                 tracing::debug!(%machine_id, "Core requested a fresh firmware control poll")
             }
-            Ok(Err(error)) => {
+            Ok(Some(Err(error))) => {
                 tracing::warn!(%machine_id, %error, "could not confirm Core firmware control action")
             }
             Err(_) => {
@@ -892,13 +1007,14 @@ pub(super) fn truncate(value: &str, limit: usize) -> String {
     truncated
 }
 
-/// Dispatch Core's MLX actions and publish a nonempty observation report.
+/// Dispatch Core's MLX actions, publish their observations, and report whether
+/// missing firmware work needs a fresh inventory on the normal polling loop.
 async fn handle_mlxreport_action(
     config: &Options,
     machine_id: &MachineId,
     mlx_action: fac::MlxAction,
     instrumentation: &Instrumentation,
-) {
+) -> bool {
     let supervisor_config = SupervisorConfig::from_env();
     collect_and_publish_mlx_observations(
         machine_id,
@@ -909,9 +1025,11 @@ async fn handle_mlxreport_action(
         |request| mlx_device::publish_mlx_observation_report(config, request),
         instrumentation,
     )
-    .await;
+    .await
 }
 
+/// Publish correlated results and request fresh inventory if a supervisor has
+/// no receipt. Core may still be waiting for a previously absent card to return.
 pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     machine_id: &MachineId,
     commands: Vec<fac::MlxDeviceAction>,
@@ -920,7 +1038,8 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     discover: impl FnMut(&str) -> Result<rpc::protos::mlx_device::MlxDeviceInfo, DeviceDiscoveryError>,
     publish: impl FnOnce(PublishMlxObservationReportRequest) -> PublishFuture,
     instrumentation: &Instrumentation,
-) where
+) -> bool
+where
     PublishFuture:
         std::future::Future<Output = CarbideClientResult<PublishMlxObservationReportResponse>>,
 {
@@ -983,8 +1102,21 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
     // Deferred commands have nothing to report yet. Core rejects an empty
     // report, which would turn an expected wait into a publish failure.
     if report.observations.is_empty() {
-        return;
+        return false;
     }
+    let refresh_inventory = report.observations.iter().any(|observation| {
+        matches!(
+            observation
+                .firmware_update_result
+                .as_ref()
+                .and_then(|result| result.result.as_ref()),
+            Some(
+                rpc::protos::mlx_device::mlx_device_update_firmware_result::Result::MissingReceipt(
+                    _
+                )
+            )
+        )
+    });
     let req = PublishMlxObservationReportRequest {
         report: Some(report),
     };
@@ -993,6 +1125,7 @@ pub(super) async fn collect_and_publish_mlx_observations<PublishFuture>(
             error: error.to_string(),
         });
     }
+    refresh_inventory
 }
 
 // A configuration error can contain credentials, so its text stays local and
@@ -1504,63 +1637,46 @@ async fn query_api(
 async fn query_api_with_retries(
     config: &Options,
     machine_id: &MachineId,
-) -> CarbideClientResult<rpc_forge::ForgeAgentControlResponse> {
-    let mut action_attempt = 0;
-    const MAX_RETRY_COUNT: u64 = 5;
-    const RETRY_TIMER: u64 = 30;
-
-    // The retry_config currently leverages the discovery_retry_*
-    // flags passed in via the Scout command line, since this also
-    // seems like a similar case where it should be persistent but
-    // not aggressive. If there ends up being a desire to also have a
-    // similar set of control_retry_* flags in the CLI, we can do
-    // that (but trying to limit the number of flags if possible).
-    let retry_config = RetryFutureConfig::new(config.discovery_retries_max)
-        .fixed_backoff(Duration::from_secs(config.discovery_retry_secs))
-        .on_retry(|_attempt, _next_delay, error: &CarbideClientError| {
-            // We can't move the error, but CarbideClientError contains some results that are not clonable, so just do the format here
-            let error = format!("{error}");
-            async move { tracing::info!(error = %error, "ForgeAgentControlRequest failed") }
-        });
-
-    // State machine handler needs 1-2 cycles to update host_adminIP to leaf.
-    // In case by the time, host comes up and IP is still not updated, let's wait.
-    loop {
-        // Depending on the forge_agent_control_response Action received
-        // this entire loop may need to retry (as in, an Action::Retry was
-        // received).
-        //
-        // BUT, that's in the case of the API call being successful (where
-        // an Action is successfully returned). If the query_api attempt
-        // itself fails, then IT needs to be retried as well, so query_api
-        // also gets wrapped with a retry. Keep an inner attempt counter for
-        // the purpose of tracing -- it seems helpful to know where in the
-        // attempts thing sare.
-        let mut query_attempt = 0u64;
-        let controller_response = tryhard::retry_fn(|| {
+    timings: ScoutTimings,
+    control: &RunControl,
+) -> CarbideClientResult<Option<rpc_forge::ForgeAgentControlResponse>> {
+    const ACTION_RETRIES: u64 = 5;
+    for action_attempt in 0..=ACTION_RETRIES {
+        let mut query_attempt = 0;
+        let controller_response = loop {
             query_attempt += 1;
-            query_api(config, machine_id, action_attempt, query_attempt)
-        })
-        .with_config(retry_config)
-        .await?;
-
-        action_attempt += 1;
-
+            let Some(active) = control.enter().await else {
+                return Ok(None);
+            };
+            let response = control
+                .cancellation()
+                .run_until_cancelled(query_api(config, machine_id, action_attempt, query_attempt))
+                .await;
+            drop(active);
+            match response {
+                Some(Ok(response)) => break response,
+                Some(Err(error)) if query_attempt <= config.discovery_retries_max as u64 => {
+                    tracing::info!(%error, "ForgeAgentControlRequest failed");
+                    control
+                        .sleep(Duration::from_secs(config.discovery_retry_secs))
+                        .await;
+                }
+                Some(Err(error)) => return Err(error),
+                None => return Ok(None),
+            }
+        };
         if !matches!(controller_response.action, Some(Action::Retry(_))) {
-            return Ok(controller_response);
+            return Ok(Some(controller_response));
         }
-
-        // +1 for the initial attempt which happens immediately
-        if action_attempt == 1 + MAX_RETRY_COUNT {
-            return Err(CarbideClientError::GenericError(format!(
-                "Retrieved no viable Action for machine {} after {} secs",
-                machine_id,
-                MAX_RETRY_COUNT * RETRY_TIMER
-            )));
+        if action_attempt < ACTION_RETRIES {
+            control.sleep(timings.action_retry_interval).await;
         }
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(RETRY_TIMER)).await;
     }
+    Err(CarbideClientError::GenericError(format!(
+        "Retrieved no viable Action for machine {} after {} secs",
+        machine_id,
+        ACTION_RETRIES * timings.action_retry_interval.as_secs()
+    )))
 }
 
 fn get_next_certs_check_datetime() -> CarbideClientResult<DateTime<Utc>> {
@@ -1652,12 +1768,126 @@ fn check_certs_validity(client_cert_path: &str) -> CarbideClientResult<bool> {
 mod tests {
     use carbide_instrument::testing::capture_logs_async;
     use clap::Parser;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
 
-    /// Capture the actual Scout poll so its advertised delivery support cannot drift.
+    /// Scout's action dispatcher passes the discovery kind through the platform seam.
+    /// Stop after preparation so this wiring proof needs neither hardware nor a Core server.
     #[tokio::test]
-    async fn control_poll_advertises_site_cache_support() {
+    async fn discovery_dispatch_preserves_the_requested_preparation() {
+        use std::sync::Mutex;
+
+        use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
+        use carbide_uuid::machine_validation::MachineValidationId;
+
+        struct DiscoveryPlatform(Mutex<Vec<discovery::DiscoveryKind>>);
+
+        #[async_trait::async_trait]
+        impl ScoutPlatform for DiscoveryPlatform {
+            fn inventory(&self) -> CarbideClientResult<rpc::DiscoveryInfo> {
+                unreachable!("registration must follow successful preparation")
+            }
+
+            fn is_host(&self) -> bool {
+                unreachable!("discovery preparation belongs to the platform")
+            }
+
+            fn has_tpm(&self, _: &str) -> bool {
+                unreachable!("registration must follow successful preparation")
+            }
+
+            fn reboot_reported(&self) -> bool {
+                unreachable!("discovery does not report a reboot")
+            }
+
+            fn mark_reboot_reported(&self) -> std::io::Result<()> {
+                unreachable!("discovery does not report a reboot")
+            }
+
+            fn log_tail(&self, _: usize) -> String {
+                unreachable!("discovery does not collect logs")
+            }
+
+            async fn cloud_init_outcome(&self) -> CloudInitOutcome {
+                unreachable!("discovery does not query cloud-init")
+            }
+
+            async fn lldp_neighbors(&self) -> LldpCollectorResult<Vec<LldpNeighbor>> {
+                unreachable!("discovery does not collect LLDP")
+            }
+
+            async fn prepare_discovery(
+                &self,
+                _: &str,
+                kind: discovery::DiscoveryKind,
+            ) -> CarbideClientResult<()> {
+                self.0.lock().unwrap().push(kind);
+                Err(CarbideClientError::GenericError(
+                    "preparation test stop".into(),
+                ))
+            }
+
+            async fn cleanup(
+                &self,
+                _: &MachineId,
+                _: &Instrumentation,
+            ) -> CarbideClientResult<rpc_forge::MachineCleanupInfo> {
+                unreachable!("discovery must not run RESET cleanup")
+            }
+
+            async fn validate(
+                &self,
+                _: &Options,
+                _: &MachineId,
+                _: MachineValidationId,
+                _: fac::MachineValidation,
+                _: &Instrumentation,
+            ) -> CarbideClientResult<()> {
+                unreachable!("discovery does not start machine validation")
+            }
+        }
+
+        let config = Options::parse_from(["forge-scout"]);
+        let machine_id = "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+            .parse()
+            .unwrap();
+        for (action, expected) in [
+            // Ordinary discovery must retain the original platform preparation.
+            (Action::discovery(), discovery::DiscoveryKind::Initial),
+            // Post-flash discovery must reach the parameter-preserving preparation.
+            (
+                Action::Rediscovery(fac::Discovery {}),
+                discovery::DiscoveryKind::AfterFirmwareUpdate,
+            ),
+        ] {
+            let platform = DiscoveryPlatform(Mutex::default());
+            let error = handle_action(
+                action,
+                &machine_id,
+                uuid::Uuid::nil(),
+                ActionContext {
+                    config: &config,
+                    platform: &platform,
+                    instrumentation: &Instrumentation::noop(),
+                },
+                None,
+                Some(&mut discovery::DiscoveryAction::default()),
+                &mut false,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(error, CarbideClientError::GenericError(ref message) if message == "preparation test stop"),
+                "{expected:?}: preparation failure must stop registration: {error}",
+            );
+            assert_eq!(*platform.0.lock().unwrap(), [expected]);
+        }
+    }
+
+    /// A controller Retry must query again with the same advertised capabilities.
+    #[tokio::test]
+    async fn control_retry_preserves_site_cache_support() {
         use std::sync::{Arc, Mutex};
 
         use axum::body::Body;
@@ -1734,8 +1964,13 @@ mod tests {
                             tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
                                 .unary(
                                     Unary(move |poll: rpc_forge::ForgeAgentControlRequest| {
-                                        polls.lock().unwrap().push(poll);
-                                        rpc_forge::ForgeAgentControlResponse::default()
+                                        let mut polls = polls.lock().unwrap();
+                                        polls.push(poll);
+                                        if polls.len() == 1 {
+                                            rpc_forge::ForgeAgentControlResponse::retry()
+                                        } else {
+                                            rpc_forge::ForgeAgentControlResponse::default()
+                                        }
                                     }),
                                     request,
                                 )
@@ -1763,7 +1998,16 @@ mod tests {
                 .parse()
                 .unwrap();
             let (response, script_poll) = FirmwareScriptLookup::default()
-                .poll(&options, &machine_id, POLL_INTERVAL, None)
+                .poll(
+                    &options,
+                    &machine_id,
+                    ScoutTimings {
+                        action_retry_interval: Duration::ZERO,
+                        ..Default::default()
+                    },
+                    None,
+                    &RunControl::default(),
+                )
                 .await
                 .expect("actual Scout control poll")
                 .expect("ordinary action needs no firmware receipt");
@@ -1771,10 +2015,13 @@ mod tests {
             assert!(script_poll.is_none());
             assert_eq!(
                 *polls.lock().unwrap(),
-                vec![rpc_forge::ForgeAgentControlRequest {
-                    machine_id: Some(machine_id),
-                    nic_firmware_site_cache_supported: true,
-                }]
+                vec![
+                    rpc_forge::ForgeAgentControlRequest {
+                        machine_id: Some(machine_id),
+                        nic_firmware_site_cache_supported: true,
+                    };
+                    2
+                ]
             );
             cancel.cancel();
             server.await.unwrap().unwrap();
@@ -1880,7 +2127,7 @@ mod tests {
             ),
         ));
         let mut published = None;
-        let ((), logs) = capture_logs_async(collect_and_publish_mlx_observations(
+        let (refresh_inventory, logs) = capture_logs_async(collect_and_publish_mlx_observations(
             &machine_id,
             commands,
             Err(&configuration_error),
@@ -1893,6 +2140,10 @@ mod tests {
             &carbide_instrument::Instrumentation::noop(),
         ))
         .await;
+        assert!(
+            !refresh_inventory,
+            "configuration failures do not request inventory"
+        );
 
         let report = published
             .expect("generic configuration failure must be published")

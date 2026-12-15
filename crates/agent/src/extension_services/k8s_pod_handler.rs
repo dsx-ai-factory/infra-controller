@@ -1211,7 +1211,7 @@ Environment="NO_PROXY=127.0.0.1,localhost,.svc,.svc.cluster.local"
                 // Check if the service is marked removed or has no metrics config
                 if service.removed.is_some() || observability.configs.is_empty() {
                     // Check if a config file exists
-                    if std::fs::exists(config_path.clone())? {
+                    if std::fs::exists(&config_path)? {
                         // If so, flag that we're changing something and remove the file.
                         changed = true;
                         std::fs::remove_file(config_path)?;
@@ -1241,16 +1241,16 @@ Environment="NO_PROXY=127.0.0.1,localhost,.svc,.svc.cluster.local"
                         observability,
                     )?;
 
-                    std::fs::write(&tmp_path, contents.clone())
+                    std::fs::write(&tmp_path, &contents)
                         .wrap_err_with(|| format!("fs::write {}", tmp_path.display()))?;
 
                     // If no config file already exists, move temp to active and mark changed.
-                    if !std::fs::exists(config_path.clone())? {
+                    if !std::fs::exists(&config_path)? {
                         std::fs::rename(tmp_path, config_path).wrap_err("rename")?;
                         changed = true;
                     } else {
                         // Read in the current config
-                        let current = std::fs::read_to_string(config_path.clone())
+                        let current = std::fs::read_to_string(&config_path)
                             .wrap_err("read current config")?;
                         // If there was no change, nothing to do so just clean-up.
                         if contents == current {
@@ -1265,7 +1265,7 @@ Environment="NO_PROXY=127.0.0.1,localhost,.svc,.svc.cluster.local"
                 }
             } else {
                 // Check if a config file exists
-                if std::fs::exists(config_path.clone())? {
+                if std::fs::exists(&config_path)? {
                     // If so, flag that we're changing something and remove the file.
                     changed = true;
                     std::fs::remove_file(config_path)?;
@@ -1824,7 +1824,7 @@ spec:
         let _yaml_obj: serde_yaml::Value = serde_yaml::from_str(&content)
             .inspect_err(|_| {
                 let error_file = std::env::temp_dir().join("extensions_service_observability.err");
-                std::fs::write(&error_file, content.clone()).unwrap();
+                std::fs::write(&error_file, &content).unwrap();
                 println!(
                     "YAML parser error. Output written to {}",
                     error_file.display()

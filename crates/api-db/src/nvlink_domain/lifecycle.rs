@@ -39,14 +39,88 @@ pub async fn create(
     txn: &mut PgConnection,
     domain: &NvLinkDomain,
 ) -> DatabaseResult<ConfigVersion> {
+    create_with_config(txn, domain, &NvLinkDomainConfig::default()).await
+}
+
+/// Groups with no declaration.
+pub async fn groups_without_domains(reader: impl DbReader<'_>) -> DatabaseResult<Vec<RackGroupId>> {
+    let query = "SELECT g.rack_group_id FROM expected_rack_groups g
+        WHERE NOT EXISTS (SELECT 1 FROM nvlink_domains d WHERE d.rack_group_id=g.rack_group_id)
+        ORDER BY g.rack_group_id";
+    sqlx::query_scalar(query)
+        .fetch_all(reader)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
+}
+
+/// Recheck ownership after obtaining the group lock shared with manual admission.
+pub async fn create_default_if_missing(
+    txn: &mut PgConnection,
+    rack_group_id: &RackGroupId,
+) -> DatabaseResult<()> {
+    let query = "SELECT rack_group_id FROM expected_rack_groups WHERE rack_group_id=$1 FOR UPDATE SKIP LOCKED";
+    let locked: Option<RackGroupId> = sqlx::query_scalar(query)
+        .bind(rack_group_id)
+        .fetch_optional(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if locked.is_none() {
+        return Ok(());
+    }
+    let query = "SELECT EXISTS (SELECT 1 FROM nvlink_domains WHERE rack_group_id=$1)";
+    if sqlx::query_scalar::<_, bool>(query)
+        .bind(rack_group_id)
+        .fetch_one(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?
+    {
+        return Ok(());
+    }
+    let group = crate::expected_rack_group::find_by_rack_group_id(&mut *txn, rack_group_id)
+        .await?
+        .ok_or_else(|| DatabaseError::NotFoundError {
+            kind: "expected_rack_group",
+            id: rack_group_id.to_string(),
+        })?;
+    crate::expected_rack_group::check_rack_ownership(&mut *txn, &group).await?;
+    let members = model::nvlink_domain::derive_managed_members(&group)
+        .map_err(DatabaseError::InvalidArgument)?;
+    if members.is_empty() {
+        // A group without a Compute or Switch tray stays eligible for a later pass.
+        return Ok(());
+    }
+    let domain = NvLinkDomain {
+        id: Uuid::new_v4(),
+        rack_group_id: rack_group_id.clone(),
+        name: Some(group.metadata.name).filter(|name| !name.is_empty()),
+        members: Vec::new(),
+    };
+    create_with_config(
+        txn,
+        &domain,
+        &NvLinkDomainConfig {
+            managed: true,
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+async fn create_with_config(
+    txn: &mut PgConnection,
+    domain: &NvLinkDomain,
+    config: &NvLinkDomainConfig,
+) -> DatabaseResult<ConfigVersion> {
     super::create(txn, domain).await?;
     let version = ConfigVersion::initial();
     let query = "UPDATE nvlink_domains SET controller_state=$2,
-        controller_state_version=$3, version=$3 WHERE id=$1";
+        controller_state_version=$3, version=$3, config=$4 WHERE id=$1";
     let result = sqlx::query(query)
         .bind(domain.id)
         .bind(Json(NvLinkDomainState::Created))
         .bind(version)
+        .bind(Json(config))
         .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
@@ -182,7 +256,7 @@ pub async fn update_controller_state_outcome(
     Ok(())
 }
 
-/// Release positions only after deletion is requested and hardware work is known not to have started.
+/// Delete a Domain and release its positions only after deletion is requested and hardware work is known not to have started.
 pub async fn delete_pre_hardware(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<bool> {
     let query = "DELETE FROM nvlink_domains WHERE id=$1 AND deleted IS NOT NULL
         AND controller_state IN ($2, $3)";
@@ -190,10 +264,10 @@ pub async fn delete_pre_hardware(txn: &mut PgConnection, id: Uuid) -> DatabaseRe
         .bind(id)
         .bind(Json(NvLinkDomainState::Created))
         .bind(Json(NvLinkDomainState::Discovering))
-        .execute(txn)
+        .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
-    Ok(result.rows_affected() == 1)
+    Ok(result.rows_affected() != 0)
 }
 
 #[cfg(test)]

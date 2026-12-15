@@ -35,6 +35,7 @@ use rpc::forge_agent_control_response::MlxDeviceAction;
 use rpc::protos::mlx_device::MlxDeviceInfo;
 use tonic::{Request, Response, Status};
 
+use super::mlx_device_report;
 use crate::api::{Api, log_request_data};
 use crate::machine_update_manager::metrics::{
     FirmwareUpdatePhase, FirmwareUpdateProgress, FirmwareUpdateTarget,
@@ -887,18 +888,23 @@ pub(crate) async fn publish_mlx_device_report(
     // callers can still publish DPA data, but cannot replace host observations.
     // A failed snapshot statement must not skip independent DPA writes.
     // Return that error after processing the DPA report; reject invalid input now.
-    let observation_result = if let (Some(machine_id), Some(report)) =
-        (authenticated_machine_id, req.report.as_ref())
-    {
-        match super::mlx_device_report::persist(&api.database_connection, machine_id, report).await
-        {
-            Ok(()) => Ok(()),
-            Err(error @ CarbideError::DBError(_)) => Err(error),
-            Err(error) => return Err(error.into()),
-        }
-    } else {
-        Ok(())
-    };
+    let observation_result =
+        if let (Some(machine_id), Some(report)) = (authenticated_machine_id, req.report.as_ref()) {
+            match mlx_device_report::publish(
+                &api.database_connection,
+                machine_id,
+                report,
+                req.is_partial,
+            )
+            .await
+            {
+                Ok(()) => Ok(()),
+                Err(error @ CarbideError::DBError(_)) => Err(error),
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            Ok(())
+        };
 
     if !api.runtime_config.is_ewethers_enabled() || !api.runtime_config.is_svpc_enabled() {
         tracing::info!(

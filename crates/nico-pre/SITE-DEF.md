@@ -158,7 +158,7 @@ without it those checks run only from media on the controller), `uplinks` (optio
 | `forgeServiceVipPrefixV6` | no | prefix | The IPv6 service VIP pool, stated only when a Service takes an IPv6 VIP (`serviceVips.dhcpV6`, an IPv6 MetalLB pool). The control-plane DPU yaml has no counterpart; `config.consistency.pools` sizes it for the relay VIP and `config.consistency.prefixes` puts it in the overlap matrix. |
 | `forgeDpuLoopbackPrefix` | yes | prefix | DPU loopbacks. |
 | `forgeOverlayPrefixes` | yes | list of prefixes | Tenant overlay space. |
-| `segments` | yes | table | `admin` and `controlPlaneOob` (each `{prefix, gateway, mtu}`), `managedHostBmc` (list, each with `switchName`), `hostInband` (list, each with `name`). Gateways must lie inside their prefix. |
+| `segments` | yes | table | `admin` (`{prefix, gateway, mtu}`) and `controlPlaneOob` (a list of them: one when the site controllers and their DPUs share a prefix, else one per controller, or separate prefixes for the host BMCs, the DPU BMCs and the DPU OOB addresses; a row names each by its prefix, `controlPlaneOob[10.10.249.48/28]`, when there are several), `managedHostBmc` (list, each with `switchName`), `hostInband` (list, each with `name`). Gateways must lie inside their prefix. |
 | `kubernetes` | yes | `{podCidr, serviceCidr, apiVip}` | The cluster's CIDRs and API VIP. |
 | `nameServer` | yes | IP | Upstream resolver. |
 | `unboundForwardAddresses` | no | list of IPs | Forwarders of the built-in unbound. |

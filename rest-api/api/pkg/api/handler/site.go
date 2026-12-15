@@ -127,7 +127,7 @@ func (csh CreateSiteHandler) Handle(c echo.Context) error {
 	ip, err := common.GetInfrastructureProviderForOrg(ctx, nil, csh.dbSession, org)
 	if err != nil {
 		if err == common.ErrOrgInstrastructureProviderNotFound {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound,
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden,
 				fmt.Sprintf("Org '%v' does not have an Infrastructure Provider", org), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Infrastructure Provider for this org")

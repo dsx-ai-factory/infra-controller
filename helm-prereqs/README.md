@@ -106,7 +106,7 @@ config it edits.
    VIP; it serves authoritative zones only. For the Kea DHCPv4 NTP fallback,
    set `ntpServer` to comma-separated reachable IPv4 site NTP addresses or
    the bundled NTP Service's IPv4 VIPs from step 4. Kea uses this list for
-   option 42 when `siteConfig.ntp_servers` is empty. If you use only site NTP
+   option 42 when `siteConfig.ntp_servers` has no IPv4 address. If you use only site NTP
    servers, set `nico-ntp.externalService.enabled: false` to skip the bundled
    LoadBalancer Services, or set `nico-ntp.enabled: false` to skip the chart.
    Reserve and assign NTP VIPs only when using the bundled external Services.
@@ -141,9 +141,8 @@ config it edits.
    Phase 5c installs the rack-manager chart from the `helm-prereqs/nv-rms` git
    submodule (pinned to a reviewed
    [nv-rms](https://github.com/dsx-ai-factory/nv-rms) commit; initialized
-   automatically) with mTLS issued from the site issuer (`vault-nico-issuer`,
-   or `site-issuer` with `--skip-vault`), and provisions the `rms` database on
-   `nico-pg-cluster`.
+   automatically) with mTLS certificates issued by the `site-issuer`
+   ClusterIssuer. Phase 5 provisions the `rms` database on `nico-pg-cluster`.
 
    Air-gapped sites clone nv-rms out-of-band and set
    `NICO_RMS_CHART=<clone>/helm` instead. Refer to *Building the RMS image*
@@ -245,7 +244,7 @@ The tables below summarize the keys that must be set per site.
 | `siteName` | `"TMP_SITE"` | **Yes** | Site identifier, injected into postgres pods as `TMP_SITE` |
 | `imagePullSecrets.ngcNicoPull` | `""` | No (auto) | Pull secret for NICo Core images. Set automatically by `setup.sh` from `REGISTRY_PULL_SECRET` when provided. |
 | `vault.enabled` | `true` | No | Render the chart's Vault resources: the `vault-nico-issuer` ClusterIssuer, the cert-manager Vault-auth ServiceAccount, the `vault-pki-config` Job, the `nico-vault-token` and `nico-vault-approle-tokens` Secrets, the `vault-cluster-info` ConfigMap, and the Vault TLS bootstrap Certificates. Running `setup.sh --skip-vault` sets it to `false` through `values/nico-prereqs-dynamic.yaml.gotmpl`. The finer `vault.*` toggles below only apply while it is `true`. Setting it to `false` never uninstalls Vault. While any consumer in the cluster still references Vault (a Deployment in `nico-system` whose environment has `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a cert-manager Certificate issued by `vault-nico-issuer`), `setup.sh --skip-vault` keeps the release's Vault resources and removes them at the end of a run that leaves no such consumer; a direct `helm upgrade` that sets it to `false` removes them immediately, while those consumers still rely on them. Refer to [Installing without Vault](#installing-without-vault). |
-| `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates and, with `--skip-vault`, the Core, RMS, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` must exist before the Core release. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
+| `certManager.siteIssuer.create` | `true` | No | Create the `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret in the cert-manager namespace. It issues the Vault TLS bootstrap certificates, the RMS certificate with or without Vault, and, with `--skip-vault`, the Core, Flow, and site-agent service certificates. On a Vault site it renders only while `vault.tls.create` is also `true`, so a site that manages its own `site-issuer` keeps that opt-out; with `vault.enabled: false` it renders regardless of `vault.tls.create`. With `false`, `setup.sh` leaves the issuer out of its phase 2 bootstrap render, and a ClusterIssuer named `site-issuer` that signs with the `site-root` CA must exist before the RMS and Core releases. The issuer is a Helm hook with `before-hook-creation`, so each `nico-prereqs` sync deletes and recreates it; a certificate issued or renewed in that brief window waits for cert-manager's retry. |
 | `vault.nicoCliClientRole.enabled` | `true` | No | Create the Vault PKI role for short-lived NICo CLI client certificates. This only defines the certificate profile; issuance access must be granted separately. |
 | `vault.nicoCliClientRole.name` | `"nico-cli-client"` | No | Vault role name, and the certificate `SubjectOU` when `ou` is empty. |
 | `vault.nicoCliClientRole.ou` | `""` | No | Certificate `SubjectOU` stamped on issued CLI client certs; empty means use `name`. nico-api maps the OU to the ExternalUser group, but admin-CLI authorization is gated by the issuer CN (`auth.additionalIssuerCns`), not the OU value. Do not set `"Invalid"`. |
@@ -365,7 +364,7 @@ VIP requirements below apply to enabled external `LoadBalancer` Services.
 | `nico-dns.externalService.perPodAnnotations` | 2-element example list | **Yes** | Each list entry supplies annotations for one replica's UDP and TCP Services. Use VIPs from matching MetalLB pools. Refer to [`nico-dns` External Services](../docs/configuration/dns.md#nico-dns-external-services) for IPv6-only and dual-stack values, defaults, and primary-family restrictions. |
 | `nico-ntp.externalService.perPodAnnotations` | 3-element example list | When using bundled external NTP Services | Assign MetalLB VIPs to each configured replica (three by default). List entry `[0]` applies to the LoadBalancer Service for pod `nico-ntp-0`. For IPv6-only or dual-stack Services, refer to `ipFamilyPolicy` and `ipFamilies` in the [NTP chart values](../helm/charts/nico-ntp/values.yaml). On an IPv4-default cluster, the default Service has an IPv4 VIP; dual-stack Services can have one VIP in each family. |
 | `nico-dhcp.config.kea.hookParameters.nameservers` | `"REPLACE_WITH_NICO_DNS_VIP"` (chart default) | **Yes** | Comma-separated IPv4 addresses advertised to DHCP clients as DNS resolvers in option 6. The placeholder name and chart comment refer to `nico-dns`, but this setting requires a recursive resolver. Set it to the VIP of Unbound or another recursive resolver that can resolve site, infrastructure, and external names. Do not use a `nico-dns` VIP, which serves authoritative zones only. |
-| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | When Kea serves DHCPv4 and `siteConfig.ntp_servers` is empty | Comma-separated reachable IPv4 NTP addresses for option 42. Use site NTP servers or one assigned IPv4 VIP per bundled external replica. Clients must be able to reach the addresses on UDP port 123. When `siteConfig.ntp_servers` supplies IPv4 NTP addresses, you can set `ntpServer: ""`. |
+| `nico-dhcp.config.kea.hookParameters.ntpServer` | `"REPLACE_WITH_NICO_NTP_VIPS"` (chart default) | When Kea serves DHCPv4 and `siteConfig.ntp_servers` has no IPv4 address | Comma-separated reachable IPv4 NTP addresses for option 42. Use site NTP servers or one assigned IPv4 VIP per bundled external replica. Clients must be able to reach the addresses on UDP port 123. When `siteConfig.ntp_servers` supplies IPv4 NTP addresses, you can set `ntpServer: ""`. |
 | `nico-dhcp.config.kea.hookParameters.provisioningServer` | `"REPLACE_WITH_NICO_PXE_VIP"` (chart default) | **Yes** | IP advertised as the PXE / provisioning server. Must be the `nico-pxe` VIP. |
 | `nico-api.extraVolumes` / `nico-api.extraVolumeMounts` | omitted | No | Extra Pod volumes and `nico-api` container mounts, such as the Secret holding the KMIP client TLS material. Refer to [Opting in to the KMIP KEK provider](#opting-in-to-the-kmip-kek-provider). |
 
@@ -593,7 +592,7 @@ Vault normally provides five things, and each has a Vault-free replacement:
 | Vault provides | Without Vault |
 | --- | --- |
 | The credential store behind `nico-api` | The Postgres credential store, configured through `[secrets]` in the site config with an `integrated` or `kmip` KEK provider. Refer to [Day 0 Credential Store](../docs/getting-started/installation-options/day0-credential-store.md) and [Secrets Storage](../docs/configuration/secrets-storage.md). |
-| PKI behind the `vault-nico-issuer` ClusterIssuer, which signs the Core, RMS, Flow, and site-agent service certificates | The `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret. The installer points Core, RMS, Flow, and the site-agent at it. |
+| PKI behind the `vault-nico-issuer` ClusterIssuer, which signs the Core, Flow, and site-agent service certificates | The `site-issuer` ClusterIssuer, a cert-manager CA issuer backed by the `site-root` Secret. The installer points Core, Flow, and the site-agent at it. It issues the RMS certificate with or without Vault. |
 | The machine and UFM certificates that `nico-api` requests through Vault PKI | cert-manager `CertificateRequest` resources against `site-issuer`, selected by `use_cert_manager = true` and `use_cert_manager_ufm = true` in `[certificates]`. The installer sets both through the chart. |
 | KV seeds (`vault.kvSeeds`) for the site-wide and factory-default credentials | None. The `siteCredentials` block renders the site-wide BMC root and UEFI defaults, and the admin CLI adds the factory defaults after Core is up. Refer to [Credentials without Vault](#credentials-without-vault). |
 | The `nico-cli-client` PKI role for admin CLI client certificates | A client certificate from your own PKI, or a cert-manager `Certificate` issued by `site-issuer`. Refer to [Admin CLI credential without Vault](#admin-cli-credential-without-vault). |
@@ -735,9 +734,10 @@ With `--skip-vault`:
   (`NICO_DPF_BMC_ROOT_PASSWORD`) are unchanged; they never used Vault.
 
 Helm `--set` wins over the values files, so a `vault-nico-issuer` left at the
-top level of the Core values, in `values/rms.yaml`, or in
-`values/nico-site-agent.yaml` is overridden. Issuer references nested elsewhere
-in the Core values are not, and preflight checks for them.
+top level of the Core values, at `certificates.issuerRef` in `values/rms.yaml`,
+or in `values/nico-site-agent.yaml` is overridden. Issuer references nested
+elsewhere in the Core values or in `values/rms.yaml` are not. Preflight checks
+for them in the Core values only.
 
 ### Core values contract
 
@@ -1054,9 +1054,10 @@ Three things differ from a fresh install:
   references Vault: a Deployment in `nico-system` whose environment has
   `VAULT_ADDR` or whose pod references the Vault Secrets or ConfigMap, or a
   cert-manager `Certificate` in any namespace issued by
-  `vault-nico-issuer`, which covers Core, RMS, Flow, and the site-agent. Those
-  consumers keep working during the run, and their certificates keep renewing
-  while Vault stays unsealed.
+  `vault-nico-issuer`, which covers Core, Flow, the site-agent, and an RMS
+  Certificate that still names that issuer. Those consumers keep working
+  during the run, and their certificates keep renewing while Vault stays
+  unsealed.
   The retained sync leaves the `vault-pki-config` Job out and carries the
   live AppRole credentials and the existing `nico-vault-token` across, so it
   completes whether or not Vault is unsealed and does not need the `vault`
@@ -1073,10 +1074,11 @@ Three things differ from a fresh install:
   When preflight cannot run the probe, it warns
   `--skip-vault: could not inspect the Vault consumers (Deployments in nico-system and cert-manager Certificates); setup.sh stops before phase 5 while that query fails, because it keeps the Vault resources in nico-prereqs for any consumer that still references Vault`,
   and a failed re-probe at the end of the run keeps the resources.
-- The Certificates of Core, RMS, Flow, and the site-agent switch issuer in
-  place: cert-manager reissues each one from `site-issuer` after its
-  `issuerRef` changes, and the readiness waits in `setup.sh` can pass on the
-  previous issuance. A pod keeps serving its Vault-issued leaf until it reloads
+- The Certificates of Core, Flow, and the site-agent switch issuer in place,
+  as does an RMS Certificate that still names `vault-nico-issuer`:
+  cert-manager reissues each one from `site-issuer` after its `issuerRef`
+  changes, and the readiness waits in `setup.sh` can pass on the previous
+  issuance. A pod keeps serving its Vault-issued leaf until it reloads
   the Secret or restarts; RMS reads its TLS material at startup, so after the
   run wait until the reissued Secret has arrived, which is when
   `kubectl -n rack-manager get secret rms-api-server-certificate -o jsonpath='{.metadata.annotations.cert-manager\.io/issuer-name}'`
@@ -1922,7 +1924,7 @@ records; only that the DPUs can resolve them.
 The stock DPU agent resolves `carbide-pxe.forge` at startup. Its default API
 hostname is `carbide-api.forge`. If the `carbide-ntp.forge` lookup fails,
 the agent logs the error and continues startup. Its local DHCP server then has no NTP
-addresses from DNS. It can still advertise IPv4 addresses from `siteConfig.ntp_servers`.
+addresses from DNS. It can still advertise addresses from `siteConfig.ntp_servers`.
 
 ### TLS cert SAN coverage (paired with the DNS records above)
 
@@ -2026,7 +2028,10 @@ load it. It succeeds when the Site Agent logs that its Temporal worker started.
 `--dry-run` reports the certificate expiry and Site Manager bootstrap state
 without changing anything, and `--yes` skips the confirmation prompt. Set
 `REST_NS` to skip namespace detection, for example when more than one namespace
-runs a Site Agent. It needs `kubectl`, `curl`, `openssl`, and `python3`.
+runs a Site Agent. Set `SITE_MANAGER_CLIENT_NS` when the `nico-rest` install is
+in a different namespace from the Site Agent: the script reads the operator
+identity from there and port-forwards into it, while what it does to the Site
+Agent stays in `REST_NS`. It needs `kubectl`, `curl`, `openssl`, and `python3`.
 
 ## Teardown
 

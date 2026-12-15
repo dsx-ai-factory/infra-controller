@@ -28,8 +28,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use carbide_libmlx_model::device::identity::MlxDeviceSelector;
-use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 pub use carbide_libmlx_model::firmware::FirmwareSpec;
+use carbide_libmlx_model::firmware::{
+    DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS, DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS,
+    FirmwareDeliveryMode,
+};
 use rpc::protos::mlx_device::{
     FirmwareArtifactDigests as FirmwareArtifactDigestsPb,
     FirmwareFlasherProfile as FirmwareFlasherProfilePb, FlashOptions as FlashOptionsPb,
@@ -407,8 +410,6 @@ fn default_reset_level() -> u8 {
     DEFAULT_RESET_LEVEL
 }
 
-const DEFAULT_POST_RESET_VERIFY_RETRY_INTERVAL_SECONDS: u32 = 10;
-const DEFAULT_POST_RESET_VERIFY_TIMEOUT_SECONDS: u32 = 30 * 60;
 const MAX_POST_RESET_VERIFICATION_SECONDS: u32 = 30 * 60;
 
 /// `FlashOptions` selects post-burn phases and verification timing for `apply`.

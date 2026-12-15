@@ -73,6 +73,8 @@ impl InternalRBACRules {
         x.perm("DeleteDomain", vec![SiteAgent]);
         x.perm("FindDomain", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("CreateVpc", vec![SiteAgent, Machineatron]);
+        // Deprecated: the handler returns Unimplemented. Site Agents from earlier
+        // builds keep access so they receive that status, not PermissionDenied.
         x.perm("CancelVpcCreation", vec![SiteAgent]);
         x.perm("UpdateVpc", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ReleaseVpcInactiveVni", vec![ForgeAdminCLI, SiteAgent]);
@@ -735,6 +737,7 @@ impl InternalRBACRules {
         );
         x.perm("UpsertHostFirmwareConfig", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("DeleteHostFirmwareConfig", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm("SetFirmwareBaseline", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("CreateNicFirmwareProfile", vec![ForgeAdminCLI]);
         x.perm("FindNicFirmwareProfileIds", vec![ForgeAdminCLI]);
         x.perm("FindNicFirmwareProfilesByIds", vec![ForgeAdminCLI]);
@@ -842,6 +845,15 @@ impl InternalRBACRules {
         x.perm("TriggerMachineAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("WaiveAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("FailAttestation", vec![ForgeAdminCLI, SiteAgent]);
+        x.perm(
+            "SetAttestationStandingWaiver",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm(
+            "ClearAttestationStandingWaiver",
+            vec![ForgeAdminCLI, SiteAgent],
+        );
+        x.perm("GetMachineAttestationState", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ListAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("GetAttestation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm(
@@ -1617,6 +1629,7 @@ mod rbac_rule_tests {
             ("SetFirmwareUpdateTimeWindow", false),
             ("UpsertHostFirmwareConfig", false),
             ("DeleteHostFirmwareConfig", false),
+            ("SetFirmwareBaseline", false),
         ] {
             assert_eq!(
                 InternalRBACRules::allowed_from_static(method, std::slice::from_ref(&probe)),
@@ -1683,18 +1696,10 @@ mod rbac_rule_tests {
         let site_agent = Principal::SpiffeServiceIdentifier("elektra-site-agent".to_string());
         let unrelated_service = Principal::SpiffeServiceIdentifier("nico-dns".to_string());
 
-        // Cancellation can return an existing VPC's full configuration. Creation
-        // permission alone must not grant Machineatron that read access.
-        assert!(!InternalRBACRules::allowed_from_static(
-            "CancelVpcCreation",
-            &[Principal::SpiffeServiceIdentifier(
-                "machine-a-tron".to_string()
-            )],
-        ));
-
         // REST authorizes the caller before proxying these methods to Core as the site agent.
         for method in [
             "CancelVpcCreation",
+            "ClearAttestationStandingWaiver",
             "CreateAttestationProfile",
             "CreateCredential",
             "CreateDomain",
@@ -1711,6 +1716,7 @@ mod rbac_rule_tests {
             "GetAttestationCoverage",
             "GetAttestationProfile",
             "GetCredentialRotationStatus",
+            "GetMachineAttestationState",
             "InsertPowerShelfHealthReport",
             "InsertRackHealthReport",
             "InsertSwitchHealthReport",
@@ -1726,6 +1732,7 @@ mod rbac_rule_tests {
             "RemoveSwitchHealthReport",
             "ReplaceSku",
             "RotateCredential",
+            "SetAttestationStandingWaiver",
             "TriggerMachineAttestation",
             "UpdateAttestationProfile",
             "UpdateDomain",

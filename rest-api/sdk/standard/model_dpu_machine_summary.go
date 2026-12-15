@@ -56,7 +56,7 @@ type DpuMachineSummary struct {
 	// Physical placement of the DPU Machine within its Rack, when known
 	PlacementInRack NullablePlacementInRack `json:"placementInRack"`
 	// LLDP neighbors observed on the DPU ports, as last reported by the DPU agent. Empty when the DPU has not reported any neighbors.
-	LldpNeighbors []MachineLldpNeighbor `json:"lldpNeighbors"`
+	LldpNeighbors []MachineLldpNeighbor `json:"lldpNeighbors,omitempty"`
 }
 
 type _DpuMachineSummary DpuMachineSummary
@@ -65,7 +65,7 @@ type _DpuMachineSummary DpuMachineSummary
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewDpuMachineSummary(id string, infrastructureProviderId string, siteId string, hostMachineId string, dpuAgentVersion string, bmcInfo NullableMachineBMCInfo, dmiData NullableMachineDMIData, interfaces []DpuMachineInterface, softwareComponents []DpuMachineSoftwareComponent, health NullableMachineHealth, labels map[string]string, state string, dpuNetworkConfig NullableDpuNetworkConfig, lastRebooted NullableTime, placementInRack NullablePlacementInRack, lldpNeighbors []MachineLldpNeighbor) *DpuMachineSummary {
+func NewDpuMachineSummary(id string, infrastructureProviderId string, siteId string, hostMachineId string, dpuAgentVersion string, bmcInfo NullableMachineBMCInfo, dmiData NullableMachineDMIData, interfaces []DpuMachineInterface, softwareComponents []DpuMachineSoftwareComponent, health NullableMachineHealth, labels map[string]string, state string, dpuNetworkConfig NullableDpuNetworkConfig, lastRebooted NullableTime, placementInRack NullablePlacementInRack) *DpuMachineSummary {
 	this := DpuMachineSummary{}
 	this.Id = id
 	this.InfrastructureProviderId = infrastructureProviderId
@@ -82,7 +82,6 @@ func NewDpuMachineSummary(id string, infrastructureProviderId string, siteId str
 	this.DpuNetworkConfig = dpuNetworkConfig
 	this.LastRebooted = lastRebooted
 	this.PlacementInRack = placementInRack
-	this.LldpNeighbors = lldpNeighbors
 	return &this
 }
 
@@ -468,26 +467,34 @@ func (o *DpuMachineSummary) SetPlacementInRack(v PlacementInRack) {
 	o.PlacementInRack.Set(&v)
 }
 
-// GetLldpNeighbors returns the LldpNeighbors field value
+// GetLldpNeighbors returns the LldpNeighbors field value if set, zero value otherwise.
 func (o *DpuMachineSummary) GetLldpNeighbors() []MachineLldpNeighbor {
-	if o == nil {
+	if o == nil || IsNil(o.LldpNeighbors) {
 		var ret []MachineLldpNeighbor
 		return ret
 	}
-
 	return o.LldpNeighbors
 }
 
-// GetLldpNeighborsOk returns a tuple with the LldpNeighbors field value
+// GetLldpNeighborsOk returns a tuple with the LldpNeighbors field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *DpuMachineSummary) GetLldpNeighborsOk() ([]MachineLldpNeighbor, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.LldpNeighbors) {
 		return nil, false
 	}
 	return o.LldpNeighbors, true
 }
 
-// SetLldpNeighbors sets field value
+// HasLldpNeighbors returns a boolean if a field has been set.
+func (o *DpuMachineSummary) HasLldpNeighbors() bool {
+	if o != nil && !IsNil(o.LldpNeighbors) {
+		return true
+	}
+
+	return false
+}
+
+// SetLldpNeighbors gets a reference to the given []MachineLldpNeighbor and assigns it to the LldpNeighbors field.
 func (o *DpuMachineSummary) SetLldpNeighbors(v []MachineLldpNeighbor) {
 	o.LldpNeighbors = v
 }
@@ -517,14 +524,28 @@ func (o DpuMachineSummary) ToMap() (map[string]interface{}, error) {
 	toSerialize["dpuNetworkConfig"] = o.DpuNetworkConfig.Get()
 	toSerialize["lastRebooted"] = o.LastRebooted.Get()
 	toSerialize["placementInRack"] = o.PlacementInRack.Get()
-	toSerialize["lldpNeighbors"] = o.LldpNeighbors
+	if !IsNil(o.LldpNeighbors) {
+		toSerialize["lldpNeighbors"] = o.LldpNeighbors
+	}
 	return toSerialize, nil
 }
 
 func (o *DpuMachineSummary) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varDpuMachineSummary := _DpuMachineSummary{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varDpuMachineSummary)
+
+	if err != nil {
+		return err
+	}
+
+	*o = DpuMachineSummary(varDpuMachineSummary)
+
+	return err
+}
+
+func (o *DpuMachineSummary) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"infrastructureProviderId",
@@ -533,15 +554,15 @@ func (o *DpuMachineSummary) UnmarshalJSON(data []byte) (err error) {
 		"dpuAgentVersion",
 		"labels",
 		"state",
-		"lldpNeighbors",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into DpuMachineSummary")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -575,17 +596,13 @@ func (o *DpuMachineSummary) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varDpuMachineSummary := _DpuMachineSummary{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varDpuMachineSummary)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varDpuMachineSummary)
 	if err != nil {
 		return err
 	}
 
 	*o = DpuMachineSummary(varDpuMachineSummary)
-
-	return err
+	return nil
 }
 
 type NullableDpuMachineSummary struct {

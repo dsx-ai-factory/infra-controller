@@ -11,33 +11,19 @@ report with a given config.
 
 ```text
 nico-admin-cli attestation measured-boot report create
-[--extended] [--sort-by] [-h|--help]
-<MACHINE_ID> <VALUES>
+[--extended] [-h|--help] <MACHINE_ID> <VALUES>
 ```
 
 ## DESCRIPTION
 
-Create a new report with a given config.
+Create a measurement report. In JSON and YAML, --extended adds value_id,
+report_id, and the creation timestamp (ts) to each report value.
 
 ## OPTIONS
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

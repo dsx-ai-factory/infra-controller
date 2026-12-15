@@ -421,13 +421,6 @@ func (uvrph UpdateVPCRoutingProfileHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
-	if vpc.Status == cdbm.VpcStatusPending {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation is pending; routing mutations are blocked", nil)
-	}
-	if vpc.CreationRejectedAt != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation has stopped; routing mutations are blocked", nil)
-	}
-
 	// Next, bind and validate the destination profile and optional VNI.
 	var req model.APIVpcRoutingProfileUpdateRequest
 	err := c.Bind(&req)
@@ -510,13 +503,6 @@ func (rvivh ReleaseVPCInactiveVniHandler) Handle(c echo.Context) error {
 	vpc, stc, apiErr := rvivh.authorize(ctx, logger, org, user, c.Param("id"))
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
-	}
-
-	if vpc.Status == cdbm.VpcStatusPending {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation is pending; routing mutations are blocked", nil)
-	}
-	if vpc.CreationRejectedAt != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusConflict, "VPC creation has stopped; routing mutations are blocked", nil)
 	}
 
 	// Next, bind and validate the operator's original version and exact inactive VNI.

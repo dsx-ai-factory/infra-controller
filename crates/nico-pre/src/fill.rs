@@ -1941,6 +1941,49 @@ mod tests {
         }
     }
 
+    /// A file whose `controlPlaneOob` is a list of several segments is refreshed with its
+    /// entries intact, and the fresh template it is carried into keeps them too.
+    #[test]
+    fn a_control_plane_oob_list_survives_a_refresh_and_a_carry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("site-def.yaml");
+        let example = include_str!("../examples/site-def.yaml");
+        let listed = example.replacen(
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]",
+            1,
+        );
+        assert_ne!(listed, example, "splice target missing");
+        std::fs::write(&path, &listed).unwrap();
+        // Everything is answered already: the refresh asks nothing and leaves the list as written.
+        let mut out = Vec::new();
+        let code = run(
+            &path,
+            Register::builtin(),
+            100,
+            &mut Cursor::new("q\n"),
+            &mut out,
+        )
+        .unwrap();
+        let printed = String::from_utf8(out).unwrap();
+        assert_eq!(code, ExitCode::Pass, "{printed}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            saved.contains("10.10.248.48/28") && saved.contains("10.10.249.48/28"),
+            "{saved}"
+        );
+        let sd = crate::sitedef::parse(&saved).expect("the refreshed file still parses");
+        assert_eq!(sd.network.segments.control_plane_oob.len(), 2);
+
+        // Carried into a fresh template, the list stays a list.
+        let existing: serde_yaml::Value = serde_yaml::from_str(&listed).expect("yaml");
+        let decisions = crate::sitedef::parse(&listed).expect("parses").decisions;
+        let carried =
+            crate::sitedef_template::site_def(Some(&existing), &decisions, Register::builtin());
+        let sd = crate::sitedef::parse(&carried).expect("the carried template parses");
+        assert_eq!(sd.network.segments.control_plane_oob.len(), 2);
+    }
+
     /// A whole pass on a fresh file: the template is written, the answers land, the file
     /// is saved, and validation is left to `validate`.
     #[test]

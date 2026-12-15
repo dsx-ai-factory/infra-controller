@@ -2975,8 +2975,13 @@ fn not_setup_sh(cmd: &SetupCommand) -> Outcome {
     }
 }
 
-/// `setup.sh`'s defaults for the Argo CD helm repository URLs, when the variables are unset.
-const DPF_HELM_REPO_DEFAULTS: [(&str, &str); 3] = [
+/// `setup.sh`'s default for the DPF operator image repository (`${NICO_DPF_IMAGE_REPO:-...}`),
+/// used when the variable is unset or empty.
+pub(in crate::checklists) const DPF_IMAGE_REPO_DEFAULT: &str = "nvcr.io/nvidia/doca/dpf-system";
+
+/// `setup.sh`'s defaults for the Argo CD helm repository URLs, when the variables are unset or
+/// empty (`${VAR:-...}`).
+pub(in crate::checklists) const DPF_HELM_REPO_DEFAULTS: [(&str, &str); 3] = [
     (
         "NICO_DPF_HELM_REPO_CARBIDE",
         "https://helm.ngc.nvidia.com/0837451325059433/carbide-dev",
@@ -5891,14 +5896,19 @@ fn prefixes(ctx: &Ctx) -> eyre::Result<Outcome> {
     // at the same prefix is another network over the segment, an overlap like a wider one;
     // no table declares the BMC or control-plane OOB segments.
     let segs = &ctx.sd.network.segments;
-    let mut planned: Vec<(String, IpNet, &[&str])> = vec![
-        ("segments.admin".to_string(), segs.admin.prefix, &["admin"]),
-        (
-            "segments.controlPlaneOob".to_string(),
-            segs.control_plane_oob.prefix,
-            &[],
-        ),
-    ];
+    let mut planned: Vec<(String, IpNet, &[&str])> =
+        vec![("segments.admin".to_string(), segs.admin.prefix, &["admin"])];
+    planned.extend(
+        segs.control_plane_oob_labelled()
+            .into_iter()
+            .map(|(suffix, o)| {
+                (
+                    format!("segments.controlPlaneOob{suffix}"),
+                    o.prefix,
+                    &[][..],
+                )
+            }),
+    );
     planned.extend(segs.managed_host_bmc.iter().map(|s| {
         (
             format!("segments.managedHostBmc[{}]", s.switch_name),
@@ -8908,10 +8918,12 @@ fn toml_rules(ctx: &Ctx) -> eyre::Result<Outcome> {
         .filter_map(toml::Value::as_str)
         .filter_map(|s| s.parse().ok())
         .collect();
-    let mut required: Vec<(String, IpNet)> = vec![(
-        "controlPlaneOob".to_string(),
-        n.segments.control_plane_oob.prefix,
-    )];
+    let mut required: Vec<(String, IpNet)> = n
+        .segments
+        .control_plane_oob_labelled()
+        .into_iter()
+        .map(|(suffix, o)| (format!("controlPlaneOob{suffix}"), o.prefix))
+        .collect();
     required.extend(
         n.segments
             .managed_host_bmc
@@ -10700,6 +10712,35 @@ mod rules_tests {
                 Case {
                     name: "a deny prefix listed as many small pieces still covers the segment",
                     splices: &[(CORE, "\"10.10.250.128/25\"", QUARTERS_OF_250_128)],
+                    want: |o| !matches!(o, Outcome::Fail { .. }),
+                    observed_has: &[],
+                },
+                Case {
+                    name: "a second control-plane OOB segment the deny prefixes lack fails naming it",
+                    splices: &[(
+                        "site-def.yaml",
+                        "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+                        "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]",
+                    )],
+                    want: |o| matches!(o, Outcome::Fail { .. }),
+                    observed_has: &[
+                        "deny_prefixes lacks the controlPlaneOob[10.10.249.48/28] prefix 10.10.249.48/28",
+                    ],
+                },
+                Case {
+                    name: "a second control-plane OOB segment the deny prefixes cover passes",
+                    splices: &[
+                        (
+                            "site-def.yaml",
+                            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }]",
+                            "controlPlaneOob: [{ prefix: 10.10.248.48/28, gateway: 10.10.248.62, mtu: 1500 }, { prefix: 10.10.249.48/28, gateway: 10.10.249.62, mtu: 1500 }]",
+                        ),
+                        (
+                            CORE,
+                            "\"10.10.248.48/28\"",
+                            "\"10.10.248.48/28\", \"10.10.249.48/28\"",
+                        ),
+                    ],
                     want: |o| !matches!(o, Outcome::Fail { .. }),
                     observed_has: &[],
                 },

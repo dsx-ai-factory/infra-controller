@@ -280,6 +280,10 @@ where
     async fn infinite_boot_enabled(&self, cx: &OpCx<'_, B>) -> Result<Option<bool>, PlatformError> {
         cx.bios_attribute_holds(INFINITE_BOOT).await
     }
+
+    async fn enable_infinite_boot(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        dell::stage_bios_attributes(cx, &INFINITE_BOOT.to_map()).await
+    }
 }
 
 #[cfg(test)]

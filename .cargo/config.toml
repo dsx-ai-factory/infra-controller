@@ -24,6 +24,8 @@ rustflags = [
   "warnings",
   "-D",
   "unreachable-pub",
+  "-D",
+  "clippy::fallible_impl_from",
   "--cfg",
   "tokio_unstable",
   "-A",
