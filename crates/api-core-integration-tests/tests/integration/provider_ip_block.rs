@@ -81,7 +81,8 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
     let tenant = "allocation-owner";
     self::tenant(api, tenant).await;
     let source = source(api, "10.22.0.0/24").await;
-    let request = allocation(tenant, &source, Value::PrefixLength(25));
+    let mut request = allocation(tenant, &source, Value::PrefixLength(25));
+    request.grants[0].constraint_type = pb::ProviderIpConstraintType::OnDemand.into();
     let spec = request.grants[0].clone();
     let grant = spec.id.clone().unwrap();
     let constraint = spec.constraint_id.clone().unwrap();
@@ -114,6 +115,33 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
         .await
         .unwrap()
         .into_inner();
+    let mut conflicting = request.clone();
+    conflicting.grants[0].constraint_type = pb::ProviderIpConstraintType::Preemptible.into();
+    assert_eq!(
+        api.create_provider_ip_allocation(Request::new(conflicting))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition
+    );
+    // An older client may retry without the classification. Preserve the recorded type.
+    let mut old_client = request.clone();
+    old_client.grants[0].constraint_type = pb::ProviderIpConstraintType::Unspecified.into();
+    let old_retry = api
+        .create_provider_ip_allocation(Request::new(old_client))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(old_retry, first);
+    let mut unknown = request.clone();
+    unknown.grants[0].constraint_type = 99;
+    assert_eq!(
+        api.create_provider_ip_allocation(Request::new(unknown))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument
+    );
     let retry = api
         .create_provider_ip_allocation(Request::new(request))
         .await
@@ -139,6 +167,10 @@ async fn provider_ip_allocation_recovers_identity_and_retries_atomically(pool: s
     assert_eq!(block.allocation_id.as_ref(), Some(&allocation));
     assert_eq!(block.tenant_organization_id.as_deref(), Some(tenant));
     assert_eq!(block.prefix, "10.22.0.0/25");
+    assert_eq!(
+        block.constraint_type(),
+        pb::ProviderIpConstraintType::OnDemand
+    );
 }
 
 #[sqlx_test]
@@ -737,6 +769,20 @@ async fn import_adopts_a_legacy_vpc_prefix_only_for_its_owner(pool: PgPool) {
             .unwrap()
             .into_inner(),
         restored
+    );
+    let mut typed = pb::ImportProviderIpAllocationsRequest {
+        allocations: vec![leaf.clone()],
+    };
+    typed.allocations[0].grants[0].constraint_type =
+        pb::ProviderIpConstraintType::Preemptible.into();
+    let completed = api
+        .import_provider_ip_allocations(Request::new(typed))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        completed.blocks[0].constraint_type(),
+        pb::ProviderIpConstraintType::Preemptible
     );
     let grant = restored
         .blocks

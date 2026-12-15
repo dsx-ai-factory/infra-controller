@@ -19,6 +19,18 @@ pub enum ProviderIpRoutingType {
     Public,
 }
 
+/// Classification of an IP Allocation Constraint in REST.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, sqlx::Type)]
+#[sqlx(type_name = "provider_ip_constraint_type", rename_all = "snake_case")]
+pub enum ProviderIpConstraintType {
+    /// Reserved capacity.
+    Reserved,
+    /// On-demand capacity.
+    OnDemand,
+    /// Preemptible capacity.
+    Preemptible,
+}
+
 /// A persisted provider source or tenant grant, with its root resolved for admission.
 #[derive(Debug, sqlx::FromRow)]
 pub struct ProviderIpBlock {
@@ -42,6 +54,8 @@ pub struct ProviderIpBlock {
     pub allocation_id: Option<Uuid>,
     /// IP constraint that issued this grant within the Allocation.
     pub allocation_constraint_id: Option<Uuid>,
+    /// Absent on sources and grants from clients that omitted the type.
+    pub constraint_type: Option<ProviderIpConstraintType>,
 }
 
 /// Requested method of choosing a CIDR inside a parent block.
@@ -62,6 +76,8 @@ pub struct GrantRequest {
     pub source_id: Uuid,
     /// Stable identity of the Allocation constraint.
     pub constraint_id: Uuid,
+    /// Classification supplied by the caller, when known.
+    pub constraint_type: Option<ProviderIpConstraintType>,
     /// CIDR or prefix length requested from the source.
     pub selection: PrefixSelection,
     /// Existing REST-funded Subnets to associate during import.

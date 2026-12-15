@@ -13550,6 +13550,14 @@ enum ProviderIpRoutingType {
   PROVIDER_IP_ROUTING_TYPE_PUBLIC = 2;
 }
 
+// The REST Allocation Constraint classification. This does not affect CIDR selection.
+enum ProviderIpConstraintType {
+  PROVIDER_IP_CONSTRAINT_TYPE_UNSPECIFIED = 0;
+  PROVIDER_IP_CONSTRAINT_TYPE_RESERVED = 1;
+  PROVIDER_IP_CONSTRAINT_TYPE_ON_DEMAND = 2;
+  PROVIDER_IP_CONSTRAINT_TYPE_PREEMPTIBLE = 3;
+}
+
 // A provider source or tenant grant with its stable inventory identity and CIDR.
 message ProviderIpBlock {
   common.UUID id = 1;
@@ -13562,6 +13570,8 @@ message ProviderIpBlock {
   optional string tenant_organization_id = 6;
   common.UUID allocation_id = 7;
   common.UUID constraint_id = 8;
+  // Unspecified for sources and grants created by clients that omitted the type.
+  ProviderIpConstraintType constraint_type = 9;
 }
 
 message RegisterProviderIpSourceRequest {
@@ -13600,6 +13610,8 @@ message ProviderIpGrantRequest {
   // by this grant in REST. Their tenant and CIDR must match this grant.
   repeated common.NetworkSegmentId existing_subnet_ids = 5;
   repeated common.VpcPrefixId existing_vpc_prefix_ids = 6;
+  // Import can supply a previously unknown type. Once known, it is immutable.
+  ProviderIpConstraintType constraint_type = 7;
 }
 
 message CreateProviderIpAllocationRequest {

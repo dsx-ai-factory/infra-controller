@@ -8,7 +8,8 @@ use db::provider_ip_block as blocks;
 use ipnetwork::IpNetwork;
 use itertools::Itertools;
 use model::provider_ip_block::{
-    AllocationRequest, GrantRequest, PrefixSelection, ProviderIpBlock, ProviderIpRoutingType,
+    AllocationRequest, GrantRequest, PrefixSelection, ProviderIpBlock, ProviderIpConstraintType,
+    ProviderIpRoutingType,
 };
 use tonic::{Request, Response, Status};
 use uuid::Uuid;
@@ -80,6 +81,15 @@ fn to_rpc(b: ProviderIpBlock) -> rpc::ProviderIpBlock {
         tenant_organization_id: b.tenant_organization_id,
         allocation_id: b.allocation_id.map(proto_id),
         constraint_id: b.allocation_constraint_id.map(proto_id),
+        constraint_type: match b.constraint_type {
+            None => rpc::ProviderIpConstraintType::Unspecified,
+            Some(ProviderIpConstraintType::Reserved) => rpc::ProviderIpConstraintType::Reserved,
+            Some(ProviderIpConstraintType::OnDemand) => rpc::ProviderIpConstraintType::OnDemand,
+            Some(ProviderIpConstraintType::Preemptible) => {
+                rpc::ProviderIpConstraintType::Preemptible
+            }
+        }
+        .into(),
     }
 }
 
@@ -207,6 +217,24 @@ fn parse_allocation(r: rpc::CreateProviderIpAllocationRequest) -> CarbideResult<
             id: required_uuid(g.id, "grant ID")?,
             source_id,
             constraint_id: required_uuid(g.constraint_id, "constraint ID")?,
+            constraint_type: match rpc::ProviderIpConstraintType::try_from(g.constraint_type) {
+                Ok(rpc::ProviderIpConstraintType::Unspecified) => None,
+                Ok(rpc::ProviderIpConstraintType::Reserved) => {
+                    Some(ProviderIpConstraintType::Reserved)
+                }
+                Ok(rpc::ProviderIpConstraintType::OnDemand) => {
+                    Some(ProviderIpConstraintType::OnDemand)
+                }
+                Ok(rpc::ProviderIpConstraintType::Preemptible) => {
+                    Some(ProviderIpConstraintType::Preemptible)
+                }
+                Err(_) => {
+                    return Err(CarbideError::InvalidArgument(format!(
+                        "unknown provider IP constraint type {}",
+                        g.constraint_type
+                    )));
+                }
+            },
             selection: selection(g.selection)?,
             existing_subnet_ids: g.existing_subnet_ids,
             existing_vpc_prefix_ids: g.existing_vpc_prefix_ids,

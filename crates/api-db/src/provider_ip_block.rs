@@ -51,7 +51,7 @@ pub async fn find_by_ids(
     ids: &[Uuid],
 ) -> DatabaseResult<Vec<ProviderIpBlock>> {
     let sql = "SELECT b.id, b.prefix, root.routing_type, root.prefix AS root_prefix, root.site_prefix_id AS root_site_prefix_id,
-        b.site_prefix_id, b.parent_id, b.tenant_organization_id, b.allocation_id, b.allocation_constraint_id
+        b.site_prefix_id, b.parent_id, b.tenant_organization_id, b.allocation_id, b.allocation_constraint_id, b.constraint_type
         FROM provider_ip_blocks b JOIN provider_ip_blocks root ON root.parent_id IS NULL AND b.prefix <<= root.prefix
         WHERE b.id = ANY($1) ORDER BY b.id";
     sqlx::query_as(sql)
@@ -358,8 +358,8 @@ async fn create_grant(
     let mut used = child_prefixes(&mut *conn, source.id, None).await?;
     used.extend(occupied_prefixes(&mut *conn, source.prefix, admission, &[]).await?);
     let prefix = select(source.prefix, request.selection, used)?;
-    let sql = "INSERT INTO provider_ip_blocks (id, parent_id, parent_prefix, prefix, allocation_id, allocation_constraint_id, tenant_organization_id)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)";
+    let sql = "INSERT INTO provider_ip_blocks (id, parent_id, parent_prefix, prefix, allocation_id, allocation_constraint_id, tenant_organization_id, constraint_type)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)";
     sqlx::query(sql)
         .bind(request.id)
         .bind(source.id)
@@ -368,6 +368,7 @@ async fn create_grant(
         .bind(allocation)
         .bind(request.constraint_id)
         .bind(tenant)
+        .bind(request.constraint_type)
         .execute(&mut *conn)
         .await
         .map_err(|e| write_error(sql, request.id, e))?;
@@ -445,13 +446,16 @@ async fn persist_allocation(
     let grants = &request.grants;
     let ids = find_ids(&mut *conn, None, Some(allocation), None, None).await?;
     if !ids.is_empty() {
-        let existing = find_by_ids(&mut *conn, &ids).await?;
+        let mut existing = find_by_ids(&mut *conn, &ids).await?;
         if existing.len() != grants.len()
             || !grants.iter().all(|r| {
                 existing.iter().any(|b| {
                     b.id == r.id
                         && b.parent_id == Some(r.source_id)
                         && b.allocation_constraint_id == Some(r.constraint_id)
+                        && (r.constraint_type.is_none()
+                            || b.constraint_type == r.constraint_type
+                            || (admission == Admission::Retained && b.constraint_type.is_none()))
                         && b.tenant_organization_id.as_deref() == Some(tenant)
                         && match r.selection {
                             PrefixSelection::Length(n) => n == b.prefix.prefix(),
@@ -464,6 +468,24 @@ async fn persist_allocation(
                 kind: "provider IP allocation",
                 id: allocation.to_string(),
             });
+        }
+        // An exact import can complete a grant written before types were recorded.
+        for row in &mut existing {
+            if row.constraint_type.is_none()
+                && let Some(ty) = grants
+                    .iter()
+                    .find(|r| r.id == row.id)
+                    .and_then(|r| r.constraint_type)
+            {
+                let sql = "UPDATE provider_ip_blocks SET constraint_type = $2 WHERE id = $1";
+                sqlx::query(sql)
+                    .bind(row.id)
+                    .bind(ty)
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| DatabaseError::query(sql, e))?;
+                row.constraint_type = Some(ty);
+            }
         }
         return Ok(existing);
     }
