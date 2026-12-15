@@ -30,7 +30,10 @@ The domain is created only when no domain exists yet, and most sites use a singl
 
 - Segments seeded from the config (`[networks.*]`) inherit the site domain automatically.
 - Segments created later through the API or CLI name their subdomain explicitly: `nico-admin-cli network-segment create ... --subdomain-id <domain-id>` (required for `host-inband` segments; list domains with `nicocli dns-domain list --site-id <site-id>`).
-- A segment with no subdomain produces no DNS at all: its interfaces and instances have no zone to live in.
+- A segment with no subdomain publishes no instance records. FNN segments
+  generated from VPC Prefixes are created without a subdomain, so their tenant
+  addresses have no instance A/AAAA/PTR records. A host's admin/BMC records are
+  separate and do not establish DNS publication for those tenant addresses.
 
 Create, list, get, update, and delete domains through the REST API. The calls require the Provider Admin role:
 

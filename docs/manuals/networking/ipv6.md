@@ -26,7 +26,7 @@ prerequisites still apply, including validation on your deployed fabric and HBN.
 | Flat / zero-DPU | IPv6 allocation on physical `HostInband` segments, including dual-stack | Operator supplies fabric routing, RA/default route, reachability and isolation; site Kea serves DHCPv6 |
 | ETV | Outside IPv6 support scope | Do not provision IPv6 ETV Subnets or carry incompatible IPv6 segments through a virtualization-type change |
 | FNN underlay | IPv6 loopbacks, IPv6-unicast routes and host-route leaks | Retain IPv4 router IDs, loopbacks and VXLAN tunnel endpoints; fabric return routes are required |
-| DNS | Inventory-derived AAAA and unambiguous PTR answers; IPv6 DNS transport when configured | Live forward domain, recorded address, reachable DNS listeners and resolver forwarding |
+| DNS | Inventory-derived AAAA and unambiguous PTR answers; IPv6 DNS transport when configured | Live forward domain and recorded address; VPC-prefix-generated tenant segments have no subdomain and publish no instance records |
 | Resolver delivery | DPU DHCPv6 option 23 and routed FNN RA RDNSS; site Kea option 23 | IPv6 recursive resolver must be present and reachable; guest selects between DNS sources |
 | Core dependencies | IPv6 literals and DNS names for PostgreSQL, Vault and OpenTelemetry | Configure reachable listeners, TLS and actual service operations; DNS resolution alone is insufficient |
 | NTP | Core accepts IPv4 and IPv6 site NTP servers; DPU-local DHCPv6 option 56 | Site Kea6 uses its separate `dhcp.v6NtpServers` value; BMC IPv6 acceptance depends on firmware |
@@ -70,7 +70,11 @@ both UDP and TCP from the managed network before advertising the resolver.
 For physical OOB or Flat clients, enable the separate, opt-in site DHCPv6
 workload following [Deploy DHCPv6](../../provisioning/dhcpv6-deployment.md).
 Configure relay routing, a stable site-unique server identifier, known client
-MACs, and the documented relay link-address selection. The DPU-local tenant
+MACs, and the documented relay link-address selection. The relay must supply a
+usable Ethernet MAC in option 79, or the client must use an Ethernet DUID-LL or
+DUID-LLT. DUID-EN/UUID clients without usable option 79 are dropped before Core
+discovery. A valid client DUID is required even when option 79 supplies the MAC.
+The DPU-local tenant
 DHCPv6 path receives preallocated bindings from Core and does not require
 turning on the site Kea6 workload.
 
@@ -92,6 +96,9 @@ Create the VPC with `POST /vpc`. Supply the selected Site ID:
   "slaacEnabled": false
 }
 ```
+
+Wait for the VPC to become `Ready` before creating VPC Prefixes; the prefix
+request returns HTTP 400 while the VPC is not ready.
 
 Have a Ready IPv4 IP Block and a Ready IPv6 IP Block allocated to the tenant at
 the same Site. Create one VPC Prefix from each using `POST /vpc-prefix`.
@@ -148,17 +155,29 @@ instance's reported address, and verify the IPv6 return path from the peer.
 
 ### 4. Verify DNS and lifecycle behavior
 
-Query the managed name for A and AAAA records, and query the assigned IPv6
-address for PTR through the recursive resolver. Check authoritative answers
-against `nico-dns` when diagnosing missing records. Verify both IPv6 UDP and TCP
-DNS transport; receiving an AAAA answer over IPv4 proves record content only.
-See [Reverse DNS](#reverse-dns) for publication and forwarding requirements.
+The VPC-prefix-generated tenant segments in this walkthrough have no DNS
+subdomain. NICo therefore publishes no instance A, AAAA or PTR records for these
+tenant addresses. A host's managed name can resolve to its **admin** address;
+that answer does not verify tenant-address publication. If workloads need names
+for these tenant addresses, arrange them through your organization's DNS
+workflow separately; the requests above do not create those records.
+
+Verify the guest can resolve an existing service name through the recursive
+resolver. To check NICo's own AAAA/PTR publication, use a recorded physical
+primary-interface or BMC IPv6 address with a live forward domain, and compare
+the returned address with that interface's inventory. Check authoritative
+answers against `nico-dns` when diagnosing missing records. Verify IPv6 DNS
+transport over both UDP and TCP; an AAAA answer over IPv4 proves record content
+only. See [Reverse DNS](#reverse-dns) for forwarding and publication conditions.
 
 Before adopting the setup for workloads, reboot a representative guest and
 verify reacquisition, default routing, DNS and reachability. After releasing
 the instance through the supported instance-deletion workflow, verify its
-address ownership and DNS records disappear after applicable cache lifetimes.
-Check DPU convergence and RA withdrawal or expiry as well. Release instances
+tenant address ownership is released. Physical host/BMC DNS records belong to
+managed inventory and can remain after a tenant instance is deleted. DNS cleanup
+checks apply only to records owned by the resource being removed, allowing for
+applicable cache lifetimes. Check DPU convergence and RA withdrawal or expiry
+as well. Release instances
 before deleting their VPC Prefixes and VPC; do not remove a prefix underneath
 an active interface.
 
@@ -215,11 +234,15 @@ do not create an overlapping replacement segment.
 ## Reverse DNS
 
 NICo publishes IPv6 PTR answers from recorded addresses with a single owner and
-a live forward domain. An overlay instance address points to its instance name;
-physical host/BMC addresses point to the host naming strategy's name. A
+a live forward domain. An overlay instance address whose segment has a DNS
+subdomain points to its instance name; physical host/BMC addresses point to the
+host naming strategy's name. A
 `host_inband` instance shares the host interface's ownership rather than
 publishing a second instance record. A segment without a subdomain publishes
-no names, and overlapping ownership suppresses PTR answers.
+no instance names, and overlapping ownership suppresses PTR answers. The FNN
+VPC-prefix allocator creates tenant segments without a subdomain, including for
+the REST walkthrough above, so those tenant addresses have no instance PTR or
+forward records. This differs from the managed host's admin/BMC records.
 
 IPv6 reverse names use reversed hexadecimal nibbles under `ip6.arpa`.
 NICo creates stored reverse zones for nonzero prefix lengths divisible by four,
@@ -276,7 +299,8 @@ IPv6 NTP records until all agents support the configured list.
 
 Before rollout, qualify the intended HBN/fabric, OS and firmware together:
 RA flags and default route, DHCPv6 assignment and renewals, resolver membership
-and reachability, AAAA/PTR answers, bidirectional traffic, reboot/reprovisioning,
+and reachability, AAAA/PTR answers for DNS-publishing addresses, bidirectional
+traffic, reboot/reprovisioning,
 and release cleanup. Capture the component revisions and observed results.
 The broader [IPv6 DNS and documentation tracker](https://github.com/dsx-ai-factory/infra-controller/issues/2417)
 is planning context; implementation and deployed behavior take precedence over
