@@ -44765,9 +44765,15 @@ type ExpectedMachineRequest struct {
 	BmcMacAddress string                 `protobuf:"bytes,1,opt,name=bmc_mac_address,json=bmcMacAddress,proto3" json:"bmc_mac_address,omitempty"`
 	// Optional unique identifier for selecting an expected machine.
 	// If provided, server will use this to select the record.
-	Id            *UUID `protobuf:"bytes,2,opt,name=id,proto3,oneof" json:"id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Id *UUID `protobuf:"bytes,2,opt,name=id,proto3,oneof" json:"id,omitempty"`
+	// For DeleteExpectedMachine only: skip checking for a machine-owned
+	// interface with this BMC MAC or an explored endpoint at an address
+	// currently assigned to an interface with this MAC.
+	// Internal RBAC allows the admin CLI and Site Agent roles to call this
+	// RPC. REST sets the flag only for a Provider Admin of the Site.
+	AllowDeleteWithActualInventory bool `protobuf:"varint,3,opt,name=allow_delete_with_actual_inventory,json=allowDeleteWithActualInventory,proto3" json:"allow_delete_with_actual_inventory,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *ExpectedMachineRequest) Reset() {
@@ -44814,11 +44820,24 @@ func (x *ExpectedMachineRequest) GetId() *UUID {
 	return nil
 }
 
+func (x *ExpectedMachineRequest) GetAllowDeleteWithActualInventory() bool {
+	if x != nil {
+		return x.AllowDeleteWithActualInventory
+	}
+	return false
+}
+
 type ExpectedMachineList struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	ExpectedMachines []*ExpectedMachine     `protobuf:"bytes,1,rep,name=expected_machines,json=expectedMachines,proto3" json:"expected_machines,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// For ReplaceAllExpectedMachines only: skip checking omitted BMC MACs for
+	// machine-owned interfaces or explored endpoints at addresses currently
+	// assigned to interfaces with those MACs.
+	// Internal RBAC allows the admin CLI and Site Agent roles to call this
+	// RPC. REST sets the flag only for a Provider Admin of the Site.
+	AllowDeleteWithActualInventory bool `protobuf:"varint,2,opt,name=allow_delete_with_actual_inventory,json=allowDeleteWithActualInventory,proto3" json:"allow_delete_with_actual_inventory,omitempty"`
+	unknownFields                  protoimpl.UnknownFields
+	sizeCache                      protoimpl.SizeCache
 }
 
 func (x *ExpectedMachineList) Reset() {
@@ -44856,6 +44875,13 @@ func (x *ExpectedMachineList) GetExpectedMachines() []*ExpectedMachine {
 		return x.ExpectedMachines
 	}
 	return nil
+}
+
+func (x *ExpectedMachineList) GetAllowDeleteWithActualInventory() bool {
+	if x != nil {
+		return x.AllowDeleteWithActualInventory
+	}
+	return false
 }
 
 type LinkedExpectedMachineList struct {
@@ -89918,13 +89944,15 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\b_slot_idB\v\n" +
 	"\t_tray_idxB\n" +
 	"\n" +
-	"\b_host_id\"j\n" +
+	"\b_host_id\"\xb6\x01\n" +
 	"\x16ExpectedMachineRequest\x12&\n" +
 	"\x0fbmc_mac_address\x18\x01 \x01(\tR\rbmcMacAddress\x12!\n" +
-	"\x02id\x18\x02 \x01(\v2\f.common.UUIDH\x00R\x02id\x88\x01\x01B\x05\n" +
-	"\x03_id\"Z\n" +
+	"\x02id\x18\x02 \x01(\v2\f.common.UUIDH\x00R\x02id\x88\x01\x01\x12J\n" +
+	"\"allow_delete_with_actual_inventory\x18\x03 \x01(\bR\x1eallowDeleteWithActualInventoryB\x05\n" +
+	"\x03_id\"\xa6\x01\n" +
 	"\x13ExpectedMachineList\x12C\n" +
-	"\x11expected_machines\x18\x01 \x03(\v2\x16.forge.ExpectedMachineR\x10expectedMachines\"f\n" +
+	"\x11expected_machines\x18\x01 \x03(\v2\x16.forge.ExpectedMachineR\x10expectedMachines\x12J\n" +
+	"\"allow_delete_with_actual_inventory\x18\x02 \x01(\bR\x1eallowDeleteWithActualInventory\"f\n" +
 	"\x19LinkedExpectedMachineList\x12I\n" +
 	"\x11expected_machines\x18\x01 \x03(\v2\x1c.forge.LinkedExpectedMachineR\x10expectedMachines\"\xac\x03\n" +
 	"\x15LinkedExpectedMachine\x122\n" +

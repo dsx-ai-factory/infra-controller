@@ -5402,13 +5402,24 @@ paths:
       summary: Replace all Expected Machines
       operationId: replace-all-expected-machine
       description: |-
-        Replace the complete Expected Machine set for one Site. Entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
+        Replace the complete Expected Machine set for one Site. On success, entries omitted from the request are deleted, and entries in the request are created with new REST IDs. The `expectedMachines` array may be empty to clear the Site's set.
 
         For a BMC MAC retained in the replacement set, stored DPU loopbacks are preserved unless its `interfaces` include a `DpuLoopback` declaration (including one whose omitted role is preserved), or its `replaceDpuLoopbacks` is true. Either case replaces the complete loopback subset. Physical interfaces are always replaced; omitted or empty `interfaces` clears the physical subset.
 
         Every entry must use the top-level `siteId`. BMC MAC addresses and chassis serial numbers must be unique within the replacement set. Referenced SKUs must exist at the Site.
 
         Org must have an Infrastructure Provider entity and the caller must have Provider Admin access, or the caller must be a Tenant Admin with effective `TargetedInstanceCreation` access to the Site.
+      parameters:
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       requestBody:
         required: true
         content:
@@ -5425,12 +5436,24 @@ paths:
                 items:
                   $ref: '#/components/schemas/ExpectedMachine'
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete replacement is rejected before mutation because it would also replace pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: >-
+            The entire replacement is rejected without changing the expected inventory.
+            When the removal guard applies, an omitted BMC MAC can block removal if a machine
+            owns an interface with that MAC or an explored endpoint exists at an address
+            currently assigned to such an interface.
+            In that case the response lists up to 10 blocking BMC MACs and gives the total count
+            if there are more. Other failed preconditions, such as a DPU loopback reservation
+            conflict, also reject the entire replacement.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
     delete:
@@ -5450,16 +5473,35 @@ paths:
           in: query
           required: true
           description: ID of the Site whose Expected Machines should be deleted
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       responses:
         '204':
           description: All Expected Machines deleted successfully
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '409':
           description: Another Expected Inventory mutation or Expected Machine inventory reconciliation is in progress, or an earlier Expected Machine batch creation is awaiting confirmation at this Site. This complete deletion is rejected before mutation because it would also delete pending machines. Retry after the conflicting operation or batch reconciliation finishes.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: >-
+            No expected machines are deleted. When the removal guard applies, a BMC MAC
+            blocks removal if a machine owns an interface with that MAC or an explored
+            endpoint exists at an address currently assigned to such an interface.
+            The response lists up to 10 blocking BMC MACs and gives the total count if there are more.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
   '/v2/org/{org}/nico/expected-machine/label/key':
@@ -5748,19 +5790,38 @@ paths:
         Infrastructure Provider must own the Expected Machine.
 
         Alternatively, Tenant Admins with `TargetedInstanceCreation` capability can also delete Expected Machines if they have an account with the Site's Infrastructure Provider.
-      parameters: []
+      parameters:
+        - schema:
+            type: boolean
+            default: false
+          name: allowDeleteWithActualInventory
+          in: query
+          required: false
+          description: >-
+            Skip the expected-machine removal guard. Requires Provider Admin access for
+            the Site. This option does not delete machines or explored endpoints and
+            does not bypass other validation.
       responses:
         '204':
           description: Expected Machine deleted successfully
         '400':
+          description: Invalid request, including an invalid override value, or the Provider Admin's organization has no Infrastructure Provider configured for an override request.
           $ref: '#/components/responses/ValidationError'
         '403':
+          description: Access is denied. To use the override, the caller must be a Provider Admin in the requested organization, and that organization's Infrastructure Provider must own the Site.
           $ref: '#/components/responses/ForbiddenError'
         '404':
           $ref: '#/components/responses/NotFoundError'
         '409':
           description: An Expected Inventory mutation requiring exclusive access is already in progress for the same Site. This Expected Machine deletion is rejected before data is mutated and can be retried. Exclusive access is required for complete inventory replacements or deletions, batch Expected Machine creation, and batch Expected Machine updates that set chassis serial numbers. An earlier unconfirmed batch creation also blocks deletion of its reserved machine IDs. Wait for batch reconciliation before retrying those IDs.
           $ref: '#/components/responses/ConflictError'
+        '412':
+          description: >-
+            The expected machine is not deleted. When the removal guard applies, removal is
+            blocked if a machine owns an interface with its BMC MAC or an explored endpoint
+            exists at an address currently assigned to such an interface.
+            The response lists the blocking BMC MAC.
+          $ref: '#/components/responses/GenericHttpError'
       tags:
         - Expected Machine
   '/v2/org/{org}/nico/expected-machine/batch':
@@ -37540,7 +37601,7 @@ components:
     ExpectedMachineList:
       title: ExpectedMachineList
       type: object
-      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`; omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
+      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedMachines:

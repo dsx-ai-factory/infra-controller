@@ -1157,7 +1157,11 @@ type ForgeClient interface {
 	// Expected Machine Management
 	// Add expected machine
 	AddExpectedMachine(ctx context.Context, in *ExpectedMachine, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Delete expected machine
+	// Delete one expected machine. Unless the request skips the guard, Core
+	// checks its BMC MAC once when handling the request. It returns
+	// FailedPrecondition if a machine owns an interface with that MAC or an
+	// explored endpoint is at an address currently assigned to an interface
+	// with that MAC.
 	DeleteExpectedMachine(ctx context.Context, in *ExpectedMachineRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Update the BMC credentials for a specific username/password
 	UpdateExpectedMachine(ctx context.Context, in *ExpectedMachine, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -1167,9 +1171,17 @@ type ForgeClient interface {
 	GetExpectedMachine(ctx context.Context, in *ExpectedMachineRequest, opts ...grpc.CallOption) (*ExpectedMachine, error)
 	// Get the BMC credentials for all expected machines
 	GetAllExpectedMachines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ExpectedMachineList, error)
-	// Replace all expected machines in site
+	// Replace all expected machines in the site. Unless the request skips the
+	// guard, Core checks any omitted BMC MACs once when handling the request.
+	// It returns FailedPrecondition if a machine owns an interface with an
+	// omitted MAC or an explored endpoint is at an address currently assigned
+	// to an interface with that MAC.
+	// An empty list removes all expected machines, subject to the same guard.
 	ReplaceAllExpectedMachines(ctx context.Context, in *ExpectedMachineList, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Delete all expected machines in site
+	// Delete all expected machines in the site. Core checks any BMC MACs in the
+	// set once when handling the request. It returns FailedPrecondition if a
+	// machine owns an interface with a checked MAC or an explored endpoint is
+	// at an address currently assigned to an interface with that MAC.
 	DeleteAllExpectedMachines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Expected machines connected to Explored Endpoints and Machines
 	GetAllExpectedMachinesLinked(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*LinkedExpectedMachineList, error)
@@ -8247,7 +8259,11 @@ type ForgeServer interface {
 	// Expected Machine Management
 	// Add expected machine
 	AddExpectedMachine(context.Context, *ExpectedMachine) (*emptypb.Empty, error)
-	// Delete expected machine
+	// Delete one expected machine. Unless the request skips the guard, Core
+	// checks its BMC MAC once when handling the request. It returns
+	// FailedPrecondition if a machine owns an interface with that MAC or an
+	// explored endpoint is at an address currently assigned to an interface
+	// with that MAC.
 	DeleteExpectedMachine(context.Context, *ExpectedMachineRequest) (*emptypb.Empty, error)
 	// Update the BMC credentials for a specific username/password
 	UpdateExpectedMachine(context.Context, *ExpectedMachine) (*emptypb.Empty, error)
@@ -8257,9 +8273,17 @@ type ForgeServer interface {
 	GetExpectedMachine(context.Context, *ExpectedMachineRequest) (*ExpectedMachine, error)
 	// Get the BMC credentials for all expected machines
 	GetAllExpectedMachines(context.Context, *emptypb.Empty) (*ExpectedMachineList, error)
-	// Replace all expected machines in site
+	// Replace all expected machines in the site. Unless the request skips the
+	// guard, Core checks any omitted BMC MACs once when handling the request.
+	// It returns FailedPrecondition if a machine owns an interface with an
+	// omitted MAC or an explored endpoint is at an address currently assigned
+	// to an interface with that MAC.
+	// An empty list removes all expected machines, subject to the same guard.
 	ReplaceAllExpectedMachines(context.Context, *ExpectedMachineList) (*emptypb.Empty, error)
-	// Delete all expected machines in site
+	// Delete all expected machines in the site. Core checks any BMC MACs in the
+	// set once when handling the request. It returns FailedPrecondition if a
+	// machine owns an interface with a checked MAC or an explored endpoint is
+	// at an address currently assigned to an interface with that MAC.
 	DeleteAllExpectedMachines(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Expected machines connected to Explored Endpoints and Machines
 	GetAllExpectedMachinesLinked(context.Context, *emptypb.Empty) (*LinkedExpectedMachineList, error)

@@ -484,6 +484,7 @@ async fn preserved_fixed_preallocation_respects_the_dhcp_owner(
         env.api
             .replace_all_expected_machines(Request::new(rpc::forge::ExpectedMachineList {
                 expected_machines: vec![owner, conflicting.clone()],
+                allow_delete_with_actual_inventory: false,
             }))
             .await?;
         let mut txn = pool.txn_begin().await?;
@@ -1088,6 +1089,7 @@ async fn preserved_fixed_supersession_waits_for_stateful_dhcpv6(
     env.api
         .replace_all_expected_machines(Request::new(rpc::forge::ExpectedMachineList {
             expected_machines: vec![expected],
+            allow_delete_with_actual_inventory: false,
         }))
         .await?;
     let foreign_segment = create_admin_network_segment_with_id(
@@ -1211,6 +1213,7 @@ async fn preserved_ipv4_fixed_replacement_moves_an_earlier_ipv6_observation(
     env.api
         .replace_all_expected_machines(Request::new(rpc::forge::ExpectedMachineList {
             expected_machines: vec![fixed_declaration.clone()],
+            allow_delete_with_actual_inventory: false,
         }))
         .await?;
 
@@ -1234,6 +1237,7 @@ async fn preserved_ipv4_fixed_replacement_moves_an_earlier_ipv6_observation(
     env.api
         .replace_all_expected_machines(Request::new(rpc::forge::ExpectedMachineList {
             expected_machines: vec![expected_host(mac, Policy::Preserved)],
+            allow_delete_with_actual_inventory: false,
         }))
         .await?;
     let observed = env
@@ -1254,6 +1258,7 @@ async fn preserved_ipv4_fixed_replacement_moves_an_earlier_ipv6_observation(
     env.api
         .replace_all_expected_machines(Request::new(rpc::forge::ExpectedMachineList {
             expected_machines: vec![fixed_declaration],
+            allow_delete_with_actual_inventory: false,
         }))
         .await?;
 
@@ -1306,6 +1311,7 @@ async fn preserved_scalar_fixed_bmc_keeps_external_preallocation(
                 bmc_ip_allocation: Some(rpc::forge::BmcIpAllocationType::Fixed as i32),
                 ..Default::default()
             }],
+            allow_delete_with_actual_inventory: false,
         }))
         .await?;
     let error = env
@@ -1899,6 +1905,7 @@ async fn preserved_fixed_batch_locks_inventory_before_allocating(
                         rpc::forge::BatchExpectedMachineOperationRequest {
                             expected_machines: Some(rpc::forge::ExpectedMachineList {
                                 expected_machines: machines,
+                                allow_delete_with_actual_inventory: false,
                             }),
                             accept_partial_results: false,
                         },
@@ -2028,6 +2035,7 @@ async fn preserved_proactive_dpu_adoption_checks_policy_and_active_owner(
         env.api
             .replace_all_expected_machines(Request::new(rpc::forge::ExpectedMachineList {
                 expected_machines: declarations,
+                allow_delete_with_actual_inventory: false,
             }))
             .await?;
         let mut txn = pool.txn_begin().await?;
