@@ -74,6 +74,8 @@ enum Rejection {
     Malformed(jsonwebtoken::errors::Error),
     #[error("signature algorithm {0:?} is not accepted")]
     Algorithm(Algorithm),
+    #[error("the JWT header has a crit parameter, and no critical extension is supported")]
+    CriticalExtension,
     #[error("the JWT header names no signing key")]
     NoKeyId,
     #[error("the signing key the JWT names is not published by the issuer")]
@@ -109,7 +111,7 @@ enum RejectReason {
 impl Rejection {
     fn reason(&self) -> RejectReason {
         match self {
-            Self::Malformed(_) | Self::NoKeyId => RejectReason::Malformed,
+            Self::Malformed(_) | Self::CriticalExtension | Self::NoKeyId => RejectReason::Malformed,
             Self::Algorithm(_) | Self::KeyAlgorithm { .. } => RejectReason::Algorithm,
             Self::UnknownKey { .. } => RejectReason::UnknownKey,
             Self::Claims(_) => RejectReason::Claims,
@@ -279,6 +281,13 @@ impl DsxJwtValidator {
         // 1. The token must be signed by a key the issuer publishes, with an
         //    asymmetric algorithm that key permits.
         let header = decode_header(token).map_err(Rejection::Malformed)?;
+        // `crit` lists header extensions the recipient must support, and
+        // RFC 7515 section 4.1.11 has it refuse a token that lists one it
+        // does not. None is supported here, and `jsonwebtoken` reads the
+        // parameter without acting on it.
+        if header.crit.is_some() {
+            return Err(Rejection::CriticalExtension);
+        }
         if !ACCEPTED_ALGORITHMS.contains(&header.alg) {
             return Err(Rejection::Algorithm(header.alg));
         }
@@ -715,6 +724,8 @@ mod tests {
         let without_kid = Header::new(Algorithm::ES256);
         let mut unknown_kid = fixture.header(Algorithm::ES256);
         unknown_kid.kid = Some("key-2".to_string());
+        let mut critical_extension = fixture.header(Algorithm::ES256);
+        critical_extension.crit = Some(vec!["exp".to_string()]);
         // A P-256 key cannot produce an ES384 signature, so only the header is
         // rewritten: the check under test runs before the signature is read.
         let other_algorithm = {
@@ -742,6 +753,12 @@ mod tests {
                 Check {
                     scenario: "no key ID",
                     input: fixture.token_with(without_kid, &claims, &fixture.key),
+                    expect: Some(RejectReason::Malformed),
+                },
+                // Signed by the published key and valid in every other way.
+                Check {
+                    scenario: "a critical header extension",
+                    input: fixture.token_with(critical_extension, &claims, &fixture.key),
                     expect: Some(RejectReason::Malformed),
                 },
                 Check {

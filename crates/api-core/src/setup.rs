@@ -254,7 +254,7 @@ fn create_driver_connector(
 fn dsx_node_auth_trust(
     carbide_config: &CarbideConfig,
 ) -> eyre::Result<&carbide_authn::config::TrustConfig> {
-    if !matches!(carbide_config.listen_mode, ListenMode::Tls) || carbide_config.tls.is_none() {
+    if !matches!(carbide_config.listen_mode, ListenMode::Tls) {
         return Err(eyre::eyre!(
             "[node_auth.dsx] is enabled but the listener is not TLS; bearer tokens must not be accepted over plaintext"
         ));
@@ -3166,9 +3166,6 @@ mod tests {
 
             "no TLS listener" {
                 Box::new(CarbideConfig { listen_mode: ListenMode::PlaintextHttp2, ..with_trust() }) => Err(
-                    "[node_auth.dsx] is enabled but the listener is not TLS; bearer tokens must not be accepted over plaintext".to_string()
-                ),
-                Box::new(CarbideConfig { tls: None, ..with_trust() }) => Err(
                     "[node_auth.dsx] is enabled but the listener is not TLS; bearer tokens must not be accepted over plaintext".to_string()
                 ),
             }

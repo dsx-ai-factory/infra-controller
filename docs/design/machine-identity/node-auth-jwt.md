@@ -517,9 +517,10 @@ DPU services are matched across revisions is not decided; it is tracked in
 `DsxJwtValidator` rejects a token unless every one of these holds. The checks
 run in this order:
 
-1. The header's `alg` is ES256, ES384, RS256, RS384, RS512, PS256, PS384,
-   PS512, or EdDSA. Symmetric algorithms are never accepted: the keys come
-   from a public document.
+1. The header has no `crit` parameter, because the validator supports no
+   critical header extension. The header's `alg` is ES256, ES384, RS256,
+   RS384, RS512, PS256, PS384, PS512, or EdDSA. Symmetric algorithms are never
+   accepted: the keys come from a public document.
 2. The issuer's JWKS document holds a usable key under the header's `kid`
    that permits the token's `alg`. Refer to [Signing keys](#signing-keys).
 3. The signature verifies with that key.
@@ -696,7 +697,7 @@ rejected the token:
 | `result` | The token |
 | --- | --- |
 | `accepted` | Passed every check and resolved to a DPU. |
-| `malformed` | Is not a JWT, has a header that cannot be read, or names no `kid`. An `alg` the JWT library does not know, such as ES512, makes the header unreadable. |
+| `malformed` | Is not a JWT, has a header that cannot be read, has a `crit` header parameter, or names no `kid`. An `alg` the JWT library does not know, such as ES512, makes the header unreadable. |
 | `algorithm` | Uses an `alg` that check 1 does not accept, or one that no key under its `kid` permits. |
 | `unknown_key` | Names a `kid` the signing-key mirror does not hold. |
 | `claims` | Fails any of checks 3 through 6: the signature, or the `iss`, `sub`, `aud`, `iat`, `exp`, or `nbf` claim. |
