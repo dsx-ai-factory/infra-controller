@@ -1154,7 +1154,7 @@ mod tests {
         .unwrap();
         txn.commit().await.unwrap();
         let interface = MachineInterfaceSnapshot::mock_with_mac(mac);
-        let limiter = tokio::sync::Semaphore::new(1);
+        let limiter = Arc::new(tokio::sync::Semaphore::new(1));
         let sitewide = SiteWideBmcPassword {
             version: 0,
             password: SITEWIDE_PASSWORD.to_string(),
@@ -1174,11 +1174,23 @@ mod tests {
                 let task = if setup {
                     let target = reconciler.reconcile(vec![endpoint]).remove(&mac).unwrap();
                     reconciler
-                        .reconcile_endpoint(target, &sitewide, &service, &limiter)
+                        .reconcile_endpoint(
+                            target,
+                            &sitewide,
+                            &service,
+                            limiter.clone().acquire_owned().await.unwrap(),
+                            std::time::Instant::now(),
+                        )
                         .await
                 } else {
                     service
-                        .probe_endpoint(endpoint, &limiter, std::time::Instant::now(), &Ok(Credentials::new("root", "stored")))
+                        .probe_endpoint(
+                            endpoint,
+                            service.try_claim_endpoint(endpoint.target.ip()).unwrap(),
+                            &limiter,
+                            std::time::Instant::now(),
+                            &Ok(Credentials::new("root", "stored")),
+                        )
                         .await
                 };
                 task.unwrap().result.unwrap_err().error

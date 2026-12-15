@@ -22,9 +22,10 @@ use std::net::IpAddr;
 
 use mac_address::MacAddress;
 use model::machine::MachineInterfaceSnapshot;
-use model::site_explorer::ExplorationTier;
+use model::site_explorer::{ExplorationTier, ExploredEndpoint};
 
-use crate::explored_endpoint_candidates::Candidate;
+/// An explored endpoint and the scannable interface it is probed through.
+pub(super) type Candidate<'a> = (IpAddr, &'a MachineInterfaceSnapshot, &'a ExploredEndpoint);
 
 /// What one iteration probes, in probe order. Operator requests sit outside
 /// the `explorations_per_run` budget; the other three tiers share it.

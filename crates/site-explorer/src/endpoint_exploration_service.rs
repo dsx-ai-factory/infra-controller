@@ -35,9 +35,9 @@ use model::site_explorer::{
 use sqlx::PgPool;
 
 use crate::credentials::read_bmc_root_credentials;
-use crate::periodic_endpoint_explorer::OwnedEndpoint;
 use crate::dpf_bmc_credential_recovery::check_exploration_allowed;
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
+use crate::periodic_endpoint_explorer::OwnedEndpoint;
 use crate::{
     Endpoint, EndpointExplorer, attester_inventory, enrich_endpoint_exploration_report,
     get_machine_state_by_bmc_ip,
@@ -178,9 +178,10 @@ impl EndpointExplorationService {
 
     /// Run one periodic inventory probe under the endpoint guard.
     /// The report latency includes time spent waiting for a concurrency permit.
-    pub(super) async fn probe_endpoint<'a>(
+    pub(super) async fn probe_endpoint(
         &self,
-        endpoint: Endpoint<'a>,
+        endpoint: Endpoint<'_>,
+        _guard: EndpointExplorationGuard,
         concurrency_limiter: &tokio::sync::Semaphore,
         start: Instant,
         credentials: &Result<Credentials, EndpointExplorationError>,
@@ -190,7 +191,7 @@ impl EndpointExplorationService {
             .await
             .expect("Semaphore can't be closed");
 
-        let _guard = self.try_claim_planned_endpoint(endpoint)?;
+        self.forget_unexplored_bmc(endpoint);
         let probe_start = Instant::now();
         let previous = endpoint
             .last_explored
@@ -225,9 +226,9 @@ impl EndpointExplorationService {
         )
     }
 
-    pub(super) async fn finish_periodic_attempt<'a>(
+    pub(super) async fn finish_periodic_attempt(
         &self,
-        endpoint: Endpoint<'a>,
+        endpoint: Endpoint<'_>,
         mut result: Result<EndpointExplorationReport, EndpointExplorationError>,
         start: Instant,
         redfish_explore: Duration,
@@ -302,6 +303,11 @@ impl EndpointExplorationService {
             );
             return None;
         };
+        self.forget_unexplored_bmc(endpoint);
+        Some(guard)
+    }
+
+    fn forget_unexplored_bmc(&self, endpoint: Endpoint<'_>) {
         // An address with no explored BMC yet may have served another BMC
         // before DHCP leased it, and drivers are chosen from this report.
         if endpoint
@@ -310,7 +316,6 @@ impl EndpointExplorationService {
         {
             self.endpoint_explorer.forget_cached_bmc(endpoint.target);
         }
-        Some(guard)
     }
 
     pub(crate) fn try_claim_endpoint(&self, bmc_ip: IpAddr) -> Option<EndpointExplorationGuard> {

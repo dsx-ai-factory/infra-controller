@@ -571,9 +571,9 @@ impl BmcCredentialReconciler {
         )
     }
 
-    pub(super) async fn reconcile_endpoint<'a>(
+    pub(super) async fn reconcile_endpoint(
         &self,
-        target: CredentialTarget<'a>,
+        target: CredentialTarget<'_>,
         sitewide_bmc_password: &SiteWideBmcPassword,
         service: &EndpointExplorationService,
         _permit: tokio::sync::OwnedSemaphorePermit,

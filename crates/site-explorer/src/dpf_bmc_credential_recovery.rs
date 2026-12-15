@@ -111,9 +111,9 @@ impl DpfBmcCredentialRecovery {
         )
     }
 
-    pub(super) async fn recover_endpoint<'a>(
+    pub(super) async fn recover_endpoint(
         &self,
-        target: CredentialTarget<'a>,
+        target: CredentialTarget<'_>,
         pool: &PgPool,
         manager: &WorkLockManagerHandle,
         service: &EndpointExplorationService,
