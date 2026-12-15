@@ -41,9 +41,31 @@ struct RackRecord {
     state_display: super::StateDisplay,
 }
 
+/// A tray's position in the rack; `None` when it has not been recorded.
+#[derive(Clone, Copy, Default)]
+struct TrayPlacement {
+    slot_number: Option<i32>,
+    tray_index: Option<i32>,
+}
+
+impl From<Option<&rpc::forge::PlacementInRack>> for TrayPlacement {
+    fn from(placement: Option<&rpc::forge::PlacementInRack>) -> Self {
+        Self {
+            slot_number: placement.and_then(|p| p.slot_number),
+            tray_index: placement.and_then(|p| p.tray_index),
+        }
+    }
+}
+
+struct RackMachineRecord {
+    id: String,
+    placement: TrayPlacement,
+}
+
 struct RackSwitchRecord {
     id: String,
     is_primary: bool,
+    placement: TrayPlacement,
 }
 
 impl From<rpc::forge::Rack> for RackRecord {
@@ -68,7 +90,7 @@ struct RackDetail {
     version: String,
     health_detail: super::HealthDetail,
     health_panel: Option<super::health::HealthPanel>,
-    associated_machines: Vec<String>,
+    associated_machines: Vec<RackMachineRecord>,
     associated_switches: Vec<RackSwitchRecord>,
     associated_power_shelves: Vec<String>,
     metadata_detail: super::MetadataDetail,
@@ -193,10 +215,10 @@ pub(super) async fn detail(
         return (StatusCode::OK, Json(rack)).into_response();
     };
 
-    let associated_machines = match fetch_machine_ids(api.clone(), rack_id.clone()).await {
+    let associated_machines = match fetch_machines(api.clone(), rack_id.clone()).await {
         Ok(m) => m,
         Err(err) => {
-            tracing::error!(error = %err, "fetch_machine_ids");
+            tracing::error!(error = %err, "fetch_machines");
             vec![]
         }
     };
@@ -268,20 +290,55 @@ pub(super) async fn detail(
     (StatusCode::OK, Html(display.render().unwrap())).into_response()
 }
 
-async fn fetch_machine_ids(api: Arc<Api>, rack_id: RackId) -> Result<Vec<String>, tonic::Status> {
+async fn fetch_machines(
+    api: Arc<Api>,
+    rack_id: RackId,
+) -> Result<Vec<RackMachineRecord>, tonic::Status> {
     let request = tonic::Request::new(rpc::forge::MachineSearchConfig {
         include_predicted_host: true,
         rack_id: Some(rack_id.clone()),
         ..Default::default()
     });
 
-    Ok(api
+    let machine_ids = api
         .find_machine_ids(request)
         .await?
         .into_inner()
-        .machine_ids
+        .machine_ids;
+
+    // find_machines_by_ids rejects a request with more IDs than the server's
+    // configured max_find_by_ids; a zero/unset cap means no limit is enforced.
+    let max_find_by_ids = api.runtime_config.max_find_by_ids as usize;
+    let chunk_size = if max_find_by_ids == 0 {
+        machine_ids.len().max(1)
+    } else {
+        max_find_by_ids
+    };
+
+    // Placement comes from the machine record. An id the lookup does not
+    // return (for example a predicted host) stays listed without a position.
+    let mut placements = HashMap::new();
+    for chunk in machine_ids.chunks(chunk_size) {
+        let page = api
+            .find_machines_by_ids(tonic::Request::new(rpc::forge::MachinesByIdsRequest {
+                machine_ids: chunk.to_vec(),
+                include_history: false,
+            }))
+            .await?
+            .into_inner();
+        for machine in page.machines {
+            if let Some(id) = machine.id {
+                placements.insert(id, TrayPlacement::from(machine.placement_in_rack.as_ref()));
+            }
+        }
+    }
+
+    Ok(machine_ids
         .into_iter()
-        .map(|id| id.to_string())
+        .map(|id| RackMachineRecord {
+            placement: placements.get(&id).copied().unwrap_or_default(),
+            id: id.to_string(),
+        })
         .collect())
 }
 
@@ -326,6 +383,7 @@ async fn fetch_switches(
         .map(|switch| RackSwitchRecord {
             id: switch.id.map(|id| id.to_string()).unwrap_or_default(),
             is_primary: switch.is_primary,
+            placement: TrayPlacement::from(switch.placement_in_rack.as_ref()),
         })
         .collect())
 }
