@@ -1085,6 +1085,8 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	// (capabilities, partitions, logical partitions) — they do not gate any
 	// write decisions made under the in-tx advisory lock, so they live above
 	// the transaction to avoid pinning a connection while doing validation.
+	// Default NVLink Interfaces that depend on which Machines are selected
+	// read those Machines' capabilities inside the transaction instead.
 
 	// Get Machine Capabilities for the InstanceType (shared across all instances)
 	mcDAO := cdbm.NewMachineCapabilityDAO(bcih.dbSession)
@@ -1092,6 +1094,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	nvllpDAO := cdbm.NewNVLinkLogicalPartitionDAO(bcih.dbSession)
 	var dbibic []cdbm.InfiniBandInterface
 	var dbnvlic []cdbm.NVLinkInterface
+	var useMachineNvlCaps bool
 
 	// Validate InfiniBand interfaces (shared across all instances)
 	if len(apiRequest.InfiniBandInterfaces) > 0 {
@@ -1211,7 +1214,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 
 	// Validate NVLink interfaces (shared across all instances)
 	// Get GPU (NVLink) capabilities
-	itNvlCaps, itNvlCapCount, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
+	itNvlCaps, _, err := mcDAO.GetAll(ctx, nil, cdbm.MachineCapabilityFilterInput{
 		InstanceTypeIDs: []uuid.UUID{apiInstanceTypeID},
 		CapabilityType:  cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
 		DeviceType:      cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
@@ -1222,9 +1225,10 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	}
 
 	if len(apiRequest.NVLinkInterfaces) > 0 {
-		if itNvlCapCount == 0 {
-			logger.Warn().Msg("NVLink interfaces specified but Instance Type doesn't have GPU (NVLink) Capability")
-			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "NVLink Interfaces cannot be specified if Instance Type doesn't have GPU Capabilities", nil)
+		// Explicit Interfaces are only permitted if the Instance Type guarantees a non-zero count of NVLink GPUs
+		if !hasNVLinkGPUCount(itNvlCaps) {
+			logger.Warn().Msg("NVLink interfaces specified but Instance Type doesn't guarantee a non-zero count of NVLink GPUs")
+			return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "NVLink Interfaces can only be specified if Instance Type has a non-zero count of NVLink GPUs", nil)
 		}
 
 		// Validate NVLink interface configuration against capabilities
@@ -1314,21 +1318,16 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 		logger.Info().Int("nvlinkInterfaceCount", len(dbnvlic)).Msg("validated NVLink interfaces (shared across all instances)")
 	} else if defaultNvllpID != nil {
-		// Generate Interfaces for the default NVLink Logical Partition
-		// For a given Machine, all the GPUs should be connected to the same NVLink Logical Partition
-		dbnvlic = []cdbm.NVLinkInterface{}
-		for _, nvlCap := range itNvlCaps {
-			if nvlCap.Count != nil {
-				for deviceInstance := range *nvlCap.Count {
-					dbnvlic = append(dbnvlic, cdbm.NVLinkInterface{
-						NVLinkLogicalPartitionID: *defaultNvllpID,
-						Device:                   cutil.GetPtr(nvlCap.Name),
-						DeviceInstance:           deviceInstance,
-					})
-				}
-			}
+		if hasNVLinkGPUCount(itNvlCaps) {
+			// Generate Interfaces for the default NVLink Logical Partition
+			// For a given Machine, all the GPUs should be connected to the same NVLink Logical Partition
+			dbnvlic = defaultNVLinkInterfaces(itNvlCaps, *defaultNvllpID)
+			logger.Info().Int("nvlinkInterfaceCount", len(dbnvlic)).Msg("generated default NVLink interfaces (shared across all instances)")
+		} else {
+			// A GPU Capability without a device type or count also matches Machines with NVLink GPUs,
+			// so the default Interfaces come from each selected Machine's capabilities
+			useMachineNvlCaps = true
 		}
-		logger.Info().Int("nvlinkInterfaceCount", len(dbnvlic)).Msg("generated default NVLink interfaces (shared across all instances)")
 	}
 
 	logger.Info().Msg("completed machine capability validation pre-transaction")
@@ -1352,7 +1351,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		dpuServiceIDs = append(dpuServiceIDs, desdID)
 	}
 
-	// ==================== Step 3: Database Transaction ====================
+	// ==================== Step 4: Database Transaction ====================
 
 	// instanceData holds all the per-instance rows + workflow configs that
 	// get assembled inside the closure and reused for the HTTP response after
@@ -1411,7 +1410,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		// ==================== Step 4: Machine Selection ====================
+		// ==================== Step 5: Machine Selection ====================
 
 		// Acquire the shared quota lock for this tenant/site/instance-type pool.
 		// This prevents concurrent quota mutations and admissions from racing.
@@ -1480,15 +1479,44 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		if apiErr != nil {
 			return apiErr
 		}
-		if bcih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil {
-			assignments := make([]powerutil.MachinePowerAssignment, 0, len(machines))
+
+		provisionDPSPower := bcih.cfg.GetDPSEnabled() && vpc.PowerResourceGroup != nil
+		var machineIDs []string
+		var assignments []powerutil.MachinePowerAssignment
+		// loop through machines only once and handle any collection logic
+		if useMachineNvlCaps || provisionDPSPower {
 			for _, machine := range machines {
-				assignment := powerutil.MachinePowerAssignment{MachineID: machine.ID}
-				if apiRequest.PowerProfile != nil {
-					assignment.PowerProfile = *apiRequest.PowerProfile
+				if useMachineNvlCaps {
+					machineIDs = append(machineIDs, machine.ID)
 				}
-				assignments = append(assignments, assignment)
+				if provisionDPSPower {
+					assignment := powerutil.MachinePowerAssignment{MachineID: machine.ID}
+					if apiRequest.PowerProfile != nil {
+						assignment.PowerProfile = *apiRequest.PowerProfile
+					}
+					assignments = append(assignments, assignment)
+				}
 			}
+		}
+
+		var machineNvlCaps map[string][]cdbm.MachineCapability
+		if useMachineNvlCaps {
+			nvlCaps, _, merr := mcDAO.GetAll(ctx, tx, cdbm.MachineCapabilityFilterInput{
+				MachineIDs:     machineIDs,
+				CapabilityType: cdb.GetTypedStrPtr(cdbm.MachineCapabilityTypeGPU),
+				DeviceType:     cdb.GetTypedStrPtr(cdbm.MachineCapabilityDeviceTypeNVLink),
+			}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if merr != nil {
+				logger.Error().Err(merr).Msg("error retrieving GPU (NVLink) Machine Capabilities from DB for selected Machines")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve GPU Capabilities for selected Machines, DB error", nil)
+			}
+			machineNvlCaps = make(map[string][]cdbm.MachineCapability, len(machines))
+			for _, nvlCap := range nvlCaps {
+				machineNvlCaps[*nvlCap.MachineID] = append(machineNvlCaps[*nvlCap.MachineID], nvlCap)
+			}
+		}
+
+		if provisionDPSPower {
 			dpsRollback, serr = powerutil.ProvisionMachineBatchPower(ctx, bcih.dps, *vpc.PowerResourceGroup, assignments)
 			if serr != nil {
 				logger.Error().Err(serr).Str("powerResourceGroup", *vpc.PowerResourceGroup).Msg("DPS rejected batch Instance allocation")
@@ -1496,7 +1524,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		// ==================== Step 5: Batch Instance Creation (Optimized with Batch DB Operations) ====================
+		// ==================== Step 6: Batch Instance Creation (Optimized with Batch DB Operations) ====================
 
 		// --- Build all InstanceCreateInputs ---
 		instanceCreateInputs := make([]cdbm.InstanceCreateInput, 0, len(machines))
@@ -1652,23 +1680,37 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		// --- Build and batch create NVLink Interfaces ---
-		var createdNvlIfcsAll []cdbm.NVLinkInterface
-		if len(dbnvlic) > 0 {
-			nvlifcInputs := make([]cdbm.NVLinkInterfaceCreateInput, 0, len(updatedInstances)*len(dbnvlic))
-			for _, inst := range updatedInstances {
-				for _, nvlic := range dbnvlic {
-					nvlifcInputs = append(nvlifcInputs, cdbm.NVLinkInterfaceCreateInput{
-						InstanceID:               inst.ID,
-						SiteID:                   site.ID,
-						NVLinkLogicalPartitionID: nvlic.NVLinkLogicalPartitionID,
-						Device:                   nvlic.Device,
-						DeviceInstance:           nvlic.DeviceInstance,
-						Status:                   cdbm.NVLinkInterfaceStatusPending,
-						CreatedBy:                dbUser.ID,
-					})
+		nvlifcInputs := make([]cdbm.NVLinkInterfaceCreateInput, 0, len(updatedInstances)*len(dbnvlic))
+		var machineIDsWithoutNvlGPUs []string
+		for _, inst := range updatedInstances {
+			instNvlic := dbnvlic
+			if useMachineNvlCaps {
+				instNvlic = defaultNVLinkInterfaces(machineNvlCaps[*inst.MachineID], *defaultNvllpID)
+				if len(instNvlic) == 0 {
+					machineIDsWithoutNvlGPUs = append(machineIDsWithoutNvlGPUs, *inst.MachineID)
 				}
 			}
+			for _, nvlic := range instNvlic {
+				nvlifcInputs = append(nvlifcInputs, cdbm.NVLinkInterfaceCreateInput{
+					InstanceID:               inst.ID,
+					SiteID:                   site.ID,
+					NVLinkLogicalPartitionID: nvlic.NVLinkLogicalPartitionID,
+					Device:                   nvlic.Device,
+					DeviceInstance:           nvlic.DeviceInstance,
+					Status:                   cdbm.NVLinkInterfaceStatusPending,
+					CreatedBy:                dbUser.ID,
+				})
+			}
+		}
+		if useMachineNvlCaps {
+			logger.Info().Int("nvlinkInterfaceCount", len(nvlifcInputs)).Msg("generated default NVLink interfaces from selected Machines' GPU Capabilities")
+			if len(machineIDsWithoutNvlGPUs) > 0 && len(machineIDsWithoutNvlGPUs) < len(updatedInstances) {
+				logger.Warn().Strs("machineIDs", machineIDsWithoutNvlGPUs).Msg("selected Machines without NVLink GPU Capabilities get no default NVLink interfaces")
+			}
+		}
 
+		var createdNvlIfcsAll []cdbm.NVLinkInterface
+		if len(nvlifcInputs) > 0 {
 			nvlifcDAO := cdbm.NewNVLinkInterfaceDAO(bcih.dbSession)
 			nvlCreated, nverr := nvlifcDAO.CreateMultiple(ctx, tx, nvlifcInputs)
 			if nverr != nil {
@@ -1877,7 +1919,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 			Int("instanceCount", len(createdInstancesData)).
 			Msg("all instance records created using batch operations, now triggering batch Temporal workflow before commit")
 
-		// ==================== Step 6: Workflow Trigger ====================
+		// ==================== Step 7: Workflow Trigger ====================
 
 		// Get Temporal client for the site
 		stc, scerr := bcih.scp.GetClientByID(site.ID)
@@ -2055,7 +2097,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		return responseErr
 	}
 
-	// ==================== Step 7: Response ====================
+	// ==================== Step 8: Response ====================
 
 	// Build complete API response with relations from the data collected inside the tx.
 	apiInstances := []model.APIInstance{}
