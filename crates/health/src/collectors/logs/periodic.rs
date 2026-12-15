@@ -196,14 +196,15 @@ impl Occurrence {
         }
     }
 
-    /// A timestamp missing from either read cannot show a difference.
-    fn matches(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self
-                .timestamp
-                .as_ref()
-                .zip(other.timestamp.as_ref())
-                .is_none_or(|(a, b)| a == b)
+    /// `None` when a timestamp missing from either read leaves the reads unconfirmed.
+    fn compare(&self, other: &Self) -> Option<bool> {
+        if self.id != other.id {
+            return Some(false);
+        }
+
+        let (a, b) = self.timestamp.as_ref().zip(other.timestamp.as_ref())?;
+
+        Some(a == b)
     }
 }
 
@@ -792,13 +793,16 @@ impl<B: Bmc + 'static> LogsCollector<B> {
                 let listed_entry = &page.members[*index];
 
                 // A log reset between the two reads can reuse the URI for another event.
-                if !Occurrence::of(listed_entry).matches(&occurrence) {
-                    return Err(HealthError::GenericError(format!(
-                        "log entry {member_uri} changed between the collection and its own read"
-                    )));
+                // Unconfirmed entries keep the record from their own read.
+                match Occurrence::of(listed_entry).compare(&occurrence) {
+                    Some(true) => record = self.map_entry(service, listed_entry)?,
+                    Some(false) => {
+                        return Err(HealthError::GenericError(format!(
+                            "log entry {member_uri} changed between the collection and its own read"
+                        )));
+                    }
+                    None => {}
                 }
-
-                record = self.map_entry(service, listed_entry)?;
             }
 
             if let Some(anchor) = &anchor
@@ -1737,6 +1741,30 @@ mod tests {
         assert_eq!(result.fetch_failures, 0);
 
         assert_eq!(*rig.sink.0.lock().unwrap(), ["psu1 off", "new PSU 5 off"]);
+
+        // Without timestamps the listed message is unconfirmed, so the entry's own read is used.
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.entries = vec![
+                first.clone(),
+                replacement.clone(),
+                entry(5, "old PSU 5 off"),
+            ];
+
+            source.reset_on_read = Some((
+                "/entries".to_string(),
+                1,
+                vec![first, replacement, entry(5, "new PSU 6 off")],
+            ));
+        }
+
+        let result = rig.collector.run_iteration().await.unwrap();
+        assert_eq!(result.fetch_failures, 0);
+
+        assert_eq!(
+            *rig.sink.0.lock().unwrap(),
+            ["psu1 off", "new PSU 5 off", "new PSU 6 off"]
+        );
     }
 
     #[tokio::test]
