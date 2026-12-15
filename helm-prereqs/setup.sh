@@ -610,7 +610,7 @@ _reject_unstaged_eso_upgrade() {
         echo "  release still records, so Helm could not upgrade nico-prereqs afterwards." >&2
         echo "  Fix: Upgrade ESO to ${_ESO_STAGING_VERSION}, which serves both v1beta1 and v1:" >&2
         echo "         1) helm upgrade external-secrets external-secrets --repo https://charts.external-secrets.io \\" >&2
-        echo "          --version ${_ESO_STAGING_VERSION} -n external-secrets --reuse-values --wait --timeout 10m" >&2
+        echo "          --version ${_ESO_STAGING_VERSION} -n external-secrets --reset-then-reuse-values --wait --timeout 10m" >&2
         echo "         2) Rerun setup.sh: phase 5 moves nico-prereqs to v1 before upgrading ESO to ${_ESO_CHART_VERSION}." >&2
         return 1
     fi
