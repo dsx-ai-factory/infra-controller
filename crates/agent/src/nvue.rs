@@ -37,6 +37,9 @@ pub const PATH_ACL: &str = "etc/cumulus/acl/policy.d/70-forge_nvue.rules";
 const TMPL_ETV_WITH_NVUE: &str = include_str!("../templates/nvue_startup_etv.conf");
 const TMPL_FNN: &str = include_str!("../templates/nvue_startup_fnn.conf");
 
+const TMPL_ETV_WITH_NVUE_HBN4: &str = include_str!("../templates/hbn-4/nvue_startup_etv.conf");
+const TMPL_FNN_HBN4: &str = include_str!("../templates/hbn-4/nvue_startup_fnn.conf");
+
 /// Returns the NVUE template for the given virtualization type.
 pub fn template_for(vtype: VpcVirtualizationType) -> eyre::Result<&'static str> {
     match vtype {
