@@ -92,6 +92,18 @@ var (
 		fullMethod: corev1.Forge_ListMachineAttestationStatuses_FullMethodName,
 		failure:    "Failed to retrieve Machine Attestation status",
 	}
+	opGetMachineAttestationState = attestationOperation{
+		fullMethod: corev1.Forge_GetMachineAttestationState_FullMethodName,
+		failure:    "Failed to retrieve Machine Attestation state",
+	}
+	opSetAttestationStandingWaiver = attestationOperation{
+		fullMethod: corev1.Forge_SetAttestationStandingWaiver_FullMethodName,
+		failure:    "Failed to set Machine Attestation standing waiver",
+	}
+	opClearAttestationStandingWaiver = attestationOperation{
+		fullMethod: corev1.Forge_ClearAttestationStandingWaiver_FullMethodName,
+		failure:    "Failed to clear Machine Attestation standing waiver",
+	}
 )
 
 const errMsgInvalidCoreReply = "Received an invalid Core proxy response"
@@ -950,4 +962,175 @@ func (h GetAllMachineAttestationStatusHandler) Handle(c echo.Context) error {
 		return opListMachineAttestationStatuses.invalidReplyError(logger, err).Send(c)
 	}
 	return c.JSON(http.StatusOK, resp)
+}
+
+// GetMachineAttestationStateHandler reads one machine's attestation state.
+// The read does not contact the BMC.
+type GetMachineAttestationStateHandler struct {
+	dbSession *cdb.Session
+	scp       *sc.ClientPool
+}
+
+// NewGetMachineAttestationStateHandler returns a machine attestation state handler.
+func NewGetMachineAttestationStateHandler(dbSession *cdb.Session, scp *sc.ClientPool) GetMachineAttestationStateHandler {
+	return GetMachineAttestationStateHandler{dbSession: dbSession, scp: scp}
+}
+
+// Handle godoc
+// @Summary Retrieve Machine Attestation State
+// @Description Read the Machine's attestation state. The read does not contact the BMC. A Machine with no attestation state yet returns revision 0.
+// @Tags attestation
+// @Produce json
+// @Security ApiKeyAuth
+// @Param org path string true "Name of NGC organization"
+// @Param machineId path string true "ID of Machine"
+// @Success 200 {object} model.APIMachineAttestationState
+// @Router /v2/org/{org}/nico/machine/{machineId}/attestation/state [get]
+func (h GetMachineAttestationStateHandler) Handle(c echo.Context) error {
+	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "GetState", c)
+	if handlerSpan != nil {
+		defer handlerSpan.End()
+	}
+
+	err := common.ValidateKnownQueryParams(c.QueryParams())
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+	apiReq := model.APIAttestationMachineRequest{MachineID: c.Param("id")}
+	err = apiReq.Validate()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation state request data", err)
+	}
+
+	target, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, nil)
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+
+	coreResp := &corev1.MachineAttestationState{}
+	apiErr = opGetMachineAttestationState.call(ctx, logger, target.stc, target.siteID, apiReq.ToProto(), coreResp)
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+	var resp model.APIMachineAttestationState
+	err = resp.FromProto(apiReq.MachineID, coreResp)
+	if err != nil {
+		return opGetMachineAttestationState.invalidReplyError(logger, err).Send(c)
+	}
+	return c.JSON(http.StatusOK, resp)
+}
+
+// SetAttestationStandingWaiverHandler sets a machine's standing waiver,
+// replacing any earlier one.
+type SetAttestationStandingWaiverHandler struct {
+	dbSession *cdb.Session
+	scp       *sc.ClientPool
+}
+
+// NewSetAttestationStandingWaiverHandler returns a standing waiver set handler.
+func NewSetAttestationStandingWaiverHandler(dbSession *cdb.Session, scp *sc.ClientPool) SetAttestationStandingWaiverHandler {
+	return SetAttestationStandingWaiverHandler{dbSession: dbSession, scp: scp}
+}
+
+// Handle godoc
+// @Summary Set Machine Attestation Standing Waiver
+// @Description Set the machine's standing waiver, replacing any earlier one. While it is set, the machine's attestation failures do not block allocation.
+// @Tags attestation
+// @Accept json
+// @Produce json
+// @Security ApiKeyAuth
+// @Param org path string true "Name of NGC organization"
+// @Param machineId path string true "ID of Machine"
+// @Param request body model.APIAttestationStandingWaiverRequest true "Waiver reason"
+// @Success 200 {object} model.APIAttestationStandingWaiver
+// @Router /v2/org/{org}/nico/machine/{machineId}/attestation/standing-waiver [put]
+func (h SetAttestationStandingWaiverHandler) Handle(c echo.Context) error {
+	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "SetStandingWaiver", c)
+	if handlerSpan != nil {
+		defer handlerSpan.End()
+	}
+
+	err := common.ValidateKnownQueryParams(c.QueryParams())
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+	var apiReq model.APIAttestationStandingWaiverRequest
+	err = c.Bind(&apiReq)
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data, potentially invalid structure", nil)
+	}
+	apiReq.MachineID = c.Param("id")
+	err = apiReq.Validate()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation standing waiver request data", err)
+	}
+
+	target, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, nil)
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+	logger = logger.With().Str("siteID", target.siteID).Str("machineID", apiReq.MachineID).Logger()
+	logger.Info().Msg("setting machine attestation standing waiver")
+
+	coreResp := &corev1.AttestationStandingWaiver{}
+	apiErr = opSetAttestationStandingWaiver.call(ctx, logger, target.stc, target.siteID, apiReq.ToProto(), coreResp)
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+	var resp model.APIAttestationStandingWaiver
+	err = resp.FromProto(coreResp)
+	if err != nil {
+		return opSetAttestationStandingWaiver.invalidReplyError(logger, err).Send(c)
+	}
+	return c.JSON(http.StatusOK, resp)
+}
+
+// ClearAttestationStandingWaiverHandler clears a machine's standing waiver.
+type ClearAttestationStandingWaiverHandler struct {
+	dbSession *cdb.Session
+	scp       *sc.ClientPool
+}
+
+// NewClearAttestationStandingWaiverHandler returns a standing waiver clear handler.
+func NewClearAttestationStandingWaiverHandler(dbSession *cdb.Session, scp *sc.ClientPool) ClearAttestationStandingWaiverHandler {
+	return ClearAttestationStandingWaiverHandler{dbSession: dbSession, scp: scp}
+}
+
+// Handle godoc
+// @Summary Clear Machine Attestation Standing Waiver
+// @Description Clear the machine's standing waiver. Clearing a machine without one succeeds and changes nothing.
+// @Tags attestation
+// @Security ApiKeyAuth
+// @Param org path string true "Name of NGC organization"
+// @Param machineId path string true "ID of Machine"
+// @Success 204
+// @Router /v2/org/{org}/nico/machine/{machineId}/attestation/standing-waiver [delete]
+func (h ClearAttestationStandingWaiverHandler) Handle(c echo.Context) error {
+	org, dbUser, ctx, logger, handlerSpan := common.SetupHandler("MachineAttestation", "ClearStandingWaiver", c)
+	if handlerSpan != nil {
+		defer handlerSpan.End()
+	}
+
+	err := common.ValidateKnownQueryParams(c.QueryParams())
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, err.Error(), nil)
+	}
+	apiReq := model.APIAttestationMachineRequest{MachineID: c.Param("id")}
+	err = apiReq.Validate()
+	if err != nil {
+		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Machine Attestation standing waiver request data", err)
+	}
+
+	target, apiErr := resolveAttestationMachine(ctx, logger, h.dbSession, h.scp, org, dbUser, apiReq.MachineID, nil)
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+	logger = logger.With().Str("siteID", target.siteID).Str("machineID", apiReq.MachineID).Logger()
+	logger.Info().Msg("clearing machine attestation standing waiver")
+
+	apiErr = opClearAttestationStandingWaiver.call(ctx, logger, target.stc, target.siteID, apiReq.ToProto(), &emptypb.Empty{})
+	if apiErr != nil {
+		return apiErr.Send(c)
+	}
+	return c.NoContent(http.StatusNoContent)
 }

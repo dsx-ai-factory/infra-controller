@@ -18,20 +18,24 @@ import (
 	"fmt"
 )
 
-// AttestationSchedulingOutcome Why a trigger scheduled what it did. `Scheduled` and
-// `PartiallySatisfied` schedule a job; every other outcome schedules nothing. `ClassNotRecorded`
-// and `NoProfile` have no deciding profile.
+// AttestationSchedulingOutcome Why a scheduling decision scheduled what it did. `Scheduled`,
+// `PartiallySatisfied` and `AttesterOverrideScheduled` schedule a job; every other outcome
+// schedules nothing. `ClassNotRecorded` and `NoProfile` have no deciding profile. The
+// `AttesterOverride` outcomes appear only in a Machine's attestation state, never in a
+// trigger receipt.
 type AttestationSchedulingOutcome string
 
 // List of AttestationSchedulingOutcome
 const (
-	ATTESTATIONSCHEDULINGOUTCOME_SCHEDULED              AttestationSchedulingOutcome = "Scheduled"
-	ATTESTATIONSCHEDULINGOUTCOME_ATTESTATION_DISABLED   AttestationSchedulingOutcome = "AttestationDisabled"
-	ATTESTATIONSCHEDULINGOUTCOME_NO_ATTESTERS_FOUND     AttestationSchedulingOutcome = "NoAttestersFound"
-	ATTESTATIONSCHEDULINGOUTCOME_POLICY_MATCHED_NOTHING AttestationSchedulingOutcome = "PolicyMatchedNothing"
-	ATTESTATIONSCHEDULINGOUTCOME_CLASS_NOT_RECORDED     AttestationSchedulingOutcome = "ClassNotRecorded"
-	ATTESTATIONSCHEDULINGOUTCOME_NO_PROFILE             AttestationSchedulingOutcome = "NoProfile"
-	ATTESTATIONSCHEDULINGOUTCOME_PARTIALLY_SATISFIED    AttestationSchedulingOutcome = "PartiallySatisfied"
+	ATTESTATIONSCHEDULINGOUTCOME_SCHEDULED                         AttestationSchedulingOutcome = "Scheduled"
+	ATTESTATIONSCHEDULINGOUTCOME_ATTESTATION_DISABLED              AttestationSchedulingOutcome = "AttestationDisabled"
+	ATTESTATIONSCHEDULINGOUTCOME_NO_ATTESTERS_FOUND                AttestationSchedulingOutcome = "NoAttestersFound"
+	ATTESTATIONSCHEDULINGOUTCOME_POLICY_MATCHED_NOTHING            AttestationSchedulingOutcome = "PolicyMatchedNothing"
+	ATTESTATIONSCHEDULINGOUTCOME_CLASS_NOT_RECORDED                AttestationSchedulingOutcome = "ClassNotRecorded"
+	ATTESTATIONSCHEDULINGOUTCOME_NO_PROFILE                        AttestationSchedulingOutcome = "NoProfile"
+	ATTESTATIONSCHEDULINGOUTCOME_PARTIALLY_SATISFIED               AttestationSchedulingOutcome = "PartiallySatisfied"
+	ATTESTATIONSCHEDULINGOUTCOME_ATTESTER_OVERRIDE_MATCHED_NOTHING AttestationSchedulingOutcome = "AttesterOverrideMatchedNothing"
+	ATTESTATIONSCHEDULINGOUTCOME_ATTESTER_OVERRIDE_SCHEDULED       AttestationSchedulingOutcome = "AttesterOverrideScheduled"
 )
 
 // All allowed values of AttestationSchedulingOutcome enum
@@ -43,6 +47,8 @@ var AllowedAttestationSchedulingOutcomeEnumValues = []AttestationSchedulingOutco
 	"ClassNotRecorded",
 	"NoProfile",
 	"PartiallySatisfied",
+	"AttesterOverrideMatchedNothing",
+	"AttesterOverrideScheduled",
 }
 
 func (v *AttestationSchedulingOutcome) UnmarshalJSON(src []byte) error {

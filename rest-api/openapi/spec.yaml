@@ -14426,6 +14426,145 @@ paths:
         '504':
           description: 'The Site did not finish the live assessment in time. Raising `redfishTimeoutSecs` gives the assessment more time.'
           $ref: '#/components/responses/GatewayTimeoutError'
+  '/v2/org/{org}/nico/machine/{machineId}/attestation/state':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          minLength: 1
+          pattern: '^[\x20-\x7E]+$'
+          example: fm100htjtiaehv1n5vh67tbmqq4eabcjdmabc2sbrhuqcmo7gjmxgqfbab0
+        name: machineId
+        in: path
+        required: true
+        description: ID of the Machine. It must be nonempty printable ASCII (0x20-0x7E). An unknown Machine, or one the org's Infrastructure Provider does not own, returns 404.
+    get:
+      summary: Retrieve Machine Attestation State
+      tags:
+        - Machine
+      operationId: get-machine-attestation-state
+      x-fern-sdk-group-name:
+        - machine
+        - attestation
+      description: |-
+        Read the Machine's attestation state. The read does not contact the BMC. A Machine with no attestation state yet returns `revision` 0.
+
+        Allocation follows the `attestation` entries of `healthAlerts`, not `status`. For each failed attester, act on `failureReason`, or on `failureCategory` when the reason is null or unknown to the client; `failureText` is for people.
+
+        Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      responses:
+        '200':
+          description: Machine attestation state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachineAttestationState'
+        '400':
+          description: 'The request failed validation, the org has no Infrastructure Provider, the Machine is missing on its Site, the Site is not Registered, or the Site rejected the request.'
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          description: 'The user is not a Provider Admin of the org, or the Site denied the request.'
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: 'The Machine does not exist or is not owned by the org''s Infrastructure Provider, or the Site could not find it.'
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          description: 'Unexpected failure.'
+          $ref: '#/components/responses/GenericHttpError'
+  '/v2/org/{org}/nico/machine/{machineId}/attestation/standing-waiver':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+          minLength: 1
+          pattern: '^[\x20-\x7E]+$'
+          example: fm100htjtiaehv1n5vh67tbmqq4eabcjdmabc2sbrhuqcmo7gjmxgqfbab0
+        name: machineId
+        in: path
+        required: true
+        description: ID of the Machine. It must be nonempty printable ASCII (0x20-0x7E). An unknown Machine, or one the org's Infrastructure Provider does not own, returns 404.
+    put:
+      summary: Set Machine Attestation Standing Waiver
+      tags:
+        - Machine
+      operationId: set-machine-attestation-standing-waiver
+      x-fern-sdk-group-name:
+        - machine
+        - attestation
+      description: |-
+        Set the Machine's standing waiver, replacing any earlier one. While it is set, attestation keeps running and failure alerts stay, but they do not block allocation. The waiver has no expiry and stays through profile changes; disabling attestation on the Site clears it. The response does not say whether a waiver was already set.
+
+        `setBy` is the name the Site recorded for the caller who set the waiver.
+
+        Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AttestationStandingWaiverRequest'
+      responses:
+        '200':
+          description: The waiver now in effect
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AttestationStandingWaiver'
+        '400':
+          description: 'The request failed validation, the org has no Infrastructure Provider, the Machine is missing on its Site, the Site is not Registered, or the Site rejected the request.'
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          description: 'The user is not a Provider Admin of the org, or the Site denied the request.'
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: 'The Machine does not exist or is not owned by the org''s Infrastructure Provider, or the Site could not find it.'
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          description: 'Unexpected failure.'
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: 'Attestation is disabled on the Site, or the Site is unavailable.'
+          $ref: '#/components/responses/GenericHttpError'
+    delete:
+      summary: Clear Machine Attestation Standing Waiver
+      tags:
+        - Machine
+      operationId: clear-machine-attestation-standing-waiver
+      x-fern-sdk-group-name:
+        - machine
+        - attestation
+      description: |-
+        Clear the Machine's standing waiver, so its current attestation failures block allocation again. A tenant is not evicted. Clearing a Machine without a waiver succeeds and changes nothing.
+
+        Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      responses:
+        '204':
+          description: The Machine has no standing waiver
+        '400':
+          description: 'The request failed validation, the org has no Infrastructure Provider, the Machine is missing on its Site, the Site is not Registered, or the Site rejected the request.'
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          description: 'The user is not a Provider Admin of the org, or the Site denied the request.'
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: 'The Machine does not exist or is not owned by the org''s Infrastructure Provider, or the Site could not find it.'
+          $ref: '#/components/responses/NotFoundError'
+        '500':
+          description: 'Unexpected failure.'
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: 'Attestation is disabled on the Site, or the Site is unavailable.'
+          $ref: '#/components/responses/GenericHttpError'
   '/v2/org/{org}/nico/machine/{machineId}/power':
     parameters:
       - schema:
@@ -22412,9 +22551,12 @@ components:
       title: AttestationSchedulingOutcome
       type: string
       description: |-
-        Why a trigger scheduled what it did. `Scheduled` and `PartiallySatisfied`
-        schedule a job; every other outcome schedules nothing.
-        `ClassNotRecorded` and `NoProfile` have no deciding profile.
+        Why a scheduling decision scheduled what it did. `Scheduled`,
+        `PartiallySatisfied` and `AttesterOverrideScheduled` schedule a job;
+        every other outcome schedules nothing. `ClassNotRecorded` and
+        `NoProfile` have no deciding profile. The `AttesterOverride` outcomes
+        appear only in a Machine's attestation state, never in a
+        trigger receipt.
       enum:
         - Scheduled
         - AttestationDisabled
@@ -22423,6 +22565,8 @@ components:
         - ClassNotRecorded
         - NoProfile
         - PartiallySatisfied
+        - AttesterOverrideMatchedNothing
+        - AttesterOverrideScheduled
       example: Scheduled
     MachineAttestationTrigger:
       title: MachineAttestationTrigger
@@ -22670,6 +22814,8 @@ components:
         - completedAt
         - cancellationRequestedAt
         - cancellationTarget
+        - failureCategory
+        - failureReason
       properties:
         machineId:
           type: string
@@ -22700,6 +22846,16 @@ components:
             - $ref: '#/components/schemas/AttestationCancellationTarget'
             - type: 'null'
           description: 'Target of the latest waive or fail request, or null when none was made.'
+        failureCategory:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationFailureCategory'
+            - type: 'null'
+          description: 'What kind of failure the device had, after any operator override, or null when it did not fail.'
+        failureReason:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationFailureReason'
+            - type: 'null'
+          description: 'Why the device failed, or null when it did not fail or no reason is known. Act on `failureCategory` when this is null.'
       example:
         machineId: fm100htjtiaehv1n5vh67tbmqq4eabcjdmabc2sbrhuqcmo7gjmxgqfbab0
         deviceId: HGX_IRoT_GPU_0
@@ -22708,6 +22864,424 @@ components:
         completedAt: null
         cancellationRequestedAt: null
         cancellationTarget: null
+        failureCategory: null
+        failureReason: null
+    AttestationFailureCategory:
+      title: AttestationFailureCategory
+      type: string
+      description: |-
+        What kind of failure an attester had. The list is fixed.
+        `Attester`: the BMC or device gave nothing usable to attest.
+        `Verifier`: the verifier could not be reached or refused the request; the Machine is not in doubt.
+        `Evidence`: the verifier rejected the evidence, or it does not match the request.
+        `AttestationResult`: the verifier's answer cannot be trusted.
+        `Operator`: an operator failed the job.
+        `Unknown`: no reason is known, only the failure text.
+      enum:
+        - Attester
+        - Verifier
+        - Evidence
+        - AttestationResult
+        - Operator
+        - Unknown
+      example: Evidence
+    AttestationFailureReason:
+      title: AttestationFailureReason
+      type: string
+      description: |-
+        Why an attester failed. Each reason belongs to one category:
+        `Attester` for the first five, `Verifier` for the next two,
+        `Evidence` for the next two, `AttestationResult` for the next four,
+        and `Operator` for `FailedByOperator`. The list can grow; act on the
+        category for a reason the client does not know.
+      enum:
+        - CertificateLinkMissing
+        - EvidenceLinkMissing
+        - FirmwareVersionUnavailable
+        - EvidenceCollectionFailed
+        - RedfishRetriesExhausted
+        - VerifierRetriesExhausted
+        - VerifierRequestRejected
+        - VerifierRejectedEvidence
+        - NonceMismatch
+        - ResultSignatureInvalid
+        - ResultExpired
+        - ResultIssuerMismatch
+        - ResultMalformed
+        - FailedByOperator
+      example: VerifierRejectedEvidence
+    AttestationStandingWaiverRequest:
+      title: AttestationStandingWaiverRequest
+      type: object
+      description: Request to set a Machine's standing waiver.
+      required:
+        - reason
+      properties:
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1024
+          pattern: '^[^\x00]+$'
+          description: 'Why the Machine''s attestation failures are waived, 1-1024 characters. Each failure alert message of the Machine repeats it.'
+      example:
+        reason: GPU tray RMA pending; release after replacement
+    AttestationStandingWaiver:
+      title: AttestationStandingWaiver
+      type: object
+      description: An admin's waiver of a Machine's attestation failures, in effect until it is cleared.
+      required:
+        - setBy
+        - setAt
+        - reason
+      properties:
+        setBy:
+          type: string
+          description: Name the Site recorded for the caller who set the waiver.
+        setAt:
+          type: string
+          format: date-time
+          description: Time the waiver was set.
+        reason:
+          type: string
+          minLength: 1
+          description: Why the failures are waived.
+      example:
+        setBy: operator
+        setAt: '2026-11-23T18:00:00Z'
+        reason: GPU tray RMA pending; release after replacement
+    MachineAttestationStateStatus:
+      title: MachineAttestationStateStatus
+      type: string
+      description: |-
+        A Machine's attestation status; the first rule that matches wins.
+        `SpdmDisabled`: Attestation is off on the Site.
+        `InProgress`: a selected attester has an unfinished job.
+        `Failed`: a selected attester failed and no standing waiver is set.
+        `Waived`: a selected attester failed under a standing waiver, or its result was waived by a job waiver.
+        `NotAttested`: see `notAttestedReason`.
+        `Passed`: the verifier passed every selected attester.
+        `NotAttested` and `SpdmDisabled` appear only in the attestation state.
+      enum:
+        - SpdmDisabled
+        - InProgress
+        - Failed
+        - Waived
+        - NotAttested
+        - Passed
+      example: Passed
+    AttestationNotAttestedReason:
+      title: AttestationNotAttestedReason
+      type: string
+      description: |-
+        Why a Machine is not attested. A reason this API does not recognize
+        is returned as `NoResult`: the Machine is not attested.
+      enum:
+        - MachineRemoved
+        - NoDecision
+        - NoProfile
+        - ClassNotRecorded
+        - AttestationDisabled
+        - NoAttestersFound
+        - PolicyMatchedNothing
+        - PartiallySatisfied
+        - NoResult
+      example: NoResult
+    AttestationChangeKind:
+      title: AttestationChangeKind
+      type: string
+      description: The change behind a Machine's attestation state. `Unknown` covers changes this API does not recognize.
+      enum:
+        - JobStarted
+        - JobFinished
+        - JobWaived
+        - OperatorFailed
+        - StandingWaiverSet
+        - StandingWaiverCleared
+        - SpdmDisabled
+        - SpdmEnabled
+        - MachineRemoved
+        - NotScheduled
+        - Unknown
+      example: JobFinished
+    AttestationChange:
+      title: AttestationChange
+      type: object
+      description: The change behind a Machine's attestation state.
+      required:
+        - kind
+        - jobId
+      properties:
+        kind:
+          $ref: '#/components/schemas/AttestationChangeKind'
+        jobId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of the job the change is about, or null when it is not about a job.
+    AttestationSchedulingDecision:
+      title: AttestationSchedulingDecision
+      type: object
+      description: A Machine's latest scheduling decision.
+      required:
+        - outcome
+        - hardwareClass
+        - usedAnyFallback
+        - profileVersion
+        - unsatisfiedAllowlistPatterns
+        - denylistExcludedEverything
+        - attesterOverride
+        - jobId
+      properties:
+        outcome:
+          $ref: '#/components/schemas/AttestationSchedulingOutcome'
+        hardwareClass:
+          type:
+            - string
+            - 'null'
+          description: Hardware class recorded for the Machine's BMC, or null when none was recorded.
+        usedAnyFallback:
+          type: boolean
+          description: True when the `any` profile supplied the policy.
+        profileVersion:
+          type:
+            - string
+            - 'null'
+          description: Version of the deciding profile, or null when none applied.
+        unsatisfiedAllowlistPatterns:
+          type:
+            - array
+            - 'null'
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ComponentIdMatch'
+          description: Allowlist patterns that matched no eligible attester, or null when no allowlist pattern went unsatisfied.
+        denylistExcludedEverything:
+          type: boolean
+          description: True when a denylist removed every attester the BMC offered.
+        attesterOverride:
+          type: array
+          items:
+            type: string
+          description: Attesters an attester override selected; empty when a profile selected them.
+        jobId:
+          type:
+            - string
+            - 'null'
+          format: uuid
+          description: ID of the job the decision created, or null when it created none.
+    AttesterOutcome:
+      title: AttesterOutcome
+      type: string
+      description: Outcome of an attester's result.
+      enum:
+        - Passed
+        - Failed
+        - Waived
+      example: Passed
+    AttesterResult:
+      title: AttesterResult
+      type: object
+      description: An attester's newest result that counts.
+      required:
+        - jobId
+        - startedAt
+        - completedAt
+        - outcome
+        - failureCategory
+        - failureReason
+        - failureText
+        - operatorRequest
+      properties:
+        jobId:
+          type: string
+          format: uuid
+          description: ID of the job that produced the result.
+        startedAt:
+          type: string
+          format: date-time
+          description: Time the job started the attester.
+        completedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Time the attester finished, or null when it was not recorded.
+        outcome:
+          $ref: '#/components/schemas/AttesterOutcome'
+        failureCategory:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationFailureCategory'
+            - type: 'null'
+          description: 'What kind of failure the attester had; set exactly when `outcome` is `Failed`.'
+        failureReason:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationFailureReason'
+            - type: 'null'
+          description: 'Why the attester failed, or null when it did not fail or no reason is known.'
+        failureText:
+          type:
+            - string
+            - 'null'
+          description: 'Failure description for people; set exactly when `outcome` is `Failed`. Act on `failureReason` and `failureCategory` instead.'
+        operatorRequest:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationCancellationTarget'
+            - type: 'null'
+          description: 'The operator''s waive or fail request on the job, or null when none was made.'
+    AttesterUnfinishedJob:
+      title: AttesterUnfinishedJob
+      type: object
+      description: A job newer than an attester's result that has not finished the attester.
+      required:
+        - jobId
+        - startedAt
+      properties:
+        jobId:
+          type: string
+          format: uuid
+          description: ID of the job.
+        startedAt:
+          type: string
+          format: date-time
+          description: Time the job started the attester.
+    AttesterState:
+      title: AttesterState
+      type: object
+      description: One selected attester of a Machine.
+      required:
+        - attesterId
+        - firmwareVersion
+        - result
+        - unfinishedJob
+      properties:
+        attesterId:
+          type: string
+          minLength: 1
+          description: ComponentIntegrity ID of the attester.
+        firmwareVersion:
+          type:
+            - string
+            - 'null'
+          description: Firmware version of the attester, or null when unknown.
+        result:
+          oneOf:
+            - $ref: '#/components/schemas/AttesterResult'
+            - type: 'null'
+          description: 'The attester''s newest result that counts, or null when it has none.'
+        unfinishedJob:
+          oneOf:
+            - $ref: '#/components/schemas/AttesterUnfinishedJob'
+            - type: 'null'
+          description: 'A newer job that has not finished the attester, or null when none.'
+    MachineAttestationState:
+      title: MachineAttestationState
+      type: object
+      description: A Machine's attestation state.
+      required:
+        - machineId
+        - machineCreatedAt
+        - revision
+        - updatedAt
+        - whatChanged
+        - status
+        - notAttestedReason
+        - standingWaiver
+        - schedulingDecision
+        - healthAlerts
+        - attesters
+      properties:
+        machineId:
+          type: string
+          description: ID of the Machine the state describes.
+        machineCreatedAt:
+          type: string
+          format: date-time
+          description: Time the Site created the Machine's record. A Machine that is removed and found again gets a new value, and its revision starts over.
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Goes up by one with each change for the Machine; 0 when the Machine has no attestation state yet.
+        updatedAt:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: Time the state was built, or null with revision 0.
+        whatChanged:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationChange'
+            - type: 'null'
+          description: 'The change behind the state, or null with revision 0.'
+        status:
+          $ref: '#/components/schemas/MachineAttestationStateStatus'
+        notAttestedReason:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationNotAttestedReason'
+            - type: 'null'
+          description: 'Why the Machine is not attested; set exactly when `status` is `NotAttested`.'
+        standingWaiver:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationStandingWaiver'
+            - type: 'null'
+          description: 'The Machine''s standing waiver, or null when none is set.'
+        schedulingDecision:
+          oneOf:
+            - $ref: '#/components/schemas/AttestationSchedulingDecision'
+            - type: 'null'
+          description: 'The Machine''s latest scheduling decision, or null when the Machine has none.'
+        healthAlerts:
+          type: array
+          items:
+            $ref: '#/components/schemas/HealthProbeAlert'
+          description: The Machine's `attestation` health alerts. Allocation follows these, not `status`.
+        attesters:
+          type: array
+          items:
+            $ref: '#/components/schemas/AttesterState'
+          description: One entry for each selected attester, ordered by attester ID.
+      example:
+        machineId: fm100htjtiaehv1n5vh67tbmqq4eabcjdmabc2sbrhuqcmo7gjmxgqfbab0
+        machineCreatedAt: '2026-09-02T14:20:11Z'
+        revision: 42
+        updatedAt: '2026-11-23T18:05:10Z'
+        whatChanged:
+          kind: JobFinished
+          jobId: 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10
+        status: Failed
+        notAttestedReason: null
+        standingWaiver: null
+        schedulingDecision:
+          outcome: Scheduled
+          hardwareClass: nvidia_dgx-h100
+          usedAnyFallback: false
+          profileVersion: V7-T1760631000000000
+          unsatisfiedAllowlistPatterns: null
+          denylistExcludedEverything: false
+          attesterOverride: []
+          jobId: 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10
+        healthAlerts:
+          - id: SpdmAttestationFailed
+            target: HGX_IRoT_GPU_0
+            inAlertSince: '2026-11-23T18:03:52Z'
+            message: 'NRAS verification failed for HGX_IRoT_GPU_0 (category Evidence, reason VerifierRejectedEvidence)'
+            tenantMessage: null
+            classifications:
+              - PreventAllocations
+        attesters:
+          - attesterId: HGX_IRoT_GPU_0
+            firmwareVersion: 96.00.5E.00.01
+            result:
+              jobId: 0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10
+              startedAt: '2026-11-23T18:01:07Z'
+              completedAt: '2026-11-23T18:03:52Z'
+              outcome: Failed
+              failureCategory: Evidence
+              failureReason: VerifierRejectedEvidence
+              failureText: NRAS verification failed for HGX_IRoT_GPU_0
+              operatorRequest: null
+            unfinishedJob: null
     AttestationJob:
       title: AttestationJob
       type: object
@@ -22736,6 +23310,8 @@ components:
             completedAt: '2026-11-20T18:07:02Z'
             cancellationRequestedAt: null
             cancellationTarget: null
+            failureCategory: null
+            failureReason: null
     DNSDomainCreateRequest:
       type: object
       title: DNSDomainCreateRequest

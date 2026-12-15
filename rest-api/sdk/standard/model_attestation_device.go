@@ -38,6 +38,10 @@ type AttestationDevice struct {
 	CancellationRequestedAt NullableTime `json:"cancellationRequestedAt"`
 	// Target of the latest waive or fail request, or null when none was made.
 	CancellationTarget NullableAttestationCancellationTarget `json:"cancellationTarget"`
+	// What kind of failure the device had, after any operator override, or null when it did not fail.
+	FailureCategory NullableAttestationFailureCategory `json:"failureCategory"`
+	// Why the device failed, or null when it did not fail or no reason is known. Act on `failureCategory` when this is null.
+	FailureReason NullableAttestationFailureReason `json:"failureReason"`
 }
 
 type _AttestationDevice AttestationDevice
@@ -46,7 +50,7 @@ type _AttestationDevice AttestationDevice
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewAttestationDevice(machineId string, deviceId string, phase AttestationDevicePhase, startedAt time.Time, completedAt NullableTime, cancellationRequestedAt NullableTime, cancellationTarget NullableAttestationCancellationTarget) *AttestationDevice {
+func NewAttestationDevice(machineId string, deviceId string, phase AttestationDevicePhase, startedAt time.Time, completedAt NullableTime, cancellationRequestedAt NullableTime, cancellationTarget NullableAttestationCancellationTarget, failureCategory NullableAttestationFailureCategory, failureReason NullableAttestationFailureReason) *AttestationDevice {
 	this := AttestationDevice{}
 	this.MachineId = machineId
 	this.DeviceId = deviceId
@@ -55,6 +59,8 @@ func NewAttestationDevice(machineId string, deviceId string, phase AttestationDe
 	this.CompletedAt = completedAt
 	this.CancellationRequestedAt = cancellationRequestedAt
 	this.CancellationTarget = cancellationTarget
+	this.FailureCategory = failureCategory
+	this.FailureReason = failureReason
 	return &this
 }
 
@@ -240,6 +246,58 @@ func (o *AttestationDevice) SetCancellationTarget(v AttestationCancellationTarge
 	o.CancellationTarget.Set(&v)
 }
 
+// GetFailureCategory returns the FailureCategory field value
+// If the value is explicit nil, the zero value for AttestationFailureCategory will be returned
+func (o *AttestationDevice) GetFailureCategory() AttestationFailureCategory {
+	if o == nil || o.FailureCategory.Get() == nil {
+		var ret AttestationFailureCategory
+		return ret
+	}
+
+	return *o.FailureCategory.Get()
+}
+
+// GetFailureCategoryOk returns a tuple with the FailureCategory field value
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *AttestationDevice) GetFailureCategoryOk() (*AttestationFailureCategory, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.FailureCategory.Get(), o.FailureCategory.IsSet()
+}
+
+// SetFailureCategory sets field value
+func (o *AttestationDevice) SetFailureCategory(v AttestationFailureCategory) {
+	o.FailureCategory.Set(&v)
+}
+
+// GetFailureReason returns the FailureReason field value
+// If the value is explicit nil, the zero value for AttestationFailureReason will be returned
+func (o *AttestationDevice) GetFailureReason() AttestationFailureReason {
+	if o == nil || o.FailureReason.Get() == nil {
+		var ret AttestationFailureReason
+		return ret
+	}
+
+	return *o.FailureReason.Get()
+}
+
+// GetFailureReasonOk returns a tuple with the FailureReason field value
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *AttestationDevice) GetFailureReasonOk() (*AttestationFailureReason, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.FailureReason.Get(), o.FailureReason.IsSet()
+}
+
+// SetFailureReason sets field value
+func (o *AttestationDevice) SetFailureReason(v AttestationFailureReason) {
+	o.FailureReason.Set(&v)
+}
+
 func (o AttestationDevice) MarshalJSON() ([]byte, error) {
 	toSerialize, err := o.ToMap()
 	if err != nil {
@@ -257,6 +315,8 @@ func (o AttestationDevice) ToMap() (map[string]interface{}, error) {
 	toSerialize["completedAt"] = o.CompletedAt.Get()
 	toSerialize["cancellationRequestedAt"] = o.CancellationRequestedAt.Get()
 	toSerialize["cancellationTarget"] = o.CancellationTarget.Get()
+	toSerialize["failureCategory"] = o.FailureCategory.Get()
+	toSerialize["failureReason"] = o.FailureReason.Get()
 	return toSerialize, nil
 }
 
@@ -305,6 +365,12 @@ func (o *AttestationDevice) decodeOneOfVariant(data []byte, strict bool) error {
 	}
 	if _, exists := allProperties["cancellationTarget"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "cancellationTarget")
+	}
+	if _, exists := allProperties["failureCategory"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "failureCategory")
+	}
+	if _, exists := allProperties["failureReason"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "failureReason")
 	}
 
 	varAttestationDevice := _AttestationDevice{}

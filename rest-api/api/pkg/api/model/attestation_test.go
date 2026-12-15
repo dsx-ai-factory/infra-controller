@@ -5,6 +5,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"gopkg.in/yaml.v3"
 
@@ -566,6 +568,10 @@ func TestAPIAttestationJob_FromProto(t *testing.T) {
 	started := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	waive := corev1.SpdmCancellationTarget_SPDM_CANCELLATION_TARGET_WAIVE
 	unknownTarget := corev1.SpdmCancellationTarget(7)
+	evidence := corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_EVIDENCE
+	unspecifiedCategory := corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_UNSPECIFIED
+	rejected := corev1.SpdmFailureReason_SPDM_FAILURE_REASON_VERIFIER_REJECTED_EVIDENCE
+	futureReason := corev1.SpdmFailureReason(99)
 	device := func() *corev1.SpdmAttestationDetails {
 		return &corev1.SpdmAttestationDetails{
 			MachineId: &corev1.MachineId{Id: "m1"},
@@ -582,7 +588,7 @@ func TestAPIAttestationJob_FromProto(t *testing.T) {
 	}{
 		{name: "device without failure text", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{device()}},
 			wantJSON: `{"jobId":"` + testAttestationJobID + `","devices":[{"machineId":"m1","deviceId":"VERA_CPU_0","phase":"Failed","startedAt":"2026-11-20T10:00:00Z",
-				"completedAt":null,"cancellationRequestedAt":null,"cancellationTarget":null}]}`},
+				"completedAt":null,"cancellationRequestedAt":null,"cancellationTarget":null,"failureCategory":null,"failureReason":null}]}`},
 		{name: "cancellation request", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{func() *corev1.SpdmAttestationDetails {
 			d := device()
 			d.State = "Waived"
@@ -592,7 +598,33 @@ func TestAPIAttestationJob_FromProto(t *testing.T) {
 			return d
 		}()}},
 			wantJSON: `{"jobId":"` + testAttestationJobID + `","devices":[{"machineId":"m1","deviceId":"VERA_CPU_0","phase":"Waived","startedAt":"2026-11-20T10:00:00Z",
-				"completedAt":"2026-11-20T10:01:00Z","cancellationRequestedAt":"2026-11-20T10:00:30Z","cancellationTarget":"Waive"}]}`},
+				"completedAt":"2026-11-20T10:01:00Z","cancellationRequestedAt":"2026-11-20T10:00:30Z","cancellationTarget":"Waive","failureCategory":null,"failureReason":null}]}`},
+		{name: "failure category and reason", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{func() *corev1.SpdmAttestationDetails {
+			d := device()
+			d.FailureCategory = &evidence
+			d.FailureReason = &rejected
+			return d
+		}()}},
+			wantJSON: `{"jobId":"` + testAttestationJobID + `","devices":[{"machineId":"m1","deviceId":"VERA_CPU_0","phase":"Failed","startedAt":"2026-11-20T10:00:00Z",
+				"completedAt":null,"cancellationRequestedAt":null,"cancellationTarget":null,"failureCategory":"Evidence","failureReason":"VerifierRejectedEvidence"}]}`},
+		{name: "failure reason unknown to REST keeps its category", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{func() *corev1.SpdmAttestationDetails {
+			d := device()
+			d.FailureCategory = &evidence
+			d.FailureReason = &futureReason
+			return d
+		}()}},
+			wantJSON: `{"jobId":"` + testAttestationJobID + `","devices":[{"machineId":"m1","deviceId":"VERA_CPU_0","phase":"Failed","startedAt":"2026-11-20T10:00:00Z",
+				"completedAt":null,"cancellationRequestedAt":null,"cancellationTarget":null,"failureCategory":"Evidence","failureReason":null}]}`},
+		{name: "failure reason without category", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{func() *corev1.SpdmAttestationDetails {
+			d := device()
+			d.FailureReason = &rejected
+			return d
+		}()}}, wantErr: "no category"},
+		{name: "unspecified failure category", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{func() *corev1.SpdmAttestationDetails {
+			d := device()
+			d.FailureCategory = &unspecifiedCategory
+			return d
+		}()}}, wantErr: "failure category"},
 		{name: "empty reply", reply: &corev1.SpdmGetAttestationResponse{}, wantErr: "no devices"},
 		{name: "nil reply", reply: nil, wantErr: "no devices"},
 		{name: "missing device ID", reply: &corev1.SpdmGetAttestationResponse{AttestationsDetails: []*corev1.SpdmAttestationDetails{func() *corev1.SpdmAttestationDetails {
@@ -983,4 +1015,347 @@ func TestAPIAttestationFleetPage_FromProto(t *testing.T) {
 			assert.JSONEq(t, tc.wantJSON, string(body))
 		})
 	}
+}
+
+const testStateJobID = "0b7c6a52-3f4e-4c1e-9d2a-7a1f5e8c9b10"
+
+func TestAPIAttestationStandingWaiverRequest_Validate(t *testing.T) {
+	cases := []struct {
+		name      string
+		machineID string
+		reason    string
+		wantField string
+	}{
+		{name: "valid", machineID: testAttestationMachineID, reason: "RMA pending"},
+		{name: "longest reason", machineID: testAttestationMachineID, reason: strings.Repeat("é", AttestationStandingWaiverMaxReasonLength)},
+		{name: "empty reason", machineID: testAttestationMachineID, reason: "", wantField: "reason"},
+		{name: "overlong reason", machineID: testAttestationMachineID, reason: strings.Repeat("x", AttestationStandingWaiverMaxReasonLength+1), wantField: "reason"},
+		{name: "NUL in reason", machineID: testAttestationMachineID, reason: "a\x00b", wantField: "reason"},
+		{name: "control character in machine ID", machineID: "a\tb", reason: "RMA pending", wantField: "machineId"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := APIAttestationStandingWaiverRequest{MachineID: tc.machineID, Reason: tc.reason}
+			err := req.Validate()
+			if tc.wantField == "" {
+				require.NoError(t, err)
+				assert.Equal(t, tc.machineID, req.ToProto().GetMachineId().GetId())
+				assert.Equal(t, tc.reason, req.ToProto().GetReason())
+				return
+			}
+			var errs validation.Errors
+			require.ErrorAs(t, err, &errs)
+			assert.Contains(t, errs, tc.wantField)
+		})
+	}
+}
+
+func TestAPIAttestationStandingWaiverRequest_OpenAPISchema(t *testing.T) {
+	schema := testComponentSchema(t, "AttestationStandingWaiverRequest")
+	assert.NoError(t, schema.Validate(map[string]any{"reason": strings.Repeat("é", AttestationStandingWaiverMaxReasonLength)}))
+	assert.Error(t, schema.Validate(map[string]any{"reason": strings.Repeat("x", AttestationStandingWaiverMaxReasonLength+1)}))
+	assert.Error(t, schema.Validate(map[string]any{"reason": ""}))
+	assert.Error(t, schema.Validate(map[string]any{"reason": "a\x00b"}))
+}
+
+func TestAPIAttestationStandingWaiver_FromProto(t *testing.T) {
+	setAt := timestamppb.New(time.Date(2026, 11, 23, 18, 0, 0, 0, time.UTC))
+	cases := []struct {
+		name     string
+		reply    *corev1.AttestationStandingWaiver
+		wantJSON string
+		wantErr  string
+	}{
+		{name: "waiver", reply: &corev1.AttestationStandingWaiver{SetBy: "site-agent", SetAt: setAt, Reason: "RMA pending"},
+			wantJSON: `{"setBy":"site-agent","setAt":"2026-11-23T18:00:00Z","reason":"RMA pending"}`},
+		{name: "nil reply", reply: nil, wantErr: "missing"},
+		{name: "missing set time", reply: &corev1.AttestationStandingWaiver{SetBy: "site-agent", Reason: "RMA pending"}, wantErr: "set time"},
+		{name: "empty reason", reply: &corev1.AttestationStandingWaiver{SetBy: "site-agent", SetAt: setAt}, wantErr: "reason"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got APIAttestationStandingWaiver
+			err := got.FromProto(tc.reply)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, APIAttestationStandingWaiver{}, got)
+				return
+			}
+			require.NoError(t, err)
+			body, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.wantJSON, string(body))
+			assert.NoError(t, testComponentSchema(t, "AttestationStandingWaiver").Validate(mustJSONAny(t, body)))
+		})
+	}
+}
+
+func mustJSONAny(t *testing.T, body []byte) any {
+	t.Helper()
+	var doc any
+	require.NoError(t, json.Unmarshal(body, &doc))
+	return doc
+}
+
+// testFailedState is the design's example: one failed and one passed attester.
+func testFailedState() *corev1.MachineAttestationState {
+	at := func(minute, second int) *timestamppb.Timestamp {
+		return timestamppb.New(time.Date(2026, 11, 23, 18, minute, second, 0, time.UTC))
+	}
+	evidence := corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_EVIDENCE
+	rejected := corev1.SpdmFailureReason_SPDM_FAILURE_REASON_VERIFIER_REJECTED_EVIDENCE
+	job := &corev1.UUID{Value: testStateJobID}
+	return &corev1.MachineAttestationState{
+		MachineId:        &corev1.MachineId{Id: testAttestationMachineID},
+		MachineCreatedAt: timestamppb.New(time.Date(2026, 9, 2, 14, 20, 11, 0, time.UTC)),
+		Revision:         42,
+		UpdatedAt:        at(5, 10),
+		WhatChanged:      &corev1.AttestationChange{Kind: corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_JOB_FINISHED, JobId: job},
+		Status:           corev1.SpdmAttestationStatus_SPDM_ATT_FAILED,
+		SchedulingDecision: &corev1.AttestationSchedulingDecision{
+			Outcome:        corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_SCHEDULED,
+			HardwareClass:  cutil.GetPtr("nvidia_dgx-h100"),
+			ProfileVersion: cutil.GetPtr("V7-T1760631000000000"),
+			JobId:          job,
+		},
+		HealthAlerts: []*corev1.HealthProbeAlert{{
+			Id:              "SpdmAttestationFailed",
+			Target:          cutil.GetPtr("HGX_IRoT_GPU_0"),
+			InAlertSince:    at(3, 52),
+			Message:         "NRAS verification failed for HGX_IRoT_GPU_0",
+			Classifications: []string{"PreventAllocations"},
+		}},
+		Attesters: []*corev1.AttesterState{
+			{
+				AttesterId:      "HGX_IRoT_GPU_0",
+				FirmwareVersion: cutil.GetPtr("96.00.5E.00.01"),
+				Result: &corev1.AttesterResult{
+					JobId: job, StartedAt: at(1, 7), CompletedAt: at(3, 52),
+					Outcome:         corev1.AttesterOutcome_ATTESTER_OUTCOME_FAILED,
+					FailureCategory: &evidence,
+					FailureReason:   &rejected,
+					FailureText:     cutil.GetPtr("NRAS verification failed for HGX_IRoT_GPU_0"),
+				},
+			},
+			{
+				AttesterId: "HGX_IRoT_GPU_1",
+				Result: &corev1.AttesterResult{
+					JobId: job, StartedAt: at(1, 7), CompletedAt: at(5, 10),
+					Outcome: corev1.AttesterOutcome_ATTESTER_OUTCOME_PASSED,
+				},
+				UnfinishedJob: &corev1.AttesterUnfinishedJob{JobId: &corev1.UUID{Value: testAttestationJobID}, StartedAt: at(6, 0)},
+			},
+		},
+	}
+}
+
+// testNewMachineState is a Machine with no attestation state yet.
+func testNewMachineState() *corev1.MachineAttestationState {
+	return &corev1.MachineAttestationState{
+		MachineId:        &corev1.MachineId{Id: testAttestationMachineID},
+		MachineCreatedAt: timestamppb.New(time.Date(2026, 9, 2, 14, 20, 11, 0, time.UTC)),
+		Status:           corev1.SpdmAttestationStatus_SPDM_ATT_NOT_ATTESTED,
+		NotAttestedReason: func() *corev1.AttestationNotAttestedReason {
+			r := corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_NO_DECISION
+			return &r
+		}(),
+	}
+}
+
+func TestAPIMachineAttestationState_FromProto(t *testing.T) {
+	failedStateJSON := `{
+		"machineId":"` + testAttestationMachineID + `","machineCreatedAt":"2026-09-02T14:20:11Z","revision":42,"updatedAt":"2026-11-23T18:05:10Z",
+		"whatChanged":{"kind":"JobFinished","jobId":"` + testStateJobID + `"},
+		"status":"Failed","notAttestedReason":null,"standingWaiver":null,
+		"schedulingDecision":{"outcome":"Scheduled","hardwareClass":"nvidia_dgx-h100","usedAnyFallback":false,"profileVersion":"V7-T1760631000000000",
+			"unsatisfiedAllowlistPatterns":null,"denylistExcludedEverything":false,"attesterOverride":[],"jobId":"` + testStateJobID + `"},
+		"healthAlerts":[{"id":"SpdmAttestationFailed","target":"HGX_IRoT_GPU_0","inAlertSince":"2026-11-23T18:03:52Z",
+			"message":"NRAS verification failed for HGX_IRoT_GPU_0","tenantMessage":null,"classifications":["PreventAllocations"]}],
+		"attesters":[
+			{"attesterId":"HGX_IRoT_GPU_0","firmwareVersion":"96.00.5E.00.01","unfinishedJob":null,
+				"result":{"jobId":"` + testStateJobID + `","startedAt":"2026-11-23T18:01:07Z","completedAt":"2026-11-23T18:03:52Z","outcome":"Failed",
+					"failureCategory":"Evidence","failureReason":"VerifierRejectedEvidence","failureText":"NRAS verification failed for HGX_IRoT_GPU_0","operatorRequest":null}},
+			{"attesterId":"HGX_IRoT_GPU_1","firmwareVersion":null,
+				"result":{"jobId":"` + testStateJobID + `","startedAt":"2026-11-23T18:01:07Z","completedAt":"2026-11-23T18:05:10Z","outcome":"Passed",
+					"failureCategory":null,"failureReason":null,"failureText":null,"operatorRequest":null},
+				"unfinishedJob":{"jobId":"` + testAttestationJobID + `","startedAt":"2026-11-23T18:06:00Z"}}]}`
+	newMachineJSON := `{"machineId":"` + testAttestationMachineID + `","machineCreatedAt":"2026-09-02T14:20:11Z","revision":0,"updatedAt":null,"whatChanged":null,
+		"status":"NotAttested","notAttestedReason":"NoDecision","standingWaiver":null,"schedulingDecision":null,"healthAlerts":[],"attesters":[]}`
+	with := func(base func() *corev1.MachineAttestationState, edit func(*corev1.MachineAttestationState)) *corev1.MachineAttestationState {
+		s := base()
+		edit(s)
+		return s
+	}
+	reason := func(r corev1.AttestationNotAttestedReason) *corev1.AttestationNotAttestedReason { return &r }
+
+	cases := []struct {
+		name              string
+		reply             *corev1.MachineAttestationState
+		wantJSON          string
+		wantStatus        MachineAttestationStateStatus
+		wantNotAttested   *AttestationNotAttestedReason
+		wantChange        *AttestationChangeKind
+		wantDecisionCheck func(t *testing.T, d *APIAttestationSchedulingDecision)
+		wantErr           string
+	}{
+		{name: "failed attester under the design example", reply: testFailedState(), wantJSON: failedStateJSON},
+		{name: "machine without a message yet", reply: testNewMachineState(), wantJSON: newMachineJSON},
+		{name: "SPDM disabled", reply: with(testNewMachineState, func(s *corev1.MachineAttestationState) {
+			s.Status, s.NotAttestedReason = corev1.SpdmAttestationStatus_SPDM_ATT_SPDM_DISABLED, nil
+		}), wantStatus: MachineAttestationStateStatusSpdmDisabled},
+		{name: "waived under a standing waiver", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Status = corev1.SpdmAttestationStatus_SPDM_ATT_WAIVED
+			s.StandingWaiver = &corev1.AttestationStandingWaiver{SetBy: "site-agent", SetAt: s.UpdatedAt, Reason: "RMA pending"}
+		}), wantStatus: MachineAttestationStateStatusWaived},
+		{name: "not-attested reason unknown to REST is NoResult", reply: with(testNewMachineState, func(s *corev1.MachineAttestationState) {
+			s.NotAttestedReason = reason(99)
+		}), wantNotAttested: cutil.GetPtr(AttestationNotAttestedReasonNoResult)},
+		{name: "missing not-attested reason is NoResult", reply: with(testNewMachineState, func(s *corev1.MachineAttestationState) {
+			s.NotAttestedReason = nil
+		}), wantNotAttested: cutil.GetPtr(AttestationNotAttestedReasonNoResult)},
+		{name: "change kind unknown to REST", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.WhatChanged = &corev1.AttestationChange{Kind: 99}
+		}), wantChange: cutil.GetPtr(AttestationChangeKindUnknown)},
+		{name: "unsatisfied allowlist patterns", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.SchedulingDecision.Outcome = corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_PARTIALLY_SATISFIED
+			s.SchedulingDecision.Unsatisfied = &corev1.AttestationSchedulingDecision_UnsatisfiedAllowlistPatterns{
+				UnsatisfiedAllowlistPatterns: &corev1.ComponentIdMatchList{Patterns: []*corev1.ComponentIdMatch{{Pattern: &corev1.ComponentIdMatch_Prefix{Prefix: "VERA_"}}}},
+			}
+		}), wantDecisionCheck: func(t *testing.T, d *APIAttestationSchedulingDecision) {
+			assert.Equal(t, AttestationSchedulingOutcomePartiallySatisfied, d.Outcome)
+			assert.Equal(t, []APIComponentIDMatch{prefix("VERA_")}, d.UnsatisfiedAllowlistPatterns)
+		}},
+		{name: "attester override with denylist excluding everything", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.SchedulingDecision.Outcome = corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_ATTESTER_OVERRIDE_MATCHED_NOTHING
+			s.SchedulingDecision.Unsatisfied = &corev1.AttestationSchedulingDecision_DenylistExcludedEverything{DenylistExcludedEverything: &emptypb.Empty{}}
+			s.SchedulingDecision.AttesterOverride = []string{"HGX_IRoT_GPU_0"}
+			s.SchedulingDecision.JobId = nil
+		}), wantDecisionCheck: func(t *testing.T, d *APIAttestationSchedulingDecision) {
+			assert.Equal(t, AttestationSchedulingOutcomeAttesterOverrideMatchedNothing, d.Outcome)
+			assert.True(t, d.DenylistExcludedEverything)
+			assert.Nil(t, d.UnsatisfiedAllowlistPatterns)
+			assert.Equal(t, []string{"HGX_IRoT_GPU_0"}, d.AttesterOverride)
+			assert.Nil(t, d.JobID)
+		}},
+		{name: "nil reply", reply: nil, wantErr: "missing"},
+		{name: "another machine", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.MachineId.Id = "other"
+		}), wantErr: "different machine"},
+		{name: "unknown status", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Status = 99
+		}), wantErr: "attestation status"},
+		{name: "not-attested reason with another status", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.NotAttestedReason = reason(corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_NO_RESULT)
+		}), wantErr: "not-attested reason"},
+		{name: "revision without update time", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.UpdatedAt = nil
+		}), wantErr: "revision"},
+		{name: "revision 0 with a change", reply: with(testNewMachineState, func(s *corev1.MachineAttestationState) {
+			s.WhatChanged = &corev1.AttestationChange{Kind: corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_JOB_STARTED}
+		}), wantErr: "revision"},
+		{name: "failed result without failure details", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Attesters[0].Result.FailureCategory = nil
+			s.Attesters[0].Result.FailureReason = nil
+		}), wantErr: "failure details"},
+		{name: "passed result with failure text", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Attesters[1].Result.FailureText = cutil.GetPtr("stale")
+		}), wantErr: "failure details"},
+		{name: "unspecified attester outcome", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Attesters[1].Result.Outcome = corev1.AttesterOutcome_ATTESTER_OUTCOME_UNSPECIFIED
+		}), wantErr: "outcome"},
+		{name: "unordered attesters", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Attesters[0], s.Attesters[1] = s.Attesters[1], s.Attesters[0]
+		}), wantErr: "ordered"},
+		{name: "empty unsatisfied allowlist", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.SchedulingDecision.Unsatisfied = &corev1.AttestationSchedulingDecision_UnsatisfiedAllowlistPatterns{UnsatisfiedAllowlistPatterns: &corev1.ComponentIdMatchList{}}
+		}), wantErr: "allowlist"},
+		{name: "unspecified scheduling outcome", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.SchedulingDecision.Outcome = corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_UNSPECIFIED
+		}), wantErr: "outcome"},
+		{name: "nil unfinished job ID", reply: with(testFailedState, func(s *corev1.MachineAttestationState) {
+			s.Attesters[1].UnfinishedJob.JobId = &corev1.UUID{Value: "00000000-0000-0000-0000-000000000000"}
+		}), wantErr: "job ID"},
+	}
+	schema := testComponentSchema(t, "MachineAttestationState")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var got APIMachineAttestationState
+			err := got.FromProto(testAttestationMachineID, tc.reply)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Equal(t, APIMachineAttestationState{}, got)
+				return
+			}
+			require.NoError(t, err)
+			body, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.NoError(t, schema.Validate(mustJSONAny(t, body)))
+			if tc.wantJSON != "" {
+				assert.JSONEq(t, tc.wantJSON, string(body))
+			}
+			if tc.wantStatus != "" {
+				assert.Equal(t, tc.wantStatus, got.Status)
+			}
+			if tc.wantNotAttested != nil {
+				assert.Equal(t, tc.wantNotAttested, got.NotAttestedReason)
+			}
+			if tc.wantChange != nil {
+				require.NotNil(t, got.WhatChanged)
+				assert.Equal(t, *tc.wantChange, got.WhatChanged.Kind)
+			}
+			if tc.wantDecisionCheck != nil {
+				require.NotNil(t, got.SchedulingDecision)
+				tc.wantDecisionCheck(t, got.SchedulingDecision)
+			}
+		})
+	}
+}
+
+// TestAttestationStateEnums_OpenAPISchema keeps each Go enum and its OpenAPI
+// enum in step, so a value the model can return is documented.
+func TestAttestationStateEnums_OpenAPISchema(t *testing.T) {
+	cases := []struct {
+		schema string
+		values []string
+	}{
+		{schema: "MachineAttestationStateStatus", values: enumStrings(
+			MachineAttestationStateStatusInProgress, MachineAttestationStateStatusWaived, MachineAttestationStateStatusPassed,
+			MachineAttestationStateStatusFailed, MachineAttestationStateStatusNotAttested, MachineAttestationStateStatusSpdmDisabled)},
+		{schema: "AttestationNotAttestedReason", values: mapValues(attestationNotAttestedReasons)},
+		{schema: "AttestationChangeKind", values: append(mapValues(attestationChangeKinds), string(AttestationChangeKindUnknown))},
+		{schema: "AttestationFailureReason", values: mapValues(attestationFailureReasons)},
+		{schema: "AttestationFailureCategory", values: enumStrings(
+			AttestationFailureCategoryAttester, AttestationFailureCategoryVerifier, AttestationFailureCategoryEvidence,
+			AttestationFailureCategoryAttestationResult, AttestationFailureCategoryOperator, AttestationFailureCategoryUnknown)},
+		{schema: "AttestationSchedulingOutcome", values: enumStrings(
+			AttestationSchedulingOutcomeScheduled, AttestationSchedulingOutcomeAttestationDisabled, AttestationSchedulingOutcomeNoAttestersFound,
+			AttestationSchedulingOutcomePolicyMatchedNothing, AttestationSchedulingOutcomeClassNotRecorded, AttestationSchedulingOutcomeNoProfile,
+			AttestationSchedulingOutcomePartiallySatisfied, AttestationSchedulingOutcomeAttesterOverrideMatchedNothing,
+			AttestationSchedulingOutcomeAttesterOverrideScheduled)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.schema, func(t *testing.T) {
+			schema := testComponentSchema(t, tc.schema)
+			for _, value := range tc.values {
+				assert.NoErrorf(t, schema.Validate(value), "%s must accept %q", tc.schema, value)
+			}
+			assert.Error(t, schema.Validate("NotAValue"))
+		})
+	}
+}
+
+func enumStrings[T ~string](values ...T) []string {
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = string(v)
+	}
+	return out
+}
+
+func mapValues[K comparable, V ~string](m map[K]V) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, string(v))
+	}
+	return out
 }

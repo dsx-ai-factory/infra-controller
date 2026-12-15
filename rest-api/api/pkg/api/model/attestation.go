@@ -871,6 +871,125 @@ const (
 	AttestationCancellationTargetFail  AttestationCancellationTarget = "Fail"
 )
 
+// cancellationTargetFromProto converts an optional operator request, failing
+// for numbers this REST does not know.
+func cancellationTargetFromProto(p *corev1.SpdmCancellationTarget) (*AttestationCancellationTarget, error) {
+	if p == nil {
+		return nil, nil
+	}
+	var target AttestationCancellationTarget
+	switch *p {
+	case corev1.SpdmCancellationTarget_SPDM_CANCELLATION_TARGET_WAIVE:
+		target = AttestationCancellationTargetWaive
+	case corev1.SpdmCancellationTarget_SPDM_CANCELLATION_TARGET_FAIL:
+		target = AttestationCancellationTargetFail
+	default:
+		return nil, fmt.Errorf("unknown cancellation target %d", *p)
+	}
+	return &target, nil
+}
+
+// AttestationFailureCategory says what kind of failure an attester had. The
+// list is fixed, so a client can handle every value.
+type AttestationFailureCategory string
+
+// Failure categories.
+const (
+	AttestationFailureCategoryAttester          AttestationFailureCategory = "Attester"
+	AttestationFailureCategoryVerifier          AttestationFailureCategory = "Verifier"
+	AttestationFailureCategoryEvidence          AttestationFailureCategory = "Evidence"
+	AttestationFailureCategoryAttestationResult AttestationFailureCategory = "AttestationResult"
+	AttestationFailureCategoryOperator          AttestationFailureCategory = "Operator"
+	AttestationFailureCategoryUnknown           AttestationFailureCategory = "Unknown"
+)
+
+// FromProto sets the category from Core, failing for the unset sentinel and
+// numbers this REST does not know.
+func (c *AttestationFailureCategory) FromProto(p corev1.SpdmFailureCategory) error {
+	switch p {
+	case corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_ATTESTER:
+		*c = AttestationFailureCategoryAttester
+	case corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_VERIFIER:
+		*c = AttestationFailureCategoryVerifier
+	case corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_EVIDENCE:
+		*c = AttestationFailureCategoryEvidence
+	case corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_ATTESTATION_RESULT:
+		*c = AttestationFailureCategoryAttestationResult
+	case corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_OPERATOR:
+		*c = AttestationFailureCategoryOperator
+	case corev1.SpdmFailureCategory_SPDM_FAILURE_CATEGORY_UNKNOWN:
+		*c = AttestationFailureCategoryUnknown
+	default:
+		return fmt.Errorf("unknown failure category %d", p)
+	}
+	return nil
+}
+
+// AttestationFailureReason says why an attester failed. The list can grow;
+// a client acts on the category for a reason it does not know.
+type AttestationFailureReason string
+
+// Failure reasons, grouped by category.
+const (
+	AttestationFailureReasonCertificateLinkMissing     AttestationFailureReason = "CertificateLinkMissing"
+	AttestationFailureReasonEvidenceLinkMissing        AttestationFailureReason = "EvidenceLinkMissing"
+	AttestationFailureReasonFirmwareVersionUnavailable AttestationFailureReason = "FirmwareVersionUnavailable"
+	AttestationFailureReasonEvidenceCollectionFailed   AttestationFailureReason = "EvidenceCollectionFailed"
+	AttestationFailureReasonRedfishRetriesExhausted    AttestationFailureReason = "RedfishRetriesExhausted"
+	AttestationFailureReasonVerifierRetriesExhausted   AttestationFailureReason = "VerifierRetriesExhausted"
+	AttestationFailureReasonVerifierRequestRejected    AttestationFailureReason = "VerifierRequestRejected"
+	AttestationFailureReasonVerifierRejectedEvidence   AttestationFailureReason = "VerifierRejectedEvidence"
+	AttestationFailureReasonNonceMismatch              AttestationFailureReason = "NonceMismatch"
+	AttestationFailureReasonResultSignatureInvalid     AttestationFailureReason = "ResultSignatureInvalid"
+	AttestationFailureReasonResultExpired              AttestationFailureReason = "ResultExpired"
+	AttestationFailureReasonResultIssuerMismatch       AttestationFailureReason = "ResultIssuerMismatch"
+	AttestationFailureReasonResultMalformed            AttestationFailureReason = "ResultMalformed"
+	AttestationFailureReasonFailedByOperator           AttestationFailureReason = "FailedByOperator"
+)
+
+// attestationFailureReasons maps each Core reason this REST knows.
+var attestationFailureReasons = map[corev1.SpdmFailureReason]AttestationFailureReason{
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_CERTIFICATE_LINK_MISSING:     AttestationFailureReasonCertificateLinkMissing,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_EVIDENCE_LINK_MISSING:        AttestationFailureReasonEvidenceLinkMissing,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_FIRMWARE_VERSION_UNAVAILABLE: AttestationFailureReasonFirmwareVersionUnavailable,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_EVIDENCE_COLLECTION_FAILED:   AttestationFailureReasonEvidenceCollectionFailed,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_REDFISH_RETRIES_EXHAUSTED:    AttestationFailureReasonRedfishRetriesExhausted,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_VERIFIER_RETRIES_EXHAUSTED:   AttestationFailureReasonVerifierRetriesExhausted,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_VERIFIER_REQUEST_REJECTED:    AttestationFailureReasonVerifierRequestRejected,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_VERIFIER_REJECTED_EVIDENCE:   AttestationFailureReasonVerifierRejectedEvidence,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_NONCE_MISMATCH:               AttestationFailureReasonNonceMismatch,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_RESULT_SIGNATURE_INVALID:     AttestationFailureReasonResultSignatureInvalid,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_RESULT_EXPIRED:               AttestationFailureReasonResultExpired,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_RESULT_ISSUER_MISMATCH:       AttestationFailureReasonResultIssuerMismatch,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_RESULT_MALFORMED:             AttestationFailureReasonResultMalformed,
+	corev1.SpdmFailureReason_SPDM_FAILURE_REASON_FAILED_BY_OPERATOR:           AttestationFailureReasonFailedByOperator,
+}
+
+// failureFromProto converts an optional failure category and reason. A reason
+// needs a category. A reason this REST does not know becomes null, which
+// leaves the client to act on the category, as it would for category Unknown.
+func failureFromProto(category *corev1.SpdmFailureCategory, reason *corev1.SpdmFailureReason) (*AttestationFailureCategory, *AttestationFailureReason, error) {
+	if category == nil {
+		if reason != nil {
+			return nil, nil, errors.New("failure reason has no category")
+		}
+		return nil, nil, nil
+	}
+	var c AttestationFailureCategory
+	err := c.FromProto(*category)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reason == nil {
+		return &c, nil, nil
+	}
+	r, known := attestationFailureReasons[*reason]
+	if !known {
+		return &c, nil, nil
+	}
+	return &c, &r, nil
+}
+
 // APIAttestationDevice is one device row of a retained job.
 type APIAttestationDevice struct {
 	// MachineID is the machine the device belongs to
@@ -887,6 +1006,10 @@ type APIAttestationDevice struct {
 	CancellationRequestedAt *time.Time `json:"cancellationRequestedAt"`
 	// CancellationTarget is the latest waive or fail request's target; null when none
 	CancellationTarget *AttestationCancellationTarget `json:"cancellationTarget"`
+	// FailureCategory says what kind of failure the device had; null when it did not fail
+	FailureCategory *AttestationFailureCategory `json:"failureCategory"`
+	// FailureReason says why the device failed; null when it did not fail or no reason is known
+	FailureReason *AttestationFailureReason `json:"failureReason"`
 }
 
 // APIAttestationJob is one retained job's devices.
@@ -927,17 +1050,14 @@ func (m *APIAttestationJob) FromProto(jobID string, p *corev1.SpdmGetAttestation
 		if !ok {
 			return errors.New("attestation device has an invalid cancellation time")
 		}
-		if pd.CancellationTarget != nil {
-			var target AttestationCancellationTarget
-			switch pd.GetCancellationTarget() {
-			case corev1.SpdmCancellationTarget_SPDM_CANCELLATION_TARGET_WAIVE:
-				target = AttestationCancellationTargetWaive
-			case corev1.SpdmCancellationTarget_SPDM_CANCELLATION_TARGET_FAIL:
-				target = AttestationCancellationTargetFail
-			default:
-				return fmt.Errorf("attestation device has unknown cancellation target %d", pd.GetCancellationTarget())
-			}
-			device.CancellationTarget = &target
+		var err error
+		device.CancellationTarget, err = cancellationTargetFromProto(pd.CancellationTarget)
+		if err != nil {
+			return fmt.Errorf("attestation device: %w", err)
+		}
+		device.FailureCategory, device.FailureReason, err = failureFromProto(pd.FailureCategory, pd.FailureReason)
+		if err != nil {
+			return fmt.Errorf("attestation device: %w", err)
 		}
 		devices = append(devices, device)
 	}
@@ -1087,7 +1207,39 @@ const (
 	AttestationSchedulingOutcomeClassNotRecorded     AttestationSchedulingOutcome = "ClassNotRecorded"
 	AttestationSchedulingOutcomeNoProfile            AttestationSchedulingOutcome = "NoProfile"
 	AttestationSchedulingOutcomePartiallySatisfied   AttestationSchedulingOutcome = "PartiallySatisfied"
+	// The attester override outcomes appear only in a Machine's stored
+	// scheduling decision, never in a profile-based trigger receipt.
+	AttestationSchedulingOutcomeAttesterOverrideMatchedNothing AttestationSchedulingOutcome = "AttesterOverrideMatchedNothing"
+	AttestationSchedulingOutcomeAttesterOverrideScheduled      AttestationSchedulingOutcome = "AttesterOverrideScheduled"
 )
+
+// FromProto sets the outcome from Core, failing for the unset sentinel and
+// numbers this REST does not know.
+func (o *AttestationSchedulingOutcome) FromProto(p corev1.SpdmSchedulingOutcome) error {
+	switch p {
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_SCHEDULED:
+		*o = AttestationSchedulingOutcomeScheduled
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_PARTIALLY_SATISFIED:
+		*o = AttestationSchedulingOutcomePartiallySatisfied
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_ATTESTATION_DISABLED:
+		*o = AttestationSchedulingOutcomeAttestationDisabled
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_NO_ATTESTERS_FOUND:
+		*o = AttestationSchedulingOutcomeNoAttestersFound
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_POLICY_MATCHED_NOTHING:
+		*o = AttestationSchedulingOutcomePolicyMatchedNothing
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_CLASS_NOT_RECORDED:
+		*o = AttestationSchedulingOutcomeClassNotRecorded
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_NO_PROFILE:
+		*o = AttestationSchedulingOutcomeNoProfile
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_ATTESTER_OVERRIDE_MATCHED_NOTHING:
+		*o = AttestationSchedulingOutcomeAttesterOverrideMatchedNothing
+	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_ATTESTER_OVERRIDE_SCHEDULED:
+		*o = AttestationSchedulingOutcomeAttesterOverrideScheduled
+	default:
+		return fmt.Errorf("unsupported outcome %d", p)
+	}
+	return nil
+}
 
 // APIMachineAttestationTriggerRequest schedules profile-based attestation of
 // one machine's devices.
@@ -1164,25 +1316,19 @@ func (m *APIMachineAttestationTrigger) FromProto(machineID string, p *corev1.Spd
 		out.AttesterIDs = []string{}
 	}
 
+	err := out.Outcome.FromProto(p.GetOutcome())
+	if err != nil {
+		return fmt.Errorf("trigger receipt: %w", err)
+	}
 	scheduled := false
 	versioned := true
-	switch p.GetOutcome() {
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_SCHEDULED:
-		out.Outcome, scheduled = AttestationSchedulingOutcomeScheduled, true
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_PARTIALLY_SATISFIED:
-		out.Outcome, scheduled = AttestationSchedulingOutcomePartiallySatisfied, true
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_ATTESTATION_DISABLED:
-		out.Outcome = AttestationSchedulingOutcomeAttestationDisabled
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_NO_ATTESTERS_FOUND:
-		out.Outcome = AttestationSchedulingOutcomeNoAttestersFound
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_POLICY_MATCHED_NOTHING:
-		out.Outcome = AttestationSchedulingOutcomePolicyMatchedNothing
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_CLASS_NOT_RECORDED:
-		out.Outcome, versioned = AttestationSchedulingOutcomeClassNotRecorded, false
-	case corev1.SpdmSchedulingOutcome_SPDM_SCHEDULING_OUTCOME_NO_PROFILE:
-		out.Outcome, versioned = AttestationSchedulingOutcomeNoProfile, false
-	default:
-		return fmt.Errorf("trigger receipt has unsupported outcome %d", p.GetOutcome())
+	switch out.Outcome {
+	case AttestationSchedulingOutcomeScheduled, AttestationSchedulingOutcomePartiallySatisfied:
+		scheduled = true
+	case AttestationSchedulingOutcomeClassNotRecorded, AttestationSchedulingOutcomeNoProfile:
+		versioned = false
+	case AttestationSchedulingOutcomeAttesterOverrideMatchedNothing, AttestationSchedulingOutcomeAttesterOverrideScheduled:
+		return fmt.Errorf("trigger receipt has unsupported outcome %s", out.Outcome)
 	}
 
 	if versioned && p.GetProfileVersion() == "" {
@@ -1211,8 +1357,8 @@ func (m *APIMachineAttestationTrigger) FromProto(machineID string, p *corev1.Spd
 		return errors.New("trigger receipt has no valid start time")
 	}
 	out.StartedAt = &startedAt
-	jobID, err := uuid.Parse(p.GetJobId().GetValue())
-	if err != nil || jobID == uuid.Nil {
+	jobID, parseErr := uuid.Parse(p.GetJobId().GetValue())
+	if parseErr != nil || jobID == uuid.Nil {
 		return errors.New("trigger receipt has no valid job ID")
 	}
 	jobIDStr := jobID.String()
@@ -1342,6 +1488,532 @@ func (m *APIMachineAttestationStatus) FromProto(machineID string, p *corev1.List
 	}
 	if out.AttesterSelectionStatus == nil {
 		return errors.New("live attestation status has no attester selection status")
+	}
+	*m = out
+	return nil
+}
+
+// AttestationStandingWaiverMaxReasonLength bounds a standing waiver's reason,
+// in characters. Core stores the reason unbounded and repeats it in every
+// failure alert message of the Machine.
+const AttestationStandingWaiverMaxReasonLength = 1024
+
+// APIAttestationMachineRequest names one Machine from the request path.
+type APIAttestationMachineRequest struct {
+	// MachineID comes from the request path
+	MachineID string `json:"-"`
+}
+
+// Validate checks the request before any lookup.
+func (r *APIAttestationMachineRequest) Validate() error {
+	return validation.Errors{
+		"machineId": validation.Validate(r.MachineID, validation.By(validateAttestationMachineID)),
+	}.Filter()
+}
+
+// ToProto converts a validated request.
+func (r *APIAttestationMachineRequest) ToProto() *corev1.MachineId {
+	return &corev1.MachineId{Id: r.MachineID}
+}
+
+// APIAttestationStandingWaiverRequest sets a Machine's standing waiver.
+type APIAttestationStandingWaiverRequest struct {
+	// MachineID comes from the request path
+	MachineID string `json:"-"`
+	// Reason says why the Machine's attestation failures are waived
+	Reason string `json:"reason"`
+}
+
+// Validate checks the request before any lookup.
+func (r *APIAttestationStandingWaiverRequest) Validate() error {
+	return validation.Errors{
+		"machineId": validation.Validate(r.MachineID, validation.By(validateAttestationMachineID)),
+		"reason": validation.Validate(r.Reason,
+			validation.Required.Error(validationErrorValueRequired),
+			validation.RuneLength(1, AttestationStandingWaiverMaxReasonLength),
+			validation.By(validateNoNUL),
+		),
+	}.Filter()
+}
+
+// ToProto converts a validated request.
+func (r *APIAttestationStandingWaiverRequest) ToProto() *corev1.SetAttestationStandingWaiverRequest {
+	return &corev1.SetAttestationStandingWaiverRequest{
+		MachineId: &corev1.MachineId{Id: r.MachineID},
+		Reason:    r.Reason,
+	}
+}
+
+// APIAttestationStandingWaiver is an admin's waiver of a Machine's
+// attestation failures, in effect until it is cleared.
+type APIAttestationStandingWaiver struct {
+	// SetBy is the name the Site recorded for the caller who set the waiver
+	SetBy string `json:"setBy"`
+	// SetAt is when the waiver was set
+	SetAt time.Time `json:"setAt"`
+	// Reason says why the failures are waived
+	Reason string `json:"reason"`
+}
+
+// FromProto sets the waiver from Core, failing without a valid set time or a
+// reason, which Core never stores empty.
+func (m *APIAttestationStandingWaiver) FromProto(p *corev1.AttestationStandingWaiver) error {
+	if p == nil {
+		return errors.New("standing waiver is missing")
+	}
+	setAt, ok := requiredTime(p.GetSetAt())
+	if !ok {
+		return errors.New("standing waiver has no valid set time")
+	}
+	if p.GetReason() == "" {
+		return errors.New("standing waiver has no reason")
+	}
+	*m = APIAttestationStandingWaiver{SetBy: p.GetSetBy(), SetAt: setAt, Reason: p.GetReason()}
+	return nil
+}
+
+// MachineAttestationStateStatus is a Machine's attestation status in its
+// attestation state. It adds NotAttested and SpdmDisabled to
+// AttestationStatus; the job and fleet APIs never return those.
+type MachineAttestationStateStatus string
+
+// Machine attestation state statuses.
+const (
+	MachineAttestationStateStatusInProgress   MachineAttestationStateStatus = "InProgress"
+	MachineAttestationStateStatusWaived       MachineAttestationStateStatus = "Waived"
+	MachineAttestationStateStatusPassed       MachineAttestationStateStatus = "Passed"
+	MachineAttestationStateStatusFailed       MachineAttestationStateStatus = "Failed"
+	MachineAttestationStateStatusNotAttested  MachineAttestationStateStatus = "NotAttested"
+	MachineAttestationStateStatusSpdmDisabled MachineAttestationStateStatus = "SpdmDisabled"
+)
+
+// FromProto sets the status from Core, failing for numbers this REST does not
+// know. The deprecated CANCELLED alias has Waived's number and maps to Waived.
+func (s *MachineAttestationStateStatus) FromProto(p corev1.SpdmAttestationStatus) error {
+	switch p {
+	case corev1.SpdmAttestationStatus_SPDM_ATT_IN_PROGRESS:
+		*s = MachineAttestationStateStatusInProgress
+	case corev1.SpdmAttestationStatus_SPDM_ATT_WAIVED:
+		*s = MachineAttestationStateStatusWaived
+	case corev1.SpdmAttestationStatus_SPDM_ATT_PASSED:
+		*s = MachineAttestationStateStatusPassed
+	case corev1.SpdmAttestationStatus_SPDM_ATT_FAILED:
+		*s = MachineAttestationStateStatusFailed
+	case corev1.SpdmAttestationStatus_SPDM_ATT_NOT_ATTESTED:
+		*s = MachineAttestationStateStatusNotAttested
+	case corev1.SpdmAttestationStatus_SPDM_ATT_SPDM_DISABLED:
+		*s = MachineAttestationStateStatusSpdmDisabled
+	default:
+		return fmt.Errorf("unknown attestation status %d", p)
+	}
+	return nil
+}
+
+// AttestationNotAttestedReason says why a Machine is not attested.
+type AttestationNotAttestedReason string
+
+// Not-attested reasons.
+const (
+	AttestationNotAttestedReasonMachineRemoved       AttestationNotAttestedReason = "MachineRemoved"
+	AttestationNotAttestedReasonNoDecision           AttestationNotAttestedReason = "NoDecision"
+	AttestationNotAttestedReasonNoProfile            AttestationNotAttestedReason = "NoProfile"
+	AttestationNotAttestedReasonClassNotRecorded     AttestationNotAttestedReason = "ClassNotRecorded"
+	AttestationNotAttestedReasonAttestationDisabled  AttestationNotAttestedReason = "AttestationDisabled"
+	AttestationNotAttestedReasonNoAttestersFound     AttestationNotAttestedReason = "NoAttestersFound"
+	AttestationNotAttestedReasonPolicyMatchedNothing AttestationNotAttestedReason = "PolicyMatchedNothing"
+	AttestationNotAttestedReasonPartiallySatisfied   AttestationNotAttestedReason = "PartiallySatisfied"
+	AttestationNotAttestedReasonNoResult             AttestationNotAttestedReason = "NoResult"
+)
+
+// attestationNotAttestedReasons maps each Core reason this REST knows.
+var attestationNotAttestedReasons = map[corev1.AttestationNotAttestedReason]AttestationNotAttestedReason{
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_MACHINE_REMOVED:        AttestationNotAttestedReasonMachineRemoved,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_NO_DECISION:            AttestationNotAttestedReasonNoDecision,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_NO_PROFILE:             AttestationNotAttestedReasonNoProfile,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_CLASS_NOT_RECORDED:     AttestationNotAttestedReasonClassNotRecorded,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_ATTESTATION_DISABLED:   AttestationNotAttestedReasonAttestationDisabled,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_NO_ATTESTERS_FOUND:     AttestationNotAttestedReasonNoAttestersFound,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_POLICY_MATCHED_NOTHING: AttestationNotAttestedReasonPolicyMatchedNothing,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_PARTIALLY_SATISFIED:    AttestationNotAttestedReasonPartiallySatisfied,
+	corev1.AttestationNotAttestedReason_ATTESTATION_NOT_ATTESTED_REASON_NO_RESULT:              AttestationNotAttestedReasonNoResult,
+}
+
+// notAttestedReasonFromProto converts the reason of a NotAttested Machine.
+// Core can add reasons; a missing or unknown one becomes NoResult, as the
+// attestation events design tells consumers to treat it: not attested.
+func notAttestedReasonFromProto(p *corev1.AttestationNotAttestedReason) AttestationNotAttestedReason {
+	if p != nil {
+		reason, known := attestationNotAttestedReasons[*p]
+		if known {
+			return reason
+		}
+	}
+	return AttestationNotAttestedReasonNoResult
+}
+
+// AttestationChangeKind names the change behind a Machine's attestation state.
+type AttestationChangeKind string
+
+// Change kinds. Unknown covers kinds this REST does not recognize.
+const (
+	AttestationChangeKindJobStarted            AttestationChangeKind = "JobStarted"
+	AttestationChangeKindJobFinished           AttestationChangeKind = "JobFinished"
+	AttestationChangeKindJobWaived             AttestationChangeKind = "JobWaived"
+	AttestationChangeKindOperatorFailed        AttestationChangeKind = "OperatorFailed"
+	AttestationChangeKindStandingWaiverSet     AttestationChangeKind = "StandingWaiverSet"
+	AttestationChangeKindStandingWaiverCleared AttestationChangeKind = "StandingWaiverCleared"
+	AttestationChangeKindSpdmDisabled          AttestationChangeKind = "SpdmDisabled"
+	AttestationChangeKindSpdmEnabled           AttestationChangeKind = "SpdmEnabled"
+	AttestationChangeKindMachineRemoved        AttestationChangeKind = "MachineRemoved"
+	AttestationChangeKindNotScheduled          AttestationChangeKind = "NotScheduled"
+	AttestationChangeKindUnknown               AttestationChangeKind = "Unknown"
+)
+
+// attestationChangeKinds maps each Core change kind this REST knows.
+var attestationChangeKinds = map[corev1.AttestationChangeKind]AttestationChangeKind{
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_JOB_STARTED:             AttestationChangeKindJobStarted,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_JOB_FINISHED:            AttestationChangeKindJobFinished,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_JOB_WAIVED:              AttestationChangeKindJobWaived,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_OPERATOR_FAILED:         AttestationChangeKindOperatorFailed,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_STANDING_WAIVER_SET:     AttestationChangeKindStandingWaiverSet,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_STANDING_WAIVER_CLEARED: AttestationChangeKindStandingWaiverCleared,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_SPDM_DISABLED:           AttestationChangeKindSpdmDisabled,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_SPDM_ENABLED:            AttestationChangeKindSpdmEnabled,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_MACHINE_REMOVED:         AttestationChangeKindMachineRemoved,
+	corev1.AttestationChangeKind_ATTESTATION_CHANGE_KIND_NOT_SCHEDULED:           AttestationChangeKindNotScheduled,
+}
+
+// APIAttestationChange is the change behind a Machine's attestation state.
+type APIAttestationChange struct {
+	// Kind names the change
+	Kind AttestationChangeKind `json:"kind"`
+	// JobID is the job the change is about; null when it is not about a job
+	JobID *string `json:"jobId"`
+}
+
+// fromProto sets the change from Core. A kind this REST does not know becomes
+// Unknown, because it only describes why the state was rebuilt.
+func (m *APIAttestationChange) fromProto(p *corev1.AttestationChange) error {
+	kind, known := attestationChangeKinds[p.GetKind()]
+	if !known {
+		kind = AttestationChangeKindUnknown
+	}
+	jobID, err := optionalJobID(p.GetJobId())
+	if err != nil {
+		return fmt.Errorf("attestation change: %w", err)
+	}
+	*m = APIAttestationChange{Kind: kind, JobID: jobID}
+	return nil
+}
+
+// requiredJobID converts a Core job UUID that must be present and non-nil.
+func requiredJobID(p *corev1.UUID) (string, error) {
+	id, err := uuid.Parse(p.GetValue())
+	if err != nil || id == uuid.Nil {
+		return "", errors.New("has no valid job ID")
+	}
+	return id.String(), nil
+}
+
+// optionalJobID converts a Core job UUID that may be absent.
+func optionalJobID(p *corev1.UUID) (*string, error) {
+	if p == nil {
+		return nil, nil
+	}
+	id, err := requiredJobID(p)
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
+// APIAttestationSchedulingDecision is a Machine's latest scheduling decision.
+type APIAttestationSchedulingDecision struct {
+	// Outcome says why the decision scheduled what it did
+	Outcome AttestationSchedulingOutcome `json:"outcome"`
+	// HardwareClass is the class recorded for the Machine's BMC; null when none was recorded
+	HardwareClass *string `json:"hardwareClass"`
+	// UsedAnyFallback is true when the "any" profile supplied the policy
+	UsedAnyFallback bool `json:"usedAnyFallback"`
+	// ProfileVersion is the version of the deciding profile; null when none applied
+	ProfileVersion *string `json:"profileVersion"`
+	// UnsatisfiedAllowlistPatterns matched no eligible attester; null when none went unsatisfied
+	UnsatisfiedAllowlistPatterns []APIComponentIDMatch `json:"unsatisfiedAllowlistPatterns"`
+	// DenylistExcludedEverything is true when a denylist removed every attester the BMC offered
+	DenylistExcludedEverything bool `json:"denylistExcludedEverything"`
+	// AttesterOverride lists the attesters an attester override selected; empty when a profile did
+	AttesterOverride []string `json:"attesterOverride"`
+	// JobID is the job the decision created; null when it created none
+	JobID *string `json:"jobId"`
+}
+
+// fromProto sets the decision from Core.
+func (m *APIAttestationSchedulingDecision) fromProto(p *corev1.AttestationSchedulingDecision) error {
+	out := APIAttestationSchedulingDecision{
+		HardwareClass:    p.HardwareClass,
+		UsedAnyFallback:  p.GetUsedAnyFallback(),
+		ProfileVersion:   p.ProfileVersion,
+		AttesterOverride: slices.Clone(p.GetAttesterOverride()),
+	}
+	if out.AttesterOverride == nil {
+		out.AttesterOverride = []string{}
+	}
+	err := out.Outcome.FromProto(p.GetOutcome())
+	if err != nil {
+		return fmt.Errorf("scheduling decision: %w", err)
+	}
+	switch unsatisfied := p.GetUnsatisfied().(type) {
+	case nil:
+	case *corev1.AttestationSchedulingDecision_UnsatisfiedAllowlistPatterns:
+		patterns := unsatisfied.UnsatisfiedAllowlistPatterns.GetPatterns()
+		if len(patterns) == 0 {
+			return errors.New("scheduling decision has no unsatisfied allowlist patterns")
+		}
+		out.UnsatisfiedAllowlistPatterns = make([]APIComponentIDMatch, len(patterns))
+		for i, pattern := range patterns {
+			err = out.UnsatisfiedAllowlistPatterns[i].FromProto(pattern)
+			if err != nil {
+				return fmt.Errorf("scheduling decision: %w", err)
+			}
+		}
+	case *corev1.AttestationSchedulingDecision_DenylistExcludedEverything:
+		out.DenylistExcludedEverything = true
+	default:
+		return errors.New("scheduling decision has an unknown unsatisfied requirement")
+	}
+	out.JobID, err = optionalJobID(p.GetJobId())
+	if err != nil {
+		return fmt.Errorf("scheduling decision %w", err)
+	}
+	*m = out
+	return nil
+}
+
+// AttesterOutcome is the outcome of an attester's result.
+type AttesterOutcome string
+
+// Attester outcomes.
+const (
+	AttesterOutcomePassed AttesterOutcome = "Passed"
+	AttesterOutcomeFailed AttesterOutcome = "Failed"
+	AttesterOutcomeWaived AttesterOutcome = "Waived"
+)
+
+// APIAttesterResult is an attester's newest result that counts.
+type APIAttesterResult struct {
+	// JobID is the job that produced the result
+	JobID string `json:"jobId"`
+	// StartedAt is when the job started the attester
+	StartedAt time.Time `json:"startedAt"`
+	// CompletedAt is when the attester finished; null when not recorded
+	CompletedAt *time.Time `json:"completedAt"`
+	// Outcome is the result
+	Outcome AttesterOutcome `json:"outcome"`
+	// FailureCategory is set when the outcome is Failed
+	FailureCategory *AttestationFailureCategory `json:"failureCategory"`
+	// FailureReason is set when the outcome is Failed and a reason is known
+	FailureReason *AttestationFailureReason `json:"failureReason"`
+	// FailureText describes the failure for people; null unless the outcome is Failed
+	FailureText *string `json:"failureText"`
+	// OperatorRequest is the operator's waive or fail request on the job; null when none
+	OperatorRequest *AttestationCancellationTarget `json:"operatorRequest"`
+}
+
+// fromProto sets the result from Core. Failure details must be present
+// exactly when the outcome is Failed.
+func (m *APIAttesterResult) fromProto(p *corev1.AttesterResult) error {
+	jobID, err := requiredJobID(p.GetJobId())
+	if err != nil {
+		return fmt.Errorf("attester result %w", err)
+	}
+	startedAt, ok := requiredTime(p.GetStartedAt())
+	if !ok {
+		return errors.New("attester result has no valid start time")
+	}
+	out := APIAttesterResult{JobID: jobID, StartedAt: startedAt, FailureText: p.FailureText}
+	out.CompletedAt, ok = optionalTime(p.GetCompletedAt())
+	if !ok {
+		return errors.New("attester result has an invalid completion time")
+	}
+	switch p.GetOutcome() {
+	case corev1.AttesterOutcome_ATTESTER_OUTCOME_PASSED:
+		out.Outcome = AttesterOutcomePassed
+	case corev1.AttesterOutcome_ATTESTER_OUTCOME_FAILED:
+		out.Outcome = AttesterOutcomeFailed
+	case corev1.AttesterOutcome_ATTESTER_OUTCOME_WAIVED:
+		out.Outcome = AttesterOutcomeWaived
+	default:
+		return fmt.Errorf("attester result has unknown outcome %d", p.GetOutcome())
+	}
+	out.FailureCategory, out.FailureReason, err = failureFromProto(p.FailureCategory, p.FailureReason)
+	if err != nil {
+		return fmt.Errorf("attester result: %w", err)
+	}
+	failed := out.Outcome == AttesterOutcomeFailed
+	if failed != (out.FailureCategory != nil) || failed != (out.FailureText != nil) {
+		return fmt.Errorf("attester result with outcome %s has mismatched failure details", out.Outcome)
+	}
+	out.OperatorRequest, err = cancellationTargetFromProto(p.OperatorRequest)
+	if err != nil {
+		return fmt.Errorf("attester result: %w", err)
+	}
+	*m = out
+	return nil
+}
+
+// APIAttesterUnfinishedJob is a job newer than an attester's result that has
+// not finished the attester.
+type APIAttesterUnfinishedJob struct {
+	// JobID identifies the job
+	JobID string `json:"jobId"`
+	// StartedAt is when the job started the attester
+	StartedAt time.Time `json:"startedAt"`
+}
+
+// APIAttesterState is one selected attester of a Machine.
+type APIAttesterState struct {
+	// AttesterID is the attester's ComponentIntegrity ID
+	AttesterID string `json:"attesterId"`
+	// FirmwareVersion is the attester's firmware version; null when unknown
+	FirmwareVersion *string `json:"firmwareVersion"`
+	// Result is the attester's newest result that counts; null when it has none
+	Result *APIAttesterResult `json:"result"`
+	// UnfinishedJob is a newer job that has not finished the attester; null when none
+	UnfinishedJob *APIAttesterUnfinishedJob `json:"unfinishedJob"`
+}
+
+// fromProto sets the attester from Core.
+func (m *APIAttesterState) fromProto(p *corev1.AttesterState) error {
+	if p.GetAttesterId() == "" {
+		return errors.New("attester has no ID")
+	}
+	out := APIAttesterState{AttesterID: p.GetAttesterId(), FirmwareVersion: p.FirmwareVersion}
+	if p.Result != nil {
+		out.Result = &APIAttesterResult{}
+		err := out.Result.fromProto(p.GetResult())
+		if err != nil {
+			return fmt.Errorf("attester %s: %w", out.AttesterID, err)
+		}
+	}
+	if p.UnfinishedJob != nil {
+		jobID, err := requiredJobID(p.GetUnfinishedJob().GetJobId())
+		if err != nil {
+			return fmt.Errorf("attester %s unfinished job %w", out.AttesterID, err)
+		}
+		startedAt, ok := requiredTime(p.GetUnfinishedJob().GetStartedAt())
+		if !ok {
+			return fmt.Errorf("attester %s unfinished job has no valid start time", out.AttesterID)
+		}
+		out.UnfinishedJob = &APIAttesterUnfinishedJob{JobID: jobID, StartedAt: startedAt}
+	}
+	*m = out
+	return nil
+}
+
+// APIMachineAttestationState is a Machine's attestation state. The read does
+// not contact the BMC.
+type APIMachineAttestationState struct {
+	// MachineID is the Machine the state describes
+	MachineID string `json:"machineId"`
+	// MachineCreatedAt changes when the Machine is removed and found again; its revision then starts over
+	MachineCreatedAt time.Time `json:"machineCreatedAt"`
+	// Revision goes up by one with each change for the Machine; 0 when it has none yet
+	Revision uint64 `json:"revision"`
+	// UpdatedAt is when the state was built; null with revision 0
+	UpdatedAt *time.Time `json:"updatedAt"`
+	// WhatChanged is the change behind the state; null with revision 0
+	WhatChanged *APIAttestationChange `json:"whatChanged"`
+	// Status is the Machine's attestation status
+	Status MachineAttestationStateStatus `json:"status"`
+	// NotAttestedReason says why the Machine is not attested; null unless Status is NotAttested
+	NotAttestedReason *AttestationNotAttestedReason `json:"notAttestedReason"`
+	// StandingWaiver is the Machine's standing waiver; null when none is set
+	StandingWaiver *APIAttestationStandingWaiver `json:"standingWaiver"`
+	// SchedulingDecision is the Machine's latest scheduling decision; null when the Machine has none
+	SchedulingDecision *APIAttestationSchedulingDecision `json:"schedulingDecision"`
+	// HealthAlerts are the Machine's attestation health alerts, which allocation follows
+	HealthAlerts []APIHealthProbeAlert `json:"healthAlerts"`
+	// Attesters are the selected attesters, ordered by attester ID
+	Attesters []APIAttesterState `json:"attesters"`
+}
+
+// FromProto sets the state of the requested Machine from Core.
+func (m *APIMachineAttestationState) FromProto(machineID string, p *corev1.MachineAttestationState) error {
+	if p == nil {
+		return errors.New("attestation state is missing")
+	}
+	if p.GetMachineId().GetId() != machineID {
+		return errors.New("attestation state is for a different machine")
+	}
+	createdAt, ok := requiredTime(p.GetMachineCreatedAt())
+	if !ok {
+		return errors.New("attestation state has no valid machine creation time")
+	}
+	out := APIMachineAttestationState{
+		MachineID:        machineID,
+		MachineCreatedAt: createdAt,
+		Revision:         p.GetRevision(),
+		HealthAlerts:     make([]APIHealthProbeAlert, 0, len(p.GetHealthAlerts())),
+		Attesters:        make([]APIAttesterState, len(p.GetAttesters())),
+	}
+	out.UpdatedAt, ok = optionalTime(p.GetUpdatedAt())
+	if !ok {
+		return errors.New("attestation state has an invalid update time")
+	}
+	if p.WhatChanged != nil {
+		out.WhatChanged = &APIAttestationChange{}
+		err := out.WhatChanged.fromProto(p.GetWhatChanged())
+		if err != nil {
+			return err
+		}
+	}
+	if (out.Revision == 0) != (out.UpdatedAt == nil) || (out.Revision == 0) != (out.WhatChanged == nil) {
+		return errors.New("attestation state revision does not match its update time and change")
+	}
+
+	err := out.Status.FromProto(p.GetStatus())
+	if err != nil {
+		return fmt.Errorf("attestation state: %w", err)
+	}
+	if out.Status == MachineAttestationStateStatusNotAttested {
+		reason := notAttestedReasonFromProto(p.NotAttestedReason)
+		out.NotAttestedReason = &reason
+	} else if p.NotAttestedReason != nil {
+		return fmt.Errorf("attestation state with status %s has a not-attested reason", out.Status)
+	}
+
+	if p.StandingWaiver != nil {
+		out.StandingWaiver = &APIAttestationStandingWaiver{}
+		err = out.StandingWaiver.FromProto(p.GetStandingWaiver())
+		if err != nil {
+			return err
+		}
+	}
+	if p.SchedulingDecision != nil {
+		out.SchedulingDecision = &APIAttestationSchedulingDecision{}
+		err = out.SchedulingDecision.fromProto(p.GetSchedulingDecision())
+		if err != nil {
+			return err
+		}
+	}
+	for _, alert := range p.GetHealthAlerts() {
+		if alert == nil {
+			continue
+		}
+		var converted APIHealthProbeAlert
+		converted.FromProto(alert)
+		out.HealthAlerts = append(out.HealthAlerts, converted)
+	}
+	for i, attester := range p.GetAttesters() {
+		err = out.Attesters[i].fromProto(attester)
+		if err != nil {
+			return err
+		}
+	}
+	if !slices.IsSortedFunc(out.Attesters, func(a, b APIAttesterState) int {
+		return strings.Compare(a.AttesterID, b.AttesterID)
+	}) {
+		return errors.New("attestation state attesters are not ordered by attester ID")
 	}
 	*m = out
 	return nil

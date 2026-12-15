@@ -24,6 +24,7 @@ import (
 	tp "go.temporal.io/sdk/temporal"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -757,7 +758,7 @@ func TestGetAttestationJobHandler_Handle(t *testing.T) {
 			require.NoError(t, protojson.Unmarshal(f.proxied[0].RequestJSON, &coreReq))
 			assert.Equal(t, testHandlerJobID, coreReq.GetValue())
 			assert.JSONEq(t, `{"jobId":"`+testHandlerJobID+`","devices":[{"machineId":"m1","deviceId":"VERA_CPU_0","phase":"PollEvidenceCollection",
-				"startedAt":"2026-11-20T10:00:00Z","completedAt":null,"cancellationRequestedAt":null,"cancellationTarget":null}]}`, rec.Body.String())
+				"startedAt":"2026-11-20T10:00:00Z","completedAt":null,"cancellationRequestedAt":null,"cancellationTarget":null,"failureCategory":null,"failureReason":null}]}`, rec.Body.String())
 		})
 	}
 }
@@ -856,6 +857,123 @@ func TestAttestationJobActionHandler_Handle(t *testing.T) {
 				assert.Equal(t, tc.wantMessage, resp.Message)
 			} else if tc.wantMessage != "" {
 				assert.Contains(t, decodeAPIError(t, rec).Message, tc.wantMessage)
+			}
+		})
+	}
+}
+
+func TestGetMachineAttestationStateHandler_Handle(t *testing.T) {
+	f := newAttestationFixture(t)
+	handler := NewGetMachineAttestationStateHandler(f.dbSession, f.scp)
+	assigned := f.buildAttestationMachine(t, cdbm.MachineUpdateInput{IsAssigned: cutil.GetPtr(true)})
+	state := func(machineID string) *corev1.MachineAttestationState {
+		return &corev1.MachineAttestationState{
+			MachineId:        &corev1.MachineId{Id: machineID},
+			MachineCreatedAt: timestamppb.New(time.Date(2026, 9, 2, 14, 20, 11, 0, time.UTC)),
+			Status:           corev1.SpdmAttestationStatus_SPDM_ATT_SPDM_DISABLED,
+		}
+	}
+
+	cases := []struct {
+		name       string
+		target     string
+		replyMsg   proto.Message
+		replyErr   error
+		wantStatus int
+		wantStarts int
+	}{
+		{name: "assigned machines can be read", target: "/machine/" + assigned + "/attestation/state", replyMsg: state(assigned), wantStatus: http.StatusOK, wantStarts: 1},
+		{name: "unknown query parameter", target: "/machine/" + assigned + "/attestation/state?siteId=x", wantStatus: http.StatusBadRequest},
+		{name: "foreign machine is not disclosed", target: "/machine/" + f.foreignMachs[0] + "/attestation/state", wantStatus: http.StatusNotFound},
+		{name: "removed on the Site", target: "/machine/" + assigned + "/attestation/state", replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "machine not found"), wantStatus: http.StatusNotFound, wantStarts: 1},
+		{name: "state for another machine", target: "/machine/" + assigned + "/attestation/state", replyMsg: state("other"), wantStatus: http.StatusBadGateway, wantStarts: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.reply(t, tc.replyMsg, tc.replyErr)
+			rec := f.serveRouted(t, http.MethodGet, "/machine/:id/attestation/state", tc.target, "", "", handler.Handle)
+			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			require.Len(t, f.proxied, tc.wantStarts)
+			if tc.wantStatus != http.StatusOK {
+				return
+			}
+			assert.Equal(t, corev1.Forge_GetMachineAttestationState_FullMethodName, f.proxied[0].FullMethod)
+			var coreReq corev1.MachineId
+			require.NoError(t, protojson.Unmarshal(f.proxied[0].RequestJSON, &coreReq))
+			assert.Equal(t, assigned, coreReq.GetId())
+			var resp model.APIMachineAttestationState
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, model.MachineAttestationStateStatusSpdmDisabled, resp.Status)
+		})
+	}
+}
+
+func TestAttestationStandingWaiverHandlers_Handle(t *testing.T) {
+	f := newAttestationFixture(t)
+	set := NewSetAttestationStandingWaiverHandler(f.dbSession, f.scp)
+	clear := NewClearAttestationStandingWaiverHandler(f.dbSession, f.scp)
+	assigned := f.buildAttestationMachine(t, cdbm.MachineUpdateInput{IsAssigned: cutil.GetPtr(true)})
+	route := "/machine/:id/attestation/standing-waiver"
+	target := "/machine/" + assigned + "/attestation/standing-waiver"
+	waiver := &corev1.AttestationStandingWaiver{
+		SetBy:  "site-agent",
+		SetAt:  timestamppb.New(time.Date(2026, 11, 23, 18, 0, 0, 0, time.UTC)),
+		Reason: "RMA pending",
+	}
+	const body = `{"reason":"RMA pending"}`
+
+	cases := []struct {
+		name        string
+		method      string
+		target      string
+		body        string
+		replyMsg    proto.Message
+		replyErr    error
+		wantStatus  int
+		wantMessage string
+		wantStarts  int
+		wantJSON    string
+	}{
+		{name: "set", method: http.MethodPut, target: target, body: body, replyMsg: waiver, wantStatus: http.StatusOK, wantStarts: 1,
+			wantJSON: `{"setBy":"site-agent","setAt":"2026-11-23T18:00:00Z","reason":"RMA pending"}`},
+		{name: "set without reason", method: http.MethodPut, target: target, body: `{"reason":""}`, wantStatus: http.StatusBadRequest, wantMessage: "Error validating"},
+		{name: "set with overlong reason", method: http.MethodPut, target: target, body: `{"reason":"` + strings.Repeat("x", model.AttestationStandingWaiverMaxReasonLength+1) + `"}`, wantStatus: http.StatusBadRequest},
+		{name: "set on foreign machine is not disclosed", method: http.MethodPut, target: "/machine/" + f.foreignMachs[0] + "/attestation/standing-waiver", body: body, wantStatus: http.StatusNotFound},
+		{name: "set while SPDM is disabled", method: http.MethodPut, target: target, body: body, replyErr: coreError(swe.ErrTypeNICoUnavailable, "spdm disabled"), wantStatus: http.StatusServiceUnavailable, wantMessage: "spdm disabled", wantStarts: 1},
+		{name: "set reply without set time", method: http.MethodPut, target: target, body: body, replyMsg: &corev1.AttestationStandingWaiver{Reason: "RMA pending"}, wantStatus: http.StatusBadGateway, wantStarts: 1},
+		{name: "clear", method: http.MethodDelete, target: target, replyMsg: &emptypb.Empty{}, wantStatus: http.StatusNoContent, wantStarts: 1},
+		{name: "clear on removed machine", method: http.MethodDelete, target: target, replyErr: coreError(swe.ErrTypeNICoObjectNotFound, "machine not found"), wantStatus: http.StatusNotFound, wantStarts: 1},
+		{name: "clear while SPDM is disabled", method: http.MethodDelete, target: target, replyErr: coreError(swe.ErrTypeNICoUnavailable, "spdm disabled"), wantStatus: http.StatusServiceUnavailable, wantStarts: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f.reply(t, tc.replyMsg, tc.replyErr)
+			handle, contentType := set.Handle, "application/json"
+			if tc.method == http.MethodDelete {
+				handle, contentType = clear.Handle, ""
+			}
+			rec := f.serveRouted(t, tc.method, route, tc.target, contentType, tc.body, handle)
+			assert.Equal(t, tc.wantStatus, rec.Code, rec.Body.String())
+			require.Len(t, f.proxied, tc.wantStarts)
+			if tc.wantMessage != "" {
+				assert.Contains(t, decodeAPIError(t, rec).Message, tc.wantMessage)
+			}
+			if tc.wantJSON != "" {
+				assert.JSONEq(t, tc.wantJSON, rec.Body.String())
+			}
+			if tc.wantStatus == http.StatusNoContent {
+				assert.Empty(t, rec.Body.String())
+				assert.Equal(t, corev1.Forge_ClearAttestationStandingWaiver_FullMethodName, f.proxied[0].FullMethod)
+				var coreReq corev1.MachineId
+				require.NoError(t, protojson.Unmarshal(f.proxied[0].RequestJSON, &coreReq))
+				assert.Equal(t, assigned, coreReq.GetId())
+			}
+			if tc.wantStatus == http.StatusOK {
+				assert.Equal(t, corev1.Forge_SetAttestationStandingWaiver_FullMethodName, f.proxied[0].FullMethod)
+				var coreReq corev1.SetAttestationStandingWaiverRequest
+				require.NoError(t, protojson.Unmarshal(f.proxied[0].RequestJSON, &coreReq))
+				assert.Equal(t, assigned, coreReq.GetMachineId().GetId())
+				assert.Equal(t, "RMA pending", coreReq.GetReason())
 			}
 		})
 	}

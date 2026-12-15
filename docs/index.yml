@@ -512,6 +512,10 @@ navigation:
                   path: automation/ansible/modules/machine_attestation.md
                 - page: machine_attestation_info
                   path: automation/ansible/modules/machine_attestation_info.md
+                - page: machine_attestation_standing_waiver
+                  path: automation/ansible/modules/machine_attestation_standing_waiver.md
+                - page: machine_attestation_state_info
+                  path: automation/ansible/modules/machine_attestation_state_info.md
                 - page: machine_bmc_reset
                   path: automation/ansible/modules/machine_bmc_reset.md
                 - page: machine_capability_info

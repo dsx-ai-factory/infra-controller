@@ -893,6 +893,21 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Handler: apiHandler.NewGetMachineAttestationStatusHandler(dbSession, scp),
 		},
 		{
+			Path:    apiPathPrefix + "/machine/:id/attestation/state",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetMachineAttestationStateHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/machine/:id/attestation/standing-waiver",
+			Method:  http.MethodPut,
+			Handler: apiHandler.NewSetAttestationStandingWaiverHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/machine/:id/attestation/standing-waiver",
+			Method:  http.MethodDelete,
+			Handler: apiHandler.NewClearAttestationStandingWaiverHandler(dbSession, scp),
+		},
+		{
 			Path:    apiPathPrefix + "/machine/:id/spectrumx-multiplane",
 			Method:  http.MethodGet,
 			Handler: apiHandler.NewGetMachineSpectrumXMultiplaneHandler(dbSession, scp),
