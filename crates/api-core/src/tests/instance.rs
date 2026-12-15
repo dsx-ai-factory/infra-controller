@@ -278,7 +278,9 @@ async fn test_allocate_and_release_instance_impl(
     assert!(!fetched_instance.observations.network.is_empty());
     assert!(fetched_instance.use_custom_pxe_on_boot);
 
-    let _ = db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn).await;
+    db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn)
+        .await
+        .ok();
     let snapshot = mh.snapshot(&mut txn).await;
     let fetched_instance = snapshot.instance.unwrap();
     txn.commit().await.unwrap();
@@ -513,7 +515,9 @@ async fn test_measurement_assigned_ready_to_waiting_for_measurements_to_ca_faile
     assert!(!fetched_instance.observations.network.is_empty());
     assert!(fetched_instance.use_custom_pxe_on_boot);
 
-    let _ = db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn).await;
+    db::instance::use_custom_ipxe_on_next_boot(&mh.host().id, false, &mut txn)
+        .await
+        .ok();
     let snapshot = mh.snapshot(&mut txn).await;
 
     let fetched_instance = snapshot.instance.unwrap();
@@ -2720,7 +2724,9 @@ async fn test_allocate_and_release_instance_vpc_prefix_id(
     assert!(!fetched_instance.observations.network.is_empty());
     assert!(fetched_instance.use_custom_pxe_on_boot);
 
-    let _ = db::instance::use_custom_ipxe_on_next_boot(&mh.id, false, &mut txn).await;
+    db::instance::use_custom_ipxe_on_next_boot(&mh.id, false, &mut txn)
+        .await
+        .ok();
     let snapshot = mh.snapshot(&mut txn).await;
 
     let fetched_instance = snapshot.instance.unwrap();

@@ -12795,8 +12795,8 @@ impl HostUpgradeState {
                     bmc_ip_address = %address,
                     "Upgrade script STDOUT creation failed"
                 );
-                let _ = cmd.kill().await;
-                let _ = cmd.wait().await;
+                cmd.kill().await.ok();
+                cmd.wait().await.ok();
                 upgrade_script_state.completed(machine_id, false);
                 return;
             };
@@ -12808,8 +12808,8 @@ impl HostUpgradeState {
                     bmc_ip_address = %address,
                     "Upgrade script STDERR creation failed"
                 );
-                let _ = cmd.kill().await;
-                let _ = cmd.wait().await;
+                cmd.kill().await.ok();
+                cmd.wait().await.ok();
                 upgrade_script_state.completed(machine_id, false);
                 return;
             };
@@ -12840,7 +12840,7 @@ impl HostUpgradeState {
                     "Upgrade script output"
                 );
             }
-            let _ = tokio::join!(thread);
+            thread.await.ok();
 
             match cmd.wait().await {
                 Err(e) => {

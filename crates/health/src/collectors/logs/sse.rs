@@ -1509,7 +1509,7 @@ mod tests {
                     .expect("event service exists");
 
                 for leaked in event_service.subscriptions().await.expect("listing") {
-                    let _ = leaked.delete().await.expect("leaked subscription deletes");
+                    assert!(leaked.delete().await.is_ok(), "leaked subscription deletes");
                 }
             }
         })

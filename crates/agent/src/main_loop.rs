@@ -1113,7 +1113,7 @@ impl LinuxAgentPlatform<'_> {
                         control.cancellation().cancel();
                         break (run.await, true);
                     }
-                    _ = hup_signal.recv() => { let _ = wake.send(()); }
+                    _ = hup_signal.recv() => { wake.send(()).ok(); }
                 }
             }
         };
@@ -1335,13 +1335,14 @@ impl AgentServicePlatform for LinuxAgentPlatform<'_> {
     }
 
     async fn report_status(&mut self, status: rpc::DpuNetworkStatus) -> eyre::Result<bool> {
-        let _ = record_network_status(
+        record_network_status(
             status,
             &self.forge_api_server,
             &self.carbide_client_config,
             &self.instrumentation,
         )
-        .await;
+        .await
+        .ok();
         Ok(true)
     }
 

@@ -395,7 +395,7 @@ impl BmcAddr {
             IpAddr::V6(v6) => format!("[{v6}]"),
         };
         let mut url = Url::parse(&format!("{scheme}://{host}"))?;
-        let _ = url.set_port(self.port);
+        url.set_port(self.port).ok();
         Ok(url)
     }
 }

@@ -1088,7 +1088,7 @@ impl StateChangeHook<String, TestObjectControllerState> for ChannelHook {
             previous_state: event.previous_state.cloned(),
             new_state: event.new_state.clone(),
         };
-        let _ = self.sender.send(captured);
+        self.sender.send(captured).ok();
     }
 }
 

@@ -70,7 +70,7 @@ impl MaintenanceFlowMock {
     }
 
     fn emit_dpu(&self, dpu: DPU) {
-        let _ = self.dpu_tx.send(dpu);
+        self.dpu_tx.send(dpu).ok();
     }
 
     fn insert_node(&self, node: &DPUNode) {
@@ -147,7 +147,7 @@ impl DpuRepository for MaintenanceFlowMock {
                     _ = cancel.cancelled() => break,
                     item = stream.next() => {
                         let Some(dpu) = item else { break };
-                        let _ = handler(Arc::new(dpu)).await;
+                        handler(Arc::new(dpu)).await.ok();
                     }
                 }
             }

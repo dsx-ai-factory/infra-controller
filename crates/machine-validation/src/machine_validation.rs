@@ -913,8 +913,8 @@ impl MachineValidation {
                         }
                         Err(_) => {
                             error!(%registry, "nerdctl login timed out");
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                            child.kill().await.ok();
+                            child.wait().await.ok();
                         }
                     }
                 }
@@ -1081,9 +1081,9 @@ impl MachineValidation {
                 // Execute command in host
                 command_string = format!("chroot /host /bin/bash -c \"{command_string}\"");
             }
-            let _ = self
-                .pull_container(test.img_name.as_deref().unwrap_or_default())
-                .await;
+            self.pull_container(test.img_name.as_deref().unwrap_or_default())
+                .await
+                .ok();
             let ctr_arg = test.container_arg.as_deref().unwrap_or_default();
             command_string = format!(
                 "ctr run --rm --privileged --no-pivot \
@@ -1099,7 +1099,7 @@ impl MachineValidation {
             "Executing machine validation command",
         );
 
-        let _ = std::fs::remove_file("/tmp/forge_env_variables");
+        std::fs::remove_file("/tmp/forge_env_variables").ok();
         match File::create("/tmp/forge_env_variables") {
             Ok(mut file) => {
                 let mut envs = HashMap::new();
@@ -1666,7 +1666,7 @@ mod tests {
     impl Drop for TaskDropNotifier {
         fn drop(&mut self) {
             if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
+                sender.send(()).ok();
             }
         }
     }
@@ -2090,7 +2090,7 @@ mod tests {
         let (stopped_sender, stopped_receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
             let _notifier = TaskDropNotifier(Some(stopped_sender));
-            let _ = started_sender.send(());
+            started_sender.send(()).ok();
             std::future::pending::<()>().await;
         });
 

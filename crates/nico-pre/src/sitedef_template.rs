@@ -558,7 +558,7 @@ fn render(
                 if line.is_empty() && out.ends_with("\n\n") {
                     continue;
                 }
-                let _ = writeln!(out, "{line}");
+                writeln!(out, "{line}").ok();
             }
             Leaf {
                 path,
@@ -570,16 +570,16 @@ fn render(
                 let key = path[path.len() - 1];
                 match existing.and_then(|v| at(v, path)) {
                     Some(v) => {
-                        let _ = writeln!(out, "{indent}{key}: {}   # {comment}", scalar(v));
+                        writeln!(out, "{indent}{key}: {}   # {comment}", scalar(v)).ok();
                     }
                     None if samples => {
-                        let _ = writeln!(out, "{indent}{key}: {sample}   # {comment}");
+                        writeln!(out, "{indent}{key}: {sample}   # {comment}").ok();
                     }
                     None if *required => {
-                        let _ = writeln!(out, "{indent}{key}: {REQUIRED}   # {comment}");
+                        writeln!(out, "{indent}{key}: {REQUIRED}   # {comment}").ok();
                     }
                     None => {
-                        let _ = writeln!(out, "{indent}# {key}: {sample}   # optional: {comment}");
+                        writeln!(out, "{indent}# {key}: {sample}   # optional: {comment}").ok();
                     }
                 }
                 out.push('\n');
@@ -594,7 +594,7 @@ fn render(
                 let shown = existing
                     .and_then(|v| at(v, path))
                     .map_or_else(|| (*value).to_string(), scalar);
-                let _ = writeln!(out, "{indent}{key}: {shown}   # {comment}");
+                writeln!(out, "{indent}{key}: {shown}   # {comment}").ok();
                 out.push('\n');
                 // The decisions section follows `results`, as the example lays the file out.
                 if *path == ["results"] && !decisions_written {
@@ -607,12 +607,13 @@ fn render(
                     {
                         // The id as a YAML key: quoted when plain text would read otherwise
                         // (`# resolver` unquoted is a comment).
-                        let _ = writeln!(
+                        writeln!(
                             out,
                             "  {}: {}   # not an entry of the register",
                             scalar(&Value::String(id.clone())),
                             v.render()
-                        );
+                        )
+                        .ok();
                     }
                     decisions_written = true;
                 }
@@ -695,10 +696,10 @@ fn render(
                     // An explicitly empty list stays one: a key with no items under it
                     // reads back as null, which the next refresh takes as an absent block.
                     Some(v) if v.as_sequence().is_some_and(Vec::is_empty) => {
-                        let _ = writeln!(out, "{indent}{key}: []   # {comment}");
+                        writeln!(out, "{indent}{key}: []   # {comment}").ok();
                     }
                     Some(v) => {
-                        let _ = writeln!(out, "{indent}{key}:   # {comment}");
+                        writeln!(out, "{indent}{key}:   # {comment}").ok();
                         // An older file's `dns0`/`dns1` are carried as today's `dns` list.
                         let migrated = (*path == ["network", "serviceVips"])
                             .then(|| dns_list_migrated(v))
@@ -740,7 +741,7 @@ fn render(
                                 lines.extend(added);
                                 for (j, line) in lines.iter().enumerate() {
                                     let marker = if j == 0 { "- " } else { "  " };
-                                    let _ = writeln!(out, "{indent}  {marker}{line}");
+                                    writeln!(out, "{indent}  {marker}{line}").ok();
                                 }
                             }
                         } else {
@@ -768,18 +769,18 @@ fn render(
                             // Comments alone give the mapping no member: `{}` then stays.
                             if !(empty && live(&added)) {
                                 for line in block(v).lines() {
-                                    let _ = writeln!(out, "{indent}  {line}");
+                                    writeln!(out, "{indent}  {line}").ok();
                                 }
                             }
                             for line in added {
-                                let _ = writeln!(out, "{indent}  {line}");
+                                writeln!(out, "{indent}  {line}").ok();
                             }
                         }
                     }
                     None if samples => {
-                        let _ = writeln!(out, "{indent}{key}:   # {comment}");
+                        writeln!(out, "{indent}{key}:   # {comment}").ok();
                         for line in sample.lines() {
-                            let _ = writeln!(out, "{indent}  {line}");
+                            writeln!(out, "{indent}  {line}").ok();
                         }
                     }
                     None if *required && !(matches!(*path, ["setup", "env"]) && other_deployer) => {
@@ -787,18 +788,18 @@ fn render(
                         // DNS; a block left with comments alone is an empty mapping.
                         let lines = missing_lines(&body_lines, &serde_yaml::Mapping::new());
                         if live(&lines) {
-                            let _ = writeln!(out, "{indent}{key}:   # {comment}");
+                            writeln!(out, "{indent}{key}:   # {comment}").ok();
                         } else {
-                            let _ = writeln!(out, "{indent}{key}: {{}}   # {comment}");
+                            writeln!(out, "{indent}{key}: {{}}   # {comment}").ok();
                         }
                         for line in lines {
-                            let _ = writeln!(out, "{indent}  {line}");
+                            writeln!(out, "{indent}  {line}").ok();
                         }
                     }
                     None => {
-                        let _ = writeln!(out, "{indent}# {key}:   # optional: {comment}");
+                        writeln!(out, "{indent}# {key}:   # optional: {comment}").ok();
                         for line in body.lines() {
-                            let _ = writeln!(out, "{indent}#   {line}");
+                            writeln!(out, "{indent}#   {line}").ok();
                         }
                     }
                 }
@@ -944,9 +945,9 @@ impl Assumed {
             if items.is_empty() {
                 return;
             }
-            let _ = writeln!(out, "\n  {head} ({}):", items.len());
+            writeln!(out, "\n  {head} ({}):", items.len()).ok();
             for l in crate::report::wrap(&items.join(", "), width.saturating_sub(4).max(20)) {
-                let _ = writeln!(out, "    {l}");
+                writeln!(out, "    {l}").ok();
             }
         };
         section(
@@ -1535,7 +1536,7 @@ fn flow_path(mut base: Vec<String>, open: &[Open]) -> Vec<String> {
                 let i = if *begun { items - 1 } else { *items };
                 match base.last_mut() {
                     Some(last) => {
-                        let _ = write!(last, "[{i}]");
+                        write!(last, "[{i}]").ok();
                     }
                     None => base.push(format!("[{i}]")),
                 }

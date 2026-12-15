@@ -1232,6 +1232,7 @@ discard errors. This is error-prone: if `foo()` is later refactored to become as
 silences the compiler warning that `.await` is missing. When intentionally discarding an error, prefer `.ok()` to
 convert it into a discardable `Option`; this makes such an async refactor fail to compile. The use of `.ok()` does not
 itself justify ignoring an operational failure.
+The workspace denies `clippy::let_underscore_must_use` to enforce this rule for `let _ = expr;` bindings.
 
 ```rust
 fn fails() -> std::io::Result<()> {

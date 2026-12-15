@@ -985,7 +985,7 @@ mod tests {
 
         // since the trim operation happens in a separate transaction, we need to commit
         // the current transaction
-        let _ = txn.commit().await;
+        txn.commit().await.ok();
 
         // now trim the table and verify that it has been trimmed down to 500
         let request = tonic::Request::new(rpc::forge::TrimTableRequest {

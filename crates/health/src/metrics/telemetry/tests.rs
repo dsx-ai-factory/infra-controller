@@ -360,7 +360,7 @@ impl From<RegistryReadingString> for String {
             let gauge = IntGauge::new("from_conversion", "Conversion callback").unwrap();
             gauge.set(7);
             owner.registry().register(Box::new(gauge)).unwrap();
-            let _ = completed_tx.send(());
+            completed_tx.send(()).ok();
         });
 
         let completed = completed_rx.recv_timeout(Duration::from_secs(5)).is_ok();

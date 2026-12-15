@@ -493,8 +493,7 @@ async fn test_machine_health_history(pool: sqlx::PgPool) -> Result<(), Box<dyn s
 
     // Check the health history
     let mut records = load_host_health_history(&env, &host_machine_id).await;
-    let records_len = records.len();
-    let _ = records.split_off(records_len.saturating_sub(num_ignored_records));
+    records.truncate(records.len().saturating_sub(num_ignored_records));
 
     assert_eq!(records.len(), 3);
 
