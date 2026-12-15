@@ -301,9 +301,11 @@ defaults to `false`.
 
 To set it to `true`, you need the Provider Admin role in the organization
 named by `{org}`. That organization's Infrastructure Provider must own the
-Site. REST returns `403 Forbidden` for otherwise valid requests from callers
-that fail either check. REST returns `400 Bad Request` for an invalid boolean.
-Neither error starts a workflow.
+Site. For otherwise valid requests, REST returns `403 Forbidden` if the
+caller lacks the Provider Admin role or the organization's Infrastructure
+Provider does not own the Site. REST returns `400 Bad Request` if the
+organization has no Infrastructure Provider configured, or if the
+parameter is not a valid boolean. Neither error starts a workflow.
 
 To intentionally skip the removal guard, pass `--allow-delete-with-actual-inventory`
 to `nico-admin-cli expected-machine delete`, `replace-all`, or `erase`.
