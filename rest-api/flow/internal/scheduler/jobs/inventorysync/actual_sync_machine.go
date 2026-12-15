@@ -304,7 +304,7 @@ func buildDriftsForUnmatchedComponents(
 // populates on the discovered machine (Machine.bmc_info.mac, surfaced as
 // MachineDetail.BmcMac), so linking no longer depends on serial number.
 //
-// Each component is linked in its own transaction so a conflict on one cannot
+// Components may exchange machine IDs, and a conflict on one component does not
 // roll back the others. It returns false if any link could not be written.
 func syncMachineIDs(
 	ctx context.Context,
@@ -358,17 +358,43 @@ func syncMachineIDs(
 		}
 	}
 
-	updated := 0
+	if len(toUpdate) == 0 {
+		return true
+	}
+
+	// Release every changing ID first so components can exchange machine IDs,
+	// then assign each one in its own savepoint so a conflict on one component
+	// does not roll back the others.
+	ids := make([]uuid.UUID, 0, len(toUpdate))
 	for _, cur := range toUpdate {
-		if err := setComponentExternalID(ctx, pool.DB, cur.ID, *cur.ComponentID); err != nil {
-			log.Error().
-				Err(err).
-				Str("component_id", cur.ID.String()).
-				Str("machine_id", *cur.ComponentID).
-				Msg("Unable to update component machine ID")
-			continue
+		ids = append(ids, cur.ID)
+	}
+	updated := 0
+	if err := pool.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.NewUpdate().
+			Model((*model.Component)(nil)).
+			Set("external_id = NULL").
+			Where("id IN (?)", bun.In(ids)).
+			Exec(ctx); err != nil {
+			return fmt.Errorf("release machine IDs: %w", err)
 		}
-		updated++
+		for _, cur := range toUpdate {
+			if err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				return setComponentExternalID(ctx, tx, cur.ID, *cur.ComponentID)
+			}); err != nil {
+				log.Error().
+					Err(err).
+					Str("component_id", cur.ID.String()).
+					Str("machine_id", *cur.ComponentID).
+					Msg("Unable to update component machine ID")
+				continue
+			}
+			updated++
+		}
+		return nil
+	}); err != nil {
+		log.Error().Err(err).Msg("Unable to update components with BMC MAC")
+		return false
 	}
 	if updated > 0 {
 		log.Info().Msgf("Updated %d machine ID(s)", updated)
