@@ -16,14 +16,14 @@
  */
 
 use nv_redfish::ServiceRoot;
-use nv_redfish::core::EdmGuid;
 
 use crate::HealthError;
 use crate::endpoint::{BmcEndpoint, EndpointMetadata};
 
 struct SystemIdentity {
     id: String,
-    uuid: Option<EdmGuid>,
+    uuid: Option<uuid::Uuid>,
+    uuid_is_malformed: bool,
     bios_version: Option<String>,
 }
 
@@ -75,9 +75,13 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 .iter()
                 .map(|system| {
                     let raw = system.raw();
+                    let guid = raw.uuid.as_ref().and_then(Option::as_ref);
+                    let uuid = guid.and_then(|guid| guid.as_uuid()).copied();
+
                     SystemIdentity {
                         id: raw.id.clone(),
-                        uuid: raw.uuid.clone().flatten(),
+                        uuid,
+                        uuid_is_malformed: guid.is_some() && uuid.is_none(),
                         bios_version: raw.bios_version.clone().flatten(),
                     }
                 })
@@ -92,22 +96,24 @@ pub(super) async fn ensure_primary_system_uuid(endpoint: &BmcEndpoint) -> Result
                 return Ok(None);
             };
 
-            let Some(guid) = &primary.uuid else {
+            if primary.uuid_is_malformed {
+                return Err(HealthError::BmcError(Box::new(
+                    MalformedPrimarySystemUuid {
+                        system_id: primary.id.clone(),
+                    },
+                )));
+            }
+
+            if primary.uuid.is_none() {
                 tracing::warn!(
                     bmc_address = ?endpoint.addr,
                     system_id = %primary.id,
                     rack_id = endpoint.rack_id.as_ref().map(tracing::field::display),
                     "Primary ComputerSystem does not expose a UUID"
                 );
+            }
 
-                return Ok(None);
-            };
-
-            guid.as_uuid().copied().map(Some).ok_or_else(|| {
-                HealthError::BmcError(Box::new(MalformedPrimarySystemUuid {
-                    system_id: primary.id.clone(),
-                }))
-            })
+            Ok(primary.uuid)
         })
         .await?;
 
@@ -133,12 +139,14 @@ mod tests {
         let systems = [
             SystemIdentity {
                 id: "auxiliary".to_string(),
-                uuid: Some(EdmGuid::from(FIRST_UUID)),
+                uuid: Some(FIRST_UUID),
+                uuid_is_malformed: false,
                 bios_version: None,
             },
             SystemIdentity {
                 id: "host".to_string(),
-                uuid: Some(EdmGuid::from(BIOS_UUID)),
+                uuid: Some(BIOS_UUID),
+                uuid_is_malformed: false,
                 bios_version: Some("1.2.3".to_string()),
             },
         ];
@@ -146,7 +154,7 @@ mod tests {
         let primary = select_primary_system(&systems).expect("primary system");
 
         assert_eq!(primary.id, "host");
-        assert_eq!(primary.uuid, Some(EdmGuid::from(BIOS_UUID)));
+        assert_eq!(primary.uuid, Some(BIOS_UUID));
     }
 
     #[test]
@@ -154,12 +162,14 @@ mod tests {
         let systems = [
             SystemIdentity {
                 id: "first".to_string(),
-                uuid: Some(EdmGuid::from(FIRST_UUID)),
+                uuid: Some(FIRST_UUID),
+                uuid_is_malformed: false,
                 bios_version: None,
             },
             SystemIdentity {
                 id: "second".to_string(),
-                uuid: Some(EdmGuid::from(BIOS_UUID)),
+                uuid: Some(BIOS_UUID),
+                uuid_is_malformed: false,
                 bios_version: Some("  ".to_string()),
             },
         ];
@@ -167,7 +177,7 @@ mod tests {
         let primary = select_primary_system(&systems).expect("primary system");
 
         assert_eq!(primary.id, "first");
-        assert_eq!(primary.uuid, Some(EdmGuid::from(FIRST_UUID)));
+        assert_eq!(primary.uuid, Some(FIRST_UUID));
     }
 
     #[test]
@@ -175,12 +185,14 @@ mod tests {
         let systems = [
             SystemIdentity {
                 id: "HGX_Baseboard".to_string(),
-                uuid: Some(EdmGuid::from(FIRST_UUID)),
+                uuid: Some(FIRST_UUID),
+                uuid_is_malformed: false,
                 bios_version: None,
             },
             SystemIdentity {
                 id: "host".to_string(),
                 uuid: None,
+                uuid_is_malformed: false,
                 bios_version: Some("1.2.3".to_string()),
             },
         ];
