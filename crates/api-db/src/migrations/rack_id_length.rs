@@ -5,18 +5,21 @@ use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
 use carbide_uuid::rack::{RackId, RackProfileId};
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::expected_rack::ExpectedRack;
+use model::firmware_baseline::FirmwareBaselineScope;
 use model::machine::ManagedHostState;
 use model::rack::{MaintenanceScope, RackConfig};
+use model::rack_type::RackCapabilityType;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::TransactionVending as _;
 
 const FIRST_MIGRATION: i64 = 20261215152308;
-const MIGRATIONS: [&str; 3] = [
+const MIGRATIONS: [&str; 4] = [
     include_str!("../../migrations/20261215152308_expand_expected_machine_rack_id_length.sql"),
     include_str!("../../migrations/20261215152309_expand_machine_rack_id_length.sql"),
     include_str!("../../migrations/20261215152310_expand_rack_id_length.sql"),
+    include_str!("../../migrations/20261215152311_expand_firmware_baseline_rack_id_length.sql"),
 ];
 
 #[crate::sqlx_test]
@@ -41,6 +44,7 @@ async fn rack_id_length_preserves_expected_machine_and_discovery_writes(
             create_inventory(&mut connection, length, fixture).await?;
         assert_persisted_rack_id(&pool, expected_machine_id, &machine_id, &rack_id).await?;
         assert_maintenance_action(&mut connection, &rack_id).await?;
+        assert_firmware_baseline_assignment(&mut connection, &rack_id).await?;
     }
     Ok(())
 }
@@ -203,5 +207,33 @@ async fn assert_maintenance_action(
         .fetch_one(connection)
         .await?;
     assert_eq!(&action_rack_id, rack_id);
+    Ok(())
+}
+
+async fn assert_firmware_baseline_assignment(
+    connection: &mut PgConnection,
+    rack_id: &RackId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut txn = crate::Transaction::begin_inner(connection).await?;
+    let baseline = crate::firmware_baseline::insert(
+        txn.as_mut(),
+        crate::firmware_baseline::NewFirmwareBaseline {
+            content_sha256: "sha256",
+            product: "gb200",
+            milestone: "rack-id-length",
+            manifest: "{}",
+        },
+    )
+    .await?;
+    let scope = FirmwareBaselineScope::Rack(rack_id.clone());
+    let assignment = crate::firmware_baseline::assign(
+        txn.as_mut(),
+        &scope,
+        &RackCapabilityType::Compute,
+        &baseline.id,
+    )
+    .await?;
+    assert_eq!(assignment.scope, scope);
+    txn.commit().await?;
     Ok(())
 }
