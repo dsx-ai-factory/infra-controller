@@ -1708,25 +1708,19 @@ mod tests {
 
         rig.collect(&entries, Some(2), &["psu5 off"]).await;
         rig.collect(&entries, Some(2), &[]).await;
-    }
 
-    #[tokio::test]
-    async fn incomplete_single_entry_reads_accept_pages_mixing_entries_and_references() {
-        let mut rig = Rig::new(false);
+        // A reference member on a page of listed entries keeps the record from its own read.
+        rig.source.lock().unwrap().reference_ids = vec!["4"];
 
-        {
-            let mut source = rig.source.lock().unwrap();
-            source.vendor = Some("LITE-ON TECHNOLOGY CORP.");
-            source.inline_members = true;
-            source.reference_ids = vec!["2"];
-            source.strip_single_reads = true;
-        }
-
-        // The reference member keeps the record from its own read.
         rig.collect(
-            &[(1, "psu4 off"), (2, "psu5 off")],
-            Some(2),
-            &["psu4 off", "stripped"],
+            &[
+                (1, "psu4 off"),
+                (2, "psu5 off"),
+                (3, "psu6 off"),
+                (4, "psu7 off"),
+            ],
+            Some(4),
+            &["psu6 off", "stripped"],
         )
         .await;
     }
