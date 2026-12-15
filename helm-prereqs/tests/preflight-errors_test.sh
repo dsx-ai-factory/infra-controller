@@ -204,6 +204,51 @@ for row in \
     fi
 done
 
+dpf_mode_check="$(awk '
+    /^_check_dpf_cluster_mode\(\) \{$/ { printing = 1 }
+    printing { print }
+    printing && /^}$/ { exit }
+' "${PREFLIGHT_SH}")"
+for row in \
+    "kamaji-rerun||kamaji||0" \
+    "existing-cluster-rerun|/tmp/dpu.kubeconfig|static|carbide-dpf-cluster-existing-kubeconfig|0" \
+    "kamaji-to-existing-cluster|/tmp/dpu.kubeconfig|kamaji||1" \
+    "existing-cluster-to-kamaji||static|carbide-dpf-cluster-existing-kubeconfig|1" \
+    "existing-cluster-other-secret|/tmp/dpu.kubeconfig|static|other|1"; do
+    IFS='|' read -r name kubeconfig installed_type installed_secret expected_blocking <<< "${row}"
+    dpf_mode_result="$(NICO_DPF_EXISTING_CLUSTER_KUBECONFIG="${kubeconfig}" \
+        TEST_INSTALLED="${installed_type}|${installed_secret}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() BLOCKING_ERRORS=()
+        kubectl() { printf "%s" "${TEST_INSTALLED}"; }
+        eval "$1"
+        _check_dpf_cluster_mode
+        printf "%s|%s" "${#BLOCKING_ERRORS[@]}" "${#ERRORS[@]}"
+    ' _ "${dpf_mode_check}" 2>&1)" || true
+    if [[ "${dpf_mode_result}" != "${expected_blocking}|0" ]]; then
+        echo "FAIL DPU cluster mode ${name}: got '${dpf_mode_result}', expected '${expected_blocking}|0'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
+dpf_vip_check="$(sed -n '/^# DPF DPU-cluster keepalived VIP must be a valid IPv4/,/^fi$/p' "${PREFLIGHT_SH}")"
+for row in "kamaji-malformed-vip||not-an-ip|1" "kamaji-valid-vip||192.0.2.10|0" \
+    "existing-cluster-leftover-vip|/tmp/dpu.kubeconfig|not-an-ip|0"; do
+    IFS='|' read -r name kubeconfig vip expected_errors <<< "${row}"
+    dpf_vip_result="$(NICO_DPF_EXISTING_CLUSTER_KUBECONFIG="${kubeconfig}" \
+        NICO_DPF_DPU_CLUSTER_VIP="${vip}" "${TEST_BASH}" -c '
+        set -eu
+        ERRORS=() INSTALL_DPF=true
+        _is_ipv4() { [[ "$1" == 192.0.2.10 ]]; }
+        eval "$1"
+        printf "%s" "${#ERRORS[@]}"
+    ' _ "${dpf_vip_check}" 2>&1)" || true
+    if [[ "${dpf_vip_result}" != "${expected_errors}" ]]; then
+        echo "FAIL DPU cluster VIP ${name}: got '${dpf_vip_result}', expected '${expected_errors}'" >&2
+        failures=$((failures + 1))
+    fi
+done
+
 if (( failures > 0 )); then
     exit 1
 fi

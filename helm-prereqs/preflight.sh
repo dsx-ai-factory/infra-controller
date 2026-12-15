@@ -662,10 +662,10 @@ _check_dpf_cluster_mode() {
     [[ -n "${_installed}" ]] || return 0
     if [[ -n "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]]; then
         [[ "${_installed}" == "static|${_secret}" ]] && return 0
-        ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. NICO_DPF_EXISTING_CLUSTER_KUBECONFIG applies type static with kubeconfig ${_secret}, and DPF does not let spec.kubeconfig change - unset NICO_DPF_EXISTING_CLUSTER_KUBECONFIG, or delete that DPUCluster and its DPUs first")
+        BLOCKING_ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. NICO_DPF_EXISTING_CLUSTER_KUBECONFIG applies type static with kubeconfig ${_secret}, and DPF does not let spec.kubeconfig change - unset NICO_DPF_EXISTING_CLUSTER_KUBECONFIG, or delete that DPUCluster and its DPUs first")
     else
         [[ "${_installed%%|*}" == "kamaji" ]] && return 0
-        ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. Without NICO_DPF_EXISTING_CLUSTER_KUBECONFIG setup.sh switches DPF to a Kamaji DPU cluster and leaves those DPUs behind - set NICO_DPF_EXISTING_CLUSTER_KUBECONFIG to that cluster's admin kubeconfig, or delete that DPUCluster and its DPUs first")
+        BLOCKING_ERRORS+=("DPUCluster dpf-operator-system/carbide-dpf-cluster is installed with type '${_installed%%|*}' and kubeconfig '${_installed#*|}'. Without NICO_DPF_EXISTING_CLUSTER_KUBECONFIG setup.sh switches DPF to a Kamaji DPU cluster and leaves those DPUs behind - set NICO_DPF_EXISTING_CLUSTER_KUBECONFIG to that cluster's admin kubeconfig, or delete that DPUCluster and its DPUs first")
     fi
     return 0
 }
@@ -1456,7 +1456,8 @@ _ip_in_block() {
 # VIP (keepalived advertises it on the control-plane interface), so it is only
 # format-checked here — consistent with how every other VIP is validated. The
 # empty case is already an error above (near the DPF required-var block).
-if [[ "${INSTALL_DPF:-true}" == "true" && -n "${NICO_DPF_DPU_CLUSTER_VIP:-}" ]] \
+if [[ "${INSTALL_DPF:-true}" == "true" && -z "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" \
+      && -n "${NICO_DPF_DPU_CLUSTER_VIP:-}" ]] \
    && ! _is_ipv4 "${NICO_DPF_DPU_CLUSTER_VIP}"; then
     ERRORS+=("NICO_DPF_DPU_CLUSTER_VIP='${NICO_DPF_DPU_CLUSTER_VIP}' is not a valid IPv4 address")
 fi
