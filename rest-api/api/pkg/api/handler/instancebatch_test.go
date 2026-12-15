@@ -20,6 +20,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/model"
 	sc "github.com/NVIDIA/infra-controller/rest-api/api/pkg/client/site"
 	authz "github.com/NVIDIA/infra-controller/rest-api/auth/pkg/authorization"
+	"github.com/NVIDIA/infra-controller/rest-api/common/pkg/grpcproxy"
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
@@ -35,6 +36,7 @@ import (
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/extra/bundebug"
 	tmocks "go.temporal.io/sdk/mocks"
+	"google.golang.org/protobuf/proto"
 )
 
 func testBatchInstanceInitDB(t *testing.T) *cdb.Session {
@@ -126,10 +128,16 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 	site := testInstanceBuildSite(t, dbSession, provider, "test-label-filter-site", cdbm.SiteStatusRegistered, true, providerUser)
 	instanceType := testInstanceBuildInstanceType(t, dbSession, provider, "test-label-filter-type", site, cdbm.InstanceStatusReady)
 
-	for i, failureDomain := range []string{"fd-a", "fd-a", "fd-b"} {
-		machine := testBatchBuildMachineWithNVLinkDomain(t, dbSession, provider.ID, site.ID, failureDomain)
+	var coreMachines []*corev1.Machine
+	segmentID := &corev1.NetworkSegmentId{Value: uuid.NewString()}
+	for i, fixture := range []struct{ domain, address string }{
+		{"fd-a", "192.168.64.3"},
+		{"fd-a", "172.20.0.3"},
+		{"fd-b", "172.20.0.4"},
+	} {
+		machine := testBatchBuildMachineWithNVLinkDomain(t, dbSession, provider.ID, site.ID, fixture.domain)
 		machine.Labels = map[string]string{
-			"failure-domain": failureDomain,
+			"failure-domain": fixture.domain,
 			"power-domain":   fmt.Sprintf("pd-%d", i),
 		}
 		_, err := cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
@@ -141,6 +149,16 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		if i != 1 {
 			common.TestBuildMachineCapability(t, dbSession, &machine.ID, nil, cdbm.MachineCapabilityTypeNetwork, "ConnectX-8", nil, nil, nil, cutil.GetPtr(1), cutil.GetPtr(cdbm.MachineCapabilityDeviceTypeSpectrumX), nil)
 		}
+		coreMachines = append(coreMachines, &corev1.Machine{
+			Id: &corev1.MachineId{Id: machine.ID},
+			Status: &corev1.MachineStatus{
+				Interfaces: []*corev1.MachineInterface{{SegmentId: segmentID, Address: []string{fixture.address}}},
+				InstanceNetworkRestrictions: &corev1.InstanceNetworkRestrictions{
+					NetworkSegmentMembershipType: corev1.InstanceNetworkSegmentMembershipType_STATIC,
+					NetworkSegmentIds:            []*corev1.NetworkSegmentId{segmentID},
+				},
+			},
+		})
 	}
 
 	tests := []struct {
@@ -150,6 +168,7 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		wantFailureDomain    string
 		spectrumXAttachments []model.APISpectrumXAttachmentCreateOrUpdateRequest
 		wantMessage          string
+		autoNetwork          bool
 	}{
 		{
 			name:                 "insufficient matching capacity",
@@ -190,6 +209,12 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 			wantStatus:  http.StatusConflict,
 			wantMessage: "Topology optimization requires all 2 machines with the requested SpectrumX capabilities on same NVLink domain, but best domain only has 1 compatible",
 		},
+		{
+			name:        "autoNetwork excludes incompatible hosts before choosing a topology domain",
+			autoNetwork: true,
+			wantStatus:  http.StatusConflict,
+			wantMessage: "Topology optimization requires all 2 machines on same NVLink domain, but best domain only has 1 available",
+		},
 	}
 
 	for _, test := range tests {
@@ -198,9 +223,36 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tx.Rollback() })
 
+			var placement *common.AutoNetworkPlacement
+			if test.autoNetwork {
+				client := &tmocks.Client{}
+				t.Cleanup(func() { client.AssertExpectations(t) })
+				for _, call := range []struct {
+					method string
+					reply  proto.Message
+				}{
+					{corev1.Forge_FindMachinesByIds_FullMethodName, &corev1.MachineList{Machines: coreMachines}},
+					{corev1.Forge_FindNetworkSegmentsByIds_FullMethodName, &corev1.NetworkSegmentList{NetworkSegments: []*corev1.NetworkSegment{{
+						Id: segmentID,
+						Config: &corev1.NetworkSegmentConfig{
+							SegmentType: corev1.NetworkSegmentType_HOST_INBAND,
+							Prefixes:    []*corev1.NetworkPrefix{{Prefix: "172.20.0.0/25"}},
+						},
+						Status: &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
+					}}}},
+				} {
+					run := &tmocks.WorkflowRun{}
+					testFlowProxyReply(t, run, call.reply)
+					client.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName,
+						mock.MatchedBy(func(req grpcproxy.Request) bool { return req.FullMethod == call.method })).
+						Return(run, nil).Once()
+				}
+				placement = &common.AutoNetworkPlacement{Client: client, SiteID: site.ID, VpcID: uuid.New()}
+			}
+
 			machines, apiErr := allocateMachinesForBatch(
 				ctx, tx, dbSession, instanceType, 2, true,
-				test.machineLabelSelector, test.spectrumXAttachments, zerolog.Nop(),
+				test.machineLabelSelector, test.spectrumXAttachments, placement, zerolog.Nop(),
 			)
 			if test.wantStatus != 0 {
 				require.NotNil(t, apiErr)
@@ -252,7 +304,7 @@ func TestAllocateMachinesForBatch(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = tx.Rollback() })
 
-		machines, apiErr := allocateMachinesForBatch(ctx, tx, dbSession, lockedInstanceType, 1, false, nil, nil, zerolog.Nop())
+		machines, apiErr := allocateMachinesForBatch(ctx, tx, dbSession, lockedInstanceType, 1, false, nil, nil, nil, zerolog.Nop())
 		require.Nil(t, apiErr)
 		require.NoError(t, hook.err)
 		require.NotEmpty(t, hook.assigned, "batch never locked a candidate Machine")

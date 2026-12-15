@@ -868,8 +868,7 @@ async fn test_zero_dpu_instance_allocation_auto(
     let free_before = (prefix.free_ip_count, prefix.free_ip_count_v2);
     assert_eq!(free_before, (251, Some(251)));
 
-    let instance = crate::handlers::instance::allocate(
-        env.api.as_ref(),
+    let allocation_request = || {
         tonic::Request::new(forge::InstanceAllocationRequest {
             machine_id: Some(stable_host_id(&zero_dpu_host)),
             instance_type_id: None,
@@ -908,11 +907,43 @@ async fn test_zero_dpu_instance_allocation_auto(
             metadata: None,
             allow_unhealthy_machine: false,
             external_validation_request_id: None,
-        }),
-    )
-    .await
-    .expect("zero-DPU instance allocation with auto: true should succeed")
-    .into_inner();
+        })
+    };
+
+    // Keep the interface on the HostInband segment, but give it an address
+    // outside every configured prefix.
+    let update_address =
+        "UPDATE machine_interface_addresses SET address = $1 WHERE interface_id = $2";
+    let changed = sqlx::query(update_address)
+        .bind(std::net::IpAddr::from([192, 0, 2, 3]))
+        .bind(interfaces[0].id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(changed.rows_affected(), 1);
+
+    let error = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect_err("no matching HostInband address must prevent instance allocation");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert_eq!(
+        error.message(),
+        format!(
+            "machine {} has no interface address in any prefix of HostInband network segment {}",
+            stable_host_id(&zero_dpu_host),
+            host_inband_segment.id,
+        )
+    );
+
+    sqlx::query(update_address)
+        .bind(interfaces[0].addresses[0])
+        .bind(interfaces[0].id)
+        .execute(&pool)
+        .await?;
+
+    let instance = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect("zero-DPU instance allocation with auto: true should succeed")
+        .into_inner();
     let instance_id = instance.id.expect("allocated instance should have an id");
 
     // Make sure getting the Machine over RPC has the correct instance network restrictions. While

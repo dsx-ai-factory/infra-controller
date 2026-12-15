@@ -91,6 +91,15 @@ func buildInstanceNetworkConfig(auto bool, interfaceConfigs []*corev1.InstanceIn
 	return nc
 }
 
+func newAutoNetworkPlacement(logger zerolog.Logger, scp *sc.ClientPool, vpc *cdbm.Vpc) (*common.AutoNetworkPlacement, *cutil.APIError) {
+	client, err := scp.GetClientByID(vpc.SiteID)
+	if err != nil {
+		logger.Error().Err(err).Msg("failed to retrieve Temporal client for Site")
+		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve client for Site", nil)
+	}
+	return &common.AutoNetworkPlacement{Client: client, SiteID: vpc.SiteID, VpcID: *vpc.ControllerVpcID}, nil
+}
+
 // loadInstanceInterfaceVpcs parses VPC-selection intent and returns each
 // requested REST VPC keyed by its REST ID.
 func loadInstanceInterfaceVpcs(ctx context.Context, logger *zerolog.Logger, dbSession *cdb.Session, interfaces []model.APIInterfaceCreateOrUpdateRequest) (map[uuid.UUID]*cdbm.Vpc, *cutil.APIError) {
@@ -1319,6 +1328,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 	var dpsRollback func() error
 
 	err = cdb.WithTx(ctx, cih.dbSession, func(tx *cdb.Tx) error {
+		siteWorkflowCtx := ctx
 		if cih.cfg.GetDPSEnabled() {
 			lockErr := powerutil.AcquireVPCPowerLock(ctx, tx, vpc.ID)
 			if lockErr != nil {
@@ -1558,8 +1568,24 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			// Select unallocated Machine for the requested instance type
-			machine, err = common.GetUnallocatedMachineForInstanceType(ctx, logger, tx, cih.dbSession, instanceType, &apiRequest)
+			var placement *common.AutoNetworkPlacement
+			if apiRequest.AutoNetwork {
+				// Candidate reads and allocation share the existing workflow wait budget.
+				var cancel context.CancelFunc
+				siteWorkflowCtx, cancel = context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+				defer cancel()
+				var apiErr *cutil.APIError
+				placement, apiErr = newAutoNetworkPlacement(logger, cih.scp, vpc)
+				if apiErr != nil {
+					return apiErr
+				}
+			}
+			machine, err = common.GetUnallocatedMachineForInstanceType(siteWorkflowCtx, logger, tx, cih.dbSession, instanceType, &apiRequest, placement)
 			if err != nil {
+				var apiErr *cutil.APIError
+				if errors.As(err, &apiErr) {
+					return apiErr
+				}
 				var ibSelErr *common.InfiniBandMachineSelectionError
 				if errors.As(err, &ibSelErr) {
 					return cutil.NewAPIError(http.StatusBadRequest, ibSelErr.Error(), ibSelErr.ValidationError())
@@ -2222,7 +2248,7 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 		logger.Info().Msg("triggering instance create workflow")
 
 		// Add context deadlines
-		ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+		ctx, cancel := context.WithTimeout(siteWorkflowCtx, cutil.WorkflowContextTimeout)
 		defer cancel()
 
 		// Trigger Site workflow to update instance
