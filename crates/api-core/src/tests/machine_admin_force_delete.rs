@@ -6599,7 +6599,7 @@ mod machine_preparation {
         request.set_timeout(Duration::from_secs(300));
         let delete = maybe_done(api.admin_force_delete_machine(request));
         tokio::pin!(delete);
-        pending_at(
+        let delete_pid = pending_at(
             delete.as_mut(),
             &env.pool,
             pid,
@@ -6625,17 +6625,25 @@ mod machine_preparation {
         assert_eq!(healthy, 1);
         assert_eq!(histories(&env.pool, &ids).await, before);
         gate.rollback().await.unwrap();
-        timeout(
-            COMPLETION,
-            db::machine::wait_for_force_delete_lock(
-                &env.pool,
-                &db::machine::ForceDeleteLock::Machine(host.id.into()),
-                COMPLETION,
-            ),
-        )
+        // PostgreSQL releases row locks before advisory locks during abort.
+        // The discarded session must exit before checking all its locks.
+        timeout(COMPLETION, async {
+            loop {
+                let exited: bool = sqlx::query_scalar(
+                    "SELECT NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+                )
+                .bind(delete_pid)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+                if exited {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
         .await
-        .unwrap()
-        .unwrap();
+        .expect("cancelled preparation backend must exit");
         remove_gate(&env.pool).await;
         let saved = db::machine::find_one(&env.pool, &host.id, Default::default())
             .await
