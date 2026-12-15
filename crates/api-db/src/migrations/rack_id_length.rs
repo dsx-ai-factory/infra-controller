@@ -12,24 +12,25 @@ use uuid::Uuid;
 
 use crate::TransactionVending as _;
 
+const FIRST_MIGRATION: i64 = 20261215152308;
+const MIGRATIONS: [&str; 3] = [
+    include_str!("../../migrations/20261215152308_expand_expected_machine_rack_id_length.sql"),
+    include_str!("../../migrations/20261215152309_expand_machine_rack_id_length.sql"),
+    include_str!("../../migrations/20261215152310_expand_rack_id_length.sql"),
+];
+
 #[crate::sqlx_test]
 async fn rack_id_length_preserves_expected_machine_and_discovery_writes(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    super::migrate_before(&pool, 20261215152308).await;
+    super::migrate_before(&pool, FIRST_MIGRATION).await;
     let mut predecessor = pool.acquire().await?;
     let (expected_machine_id, machine_id, rack_id) =
         create_inventory(&mut predecessor, 64, 1).await?;
     // Prepared queries projecting the old width cannot be reused after this DDL.
     predecessor.close().await?;
 
-    let mut migration = pool.txn_begin().await?;
-    sqlx::raw_sql(include_str!(
-        "../../migrations/20261215152308_expand_rack_id_length.sql"
-    ))
-    .execute(migration.as_mut())
-    .await?;
-    migration.commit().await?;
+    apply_migrations(pool.clone()).await?;
 
     assert_persisted_rack_id(&pool, expected_machine_id, &machine_id, &rack_id).await?;
 
@@ -42,6 +43,55 @@ async fn rack_id_length_preserves_expected_machine_and_discovery_writes(
         assert_maintenance_action(&mut connection, &rack_id).await?;
     }
     Ok(())
+}
+
+#[crate::sqlx_test]
+async fn rack_id_length_waits_for_machine_then_expected_machine_reader(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    super::migrate_before(&pool, FIRST_MIGRATION).await;
+    // Instance allocation locks Machine rows, then reads expected machines.
+    let mut allocation = pool.txn_begin().await?;
+    sqlx::query("SELECT id FROM machines FOR UPDATE")
+        .execute(allocation.as_mut())
+        .await?;
+    let migration = tokio::spawn(apply_migrations(pool.clone()));
+    wait_for_lock_waiter(&pool, "machines").await?;
+
+    sqlx::query("SELECT id FROM expected_machines")
+        .execute(allocation.as_mut())
+        .await?;
+    allocation.commit().await?;
+    migration.await??;
+    Ok(())
+}
+
+async fn apply_migrations(pool: PgPool) -> crate::DatabaseResult<()> {
+    for migration in MIGRATIONS {
+        let mut txn = pool.txn_begin().await?;
+        sqlx::raw_sql(migration)
+            .execute(txn.as_mut())
+            .await
+            .map_err(|error| crate::DatabaseError::query("rack ID length migration", error))?;
+        txn.commit().await?;
+    }
+    Ok(())
+}
+
+async fn wait_for_lock_waiter(pool: &PgPool, table: &str) -> Result<(), sqlx::Error> {
+    for _ in 0..500 {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND relation = $1::regclass)",
+        )
+        .bind(table)
+        .fetch_one(pool)
+        .await?;
+        if waiting {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no transaction waited for a lock on {table}");
 }
 
 async fn create_inventory(
