@@ -66,9 +66,9 @@ async fn out_of_scope_methods_report_unimplemented() {
     let mut client = RackManagerClient::connect(url).await.unwrap();
 
     let status = client
-        .list_racks(librms::protos::rack_manager::ListRacksRequest::default())
+        .list_active_jobs(librms::protos::rack_manager::ListJobsRequest::default())
         .await
-        .expect_err("list_racks is out of scope");
+        .expect_err("list_active_jobs is out of scope");
 
     assert_eq!(status.code(), tonic::Code::Unimplemented);
 }
@@ -82,9 +82,9 @@ async fn both_services_are_mounted() {
 
     let mut v1 = RackManagerClient::connect(url.clone()).await.unwrap();
     let status = v1
-        .list_racks(librms::protos::rack_manager::ListRacksRequest::default())
+        .list_active_jobs(librms::protos::rack_manager::ListJobsRequest::default())
         .await
-        .expect_err("list_racks is out of scope");
+        .expect_err("list_active_jobs is out of scope");
     assert_eq!(status.code(), tonic::Code::Unimplemented);
     assert!(
         status.message().contains("machine-a-tron RMS mock"),
@@ -115,6 +115,7 @@ fn fabric_config() -> librms::protos::rack_manager_v2::ScaleUpFabricConfig {
     librms::protos::rack_manager_v2::ScaleUpFabricConfig {
         topology_type: "nvl72".to_string(),
         extra_static_configs: Vec::new(),
+        ha_config: None,
     }
 }
 
@@ -319,9 +320,9 @@ async fn certificate_jobs_progress_to_completed() {
 }
 
 /// A poll for a job this process never issued, as NICo does after a restart
-/// of the mock. Generic status returns NotFound; certificate, firmware and
-/// switch-image polling report `RETURN_CODE_FAILURE` with a reason and without
-/// a completion state, as their proto specifies and NICo's readers expect.
+/// of the mock. Generic status returns NotFound; certificate and switch-image
+/// polling report `RETURN_CODE_FAILURE` with a reason and without a completion
+/// state, as their proto specifies and NICo's readers expect.
 #[tokio::test]
 async fn unknown_jobs_never_report_completion() {
     use librms::protos::rack_manager as v1;
@@ -349,21 +350,6 @@ async fn unknown_jobs_never_report_completion() {
         .await
         .unwrap_err();
     assert_eq!(generic.code(), tonic::Code::NotFound);
-
-    let firmware = client
-        .get_firmware_job_status(v1::GetFirmwareJobStatusRequest {
-            job_id: job_id.clone(),
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    assert_eq!(firmware.status, v1::ReturnCode::Failure as i32);
-    assert_eq!(firmware.job_id, job_id);
-    assert!(
-        firmware.error_message.contains(&job_id),
-        "{:?}",
-        firmware.error_message
-    );
 
     let image = client
         .get_switch_system_image_job_status(v1::GetSwitchSystemImageJobStatusRequest {
@@ -1231,15 +1217,6 @@ async fn polling_without_a_job_id_is_an_invalid_argument() {
                         job_id: "  ".to_string(),
                     },
                 )
-                .await
-                .map(drop),
-        ),
-        (
-            "GetFirmwareJobStatus",
-            client
-                .get_firmware_job_status(v1::GetFirmwareJobStatusRequest {
-                    job_id: String::new(),
-                })
                 .await
                 .map(drop),
         ),

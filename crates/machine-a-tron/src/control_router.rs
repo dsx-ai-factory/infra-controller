@@ -343,6 +343,9 @@ fn power_control_for(op: PowerOperation) -> eyre::Result<ResourceResetType> {
         PowerOperation::Unspecified => {
             eyre::bail!("power operation is unspecified");
         }
+        PowerOperation::AuxPowerCycle => {
+            eyre::bail!("auxiliary power cycle is not supported by the RMS mock");
+        }
         PowerOperation::On | PowerOperation::ForceOn => ResourceResetType::On,
         PowerOperation::Off | PowerOperation::GracefulShutdown => {
             ResourceResetType::GracefulShutdown

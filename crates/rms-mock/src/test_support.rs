@@ -27,14 +27,14 @@
 //!
 //! ```ignore
 //! let mock = MockRmsApi::new();
-//! mock.enqueue_set_power_state(Ok(MockRmsApi::power_ok())).await;
+//! mock.enqueue_batch_set_power_state(Ok(MockRmsApi::batch_set_power_state_ok("ps-001"))).await;
 //!
 //! let backend = RmsPowerShelfBackend::new(Arc::new(mock));
 //! let results = backend.power_control(&endpoints, PowerAction::On).await.unwrap();
 //!
 //! assert!(results[0].success);
-//! let calls = mock.set_power_state_calls().await;
-//! assert_eq!(calls[0].node_id, "ps-001");
+//! let calls = mock.batch_set_power_state_calls().await;
+//! assert_eq!(calls[0].nodes.as_ref().unwrap().nodes[0].node_id, "ps-001");
 //! ```
 
 use std::collections::VecDeque;
@@ -57,49 +57,16 @@ struct BlockedRmsRequest {
 /// `mock: no response queued` error.
 pub struct MockRmsApi {
     // Power control calls.
-    set_power_state_responses:
-        Mutex<VecDeque<Result<rms::SetPowerStateResponse, RackManagerError>>>,
-    set_power_state_calls: Mutex<Vec<rms::SetPowerStateRequest>>,
-
     batch_set_power_state_responses:
         Mutex<VecDeque<Result<rms::BatchSetPowerStateResponse, RackManagerError>>>,
     batch_set_power_state_calls: Mutex<Vec<rms::BatchSetPowerStateRequest>>,
-
-    get_power_state_responses:
-        Mutex<VecDeque<Result<rms::GetPowerStateResponse, RackManagerError>>>,
-    get_power_state_calls: Mutex<Vec<rms::GetPowerStateRequest>>,
 
     batch_get_power_state_responses:
         Mutex<VecDeque<Result<rms::BatchGetPowerStateResponse, RackManagerError>>>,
     batch_get_power_state_calls: Mutex<Vec<rms::BatchGetPowerStateRequest>>,
     blocked_power_state_read: Mutex<Option<BlockedRmsRequest>>,
 
-    // Inventory calls.
-    list_node_inventory_responses:
-        Mutex<VecDeque<Result<rms::ListNodeInventoryResponse, RackManagerError>>>,
-    list_node_inventory_calls: Mutex<Vec<rms::ListNodeInventoryRequest>>,
-
-    create_nodes_responses: Mutex<VecDeque<Result<rms::CreateNodesResponse, RackManagerError>>>,
-    create_nodes_calls: Mutex<Vec<rms::CreateNodesRequest>>,
-
-    update_node_responses: Mutex<VecDeque<Result<rms::UpdateNodeResponse, RackManagerError>>>,
-    update_node_calls: Mutex<Vec<rms::UpdateNodeRequest>>,
-
-    delete_node_responses: Mutex<VecDeque<Result<rms::DeleteNodeResponse, RackManagerError>>>,
-    delete_node_calls: Mutex<Vec<rms::DeleteNodeRequest>>,
-
-    list_racks_responses: Mutex<VecDeque<Result<rms::ListRacksResponse, RackManagerError>>>,
-    list_racks_calls: Mutex<Vec<rms::ListRacksRequest>>,
-
     // Device info calls.
-    get_node_device_info_responses:
-        Mutex<VecDeque<Result<rms::GetNodeDeviceInfoResponse, RackManagerError>>>,
-    get_node_device_info_calls: Mutex<Vec<rms::GetNodeDeviceInfoRequest>>,
-
-    list_node_device_info_by_node_type_responses:
-        Mutex<VecDeque<Result<rms::ListNodeDeviceInfoByNodeTypeResponse, RackManagerError>>>,
-    list_node_device_info_by_node_type_calls: Mutex<Vec<rms::ListNodeDeviceInfoByNodeTypeRequest>>,
-
     batch_get_node_device_info_responses:
         Mutex<VecDeque<Result<rms::BatchGetNodeDeviceInfoResponse, RackManagerError>>>,
     batch_get_node_device_info_calls: Mutex<Vec<rms::BatchGetNodeDeviceInfoRequest>>,
@@ -114,14 +81,6 @@ pub struct MockRmsApi {
         Mutex<VecDeque<Result<rms::CompareFirmwareObjectResponse, RackManagerError>>>,
     compare_firmware_object_calls: Mutex<Vec<rms::CompareFirmwareObjectRequest>>,
     blocked_firmware_comparison: Mutex<Option<BlockedRmsRequest>>,
-
-    get_node_firmware_inventory_responses:
-        Mutex<VecDeque<Result<rms::GetNodeFirmwareInventoryResponse, RackManagerError>>>,
-    get_node_firmware_inventory_calls: Mutex<Vec<rms::GetNodeFirmwareInventoryRequest>>,
-
-    get_rack_firmware_inventory_responses:
-        Mutex<VecDeque<Result<rms::GetRackFirmwareInventoryResponse, RackManagerError>>>,
-    get_rack_firmware_inventory_calls: Mutex<Vec<rms::GetRackFirmwareInventoryRequest>>,
 
     add_firmware_object_responses:
         Mutex<VecDeque<Result<rms::AddFirmwareObjectResponse, RackManagerError>>>,
@@ -164,14 +123,6 @@ pub struct MockRmsApi {
         Mutex<VecDeque<Result<rms::GetFirmwareObjectHistoryResponse, RackManagerError>>>,
     get_firmware_object_history_calls: Mutex<Vec<rms::GetFirmwareObjectHistoryRequest>>,
 
-    update_firmware_responses:
-        Mutex<VecDeque<Result<rms::UpdateFirmwareResponse, RackManagerError>>>,
-    update_firmware_calls: Mutex<Vec<rms::UpdateFirmwareRequest>>,
-
-    batch_update_firmware_by_node_type_responses:
-        Mutex<VecDeque<Result<rms::BatchUpdateFirmwareByNodeTypeResponse, RackManagerError>>>,
-    batch_update_firmware_by_node_type_calls: Mutex<Vec<rms::BatchUpdateFirmwareByNodeTypeRequest>>,
-
     batch_update_firmware_responses:
         Mutex<VecDeque<Result<rms::BatchUpdateFirmwareResponse, RackManagerError>>>,
     batch_update_firmware_calls: Mutex<Vec<rms::BatchUpdateFirmwareRequest>>,
@@ -200,8 +151,6 @@ pub struct MockRmsApi {
 
     get_job_status_responses: Mutex<VecDeque<Result<rms::GetJobStatusResponse, RackManagerError>>>,
     get_job_status_calls: Mutex<Vec<rms::GetJobStatusRequest>>,
-
-    get_firmware_job_status_calls: Mutex<Vec<rms::GetFirmwareJobStatusRequest>>,
     blocked_job_status: Mutex<VecDeque<BlockedRmsRequest>>,
 
     // Switch firmware calls.
@@ -278,29 +227,11 @@ macro_rules! impl_enqueue_inspect {
 impl MockRmsApi {
     pub fn new() -> Self {
         Self {
-            set_power_state_responses: Default::default(),
-            set_power_state_calls: Default::default(),
             batch_set_power_state_responses: Default::default(),
             batch_set_power_state_calls: Default::default(),
-            get_power_state_responses: Default::default(),
-            get_power_state_calls: Default::default(),
             batch_get_power_state_responses: Default::default(),
             batch_get_power_state_calls: Default::default(),
             blocked_power_state_read: Default::default(),
-            list_node_inventory_responses: Default::default(),
-            list_node_inventory_calls: Default::default(),
-            create_nodes_responses: Default::default(),
-            create_nodes_calls: Default::default(),
-            update_node_responses: Default::default(),
-            update_node_calls: Default::default(),
-            delete_node_responses: Default::default(),
-            delete_node_calls: Default::default(),
-            list_racks_responses: Default::default(),
-            list_racks_calls: Default::default(),
-            get_node_device_info_responses: Default::default(),
-            get_node_device_info_calls: Default::default(),
-            list_node_device_info_by_node_type_responses: Default::default(),
-            list_node_device_info_by_node_type_calls: Default::default(),
             batch_get_node_device_info_responses: Default::default(),
             batch_get_node_device_info_calls: Default::default(),
             batch_get_firmware_inventory_responses: Default::default(),
@@ -309,10 +240,6 @@ impl MockRmsApi {
             compare_firmware_object_responses: Default::default(),
             compare_firmware_object_calls: Default::default(),
             blocked_firmware_comparison: Default::default(),
-            get_node_firmware_inventory_responses: Default::default(),
-            get_node_firmware_inventory_calls: Default::default(),
-            get_rack_firmware_inventory_responses: Default::default(),
-            get_rack_firmware_inventory_calls: Default::default(),
             add_firmware_object_responses: Default::default(),
             add_firmware_object_calls: Default::default(),
             get_firmware_object_responses: Default::default(),
@@ -334,10 +261,6 @@ impl MockRmsApi {
             apply_stored_switch_system_image_calls: Default::default(),
             get_firmware_object_history_responses: Default::default(),
             get_firmware_object_history_calls: Default::default(),
-            update_firmware_responses: Default::default(),
-            update_firmware_calls: Default::default(),
-            batch_update_firmware_by_node_type_responses: Default::default(),
-            batch_update_firmware_by_node_type_calls: Default::default(),
             batch_update_firmware_responses: Default::default(),
             batch_update_firmware_calls: Default::default(),
             update_switch_system_image_responses: Default::default(),
@@ -352,7 +275,6 @@ impl MockRmsApi {
             batch_disable_switch_mtls_calls: Default::default(),
             get_job_status_responses: Default::default(),
             get_job_status_calls: Default::default(),
-            get_firmware_job_status_calls: Default::default(),
             blocked_job_status: Default::default(),
             list_switch_firmware_responses: Default::default(),
             list_switch_firmware_calls: Default::default(),
@@ -388,28 +310,12 @@ impl MockRmsApi {
 
     // Power control
     impl_enqueue_inspect!(
-        enqueue_set_power_state,
-        set_power_state_calls,
-        set_power_state_responses,
-        set_power_state_calls,
-        rms::SetPowerStateRequest,
-        rms::SetPowerStateResponse
-    );
-    impl_enqueue_inspect!(
         enqueue_batch_set_power_state,
         batch_set_power_state_calls,
         batch_set_power_state_responses,
         batch_set_power_state_calls,
         rms::BatchSetPowerStateRequest,
         rms::BatchSetPowerStateResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_get_power_state,
-        get_power_state_calls,
-        get_power_state_responses,
-        get_power_state_calls,
-        rms::GetPowerStateRequest,
-        rms::GetPowerStateResponse
     );
     impl_enqueue_inspect!(
         enqueue_batch_get_power_state,
@@ -488,65 +394,7 @@ impl MockRmsApi {
             .collect()
     }
 
-    // Inventory
-    impl_enqueue_inspect!(
-        enqueue_list_node_inventory,
-        list_node_inventory_calls,
-        list_node_inventory_responses,
-        list_node_inventory_calls,
-        rms::ListNodeInventoryRequest,
-        rms::ListNodeInventoryResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_create_nodes,
-        create_nodes_calls,
-        create_nodes_responses,
-        create_nodes_calls,
-        rms::CreateNodesRequest,
-        rms::CreateNodesResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_update_node,
-        update_node_calls,
-        update_node_responses,
-        update_node_calls,
-        rms::UpdateNodeRequest,
-        rms::UpdateNodeResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_delete_node,
-        delete_node_calls,
-        delete_node_responses,
-        delete_node_calls,
-        rms::DeleteNodeRequest,
-        rms::DeleteNodeResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_list_racks,
-        list_racks_calls,
-        list_racks_responses,
-        list_racks_calls,
-        rms::ListRacksRequest,
-        rms::ListRacksResponse
-    );
-
     // Device info
-    impl_enqueue_inspect!(
-        enqueue_get_node_device_info,
-        get_node_device_info_calls,
-        get_node_device_info_responses,
-        get_node_device_info_calls,
-        rms::GetNodeDeviceInfoRequest,
-        rms::GetNodeDeviceInfoResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_list_node_device_info_by_node_type,
-        list_node_device_info_by_node_type_calls,
-        list_node_device_info_by_node_type_responses,
-        list_node_device_info_by_node_type_calls,
-        rms::ListNodeDeviceInfoByNodeTypeRequest,
-        rms::ListNodeDeviceInfoByNodeTypeResponse
-    );
     impl_enqueue_inspect!(
         enqueue_batch_get_node_device_info,
         batch_get_node_device_info_calls,
@@ -636,22 +484,6 @@ impl MockRmsApi {
     }
 
     impl_enqueue_inspect!(
-        enqueue_get_node_firmware_inventory,
-        get_node_firmware_inventory_calls,
-        get_node_firmware_inventory_responses,
-        get_node_firmware_inventory_calls,
-        rms::GetNodeFirmwareInventoryRequest,
-        rms::GetNodeFirmwareInventoryResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_get_rack_firmware_inventory,
-        get_rack_firmware_inventory_calls,
-        get_rack_firmware_inventory_responses,
-        get_rack_firmware_inventory_calls,
-        rms::GetRackFirmwareInventoryRequest,
-        rms::GetRackFirmwareInventoryResponse
-    );
-    impl_enqueue_inspect!(
         enqueue_add_firmware_object,
         add_firmware_object_calls,
         add_firmware_object_responses,
@@ -732,22 +564,6 @@ impl MockRmsApi {
         rms::GetFirmwareObjectHistoryResponse
     );
     impl_enqueue_inspect!(
-        enqueue_update_firmware,
-        update_firmware_calls,
-        update_firmware_responses,
-        update_firmware_calls,
-        rms::UpdateFirmwareRequest,
-        rms::UpdateFirmwareResponse
-    );
-    impl_enqueue_inspect!(
-        enqueue_batch_update_firmware_by_node_type,
-        batch_update_firmware_by_node_type_calls,
-        batch_update_firmware_by_node_type_responses,
-        batch_update_firmware_by_node_type_calls,
-        rms::BatchUpdateFirmwareByNodeTypeRequest,
-        rms::BatchUpdateFirmwareByNodeTypeResponse
-    );
-    impl_enqueue_inspect!(
         enqueue_batch_update_firmware,
         batch_update_firmware_calls,
         batch_update_firmware_responses,
@@ -807,11 +623,6 @@ impl MockRmsApi {
         rms::GetJobStatusRequest,
         rms::GetJobStatusResponse
     );
-
-    /// Returns legacy requests so tests can reject accidental deprecated polling.
-    pub async fn get_firmware_job_status_calls(&self) -> Vec<rms::GetFirmwareJobStatusRequest> {
-        self.get_firmware_job_status_calls.lock().await.clone()
-    }
 
     // Switch firmware
     impl_enqueue_inspect!(
@@ -921,20 +732,6 @@ impl MockRmsApi {
 
     // ...and put a few response builders/helpers in here.
 
-    /// Success response for `set_power_state`.
-    pub fn power_ok() -> rms::SetPowerStateResponse {
-        rms::SetPowerStateResponse {
-            status: rms::ReturnCode::Success as i32,
-        }
-    }
-
-    /// Failure response for `set_power_state`.
-    pub fn power_fail() -> rms::SetPowerStateResponse {
-        rms::SetPowerStateResponse {
-            status: rms::ReturnCode::Failure as i32,
-        }
-    }
-
     /// Success response for `batch_set_power_state` covering a
     /// single targeted node.
     pub fn batch_set_power_state_ok(node_id: &str) -> rms::BatchSetPowerStateResponse {
@@ -979,24 +776,6 @@ impl MockRmsApi {
                 }],
                 ..Default::default()
             }),
-        }
-    }
-
-    /// Success response for `update_firmware` with a job ID.
-    pub fn firmware_update_ok(job_id: &str) -> rms::UpdateFirmwareResponse {
-        rms::UpdateFirmwareResponse {
-            status: rms::ReturnCode::Success as i32,
-            job_id: job_id.to_owned(),
-            ..Default::default()
-        }
-    }
-
-    /// Failure response for `update_firmware`.
-    pub fn firmware_update_fail(msg: &str) -> rms::UpdateFirmwareResponse {
-        rms::UpdateFirmwareResponse {
-            status: rms::ReturnCode::Failure as i32,
-            message: msg.to_owned(),
-            ..Default::default()
         }
     }
 
@@ -1184,23 +963,6 @@ impl MockRmsApi {
         )
     }
 
-    /// Success response for `get_node_firmware_inventory`.
-    pub fn firmware_inventory_ok(
-        versions: &[(&str, &str)],
-    ) -> rms::GetNodeFirmwareInventoryResponse {
-        rms::GetNodeFirmwareInventoryResponse {
-            status: rms::ReturnCode::Success as i32,
-            firmware_list: versions
-                .iter()
-                .map(|(name, ver)| rms::FirmwareInventoryInfo {
-                    name: name.to_string(),
-                    version: ver.to_string(),
-                    ..Default::default()
-                })
-                .collect(),
-        }
-    }
-
     /// Build an RMS API error (useful for simulating transport failures).
     pub fn unavailable(msg: &str) -> RackManagerError {
         RackManagerError::ApiInvocationError(tonic::Status::unavailable(msg))
@@ -1227,13 +989,6 @@ fn pop_or_err<T>(
 
 #[async_trait::async_trait]
 impl RmsApi for MockRmsApi {
-    async fn set_power_state(
-        &self,
-        cmd: rms::SetPowerStateRequest,
-    ) -> Result<rms::SetPowerStateResponse, RackManagerError> {
-        self.set_power_state_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.set_power_state_responses.lock().await)
-    }
     async fn batch_set_power_state(
         &self,
         cmd: rms::BatchSetPowerStateRequest,
@@ -1302,14 +1057,6 @@ impl RmsApi for MockRmsApi {
         pop_or_err(&mut self.get_job_status_responses.lock().await)
     }
 
-    async fn get_power_state(
-        &self,
-        cmd: rms::GetPowerStateRequest,
-    ) -> Result<rms::GetPowerStateResponse, RackManagerError> {
-        self.get_power_state_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.get_power_state_responses.lock().await)
-    }
-
     async fn batch_get_power_state(
         &self,
         cmd: rms::BatchGetPowerStateRequest,
@@ -1323,82 +1070,12 @@ impl RmsApi for MockRmsApi {
         pop_or_err(&mut self.batch_get_power_state_responses.lock().await)
     }
 
-    async fn list_node_inventory(
-        &self,
-    ) -> Result<rms::ListNodeInventoryResponse, RackManagerError> {
-        self.list_node_inventory_calls
-            .lock()
-            .await
-            .push(rms::ListNodeInventoryRequest::default());
-        pop_or_err(&mut self.list_node_inventory_responses.lock().await)
-    }
-    async fn create_nodes(
-        &self,
-        cmd: rms::CreateNodesRequest,
-    ) -> Result<rms::CreateNodesResponse, RackManagerError> {
-        self.create_nodes_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.create_nodes_responses.lock().await)
-    }
-    async fn update_node(
-        &self,
-        cmd: rms::UpdateNodeRequest,
-    ) -> Result<rms::UpdateNodeResponse, RackManagerError> {
-        self.update_node_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.update_node_responses.lock().await)
-    }
-    async fn delete_node(
-        &self,
-        cmd: rms::DeleteNodeRequest,
-    ) -> Result<rms::DeleteNodeResponse, RackManagerError> {
-        self.delete_node_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.delete_node_responses.lock().await)
-    }
-    async fn list_racks(&self) -> Result<rms::ListRacksResponse, RackManagerError> {
-        self.list_racks_calls
-            .lock()
-            .await
-            .push(rms::ListRacksRequest::default());
-        pop_or_err(&mut self.list_racks_responses.lock().await)
-    }
-    async fn get_node_device_info(
-        &self,
-        cmd: rms::GetNodeDeviceInfoRequest,
-    ) -> Result<rms::GetNodeDeviceInfoResponse, RackManagerError> {
-        self.get_node_device_info_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.get_node_device_info_responses.lock().await)
-    }
-    async fn list_node_device_info_by_node_type(
-        &self,
-        cmd: rms::ListNodeDeviceInfoByNodeTypeRequest,
-    ) -> Result<rms::ListNodeDeviceInfoByNodeTypeResponse, RackManagerError> {
-        self.list_node_device_info_by_node_type_calls
-            .lock()
-            .await
-            .push(cmd);
-        pop_or_err(
-            &mut self
-                .list_node_device_info_by_node_type_responses
-                .lock()
-                .await,
-        )
-    }
     async fn batch_get_node_device_info(
         &self,
         cmd: rms::BatchGetNodeDeviceInfoRequest,
     ) -> Result<rms::BatchGetNodeDeviceInfoResponse, RackManagerError> {
         self.batch_get_node_device_info_calls.lock().await.push(cmd);
         pop_or_err(&mut self.batch_get_node_device_info_responses.lock().await)
-    }
-
-    async fn get_node_firmware_inventory(
-        &self,
-        cmd: rms::GetNodeFirmwareInventoryRequest,
-    ) -> Result<rms::GetNodeFirmwareInventoryResponse, RackManagerError> {
-        self.get_node_firmware_inventory_calls
-            .lock()
-            .await
-            .push(cmd);
-        pop_or_err(&mut self.get_node_firmware_inventory_responses.lock().await)
     }
 
     async fn batch_get_firmware_inventory(
@@ -1430,16 +1107,13 @@ impl RmsApi for MockRmsApi {
         pop_or_err(&mut self.compare_firmware_object_responses.lock().await)
     }
 
-    async fn get_rack_firmware_inventory(
+    async fn compare_firmware_object_by_pldm(
         &self,
-        cmd: rms::GetRackFirmwareInventoryRequest,
-    ) -> Result<rms::GetRackFirmwareInventoryResponse, RackManagerError> {
-        self.get_rack_firmware_inventory_calls
-            .lock()
-            .await
-            .push(cmd);
-        pop_or_err(&mut self.get_rack_firmware_inventory_responses.lock().await)
+        _cmd: rms::CompareFirmwareObjectByPldmRequest,
+    ) -> Result<rms::CompareFirmwareObjectByPldmResponse, RackManagerError> {
+        Err(tonic::Status::unimplemented("CompareFirmwareObjectByPLDM is not mocked").into())
     }
+
     async fn add_firmware_object(
         &self,
         cmd: rms::AddFirmwareObjectRequest,
@@ -1537,28 +1211,6 @@ impl RmsApi for MockRmsApi {
             .push(cmd);
         pop_or_err(&mut self.get_firmware_object_history_responses.lock().await)
     }
-    async fn update_firmware(
-        &self,
-        cmd: rms::UpdateFirmwareRequest,
-    ) -> Result<rms::UpdateFirmwareResponse, RackManagerError> {
-        self.update_firmware_calls.lock().await.push(cmd);
-        pop_or_err(&mut self.update_firmware_responses.lock().await)
-    }
-    async fn batch_update_firmware_by_node_type(
-        &self,
-        cmd: rms::BatchUpdateFirmwareByNodeTypeRequest,
-    ) -> Result<rms::BatchUpdateFirmwareByNodeTypeResponse, RackManagerError> {
-        self.batch_update_firmware_by_node_type_calls
-            .lock()
-            .await
-            .push(cmd);
-        pop_or_err(
-            &mut self
-                .batch_update_firmware_by_node_type_responses
-                .lock()
-                .await,
-        )
-    }
     async fn batch_update_firmware(
         &self,
         cmd: rms::BatchUpdateFirmwareRequest,
@@ -1575,13 +1227,6 @@ impl RmsApi for MockRmsApi {
         pop_or_err(&mut self.update_switch_system_image_responses.lock().await)
     }
 
-    async fn get_firmware_job_status(
-        &self,
-        cmd: rms::GetFirmwareJobStatusRequest,
-    ) -> Result<rms::GetFirmwareJobStatusResponse, RackManagerError> {
-        self.get_firmware_job_status_calls.lock().await.push(cmd);
-        Err(tonic::Status::unimplemented("legacy firmware status polling is unsupported").into())
-    }
     async fn list_switch_firmware(
         &self,
         cmd: rms::ListSwitchFirmwareRequest,

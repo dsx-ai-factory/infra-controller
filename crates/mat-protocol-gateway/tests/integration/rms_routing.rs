@@ -27,7 +27,7 @@ use librms::protos::rack_manager::{
     BatchGetNodeDeviceInfoRequest, BatchGetScaleUpFabricServiceStatusRequest,
     ConfigureSwitchCertificateRequest, GetConfigureSwitchCertificateJobStatusRequest,
     GetJobStatusRequest, GetScaleUpFabricStatusRequest, GetVersionRequest, JobExecutionState,
-    JobStatus, ListRacksRequest, NodeInfo, ReturnCode,
+    JobStatus, ListJobsRequest, NodeInfo, ReturnCode,
 };
 use librms::protos::rack_manager_v2::ConfigureScaleUpFabricManagerRequest;
 use librms::protos::rack_manager_v2::rack_manager_v2_client::RackManagerV2Client;
@@ -451,12 +451,12 @@ async fn rms_requests_are_routed_by_rack_and_batches_split_across_instances_are_
 
     // An RPC the mock does not implement is not routed.
     let status = rms
-        .list_racks(ListRacksRequest::default())
+        .list_active_jobs(ListJobsRequest::default())
         .await
         .expect_err("not routed");
     assert_eq!(status.code(), Code::Unimplemented);
     assert!(
-        status.message().contains("does not route list_racks"),
+        status.message().contains("does not route list_active_jobs"),
         "{status}"
     );
 

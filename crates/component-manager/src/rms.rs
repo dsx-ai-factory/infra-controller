@@ -4934,6 +4934,7 @@ impl NvSwitchManager for RmsBackend {
                     config: Some(rms_v2::ScaleUpFabricConfig {
                         topology_type: topology.to_string(),
                         extra_static_configs: Vec::new(),
+                        ha_config: None,
                     }),
                 },
             ),
@@ -6892,11 +6893,6 @@ mod tests {
                     .all(|call| call.job_id == "tracked" && !call.include_child_job_states),
                 "{label}"
             );
-
-            assert!(
-                mock.get_firmware_job_status_calls().await.is_empty(),
-                "{label}"
-            );
         }
     }
 
@@ -7090,7 +7086,6 @@ mod tests {
         );
 
         assert!(calls.iter().all(|call| !call.include_child_job_states));
-        assert!(mock.get_firmware_job_status_calls().await.is_empty());
     }
 
     #[test]
@@ -9259,15 +9254,9 @@ mod tests {
                 password: "nvos-pass".to_owned(),
             }))
         );
-        assert!(mock.list_node_inventory_calls().await.is_empty());
-        assert!(mock.create_nodes_calls().await.is_empty());
-        assert!(mock.update_node_calls().await.is_empty());
-        assert!(mock.delete_node_calls().await.is_empty());
-        assert!(mock.get_node_firmware_inventory_calls().await.is_empty());
         assert!(mock.apply_firmware_object_calls().await.is_empty());
         assert!(mock.apply_switch_system_image_calls().await.is_empty());
         assert!(mock.batch_set_power_state_calls().await.is_empty());
-        assert!(mock.set_power_state_calls().await.is_empty());
         assert_eq!(*backend.firmware_jobs.lock().unwrap(), tracked);
         {
             let staged = backend.staged_firmware_objects.lock().unwrap();
@@ -9743,9 +9732,6 @@ mod tests {
                 assert_eq!(credentials.password, *password);
             }
         }
-        assert!(mock.create_nodes_calls().await.is_empty());
-        assert!(mock.update_node_calls().await.is_empty());
-        assert!(mock.set_power_state_calls().await.is_empty());
         assert!(mock.batch_set_power_state_calls().await.is_empty());
     }
 
@@ -9772,7 +9758,6 @@ mod tests {
         assert_eq!(node.node_id, node_id);
         assert_eq!(node.rack_id, rack_id.to_string());
         assert_descriptor_node(node, ROLE_COMPUTE);
-        assert!(mock.create_nodes_calls().await.is_empty());
         assert!(mock.batch_set_power_state_calls().await.is_empty());
     }
 
@@ -9850,9 +9835,6 @@ mod tests {
             .expect("BMC interface");
         assert_eq!(interface.ip_address, CT_IP_1);
         assert_eq!(interface.mac_address, CT_MAC_2);
-        assert!(mock.create_nodes_calls().await.is_empty());
-        assert!(mock.update_node_calls().await.is_empty());
-        assert!(mock.set_power_state_calls().await.is_empty());
         assert!(mock.batch_set_power_state_calls().await.is_empty());
     }
 
@@ -9884,7 +9866,6 @@ mod tests {
         assert_eq!(nodes[0].node_id, node_id);
         assert_eq!(nodes[0].rack_id, rack_id.to_string());
         assert_descriptor_node(&nodes[0], ROLE_POWER_SHELF);
-        assert!(mock.create_nodes_calls().await.is_empty());
         assert!(mock.batch_set_power_state_calls().await.is_empty());
     }
 

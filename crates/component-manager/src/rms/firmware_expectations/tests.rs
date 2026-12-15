@@ -371,14 +371,9 @@ async fn public_manager_reuses_apply_policy_without_writes() {
     assert!(mock.apply_stored_firmware_object_calls().await.is_empty());
     assert!(mock.set_default_firmware_object_calls().await.is_empty());
     assert!(mock.delete_firmware_object_calls().await.is_empty());
-    assert!(mock.create_nodes_calls().await.is_empty());
-    assert!(mock.update_node_calls().await.is_empty());
-    assert!(mock.delete_node_calls().await.is_empty());
-    assert!(mock.update_firmware_calls().await.is_empty());
     assert!(mock.batch_update_firmware_calls().await.is_empty());
     assert!(mock.apply_switch_system_image_calls().await.is_empty());
     assert!(mock.push_switch_firmware_calls().await.is_empty());
-    assert!(mock.set_power_state_calls().await.is_empty());
     assert!(mock.batch_set_power_state_calls().await.is_empty());
 }
 
@@ -398,6 +393,8 @@ fn logical_rows_preserve_order_duplicates_absence_and_unknown_status() {
         target: "/UpdateService/FirmwareInventory/CPLD_0".to_owned(),
         reason: "private comparison diagnostics".to_owned(),
         sku_id: "sku-1".to_owned(),
+        inventory_path: String::new(),
+        bundle: String::new(),
     };
     response.nodes[0].components = vec![grouped.clone(), grouped];
     response.nodes[0]
@@ -1318,8 +1315,6 @@ async fn comparison_failures_keep_installed_evidence_separate_and_diagnostics_pr
             ]
         );
         assert!(mock.batch_get_firmware_inventory_calls().await.is_empty());
-        assert!(mock.get_node_firmware_inventory_calls().await.is_empty());
-        assert!(mock.get_rack_firmware_inventory_calls().await.is_empty());
         let calls = mock.compare_firmware_object_calls().await;
         assert_eq!(calls.len(), 2);
         assert_eq!(
@@ -1358,9 +1353,7 @@ async fn comparison_failures_keep_installed_evidence_separate_and_diagnostics_pr
         assert!(mock.add_firmware_object_calls().await.is_empty());
         assert!(mock.apply_firmware_object_calls().await.is_empty());
         assert!(mock.apply_stored_firmware_object_calls().await.is_empty());
-        assert!(mock.update_firmware_calls().await.is_empty());
         assert!(mock.batch_update_firmware_calls().await.is_empty());
-        assert!(mock.set_power_state_calls().await.is_empty());
         assert!(mock.batch_set_power_state_calls().await.is_empty());
 
         let control = rms::BatchGetFirmwareInventoryRequest {
