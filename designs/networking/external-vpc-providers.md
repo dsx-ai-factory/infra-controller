@@ -2,7 +2,7 @@
 
 ## Software Design Document
 
-Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU.
+Revision history: 0.1 (2026-11-30) and 0.2 (2026-12-01), delegated network provider with switch-port membership. 0.3 (2026-12-02), rewritten against [#9843](https://github.com/dsx-ai-factory/infra-controller/issues/9843): External VPCs, named providers, endpoints and provider-owned IPAM. 0.4 (2026-12-11), figures, a generation on every provider call, and fixes to release and garbage collection after another pass through `main`. 0.5 (2026-12-11), External VPCs refuse the FNN edge services, and a section reference fixed. 0.6 (2026-12-11), routed segments give each attachment its own /31 or /127 link, as FNN does behind a DPU. 0.7 (2026-12-14), an interface's endpoint moves between providers through a delete at the old one.
 
 Statements about current behavior describe `main` at commit `aafad9407ad230281441dbae6ccc7cea4067ecb6`.
 
@@ -171,7 +171,9 @@ flowchart TB
     segb -->|"in"| vpc
 ```
 
-The endpoint id is stable per host interface, and the endpoint stays when the host moves to another tenant. Between tenants it has no attachments. An endpoint with no attachments reaches no tenant segment and leaves the port on the provisioning network, so isolating a host is an `EnsureEndpoint` with an empty list. `DeleteEndpoint` is only for a host that leaves the site.
+The endpoint id is stable per host interface, and the endpoint stays when the host moves to another tenant. Between tenants it has no attachments. An endpoint with no attachments reaches no tenant segment and leaves the port on the provisioning network, so isolating a host is an `EnsureEndpoint` with an empty list.
+
+An interface has an endpoint at one provider at a time. When a host is placed on an External VPC of a different provider, the manager of the provider holding the endpoint sends `DeleteEndpoint`, and the new provider's manager doesn't ensure the endpoint until that delete is observed. Release already isolated the host, so the delete only removes an empty endpoint. Generations order calls within one provider, and the handoff orders the two: the new provider gets no call before the old one confirms the delete, and the old one keeps the deleted generation (invariant 3), so a late call from a stalled pass is refused there. The new provider's row starts its own generations. Apart from this handoff, `DeleteEndpoint` is only for a host that leaves the site.
 
 ### 3.5 Provider Contract
 
@@ -427,7 +429,7 @@ One loop per provider makes every provider call. Each pass:
 
 1. In one transaction, reads desired state from the database: the provider's live External VPCs with their peer sets, their External segments, and the endpoints of hosts placed on them, each with the attachments of its current instance, or none. For every object whose desired spec changed since the last pass, it raises the generation and records the new spec hash in the same transaction. So a higher generation always means newer intent.
 2. Reads observed state with `ListVpcs`, `ListSegments` and `ListEndpoints`.
-3. Converges in order: VPCs, then segments, then endpoints for `Ensure`, and the reverse for `Delete`. It deletes only objects that have a row in the provider object table and whose NICo object is gone: a deleted VPC or segment, or a host that left the site. An object the provider lists with no row is reported and never deleted.
+3. Converges in order: VPCs, then segments, then endpoints for `Ensure`, and the reverse for `Delete`. It deletes only objects that have a row in the provider object table and whose NICo object is gone: a deleted VPC or segment, a host that left the site, or an endpoint whose host is now placed on another provider's VPC (section 3.4). An object the provider lists with no row is reported and never deleted.
 4. Writes what the provider reported into the provider object table, keyed by provider, kind and NICo id: handle, state, message, generation, spec hash, the generation last observed `READY`, and the observed result. Segment prefixes and endpoint allocations are also written where the rest of NICo reads them.
 
 ```mermaid
