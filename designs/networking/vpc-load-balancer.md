@@ -462,7 +462,7 @@ Each step is its own pull request, touches at most two of the review domains in 
 
 ### 4.1 Security
 
-- **A failing or hostile backend keeps attracting traffic.** The DPU announces the VIP and the host does not. Core refuses a public pool that overlaps any routing profile's allowed anycast prefixes, the site's anycast prefixes or a VPC override's (public IP design, section 3.1), so no host can announce a VIP. A host that hangs while its DPU runs fails its check and is withdrawn.
+- **A failing or hostile backend keeps attracting traffic.** The DPU announces the VIP and the host does not. Core refuses a public pool that overlaps any routing profile's allowed anycast prefixes, the site's anycast prefixes or a VPC override's (public IP design, section 3.1), so no host can announce a VIP. A host that hangs while its DPU runs fails its check and is withdrawn, when the binding has a `healthCheck`. Without one, the VIP stays announced until the binding is removed (section 3.1).
 - **A tenant adds another tenant's instance as a backend.** Core checks the organization of the public IP and the instance on every binding.
 - **The health check as a probe.** It targets only the bound private address and port, from a fixed source the tenant can see and allow.
 - **A flood against a VIP.** It is spread across the announcing backends, and listener rules are stateless. If a backend also has an egress binding and check V4 of the public IP design shows that listener flows then take connection-tracking entries, a flood can fill that backend DPU's table. The connection-tracking budget in the public IP design covers that case.
