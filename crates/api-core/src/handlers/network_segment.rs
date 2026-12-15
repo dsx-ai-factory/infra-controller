@@ -160,7 +160,7 @@ async fn select_granted_prefix(
     )
     .await?;
     let gateway = prefix.iter().nth(1).ok_or_else(|| {
-        CarbideError::InvalidArgument("Subnet prefix has no gateway address".into())
+        CarbideError::InvalidArgument("subnet prefix has no gateway address".into())
     })?;
     Ok(rpc::NetworkPrefix {
         prefix: prefix.to_string(),
