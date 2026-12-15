@@ -62,11 +62,22 @@ impl FromStr for NvueVersion {
 }
 
 /// Returns the NVUE template for the given virtualization type.
-pub fn template_for(vtype: VpcVirtualizationType) -> eyre::Result<&'static str> {
+pub fn template_for(
+    vtype: VpcVirtualizationType,
+    nvue_version: NvueVersion,
+) -> eyre::Result<&'static str> {
+    use VpcVirtualizationType::*;
     match vtype {
-        VpcVirtualizationType::EthernetVirtualizer
-        | VpcVirtualizationType::EthernetVirtualizerWithNvue => Ok(TMPL_ETV_WITH_NVUE),
-        VpcVirtualizationType::Fnn => Ok(TMPL_FNN),
+        EthernetVirtualizer | EthernetVirtualizerWithNvue => match nvue_version {
+            NvueVersion::Hbn2 => Ok(TMPL_ETV_WITH_NVUE),
+            NvueVersion::Hbn3 => Ok(TMPL_ETV_WITH_NVUE),
+            NvueVersion::Hbn4 => Ok(TMPL_ETV_WITH_NVUE_HBN4),
+        },
+        Fnn => match nvue_version {
+            NvueVersion::Hbn2 => Ok(TMPL_FNN),
+            NvueVersion::Hbn3 => Ok(TMPL_FNN),
+            NvueVersion::Hbn4 => Ok(TMPL_FNN_HBN4),
+        },
         // Flat VPCs attach instances via a plain NIC (the host's
         // primary fabric interface is not a DPU), so there's no NVUE
         // template to render for them -- this function is the DPU
@@ -76,9 +87,7 @@ pub fn template_for(vtype: VpcVirtualizationType) -> eyre::Result<&'static str> 
         // (NICo today doesn't model mixed-mode hosts that have a NIC
         // primary plus secondary DPUs used for VFs; if that ever
         // becomes a target, the dispatch here would need rethinking.)
-        VpcVirtualizationType::Flat => {
-            Err(eyre::eyre!("flat VPC virtualization type not supported",))
-        }
+        Flat => Err(eyre::eyre!("flat VPC virtualization type not supported",)),
     }
 }
 
@@ -300,7 +309,14 @@ fn parse_prefixes(prefixes: &[String]) -> Vec<IpNet> {
 }
 
 pub fn build(conf: NvueConfig) -> eyre::Result<String> {
-    let template = template_for(conf.vpc_virtualization_type)?;
+    let nvue_version = conf
+        .hbn_version
+        .as_ref()
+        .map(|hbn_version| NvueVersion::from_str(hbn_version.as_str()))
+        // For now, assuming HBN 3 is cleaner than fixing all of the call sites
+        // that assume they can leave `hbn_version` unset.
+        .unwrap_or(Ok(NvueVersion::Hbn3))?;
+    let template = template_for(conf.vpc_virtualization_type, nvue_version)?;
     let use_admin_network = conf.use_admin_network;
     let is_etv = matches!(
         conf.vpc_virtualization_type,
@@ -2562,7 +2578,13 @@ mod tests {
 
     #[test]
     fn test_template_for_etv() {
-        assert!(template_for(VpcVirtualizationType::EthernetVirtualizer).is_ok());
+        assert!(
+            template_for(
+                VpcVirtualizationType::EthernetVirtualizer,
+                NvueVersion::Hbn3
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -2570,12 +2592,18 @@ mod tests {
         // EthernetVirtualizerWithNvue is the same as EthernetVirtualizer
         // now, and while we shouldn't see it coming through anymore, lets
         // still make sure we support it.
-        assert!(template_for(VpcVirtualizationType::EthernetVirtualizerWithNvue).is_ok());
+        assert!(
+            template_for(
+                VpcVirtualizationType::EthernetVirtualizerWithNvue,
+                NvueVersion::Hbn3
+            )
+            .is_ok()
+        );
     }
 
     #[test]
     fn test_template_for_fnn() {
-        assert!(template_for(VpcVirtualizationType::Fnn).is_ok());
+        assert!(template_for(VpcVirtualizationType::Fnn, NvueVersion::Hbn3).is_ok());
     }
 
     /// Helper to compare build() output against a golden file, using the same
