@@ -431,7 +431,7 @@ Deletion copies `vpc_peering_controller`. The delete request advances the same h
 
 A host whose agent sends no `edge_import_observation` counts as clear once it reports the deletion's version, because an agent that does not send it never rendered the import. A VPC cannot be deleted while it has attachments.
 
-A force-deleted host never goes through release, and its DPU keeps its saved HBN configuration, imports included. Core keeps out of the pool every VNI whose import it rendered for that host and the host hasn't reported gone, including imports the host applied but never got to report, until the host is ingested again and reports them gone, or a provider admin confirms its DPU was reimaged or its ports shut.
+A force-deleted host never goes through release, and its DPU keeps its saved HBN configuration, imports included. Core keeps out of the pool every VNI whose import it rendered for that host and the host hasn't reported gone, including imports the host applied but never got to report, until the host is ingested again and reports them gone, or a provider admin confirms its DPU was reimaged. Shutting its ports isn't enough: the saved configuration comes back when they reopen, and the import would learn routes from whichever attachment got the VNI next.
 
 ### 3.9 Redundancy and Failure
 
