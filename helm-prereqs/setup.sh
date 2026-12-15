@@ -1964,6 +1964,10 @@ if "${INSTALL_DPF}"; then
     #      use the versions in helmfile.yaml. All land in dpf-operator-system.
     helmfile sync -l name=argo-cd
 
+    _kamaji_label="nico.nvidia.com/kamaji=helm-prereqs"
+    [[ -z "${NICO_DPF_EXISTING_CLUSTER_KUBECONFIG:-}" ]] || _kamaji_label="nico.nvidia.com/kamaji-"
+    kubectl label namespace dpf-operator-system "${_kamaji_label}" --overwrite
+
     # Kamaji has a cold-start deadlock: its controller requires the 'default'
     # DataStore at boot (--datastore=default), but that DataStore's admission
     # webhook (vdatastore.kb.io, failurePolicy=Fail) is served by the

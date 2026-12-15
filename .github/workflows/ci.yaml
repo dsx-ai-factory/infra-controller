@@ -2811,6 +2811,9 @@ jobs:
       - name: Test preflight error handling
         run: bash helm-prereqs/tests/preflight-errors_test.sh
 
+      - name: Test clean.sh Kamaji ownership
+        run: bash helm-prereqs/tests/clean-kamaji-ownership_test.sh
+
       - name: Test Temporal/Keycloak migration receipt
         run: bash helm-prereqs/tests/migrate-temporal-keycloak-db-receipt_test.sh
 
