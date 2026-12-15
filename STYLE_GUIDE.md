@@ -1249,7 +1249,7 @@ Best-effort paths should still make repeated operational failures observable. Fo
 Do not use a panicking operation — including `unwrap()`, `expect()`, `panic!`, `assert!`, or `unreachable!` — when
 failure can be caused by routine or malformed request data, persisted data, configuration, the network, hardware, or a
 recoverable dependency failure. Return a typed error with context so callers retain the option to apply appropriate
-logging, metrics, retry, and API error mapping. Do not leave `todo!` or `unimplemented!` on a reachable production path.
+logging, metrics, retry, and API error mapping. Do not leave `unimplemented!` on a reachable production path (`clippy::todo` is denied workspace-wide in CI).
 
 Tests may use panicking assertions and call `unwrap()` on known-good fixture values when a panic is the intended failure
 report. In production, a task- or process-terminating operation is acceptable only for a proven local invariant or an

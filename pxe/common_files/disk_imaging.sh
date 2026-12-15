@@ -1774,7 +1774,12 @@ function main() {
 		get_root_dev || return 1
 		echo "Root device [$root_dev]" | tee $log_output
 		if [ -b "$root_dev" ]; then
-			mount "$root_dev" /mnt 2>&1 | tee $log_output
+			mount "$root_dev" /mnt 2>&1 | tee "$log_output"
+			status=${PIPESTATUS[0]}
+			if [[ "$status" -ne 0 ]]; then
+				echo "Failed to mount root filesystem $root_dev on /mnt (mount exited $status)" | tee "$log_output"
+				return 1
+			fi
 			if [ "${update_grub_template}" == "yes" ]; then
 				echo "Updating grub template" | tee $log_output
 				modify_grub_template

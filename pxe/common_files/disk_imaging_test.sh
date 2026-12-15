@@ -1011,6 +1011,34 @@ run_partition_table_tests() (
 )
 run_partition_table_tests || exit $?
 
+echo "root filesystem mount failure stops imaging before the image is changed"
+run_root_mount_failure_test() (
+	local result
+	local calls="$temp_dir/root-mount-calls"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			update_grub_template=yes update_grub_cfg=no)
+	}
+	mount() { echo "mount $*" >>"$calls"; return 32; }
+	modify_grub_template() { echo grub-template >>"$calls"; }
+	add_testing_user() { echo test-user >>"$calls"; }
+	umount() { echo "umount $*" >>"$calls"; }
+	expand_root_fs() { echo expand >>"$calls"; }
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	: >"$log_output"
+	: >"$calls"
+	(main) >/dev/null 2>&1
+	result=$?
+	assert_eq "root mount failure main status" 1 "$result"
+	assert_eq "root mount failure provisioning steps" "mount /dev/test1 /mnt" "$(paste -sd, "$calls")"
+	assert_log_contains "Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)"
+)
+run_root_mount_failure_test || exit $?
+
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"
 image_disk=/dev/target

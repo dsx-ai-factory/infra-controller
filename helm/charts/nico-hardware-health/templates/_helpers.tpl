@@ -175,12 +175,42 @@ application shard keys.
 {{- end -}}
 {{- end -}}
 
+{{/* Directory and file that the config value is mounted at. */}}
+{{- define "nico-hardware-health.configMountPath" -}}
+/etc/nico-hardware-health
+{{- end -}}
+
+{{/*
+Render "true" when config holds TOML text. Fail when it is set to anything
+other than a string, or when extraVolumes uses the config volume name.
+*/}}
+{{- define "nico-hardware-health.configEnabled" -}}
+{{- if not (kindIs "invalid" .Values.config) -}}
+{{- if not (kindIs "string" .Values.config) -}}
+{{- fail (printf "nico-hardware-health: config must be a string of TOML, got %s" (kindOf .Values.config)) -}}
+{{- end -}}
+{{- if ne (trim .Values.config) "" -}}
+{{- range .Values.extraVolumes -}}
+{{- if eq (toString .name) "hardware-health-config" -}}
+{{- fail "nico-hardware-health: extraVolumes must not use the name hardware-health-config when config is set, the chart adds that volume" -}}
+{{- end -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Pod template shared by the Deployment and the StatefulSet. */}}
 {{- define "nico-hardware-health.podTemplate" -}}
 {{- $shards := include "nico-hardware-health.shards" . | int -}}
+{{- $config := include "nico-hardware-health.configEnabled" . -}}
 metadata:
   labels:
     {{- include "nico-hardware-health.labels" . | nindent 4 }}
+  {{- if $config }}
+  annotations:
+    checksum/config: {{ .Values.config | sha256sum }}
+  {{- end }}
 spec:
   serviceAccountName: {{ include "nico-hardware-health.name" . }}
   terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
@@ -218,9 +248,9 @@ spec:
           export CARBIDE_HEALTH__SHARD="${POD_NAME##*-}"
           {{- end }}
           if [ -x /opt/nico/nico-hw-health ]; then
-            exec /opt/nico/nico-hw-health
+            exec /opt/nico/nico-hw-health{{ if $config }} {{ include "nico-hardware-health.configMountPath" . }}/config.toml{{ end }}
           else
-            exec /opt/carbide/forge-hw-health
+            exec /opt/carbide/forge-hw-health{{ if $config }} {{ include "nico-hardware-health.configMountPath" . }}/config.toml{{ end }}
           fi
       env:
         {{- if gt $shards 1 }}
@@ -232,6 +262,32 @@ spec:
           value: {{ $shards | quote }}
         - name: CARBIDE_HEALTH__SHARDS_COUNT
           value: {{ $shards | quote }}
+        {{- else if $config }}
+        {{- /* One pod must cover every endpoint, whatever the file says. A shard and count pair in env keeps control. */}}
+        {{- $shardDefaults := dict "NICO_HEALTH__SHARD" "0" "NICO_HEALTH__SHARDS_COUNT" "1" "CARBIDE_HEALTH__SHARD" "0" "CARBIDE_HEALTH__SHARDS_COUNT" "1" }}
+        {{- $hasShardIndex := false }}
+        {{- $hasShardCount := false }}
+        {{- if kindIs "map" .Values.env }}
+        {{- range $key, $_ := .Values.env }}
+        {{- $normalizedKey := upper $key }}
+        {{- if hasKey $shardDefaults $normalizedKey }}
+        {{- if hasSuffix "__SHARD" $normalizedKey }}
+        {{- $hasShardIndex = true }}
+        {{- else }}
+        {{- $hasShardCount = true }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- end }}
+        {{- if ne $hasShardIndex $hasShardCount }}
+        {{- fail "nico-hardware-health: with config set, provide both shard and shards_count in env or leave both unset" }}
+        {{- end }}
+        {{- if not $hasShardIndex }}
+        {{- range $key, $value := $shardDefaults }}
+        - name: {{ $key }}
+          value: {{ $value | quote }}
+        {{- end }}
+        {{- end }}
         {{- end }}
         {{- range $key, $value := .Values.env }}
         - name: {{ $key }}
@@ -248,6 +304,11 @@ spec:
         - mountPath: "/var/run/secrets/spiffe.io"
           name: spiffe
           readOnly: true
+        {{- if $config }}
+        - mountPath: {{ include "nico-hardware-health.configMountPath" . | quote }}
+          name: hardware-health-config
+          readOnly: true
+        {{- end }}
     {{- range $index, $entry := .Values.extraContainers }}
     {{- $container := omit $entry "repository" "tag" }}
     {{- $_ := set $container "image" (include "nico.containerImage" (dict "container" $entry "path" (printf "%s.extraContainers[%d]" $.Chart.Name $index))) }}
@@ -257,6 +318,11 @@ spec:
     - name: spiffe
       secret:
         secretName: {{ include "nico-hardware-health.name" . }}-certificate
+    {{- if $config }}
+    - name: hardware-health-config
+      configMap:
+        name: {{ include "nico-hardware-health.name" . }}-config
+    {{- end }}
     {{- with .Values.extraVolumes }}
     {{- toYaml . | nindent 4 }}
     {{- end }}

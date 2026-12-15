@@ -191,7 +191,18 @@ async fn request(
 async fn settled(router: &Router, host: HostMachineId, uri: &str) -> Response {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let response = request(router, Some(principal(host)), Method::GET, uri).await;
+            let mut response = request(router, Some(principal(host)), Method::GET, uri).await;
+            if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+                let (parts, body) = response.into_parts();
+                let body = to_bytes(body, 1024).await.expect("artifact retry response");
+                // Queued preparations keep admission until the cache owner reaps
+                // them. A fast polling caller can temporarily exhaust all slots.
+                if body == "firmware service is busy" {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
+                response = Response::from_parts(parts, Body::from(body));
+            }
             if response.status() != StatusCode::ACCEPTED {
                 return response;
             }

@@ -220,7 +220,11 @@ pub(in crate::sku) async fn show_skus_table(
             let table: Table = skus.into();
             async_writeln!(output_file, "{table}")?;
         }
-        OutputFormat::Yaml => todo!(),
+        OutputFormat::Yaml => {
+            return Err(CarbideCliError::GenericError(
+                "YAML output not supported".to_string(),
+            ));
+        }
     }
 
     Ok(())
@@ -554,5 +558,21 @@ mod tests {
 
         assert_eq!(rendered_rows[1][0], "sku-without-updated");
         assert_eq!(rendered_rows[1][4], "");
+    }
+
+    #[tokio::test]
+    async fn show_skus_table_rejects_yaml_output_format() {
+        let mut output: Box<dyn tokio::io::AsyncWrite + Unpin> = Box::new(tokio::io::sink());
+        let err = super::show_skus_table(&mut output, &OutputFormat::Yaml, vec![])
+            .await
+            .expect_err("YAML output format should return an error instead of panicking");
+        assert!(
+            matches!(
+                err,
+                crate::errors::CarbideCliError::GenericError(ref msg)
+                    if msg == "YAML output not supported"
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

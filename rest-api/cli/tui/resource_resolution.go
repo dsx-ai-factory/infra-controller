@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -25,6 +26,8 @@ type GeneratedResourceDescriptor struct {
 	ScopeParameter     string
 	FreeFormReason     string
 	RegisteredSiteOnly bool
+	// AllowMAC preserves an explicit hardware address before inventory has an ID.
+	AllowMAC bool
 }
 
 // CanonicalGeneratedResourceType derives the resolver key for an OpenAPI
@@ -74,6 +77,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	}
 
 	switch {
+	case (commandName == "tray firmware-state get" || commandName == "tray power-state get") && parameter == "id":
+		descriptor.AllowMAC = true
 	case commandName == "allocation constraint update" && strings.EqualFold(parameter, "allocationConstraintId"):
 		descriptor.ResourceType = "allocation-constraint"
 		descriptor.ParentParameter = "allocationId"
@@ -126,6 +131,12 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, false, fmt.Errorf("interactive session is required")
 	}
 	if value != "" {
+		if descriptor.AllowMAC {
+			_, parseErr := net.ParseMAC(value)
+			if parseErr == nil {
+				return &NamedItem{ID: value}, true, nil
+			}
+		}
 		switch descriptor.ResourceType {
 		case "machine-label-key", "expected-machine-label-key", "machine-chassis":
 			// Explicit keys and chassis IDs don't depend on discovery and

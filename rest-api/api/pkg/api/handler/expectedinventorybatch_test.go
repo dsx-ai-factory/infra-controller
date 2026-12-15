@@ -37,6 +37,7 @@ import (
 	workflowservice "go.temporal.io/api/workflowservice/v1"
 	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
+	"google.golang.org/protobuf/proto"
 )
 
 // Keep the deployed key independent of its production helper in lock tests.
@@ -733,7 +734,7 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 	}{
 		{name: "Core failure rolls back replacement", run: testReplaceAllExpectedMachinesRollsBackOnCoreFailure},
 		{name: "retained machine loopback intent", run: testReplaceAllExpectedMachinesLoopbacks},
-		{name: "GET and replace-all preserve a server name imported from Core", run: testReplaceAllExpectedMachinesServerNameRoundTrip},
+		{name: "GET and replace-all preserve server name and interface policies", run: testReplaceAllExpectedMachinesInventoryRoundTrip},
 		{name: "requested SKU among larger Site inventory", run: testReplaceAllExpectedMachinesFindsRequestedSKUAmongLargerSiteInventory},
 		{name: "SKU recreated on another Site before attachment", run: func(t *testing.T) {
 			testExpectedMachineRejectsRecreatedSKU(t, "replace all")
@@ -744,7 +745,10 @@ func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
 	}
 }
 
-func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
+// Exercise the real inventory converter and persistence before exporting the
+// REST list back through replacement. Unknown policy values otherwise become
+// empty strings that REST rejects when the exported list is submitted again.
+func testReplaceAllExpectedMachinesInventoryRoundTrip(t *testing.T) {
 	t.Helper()
 	dbSession := testExpectedMachineInitDB(t)
 	t.Cleanup(dbSession.Close)
@@ -761,6 +765,28 @@ func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	manager := expectedmachine.NewManageExpectedMachine(dbSession, nil)
+	interfaces := []*corev1.ExpectedHostNic{
+		{
+			// Core omits the default Host role without omitting its policy.
+			MacAddress:   cutil.GetPtr("00:11:22:33:44:00"),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+		{
+			MacAddress:   cutil.GetPtr("00:11:22:33:44:01"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_OS.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+		{
+			MacAddress:   cutil.GetPtr("00:11:22:33:44:02"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_DPU_BMC.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+		{
+			MacAddress:   cutil.GetPtr("00:11:22:33:AA:BB"),
+			Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_HOST_BMC.Enum(),
+			IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+		},
+	}
 	err = manager.UpdateExpectedMachinesInDB(ctx, site.ID, &corev1.ExpectedMachineInventory{
 		InventoryStatus: corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS,
 		ExpectedMachines: []*corev1.ExpectedMachine{{
@@ -768,6 +794,8 @@ func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
 			BmcMacAddress:       "00:11:22:33:AA:BB",
 			ChassisSerialNumber: "SN-CORE",
 			ServerName:          cutil.GetPtr(serverName),
+			HostNics:            interfaces,
+			BmcIpAllocation:     corev1.BmcIpAllocationType_BMC_IP_ALLOCATION_TYPE_PRESERVED.Enum(),
 		}},
 	})
 	require.NoError(t, err)
@@ -780,6 +808,11 @@ func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(list.Body.Bytes(), &listed))
 	require.Len(t, listed, 1)
 	require.Equal(t, cutil.GetPtr(serverName), listed[0].ServerName)
+	require.Len(t, listed[0].Interfaces, len(interfaces))
+	for index, expected := range interfaces {
+		require.Equal(t, cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), listed[0].Interfaces[index].IPAllocation)
+		require.True(t, proto.Equal(expected, listed[0].Interfaces[index].ToDBModel().ToProto()), "GET must preserve MAC, role presence, and policy")
+	}
 
 	client := &tmocks.Client{}
 	run := &tmocks.WorkflowRun{}
@@ -789,6 +822,12 @@ func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
 			testDecodeExpectedComponentPatch(t, args.Get(3), site.ID.String(), &captured)
 			require.Len(t, captured.ExpectedMachines, 1)
 			require.Equal(t, serverName, captured.ExpectedMachines[0].GetServerName())
+			// The nested HostBmc carries the policy without a scalar override.
+			require.Nil(t, captured.ExpectedMachines[0].BmcIpAllocation)
+			require.Len(t, captured.ExpectedMachines[0].HostNics, len(interfaces))
+			for index, expected := range interfaces {
+				require.True(t, proto.Equal(expected, captured.ExpectedMachines[0].HostNics[index]), "replacement must forward the complete declaration")
+			}
 		}).Return(run, nil).Once()
 	run.On("Get", mock.Anything, mock.Anything).Return(nil).Once()
 	pool := sc.NewClientPool(nil)
@@ -797,6 +836,19 @@ func testReplaceAllExpectedMachinesServerNameRoundTrip(t *testing.T) {
 	body := fmt.Sprintf(`{"siteId":%q,"expectedMachines":%s}`, site.ID.String(), list.Body.Bytes())
 	result := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodPut, path+"/all", strings.NewReader(body), "", replaceHandler.Handle)
 	require.Equal(t, http.StatusOK, result.Code, result.Body.String())
+	// Replacement writes Cloud rows separately from constructing the Core RPC.
+	// Check both the response and the new row, not just the outgoing declarations.
+	var replaced []model.APIExpectedMachine
+	require.NoError(t, json.Unmarshal(result.Body.Bytes(), &replaced))
+	require.Len(t, replaced, 1)
+	require.NotEqual(t, listed[0].ID, replaced[0].ID)
+	require.Equal(t, listed[0].Interfaces, replaced[0].Interfaces)
+	stored, err := cdbm.NewExpectedMachineDAO(dbSession).Get(ctx, nil, replaced[0].ID, nil, false)
+	require.NoError(t, err)
+	require.Len(t, stored.Interfaces, len(interfaces))
+	for index, expected := range interfaces {
+		require.True(t, proto.Equal(expected, stored.Interfaces[index].ToProto()), "replacement must persist the complete declaration")
+	}
 	client.AssertExpectations(t)
 	run.AssertExpectations(t)
 }

@@ -286,6 +286,76 @@ func TestAPIDpuExtensionServiceCreateRequest_Validate(t *testing.T) {
 			},
 			expectErr: true,
 		},
+		// An explicit null lets the namespace default.
+		{
+			desc: "ok when DPF Helm chart namespace is null",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":null}`,
+			},
+		},
+		// The longest valid label may start with a digit.
+		{
+			desc: "ok when DPF Helm chart namespace is a 63-character label starting with a digit",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        fmt.Sprintf(`{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":%q}`, "1-"+strings.Repeat("a", 61)),
+			},
+		},
+		// A supplied namespace must contain at least one character.
+		{
+			desc: "error when DPF Helm chart namespace is empty",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":""}`,
+			},
+			expectErr: true,
+		},
+		// A DNS subdomain with a period is invalid as a namespace label.
+		{
+			desc: "error when DPF Helm chart namespace contains a period",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":"tenant.workloads"}`,
+			},
+			expectErr: true,
+		},
+		// The final character must be alphanumeric even though internal hyphens are allowed.
+		{
+			desc: "error when DPF Helm chart namespace ends with a hyphen",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        `{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":"tenant-"}`,
+			},
+			expectErr: true,
+		},
+		// An otherwise valid label must fit the namespace length limit.
+		{
+			desc: "error when DPF Helm chart namespace is a 64-character label",
+			obj: APIDpuExtensionServiceCreateRequest{
+				Name:        "test-service",
+				ServiceType: DpuExtensionServiceTypeDpfHelmChart,
+				DpuTarget:   cutil.GetPtr(DpuExtensionServiceDpuTargetAllActive),
+				SiteID:      validUUID,
+				Data:        fmt.Sprintf(`{"repoURL":"https://example.com/charts","chartName":"chart","chartVersion":"1.0.0","serviceID":"chart-v1","deployInCluster":false,"security":{"privileged":false},"namespace":%q}`, strings.Repeat("a", 64)),
+			},
+			expectErr: true,
+		},
 		// A fully populated object proves REST accepts DPF's integer resource form alongside string quantities.
 		{
 			desc: "ok when DPF Helm chart has a typed daemon set",
