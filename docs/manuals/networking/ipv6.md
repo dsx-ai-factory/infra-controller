@@ -238,8 +238,9 @@ a live forward domain. An overlay instance address whose segment has a DNS
 subdomain points to its instance name; physical host/BMC addresses point to the
 host naming strategy's name. A
 `host_inband` instance shares the host interface's ownership rather than
-publishing a second instance record. A segment without a subdomain publishes
-no instance names, and overlapping ownership suppresses PTR answers. The FNN
+publishing a second instance record. A segment without a subdomain supplies no
+DNS domain for its machine interfaces or instances, and overlapping ownership
+suppresses PTR answers. The FNN
 VPC-prefix allocator creates tenant segments without a subdomain, including for
 the REST walkthrough above, so those tenant addresses have no instance PTR or
 forward records. This differs from the managed host's admin/BMC records.
