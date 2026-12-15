@@ -27,7 +27,6 @@ use model::expected_power_shelf::ExpectedPowerShelf;
 use model::expected_switch::ExpectedSwitch;
 use model::machine::MachineInterfaceSnapshot;
 use model::network_segment::NetworkSegmentType;
-use model::site_explorer::ExploredEndpoint;
 use sqlx::PgPool;
 
 use crate::errors::SiteExplorerResult;
@@ -282,12 +281,12 @@ impl ExploredEndpointIndex {
     /// Return scannable addresses and interfaces missing from the supplied report snapshot.
     pub fn get_unexplored_endpoints(
         &self,
-        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
+        explored_addresses: &HashSet<IpAddr>,
     ) -> Vec<(IpAddr, &MachineInterfaceSnapshot)> {
         self.underlay_interfaces_addr_index
             .iter()
             .filter_map(|(address, mac)| {
-                if explored_endpoints.contains_key(address) {
+                if explored_addresses.contains(address) {
                     None
                 } else {
                     let iface = self.explored_underlay_interfaces

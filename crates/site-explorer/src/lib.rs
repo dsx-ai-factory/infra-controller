@@ -133,10 +133,8 @@ use self::metrics::{
     exploration_error_to_metric_label,
 };
 mod exploration_plan;
-mod explored_endpoint_candidates;
 use crate::expected_inventory::ExpectedInventory;
-use crate::exploration_plan::ExplorationPlan;
-use crate::explored_endpoint_candidates::{Candidate, ExploredEndpointCandidates};
+use crate::exploration_plan::{Candidate, ExplorationPlan};
 use crate::explored_endpoint_index::ExploredEndpointIndex;
 use crate::suppression::SiteExplorerSuppressions;
 
@@ -873,22 +871,15 @@ impl SiteExplorer {
     ///
     /// * `metrics`                   - A metrics collector for accumulating and later emitting metrics.
     /// * `expected_endpoint_index`  - Expected entities matched with explored endpoints.
+    /// * `explored_endpoints`       - All stored reports after inventory processing.
     /// * `explored_managed_hosts`   - The host/DPU associations identified this iteration.
     async fn audit_exploration_results<'a>(
         &self,
         metrics: &mut SiteExplorationMetrics,
         expected_endpoint_index: &ExploredEndpointIndex,
+        explored_endpoints: Vec<ExploredEndpoint>,
         explored_managed_hosts: impl Iterator<Item = &'a ExploredManagedHost>,
     ) -> SiteExplorerResult<()> {
-        let audit_load_start = Instant::now();
-
-        // Grab them all because we care about everything,
-        // not just the subset in the current run.
-        let explored_endpoints =
-            db::explored_endpoints::find_all(&self.database_connection).await?;
-
-        metrics.record_phase_latency("audit_load", audit_load_start.elapsed());
-
         let bmc_endpoint_addresses = explored_endpoints
             .iter()
             .filter(|ep| ep.report.endpoint_type == EndpointType::Bmc)
@@ -1154,20 +1145,20 @@ impl SiteExplorer {
             report_load_start.elapsed(),
             explored_endpoints.len(),
         );
-        let explored_endpoints = explored_endpoints
-            .into_iter()
-            .map(|endpoint| (endpoint.address, endpoint))
-            .collect::<HashMap<_, _>>();
-
-        let ExploredEndpointCandidates {
-            eligible: exploration_candidates,
-            stale_addresses: stale_endpoints,
-        } = ExploredEndpointCandidates::new(
-            &expected_endpoint_index,
-            &explored_endpoints,
-            &suppressions,
-            &self.instrumentation,
-        );
+        let stale_endpoints = explored_endpoints
+            .iter()
+            .filter_map(|endpoint| {
+                let address = endpoint.address;
+                if expected_endpoint_index.underlay_interface(&address).is_some() {
+                    return None;
+                }
+                if endpoint.report.is_power_shelf() {
+                    tracing::info!(bmc_ip_address = %address, "Retaining power shelf endpoint with no underlay interface; power shelves are sourced from their expected static IP");
+                    return None;
+                }
+                Some(address)
+            })
+            .collect::<Vec<_>>();
         metrics.record_update_explored_endpoints_count(
             "stale_delete_candidates",
             stale_endpoints.len(),
@@ -1183,18 +1174,17 @@ impl SiteExplorer {
             delete_stale_start.elapsed(),
         );
 
-        let endpoints = self.plan_endpoint_probes(
-            &expected_endpoint_index,
-            &explored_endpoints,
-            exploration_candidates,
-            metrics,
-            &suppressions,
-            &in_flight,
-        );
-        let (explored_this_run, next_probes) = match mode {
-            ProbeMode::Background => (explored_this_run, Some(endpoints)),
+        let explored_this_run = match mode {
+            ProbeMode::Background => explored_this_run,
             #[cfg(feature = "test-support")]
             ProbeMode::SingleIteration => {
+                let endpoints = self.plan_endpoint_probes(
+                    &expected_endpoint_index,
+                    &explored_endpoints,
+                    metrics,
+                    &suppressions,
+                    &in_flight,
+                );
                 let probe_start = Instant::now();
                 explorer.configure(Some(ProbeBatch::new(
                     endpoints,
@@ -1203,17 +1193,16 @@ impl SiteExplorer {
                 let results = explorer.finish_batch().await?;
                 metrics
                     .record_phase_latency("update_explored_endpoints_probe", probe_start.elapsed());
-                let explored_this_run = self
-                    .persist_probe_results(
-                        &expected_endpoint_index,
-                        &suppressions,
-                        results,
-                        metrics,
-                    )
-                    .await?;
-                (explored_this_run, None)
+                self.persist_probe_results(
+                    &expected_endpoint_index,
+                    &suppressions,
+                    results,
+                    metrics,
+                )
+                .await?
             }
         };
+        drop(explored_endpoints);
         let ExploredThisRun {
             endpoints: explored_this_run,
             refreshed: refreshed_this_run,
@@ -1223,7 +1212,7 @@ impl SiteExplorer {
             update_explored_endpoints_start.elapsed(),
         );
 
-        let result = async {
+        let result: SiteExplorerResult<_> = async {
             // Create a list of DPUs and hosts that site explorer should try to ingest. Site explorer uses the following criteria to determine whether
             // to ingest a given endpoint (creating a managed host containing the endpoint and adding it to the state machine):
             // 1) Pre-ingestion must have completed for a given endpoint
@@ -1436,72 +1425,111 @@ impl SiteExplorer {
                 .await?;
             drop(inventory_endpoints);
 
-            // Audit after everything has been explored, identified, and created.
-            let audit_exploration_results_start = Instant::now();
-            self.audit_exploration_results(
-                metrics,
-                &expected_endpoint_index,
-                identified_hosts.iter().map(|host| &host.explored_host),
-            )
-            .await?;
-            metrics.record_phase_latency(
-                "audit_exploration_results",
-                audit_exploration_results_start.elapsed(),
-            );
-
-            // Retained boot interface records that aged out of the configured
-            // window are already ignored at read time; sweep them once per pass
-            // so MACs that never return don't occupy table rows indefinitely.
-            // (A no-op without a window: records wait for their machine.)
-            if self.config.retained_boot_interface_window.is_some() {
-                let mut txn = self.database_connection.txn_begin().await?;
-                let swept = db::retained_boot_interface::delete_expired(
-                    &mut txn,
-                    self.config.retained_boot_interface_window,
-                )
-                .await?;
-                txn.commit().await?;
-                if swept > 0 {
-                    tracing::info!(
-                        removed_retained_boot_interface_count = swept,
-                        "Removed expired retained boot interface records"
-                    );
-                }
-            }
-
-            let reconcile_machine_locations_start = Instant::now();
-            let host_bmc_ips = identified_hosts
-                .iter()
-                .map(|identified| identified.explored_host.host_bmc_ip)
-                .collect::<Vec<_>>();
-            if let Err(error) = self
-                .machine_location_reconciler
-                .reconcile_machine_locations(&host_bmc_ips)
-                .await
-            {
-                tracing::warn!(
-                    %error,
-                    "Machine RMS location reconciliation failed; a later Site Explorer run will retry"
-                );
-            }
-            metrics.record_phase_latency(
-                "reconcile_machine_locations",
-                reconcile_machine_locations_start.elapsed(),
-            );
-
-            Ok(identified_hosts
-                .into_iter()
-                .map(|identified| (identified.explored_host, identified.report))
-                .collect())
+            Ok(identified_hosts)
         }
         .await;
 
-        // Submit the planned batch after downstream processing, even on error.
+        #[cfg(feature = "test-support")]
+        if matches!(mode, ProbeMode::SingleIteration)
+            && let Err(error) = result
+        {
+            return Err(error);
+        }
+
+        // Planning must see the changes committed during processing, such as
+        // boot interface selection. Reuse the audit's full report snapshot.
+        let audit_load_start = Instant::now();
+        let explored_endpoints = match db::explored_endpoints::find_all(&self.database_connection)
+            .await
+        {
+            Ok(endpoints) => endpoints,
+            Err(load_error) => {
+                if let Err(processing_error) = result {
+                    tracing::warn!(%load_error, "Failed to load explored endpoints for probe planning after inventory processing failed");
+                    return Err(processing_error);
+                }
+                return Err(load_error.into());
+            }
+        };
+        let audit_load_duration = audit_load_start.elapsed();
+        metrics.record_phase_latency("audit_load", audit_load_duration);
+
+        let next_probes = match mode {
+            ProbeMode::Background => Some(self.plan_endpoint_probes(
+                &expected_endpoint_index,
+                &explored_endpoints,
+                metrics,
+                &suppressions,
+                // A probe that completed during processing is still waiting to be collected.
+                &in_flight,
+            )),
+            #[cfg(feature = "test-support")]
+            ProbeMode::SingleIteration => None,
+        };
         explorer.configure(
             next_probes.map(|endpoints| ProbeBatch::new(endpoints, sitewide_bmc_password)),
         );
 
-        result
+        let identified_hosts = result?;
+
+        // Audit the stored reports while the worker probes the next batch.
+        let audit_exploration_results_start = Instant::now();
+        self.audit_exploration_results(
+            metrics,
+            &expected_endpoint_index,
+            explored_endpoints,
+            identified_hosts.iter().map(|host| &host.explored_host),
+        )
+        .await?;
+        metrics.record_phase_latency(
+            "audit_exploration_results",
+            audit_load_duration + audit_exploration_results_start.elapsed(),
+        );
+
+        // Retained boot interface records that aged out of the configured
+        // window are already ignored at read time; sweep them once per pass
+        // so MACs that never return don't occupy table rows indefinitely.
+        // (A no-op without a window: records wait for their machine.)
+        if self.config.retained_boot_interface_window.is_some() {
+            let mut txn = self.database_connection.txn_begin().await?;
+            let swept = db::retained_boot_interface::delete_expired(
+                &mut txn,
+                self.config.retained_boot_interface_window,
+            )
+            .await?;
+            txn.commit().await?;
+            if swept > 0 {
+                tracing::info!(
+                    removed_retained_boot_interface_count = swept,
+                    "Removed expired retained boot interface records"
+                );
+            }
+        }
+
+        let reconcile_machine_locations_start = Instant::now();
+        let host_bmc_ips = identified_hosts
+            .iter()
+            .map(|identified| identified.explored_host.host_bmc_ip)
+            .collect::<Vec<_>>();
+        if let Err(error) = self
+            .machine_location_reconciler
+            .reconcile_machine_locations(&host_bmc_ips)
+            .await
+        {
+            tracing::warn!(
+                %error,
+                "Machine RMS location reconciliation failed; a later Site Explorer run will retry"
+            );
+        }
+        metrics.record_phase_latency(
+            "reconcile_machine_locations",
+            reconcile_machine_locations_start.elapsed(),
+        );
+
+        Ok(identified_hosts
+            .into_iter()
+            .map(|identified| (identified.explored_host, identified.report))
+            .collect())
     }
 
     /// Identifies machines from the completed reports read after probing,
@@ -1910,17 +1938,35 @@ impl SiteExplorer {
     fn prepare_exploration_plan<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
-        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
-        mut candidates: Vec<Candidate<'a>>,
+        explored_endpoints: &'a [ExploredEndpoint],
         suppressions: &SiteExplorerSuppressions,
         in_flight: &HashSet<IpAddr>,
     ) -> ExplorationPlan<'a> {
-        candidates.retain(|(address, _, _)| !in_flight.contains(address));
+        let candidates = explored_endpoints
+            .iter()
+            .filter_map(|endpoint| {
+                let address = endpoint.address;
+                let iface = index.underlay_interface(&address)?;
+                if suppressions.should_skip_periodic_probe(
+                    address,
+                    iface.mac_address,
+                    &self.instrumentation,
+                ) || in_flight.contains(&address)
+                {
+                    return None;
+                }
+                Some((address, iface, endpoint))
+            })
+            .collect();
+        let explored_addresses = explored_endpoints
+            .iter()
+            .map(|endpoint| endpoint.address)
+            .collect();
         // If there is a MachineInterface and no previously discovered information,
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
         let unexplored_endpoints = index
-            .get_unexplored_endpoints(explored_endpoints)
+            .get_unexplored_endpoints(&explored_addresses)
             .into_iter()
             .filter(|(address, iface)| {
                 !in_flight.contains(address)
@@ -1940,23 +1986,17 @@ impl SiteExplorer {
         )
     }
 
-    fn plan_endpoint_probes<'a>(
+    fn plan_endpoint_probes(
         &self,
-        index: &'a ExploredEndpointIndex,
-        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
-        candidates: Vec<Candidate<'a>>,
+        index: &ExploredEndpointIndex,
+        explored_endpoints: &[ExploredEndpoint],
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
         in_flight: &HashSet<IpAddr>,
     ) -> Vec<Endpoint> {
         let plan_start = Instant::now();
-        let plan = self.prepare_exploration_plan(
-            index,
-            explored_endpoints,
-            candidates,
-            suppressions,
-            in_flight,
-        );
+        let plan =
+            self.prepare_exploration_plan(index, explored_endpoints, suppressions, in_flight);
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
