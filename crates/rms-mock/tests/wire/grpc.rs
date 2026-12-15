@@ -881,7 +881,8 @@ async fn an_unmatched_node_fails_per_node_on_every_batch_rpc() {
 
 /// Power set over RMS is visible when read back over RMS, keyed by the
 /// caller's own node id and spelt as the proto documents `pstate`; an
-/// operation that would change nothing is a per-node failure.
+/// operation that would change nothing, or that the mock does not support, is
+/// a per-node failure.
 #[tokio::test]
 async fn power_set_over_rms_reads_back_over_rms() {
     let url = serve_with(vec![a_switch()]).await;
@@ -919,6 +920,7 @@ async fn power_set_over_rms_reads_back_over_rms() {
     for (operation, status, failed_nodes, reason, pstate) in [
         (Op::On, failure, 1, "already on", "ON"),
         (Op::Off, success, 0, "", "OFF"),
+        (Op::AuxPowerCycle, failure, 1, "not supported", "OFF"),
     ] {
         let batch = client
             .batch_set_power_state(librms::protos::rack_manager::BatchSetPowerStateRequest {

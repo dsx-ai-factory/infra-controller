@@ -1074,7 +1074,7 @@ mod tests {
     }
 
     /// RMS power reads the BMC's own state and is refused by the BMC's own
-    /// guard.
+    /// guard; an auxiliary power cycle is refused before it reaches the BMC.
     #[test]
     fn rms_power_is_the_bmc_power() {
         let handle = DeviceHandle::for_control_test(Vec::new(), None);
@@ -1087,6 +1087,11 @@ mod tests {
             .expect_err("the BMC refuses to power on a machine that is on")
             .to_string();
         assert!(refused.contains("already on"), "{refused}");
+        let unsupported = state
+            .set_power(mac, PowerOperation::AuxPowerCycle)
+            .expect_err("the RMS mock does not support an auxiliary power cycle")
+            .to_string();
+        assert!(unsupported.contains("not supported"), "{unsupported}");
         assert_eq!(state.power_state(mac).unwrap(), SimPowerState::On);
 
         let unknown = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x99]);
