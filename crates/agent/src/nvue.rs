@@ -3581,6 +3581,79 @@ type: ipv6
             });
     }
 
+    #[test]
+    fn test_build_fnn_validates_against_hbn_4() {
+        let mut conf = dual_stack_fnn_config();
+        conf.hbn_version = Some("4.0.0".into());
+        assert_build_validates_with_schema(conf, NvueImplementation::Hbn4_0_0rc);
+    }
+
+    #[test]
+    fn test_build_etv_validates_against_hbn_4() {
+        let mut conf = minimal_nvue_config();
+        conf.use_vpc_isolation = true;
+        conf.deny_prefixes = vec!["192.0.2.0/24".into(), "2001:db8:dead::/48".into()];
+        conf.site_fabric_prefixes = vec!["10.0.0.0/16".into(), "fd00::/48".into()];
+        conf.ct_port_configs = vec![PortConfig {
+            interface_name: "pf0vf0_if".into(),
+            vlan: 100,
+            host_ip: "10.0.1.2".into(),
+            host_route: "10.0.1.0/24".into(),
+            host_ipv6: None,
+            host_ipv6_route: None,
+            vni: Some(1000),
+            l3_vni: Some(100),
+            gateway_cidrs: vec!["10.0.1.1/24".into()],
+            vpc_prefixes: vec!["10.0.1.0/24".into(), "2001:db8:1::/48".into()],
+            vpc_peer_prefixes: vec!["10.0.2.0/24".into(), "2001:db8:2::/48".into()],
+            vpc_peer_vnis: vec![],
+            svi_ip: None,
+            tenant_vrf_loopback_ip: None,
+            is_l2_segment: true,
+            is_phy: false,
+            is_service: false,
+            network_security_group_id: None,
+            routing_profile: None,
+            interface_routing_profile: None,
+            ipv6_port_config: None,
+        }];
+        conf.ct_access_vlans = vec![VlanConfig {
+            vlan_id: 100,
+            network: "10.0.1.0/24".into(),
+            ip: "10.0.1.2".into(),
+            ipv6_vlan_config: None,
+        }];
+        conf.hbn_version = Some("4.0.0".into());
+        assert_build_validates_with_schema(conf, NvueImplementation::Hbn4_0_0rc);
+    }
+
+    fn assert_build_validates_with_schema(conf: NvueConfig, implementation: NvueImplementation) {
+        let mode = conf.vpc_virtualization_type;
+        let startup = build(conf).unwrap_or_else(|error| {
+            panic!("{implementation:?} {mode:?} config should render: {error:#}")
+        });
+        let config = NvueConfigWithHeader::from_yaml(&startup)
+            .unwrap_or_else(|error| {
+                panic!("{implementation:?} {mode:?} startup YAML should parse: {error}\n{startup}")
+            })
+            .into_nvue_config();
+        let payload = serde_json::to_value(config).expect("the NVUE config should serialize");
+
+        ConfigValidator::new(implementation)
+            .validate(&payload)
+            .unwrap_or_else(|error| {
+                let violations = error
+                    .violations
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                panic!(
+                    "{implementation:?} should accept the {mode:?} config: {error}\n{violations}"
+                );
+            });
+    }
+
     /// Verifies repeated discovered resolvers produce one stable FRR command,
     /// because redundant RDNSS options add no guest-visible information.
     #[test]
