@@ -434,6 +434,42 @@ Do not bypass this error with `--ignore-preflight-errors`. `setup.sh` would inst
 
 Upgrade DPF to v26.8.x as the [DPF v26.8.0 upgrade guide](https://github.com/NVIDIA/doca-platform/blob/f1b50e85122a3df6047708e41a8203f8cdce03a1/docs/public/operational-readiness/upgrades/README.md) and the [v26.8.0 upgrade notes](https://github.com/NVIDIA/doca-platform/blob/f1b50e85122a3df6047708e41a8203f8cdce03a1/docs/public/release-notes/v26.8.0.md#upgrade-notes) describe. DPF v26.8.0 lists Kamaji chart 1.4.0 and requires `spec.deploymentMode` in the `DPFOperatorConfig`. A NICo site uses `zero-trust`. From v26.8.0 the DPU cluster CoreDNS runs in the host cluster, so set `spec.coreDNS.upstreamNameservers` in the same step. Refer to [DPFOperatorConfig](dpf.md#32-dpfoperatorconfig).
 
+Upgrade Kamaji to chart 1.4.0 before you upgrade the DPF operator chart. The upstream guide lists the [Helm prerequisites](https://github.com/NVIDIA/doca-platform/blob/f1b50e85122a3df6047708e41a8203f8cdce03a1/docs/public/getting-started/helm-prerequisites.md#prerequisites-overview) as a requirement and gives no Kamaji commands. Helm does not update the CRDs of a chart during an upgrade. Chart 1.4.0 changes the `TenantControlPlane` and `DataStore` CRDs and adds the `KubeconfigGenerator` CRD, so apply the CRDs first:
+
+```bash
+crd_dir="$(mktemp -d)"
+helm pull oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 --untar --destination "${crd_dir}" &&
+  kubectl apply --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  kubectl wait --for=condition=Established --timeout=60s -f "${crd_dir}/kamaji/crds" &&
+  kubectl diff --server-side --field-manager=helmfile --force-conflicts -f "${crd_dir}/kamaji/crds" &&
+  echo "Kamaji CRDs match the chart"
+rm -rf "${crd_dir}"
+```
+
+Continue only when the output ends with `Kamaji CRDs match the chart`. Do not pipe the output of `helm show crds` to `kubectl`. Refer to [Kamaji CRDs After an Upgrade](#kamaji-crds-after-an-upgrade).
+
+Then upgrade the release with the Kamaji values file from the NICo release that you are upgrading to. Run the command from `helm-prereqs/` in that checkout:
+
+```bash
+helm upgrade kamaji oci://ghcr.io/nvidia/charts/kamaji --version 1.4.0 \
+    --namespace dpf-operator-system --values operators/values/kamaji.yaml \
+    --wait --timeout 10m
+```
+
+With Helm 4, add `--force-conflicts` to the `helm upgrade` command. `setup.sh` creates the Kamaji `DataStore` with `kubectl apply` during the first install, and Helm 4 applies server-side, so the upgrade otherwise stops with a conflict on that object.
+
+Do not add `--reuse-values` or `--reset-then-reuse-values` to the Kamaji upgrade. The values of the installed release pin the previous Kamaji controller image. The values file also keeps the self-signed etcd certificates, which the chart 1.4.0 defaults replace with cert-manager certificates. The upgrade restarts the Kamaji controller and the `kamaji-etcd` pods one at a time.
+
+Verify the rollout before you upgrade the operator chart:
+
+```bash
+kubectl rollout status deployment/kamaji -n dpf-operator-system --timeout=300s
+kubectl rollout status statefulset/kamaji-etcd -n dpf-operator-system --timeout=600s
+kubectl get tenantcontrolplanes -A
+```
+
+The last command must list every `TenantControlPlane` with the status `Ready`. `setup.sh` later syncs the same chart version with the same values file, so it does not change Kamaji again.
+
 For a v26.8.0 bridge upgrade, keep `--reset-then-reuse-values` in the upstream Helm command and set both `--version v26.8.0` and `--set-string controllerManager.image.tag=v26.8.0`. The NICo installer saves the operator image tag in the Helm release values. Helm reuses that value unless you override it, so a v26.4.0 installation can continue running the v26.4.0 operator after the chart upgrade.
 
 Verify that the DPF operator Deployment rolls out and `DPFOperatorConfig.status.version` reports v26.8.x before running `setup.sh` for v30.
