@@ -35,6 +35,7 @@ pub mod expected_rack_group;
 pub mod expected_switch;
 pub mod extension_service;
 pub mod firmware;
+mod firmware_baseline;
 pub mod hardware_info;
 pub mod health;
 pub mod ib_partition;

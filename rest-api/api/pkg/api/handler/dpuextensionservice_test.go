@@ -42,7 +42,7 @@ import (
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 )
 
-const validDpfHelmChartData = `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","deployInCluster":false,"security":{"privileged":false,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"firewall"},"annotations":{"example.com/owner":"tenant"},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}`
+const validDpfHelmChartData = `{"repoURL":"oci://registry.example.com/charts","chartName":"firewall","chartVersion":"1.2.3","serviceID":"firewall-v1","namespace":"test-extension-services","deployInCluster":false,"security":{"privileged":false,"spiffe":{}},"serviceDaemonSet":{"labels":{"app.kubernetes.io/name":"firewall"},"annotations":{"example.com/owner":"tenant"},"resources":{"nvidia.com/bf_sf":"1"},"updateStrategy":{"type":"RollingUpdate","rollingUpdate":{"maxUnavailable":1}}}}`
 
 // TestCreateDpuExtensionServiceHandler_Handle proves validated registrations persist requested interfaces only after Site success while version-write failures remain recoverable through inventory.
 // Core replies also refresh committed interface requirements through the best-effort update.
@@ -429,7 +429,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			// Fail the selected write without cancelling the request context used for rollback and independent reads.
 			injectedWriteFailed := false
 			if tt.failVersionWrite {
-				dbSession.DB.AddQueryHook(&vpcCreationQueryHook{contextForQuery: func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
 					if !injectedWriteFailed && event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) &&
 						capturedCreateRequest != nil && strings.Contains(event.Query, *capturedCreateRequest.ServiceId) {
 						injectedWriteFailed = true
@@ -438,7 +438,7 @@ func TestCreateDpuExtensionServiceHandler_Handle(t *testing.T) {
 						return failedContext
 					}
 					return ctx
-				}})
+				}))
 			}
 			cdesh := CreateDpuExtensionServiceHandler{
 				dbSession: dbSession,
@@ -1120,6 +1120,12 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 	missingDpfServiceIDBody.Data = &missingDpfServiceIDData
 	missingDpfServiceIDBodyBytes, _ := json.Marshal(missingDpfServiceIDBody)
 
+	// Change only the namespace to exercise Helm validation against the stored service type.
+	invalidDpfNamespaceBody := dpfBody
+	invalidDpfNamespaceBody.Data = cutil.GetPtr(strings.Replace(validDpfHelmChartData, `"namespace":"test-extension-services"`, `"namespace":"tenant.workloads"`, 1))
+	invalidDpfNamespaceBodyBytes, err := json.Marshal(invalidDpfNamespaceBody)
+	require.NoError(t, err)
+
 	tests := []struct {
 		name                  string
 		reqOrgName            string
@@ -1195,6 +1201,16 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			reqOrgName:            tnOrg,
 			dpuExtensionServiceID: desDpf.ID.String(),
 			reqBody:               missingDpfServiceIDBodyBytes,
+			user:                  tnu1,
+			expectedErr:           true,
+			expectedStatus:        http.StatusBadRequest,
+		},
+		// An invalid namespace on a Helm service must be rejected before dispatch.
+		{
+			name:                  "error when DPF Helm chart update has an invalid namespace",
+			reqOrgName:            tnOrg,
+			dpuExtensionServiceID: desDpf.ID.String(),
+			reqBody:               invalidDpfNamespaceBodyBytes,
 			user:                  tnu1,
 			expectedErr:           true,
 			expectedStatus:        http.StatusBadRequest,
@@ -1440,7 +1456,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			// Fail the selected write without cancelling rollback or the independent persistence read.
 			injectedWriteFailed := false
 			if tt.failVersionWrite {
-				dbSession.DB.AddQueryHook(&vpcCreationQueryHook{contextForQuery: func(ctx context.Context, event *bun.QueryEvent) context.Context {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
 					if !injectedWriteFailed && event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) && strings.Contains(event.Query, dpuExtensionServiceID) {
 						injectedWriteFailed = true
 						failedContext, cancel := context.WithCancel(ctx)
@@ -1448,7 +1464,7 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 						return failedContext
 					}
 					return ctx
-				}})
+				}))
 			}
 
 			udesh := UpdateDpuExtensionServiceHandler{
@@ -1710,12 +1726,13 @@ func TestUpdateDpuExtensionServiceHandler_Handle(t *testing.T) {
 			pool := &sc.ClientPool{IDClientMap: map[string]temporalClient.Client{st1.ID.String(): client}}
 			handler := UpdateDpuExtensionServiceHandler{dbSession: dbSession, tc: client, scp: pool, cfg: cfg}
 			if tc.pauseAfterCommit {
-				dbSession.DB.AddQueryHook(&vpcCreationQueryHook{before: func(_ context.Context, event *bun.QueryEvent) {
+				dbSession.DB.AddQueryHook(tenantIPBlockQueryHook(func(ctx context.Context, event *bun.QueryEvent) context.Context {
 					// Only pause the first Core reply so the competing request can finish while its refresh waits.
 					if event.Operation() == "UPDATE" && strings.Contains(event.Query, `"version_info"`) && strings.Contains(event.Query, service.ID.String()) && strings.Contains(event.Query, firstChartVersion) {
 						pauseOnce.Do(func() { close(paused); <-resume })
 					}
-				}})
+					return ctx
+				}))
 			}
 
 			// Run the first update until its selected pause, keeping HTTP response objects private to that request.

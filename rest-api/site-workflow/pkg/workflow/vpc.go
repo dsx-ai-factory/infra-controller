@@ -8,7 +8,7 @@ import (
 
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/activity"
-	"github.com/rs/zerolog/log"
+	temporallog "go.temporal.io/sdk/log"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 
@@ -16,9 +16,9 @@ import (
 )
 
 func DiscoverVPCInventory(ctx workflow.Context) error {
-	logger := log.With().Str("Workflow", "DiscoverVPCInventory").Logger()
+	logger := temporallog.With(workflow.GetLogger(ctx), "Workflow", "DiscoverVPCInventory")
 
-	logger.Info().Msg("Starting workflow")
+	logger.Info("Starting workflow")
 
 	// RetryPolicy specifies how to automatically handle retries if an Activity fails.
 	retrypolicy := &temporal.RetryPolicy{
@@ -42,11 +42,11 @@ func DiscoverVPCInventory(ctx workflow.Context) error {
 
 	err := workflow.ExecuteActivity(ctx, inventoryManager.DiscoverVPCInventory).Get(ctx, nil)
 	if err != nil {
-		logger.Error().Err(err).Str("Activity", "DiscoverVPCInventory").Msg("Failed to execute activity from workflow")
+		logger.Error("Failed to execute activity from workflow", "Activity", "DiscoverVPCInventory", "error", err.Error())
 		return err
 	}
 
-	logger.Info().Msg("Completing workflow")
+	logger.Info("Completing workflow")
 
 	return nil
 }
@@ -55,9 +55,9 @@ func DiscoverVPCInventory(ctx workflow.Context) error {
 // V1 (CreateVPC) is found in cloud-workflow and uses a different activity that does not speak
 // to nico directly.
 func CreateVPCV2(ctx workflow.Context, request *corev1.VpcCreationRequest) (*corev1.Vpc, error) {
-	logger := log.With().Str("Workflow", "VPC").Str("Action", "Create").Str("VPC ID", request.GetId().GetValue()).Str("Name", request.Name).Logger()
+	logger := temporallog.With(workflow.GetLogger(ctx), "Workflow", "VPC", "Action", "Create", "VPC ID", request.GetId().GetValue(), "Name", request.Name)
 
-	logger.Info().Msg("starting workflow")
+	logger.Info("starting workflow")
 
 	// No automatic retries: the on-site call is a non-idempotent mutation, and a
 	// second attempt gets a fresh activity budget that can outlive both the workflow
@@ -79,20 +79,20 @@ func CreateVPCV2(ctx workflow.Context, request *corev1.VpcCreationRequest) (*cor
 
 	err := workflow.ExecuteActivity(ctx, vpcManager.CreateVpcOnSite, request).Get(ctx, &controllerVpc)
 	if err != nil {
-		logger.Error().Err(err).Str("Activity", "CreateVpcOnSite").Msg("Failed to execute activity from workflow")
+		logger.Error("Failed to execute activity from workflow", "Activity", "CreateVpcOnSite", "error", err.Error())
 		return nil, err
 	}
 
-	logger.Info().Msg("completing workflow")
+	logger.Info("completing workflow")
 
 	return &controllerVpc, nil
 }
 
 // UpdateVPC is a workflow to update VPCs using the UpdateVpcOnSite activity
 func UpdateVPC(ctx workflow.Context, request *corev1.VpcUpdateRequest) error {
-	logger := log.With().Str("Workflow", "VPC").Str("Action", "Update").Str("VPC ID", request.GetId().GetValue()).Logger()
+	logger := temporallog.With(workflow.GetLogger(ctx), "Workflow", "VPC", "Action", "Update", "VPC ID", request.GetId().GetValue())
 
-	logger.Info().Msg("starting workflow")
+	logger.Info("starting workflow")
 
 	// No automatic retries: the on-site call is a non-idempotent mutation, and a
 	// second attempt gets a fresh activity budget that can outlive both the workflow
@@ -113,11 +113,11 @@ func UpdateVPC(ctx workflow.Context, request *corev1.VpcUpdateRequest) error {
 
 	err := workflow.ExecuteActivity(ctx, vpcManager.UpdateVpcOnSite, request).Get(ctx, nil)
 	if err != nil {
-		logger.Error().Err(err).Str("Activity", "UpdateVpcOnSite").Msg("Failed to execute activity from workflow")
+		logger.Error("Failed to execute activity from workflow", "Activity", "UpdateVpcOnSite", "error", err.Error())
 		return err
 	}
 
-	logger.Info().Msg("completing workflow")
+	logger.Info("completing workflow")
 
 	return nil
 }
@@ -126,9 +126,9 @@ func UpdateVPC(ctx workflow.Context, request *corev1.VpcUpdateRequest) error {
 // V1 (DeleteVPC) is found in cloud-workflow and uses a different activity that does not speak
 // to nico directly.
 func DeleteVPCV2(ctx workflow.Context, request *corev1.VpcDeletionRequest) error {
-	logger := log.With().Str("Workflow", "VPC").Str("Action", "Delete").Str("VPC ID", request.GetId().GetValue()).Logger()
+	logger := temporallog.With(workflow.GetLogger(ctx), "Workflow", "VPC", "Action", "Delete", "VPC ID", request.GetId().GetValue())
 
-	logger.Info().Msg("starting workflow")
+	logger.Info("starting workflow")
 
 	// No automatic retries: the on-site call is a non-idempotent mutation, and a
 	// second attempt gets a fresh activity budget that can outlive both the workflow
@@ -149,20 +149,20 @@ func DeleteVPCV2(ctx workflow.Context, request *corev1.VpcDeletionRequest) error
 
 	err := workflow.ExecuteActivity(ctx, vpcManager.DeleteVpcOnSite, request).Get(ctx, nil)
 	if err != nil {
-		logger.Error().Err(err).Str("Activity", "DeleteVpcOnSite").Msg("Failed to execute activity from workflow")
+		logger.Error("Failed to execute activity from workflow", "Activity", "DeleteVpcOnSite", "error", err.Error())
 		return err
 	}
 
-	logger.Info().Msg("completing workflow")
+	logger.Info("completing workflow")
 
 	return nil
 }
 
 // UpdateVPCVirtualization is a workflow to update VPC virtualization type
 func UpdateVPCVirtualization(ctx workflow.Context, request *corev1.VpcUpdateVirtualizationRequest) error {
-	logger := log.With().Str("Workflow", "VPC").Str("Action", "Update Virtualization").Str("VPC ID", request.GetId().GetValue()).Logger()
+	logger := temporallog.With(workflow.GetLogger(ctx), "Workflow", "VPC", "Action", "Update Virtualization", "VPC ID", request.GetId().GetValue())
 
-	logger.Info().Msg("starting workflow")
+	logger.Info("starting workflow")
 
 	// No automatic retries: the on-site call is a non-idempotent mutation, and a
 	// second attempt gets a fresh activity budget that can outlive both the workflow
@@ -183,11 +183,11 @@ func UpdateVPCVirtualization(ctx workflow.Context, request *corev1.VpcUpdateVirt
 
 	err := workflow.ExecuteActivity(ctx, vpcManager.UpdateVpcVirtualizationOnSite, request).Get(ctx, nil)
 	if err != nil {
-		logger.Error().Err(err).Str("Activity", "UpdateVpcVirtualizationOnSite").Msg("Failed to execute activity from workflow")
+		logger.Error("Failed to execute activity from workflow", "Activity", "UpdateVpcVirtualizationOnSite", "error", err.Error())
 		return err
 	}
 
-	logger.Info().Msg("completing workflow")
+	logger.Info("completing workflow")
 
 	return nil
 }

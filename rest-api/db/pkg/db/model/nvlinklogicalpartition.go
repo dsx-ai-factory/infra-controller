@@ -126,6 +126,7 @@ type NVLinkLogicalPartition struct {
 	ID              uuid.UUID                    `bun:"type:uuid,pk"`
 	Name            string                       `bun:"name,notnull"`
 	Description     *string                      `bun:"description"`
+	Labels          Labels                       `bun:"labels,type:jsonb,notnull,default:'{}'"`
 	Org             string                       `bun:"org,notnull"`
 	SiteID          uuid.UUID                    `bun:"site_id,type:uuid,notnull"`
 	Site            *Site                        `bun:"rel:belongs-to,join:site_id=id"`
@@ -177,9 +178,9 @@ func validateNVLinkLogicalPartitionNameWhitespace(value interface{}) error {
 }
 
 // toMetadataProto builds a workflow Metadata proto from the partition's
-// Name and (optional) Description.
+// Name, Labels, and optional Description.
 func (nvllp *NVLinkLogicalPartition) toMetadataProto() *corev1.Metadata {
-	md := &corev1.Metadata{Name: nvllp.Name}
+	md := &corev1.Metadata{Name: nvllp.Name, Labels: nvllp.Labels.ToProto()}
 	if nvllp.Description != nil {
 		md.Description = *nvllp.Description
 	}
@@ -187,7 +188,7 @@ func (nvllp *NVLinkLogicalPartition) toMetadataProto() *corev1.Metadata {
 }
 
 // ToProto builds the canonical workflow proto for this NVLink Logical
-// Partition. Config carries Metadata (Name, optional Description) and
+// Partition. Config carries Metadata (Name, Labels, optional Description) and
 // the owning tenant's organization id sourced from `nvllp.Org`. The
 // request-shape protos (creation/update) layer on top of this canonical
 // form via the API request types' `ToProto` methods.
@@ -212,6 +213,8 @@ func (nvllp *NVLinkLogicalPartition) ToProto() *corev1.NVLinkLogicalPartition {
 //   - `Description` is cleared when the proto omits it or carries an
 //     empty string, so `FromProto` is a clean reset rather than a
 //     partial merge.
+//   - `Labels` is replaced from `Config.Metadata.Labels` and is
+//     cleared when the proto carries none.
 func (nvllp *NVLinkLogicalPartition) FromProto(proto *corev1.NVLinkLogicalPartition) {
 	if proto == nil {
 		return
@@ -227,6 +230,7 @@ func (nvllp *NVLinkLogicalPartition) FromProto(proto *corev1.NVLinkLogicalPartit
 	nvllp.Name = ""
 	nvllp.Org = ""
 	nvllp.Description = nil
+	nvllp.Labels = nil
 	if proto.Config == nil {
 		return
 	}
@@ -239,6 +243,7 @@ func (nvllp *NVLinkLogicalPartition) FromProto(proto *corev1.NVLinkLogicalPartit
 			desc := proto.Config.Metadata.Description
 			nvllp.Description = &desc
 		}
+		nvllp.Labels.FromProto(proto.Config.Metadata.GetLabels())
 	}
 }
 
@@ -256,6 +261,7 @@ type NVLinkLogicalPartitionCreateInput struct {
 	NVLinkLogicalPartitionID *uuid.UUID
 	Name                     string
 	Description              *string
+	Labels                   map[string]string
 	TenantOrg                string
 	SiteID                   uuid.UUID
 	TenantID                 uuid.UUID
@@ -268,6 +274,7 @@ type NVLinkLogicalPartitionUpdateInput struct {
 	NVLinkLogicalPartitionID uuid.UUID
 	Name                     *string
 	Description              *string
+	Labels                   map[string]string
 	Status                   *NVLinkLogicalPartitionStatus
 	IsMissingOnSite          *bool
 }
@@ -400,10 +407,11 @@ func (nvllpsd NVLinkLogicalPartitionSQLDAO) GetAll(ctx context.Context, tx *db.T
 	if ok {
 		query = query.WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
 			return q.
-				Where("to_tsvector('english', (coalesce(nvllp.name, ' ') || ' ' || coalesce(nvllp.description, ' ') || ' ' || coalesce(nvllp.status, ' '))) @@ to_tsquery('english', ?)", *searchTokens).
+				Where("to_tsvector('english', (coalesce(nvllp.name, ' ') || ' ' || coalesce(nvllp.description, ' ') || ' ' || coalesce(nvllp.status, ' ') || ' ' || coalesce(nvllp.labels::text, ' '))) @@ to_tsquery('english', ?)", *searchTokens).
 				WhereOr("nvllp.name ILIKE ?", "%"+searchQuery+"%").
 				WhereOr("nvllp.description ILIKE ?", "%"+searchQuery+"%").
-				WhereOr("nvllp.status ILIKE ?", "%"+searchQuery+"%")
+				WhereOr("nvllp.status ILIKE ?", "%"+searchQuery+"%").
+				WhereOr("nvllp.labels::text ILIKE ?", "%"+searchQuery+"%")
 		})
 		cotel.SetAttribute(NVLinkLogicalPartitionDAOSpan, attribute.String("search_query", searchQuery))
 	}
@@ -443,10 +451,16 @@ func (nvllpsd NVLinkLogicalPartitionSQLDAO) Create(ctx context.Context, tx *db.T
 		id = *input.NVLinkLogicalPartitionID
 	}
 
+	labels := Labels(input.Labels)
+	if labels == nil {
+		labels = Labels{}
+	}
+
 	nvllp := &NVLinkLogicalPartition{
 		ID:              id,
 		Name:            input.Name,
 		Description:     input.Description,
+		Labels:          labels,
 		Org:             input.TenantOrg,
 		SiteID:          input.SiteID,
 		TenantID:        input.TenantID,
@@ -500,6 +514,10 @@ func (nvllpsd NVLinkLogicalPartitionSQLDAO) Update(ctx context.Context, tx *db.T
 		nvllp.Description = input.Description
 		updatedFields = append(updatedFields, "description")
 		cotel.SetAttribute(NVLinkLogicalPartitionDAOSpan, attribute.String("description", *input.Description))
+	}
+	if input.Labels != nil {
+		nvllp.Labels = input.Labels
+		updatedFields = append(updatedFields, "labels")
 	}
 	if input.Status != nil {
 		if !NVLinkLogicalPartitionStatusMap[*input.Status] {

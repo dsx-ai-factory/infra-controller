@@ -549,6 +549,41 @@ pub async fn lookup_bmc_metadata_by_ip(
     )
 }
 
+#[derive(FromRow)]
+pub(crate) struct ExploredEndpointVendorModel {
+    pub address: IpAddr,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Projects only `Vendor` and `Model` from `exploration_report` for the given
+/// BMC addresses, avoiding full report deserialization. Site explorer populates
+/// `Model` via `EndpointExplorationReport::model()` before persisting for
+/// hosts, switches, and DPUs.
+pub(crate) async fn lookup_vendor_and_model_by_ips(
+    db: impl DbReader<'_>,
+    ips: &[IpAddr],
+) -> Result<Vec<ExploredEndpointVendorModel>, DatabaseError> {
+    if ips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query = r#"
+        SELECT
+            address,
+            exploration_report ->> 'Vendor' AS vendor,
+            exploration_report ->> 'Model' AS model
+        FROM explored_endpoints
+        WHERE address = ANY($1)
+    "#;
+
+    sqlx::query_as(query)
+        .bind(ips)
+        .fetch_all(db)
+        .await
+        .map_err(|e| DatabaseError::new("explored_endpoints lookup_vendor_and_model_by_ips", e))
+}
+
 /// Reads the hardware class recorded for an endpoint, distinguishing a class
 /// that was recorded from one that never was.
 ///

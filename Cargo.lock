@@ -806,7 +806,7 @@ dependencies = [
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "serde_json",
  "time",
  "tokio",
@@ -833,7 +833,7 @@ dependencies = [
  "futures",
  "libc",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "rand 0.10.1",
  "serde",
  "serde_json",
@@ -856,7 +856,7 @@ dependencies = [
  "futures",
  "hex",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "serde",
  "serde_json",
  "strum",
@@ -885,7 +885,7 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "regex",
  "serde_json",
  "tokio",
@@ -935,9 +935,9 @@ dependencies = [
  "lazy_static",
  "mac_address",
  "nix 0.31.3",
- "nv-redfish 0.23.1",
- "nv-redfish-csdl-compiler 0.23.1",
- "nv-redfish-schema 0.23.1",
+ "nv-redfish 0.24.0",
+ "nv-redfish-csdl-compiler 0.24.0",
+ "nv-redfish-schema 0.24.0",
  "nv-redfish-server-core",
  "quick-xml 0.39.4",
  "rand 0.10.1",
@@ -969,7 +969,7 @@ dependencies = [
  "async-trait",
  "carbide-test-support",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "serde",
  "serde_json",
  "strum",
@@ -1000,7 +1000,7 @@ dependencies = [
  "carbide-utils",
  "eyre",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1381,7 +1381,7 @@ dependencies = [
  "mqttea",
  "nras",
  "num_cpus",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "nv-redfish-dispatcher",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -2416,7 +2416,7 @@ dependencies = [
  "mac_address",
  "metrics-endpoint",
  "mimalloc",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
@@ -2835,7 +2835,7 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "prost",
  "rand 0.10.1",
  "reqwest 0.13.4",
@@ -2903,7 +2903,7 @@ dependencies = [
  "libredfish",
  "mac_address",
  "mockall",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "opentelemetry",
  "prometheus",
  "prost",
@@ -3270,9 +3270,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tracing",
- "version-compare 0.2.1",
 ]
 
 [[package]]
@@ -3443,7 +3443,7 @@ dependencies = [
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "rcgen",
  "reqwest 0.13.4",
  "rustls",
@@ -3822,7 +3822,7 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "mac_address",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
@@ -3918,7 +3918,7 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "nras",
- "nv-redfish 0.23.1",
+ "nv-redfish 0.24.0",
  "opentelemetry",
  "serde_json",
  "sqlx",
@@ -4074,7 +4074,6 @@ dependencies = [
  "component-manager",
  "config-version",
  "eyre",
- "libredfish",
  "librms",
  "mac_address",
  "opentelemetry",
@@ -8588,16 +8587,16 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76b4a3e1ef6fcb220b80b383cb2c708d78afc0188d2a144f6fd192cbe235fc3c"
+checksum = "f015a0b517d754da9f8cb0bd1ce539d6faa92f9ad8e1a4fcb821eba614490025"
 dependencies = [
  "futures-util",
  "nv-redfish-bmc-http",
- "nv-redfish-core 0.23.1",
- "nv-redfish-csdl-compiler 0.23.1",
- "nv-redfish-quirks 0.23.1",
- "nv-redfish-schema 0.23.1",
+ "nv-redfish-core 0.24.0",
+ "nv-redfish-csdl-compiler 0.24.0",
+ "nv-redfish-quirks 0.24.0",
+ "nv-redfish-schema 0.24.0",
  "serde",
  "serde_json",
  "tagged-types",
@@ -8605,14 +8604,14 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-bmc-http"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f3065ba457f5f78afd66b950444c4f02eeeeeed0ff06e23a2992707d78639a1"
+checksum = "f6f142aa5f70cafdf5b0eb9261b2560d7db69b29545e570732fd9aa3cfba06a2"
 dependencies = [
  "bytes",
  "futures-util",
  "http",
- "nv-redfish-core 0.23.1",
+ "nv-redfish-core 0.24.0",
  "percent-encoding",
  "reqwest 0.13.4",
  "serde",
@@ -8643,9 +8642,9 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-core"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "73f28dacf569e3e681f8d5dc5daece3d0d06c09f02eb2a03ef612376ba84dcb9"
+checksum = "d8b5254322693f63b3232f12fea5836c16268e711df5ea61bc98503ec9ce2c66"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -8677,9 +8676,9 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-csdl-compiler"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7c4b9f1bd919caa0a8d4a1690a6f841fe689821f72bc40aa7fa08c6a253686d"
+checksum = "421e4010ae7585564f4e3fc0c82e6b8a2e516e64b76ada1a35e3a643822b5261"
 dependencies = [
  "clap",
  "prettyplease",
@@ -8694,9 +8693,9 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-dispatcher"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf61cbd6eac0f1f13a8f9be6b4aa094b3eda83e1f23db1ebfd2a41984c4cf4dc"
+checksum = "b805eef3ed2c7b12c41eefcb72046c763dda78c27709f2a6dc7ac62332a0e9c0"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -8717,12 +8716,12 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-quirks"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f76eecab3f58d0a94d9902942ede7d1c892be3f0a3bc719d19ca2953aacde2db"
+checksum = "aeea82e88e3a433f75400ffa51e0c68b1749fc20a89da60bf38dd657734fe2c0"
 dependencies = [
  "futures-util",
- "nv-redfish-core 0.23.1",
+ "nv-redfish-core 0.24.0",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -8739,18 +8738,18 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-schema"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37471df723e571dd1c88e1d90b6133f7b9a724083a85e0a476837fc8ee14b5ab"
+checksum = "7b06aa379b454cc94fcfcb33d6bc9f61e708babddd607b8bea21bf6f8ef562a1"
 dependencies = [
  "glob",
 ]
 
 [[package]]
 name = "nv-redfish-server-core"
-version = "0.23.1"
+version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a91481aeffe508dfed24aafb8ecf7b9986fdc9353175247b3cab974994e6c9db"
+checksum = "195ab08be8e41b1a22dbc74631f004fac6dfcc048c763473b9d9b430ec8fc4e4"
 dependencies = [
  "serde",
  "serde_json",

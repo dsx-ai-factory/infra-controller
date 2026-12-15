@@ -148,8 +148,7 @@ pub fn is_bf4_product(product: Option<Product<&str>>) -> bool {
     product == Some(Product::new("B4240V")) || product == Some(Product::new("BlueField-4"))
 }
 
-/// BlueField-4 BMC firmware reports a non-UUID value (`STATIC:1026:0:MCTP_EID:101`)
-/// in the `UUID` of the IRoT NIC chassis. skip it for now. TODO: remove this once we have a fix.
+/// Exclude the IRoT NIC chassis from BlueField-4 exploration.
 fn should_fetch_bf4_chassis_except_irot_nic(odata_id: &ODataId) -> bool {
     odata_id.last_segment() != Some("BlueField_IRoT_NIC_0")
 }
@@ -177,7 +176,6 @@ fn build_chassis_explore_config<'a, B: Bmc>(
         // with ERoT chassis. It stucks sometimes until next request
         // of BlueField_ERoT. Because carbide doesn't need
         // BlueField_ERoT we just skip it.
-        // BlueField-4: skip IRoT NIC (invalid STATIC UUID breaks parsing).
         // GB200/GB300 host BMCs: the BMC's ERoT chassis intermittently
         // times out the same way, and carbide doesn't need it either.
         lazy_fetch: if is_nvidia_vendor && is_bf4_product(root.product()) {

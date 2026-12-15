@@ -33,3 +33,4 @@ tempfile = { workspace = true }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

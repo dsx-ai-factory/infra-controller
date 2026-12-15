@@ -262,6 +262,7 @@ fn rejects_unusable_documents() {
         "nothing to grade" {
             sot(json!([])) => FailsWith(ManifestError::NoKnownBoards),
             sot(json!([{ "Type": "NIC Card", "Components": {} }])) => FailsWith(ManifestError::NoKnownBoards),
+            sot(json!([{ "Type": "Power Shelf", "Components": {} }])) => FailsWith(ManifestError::NoVersionedComponents),
             sot(tray(json!([entry("BMC", " ", "Prod")]))) => FailsWith(ManifestError::NoVersionedComponents),
         }
     );
@@ -563,6 +564,38 @@ fn reports_warnings() {
                 shared("Tray 2", "HMC", "Tray"),
             ],
         }
+    );
+}
+
+#[test]
+fn drops_stub_boards_but_keeps_nvos_only_switches() {
+    let document = FirmwareBaseline::parse(&sot(json!([
+        board("Compute", "Compute Node", json!([entry("BMC", "1", "Prod")])),
+        { "Name": "Power Shelf", "Type": "Power Shelf", "Components": {} },
+        board("Blank", "Power Shelf", json!([entry("PMC", " ", "Prod")])),
+        switch("Empty Switch", json!([{ "Component": "NVOS", "Version": " ", "Type": "Dev" }])),
+        switch("NVOS Switch", json!([nvos_entry("Prod", "25.02", "35.1")])),
+    ])))
+    .expect("valid SOT");
+
+    let board_names: Vec<_> = document
+        .boards
+        .iter()
+        .map(|board| board.name.as_deref())
+        .collect();
+    assert_eq!(board_names, [Some("Compute"), Some("NVOS Switch")]);
+    assert!(
+        !document.nvos.contains_key(&Channel::Dev),
+        "a dropped switch's unversioned NVOS is not left in the baseline"
+    );
+    let warnings: Vec<_> = document.warnings.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        warnings,
+        [
+            "Power Shelf: skipped the board: no component has a version",
+            "Blank: skipped the board: no component has a version",
+            "Empty Switch: skipped the board: no component has a version",
+        ]
     );
 }
 

@@ -7,11 +7,11 @@ NICo (ncx-infrastructure-controller) depends on a set of well-known hostnames in
 Before deploying NICo, you must configure DNS A records that resolve each
 required hostname to the appropriate service virtual IP (VIP) on your
 out-of-band (OOB) management network. Configure AAAA records for services that
-must be discovered over IPv6. To advertise NTP in option 56, the DPU-local
-DHCPv6 server needs an AAAA record for the NTP hostname. Relay-facing Kea
-DHCPv6 gets its NTP addresses from `nico-dhcp.dhcp.v6NtpServers`.
-A site-local recursive resolver (Unbound or equivalent) running on your site
-controller is the recommended approach.
+must be discovered over IPv6. When `siteConfig.ntp_servers` has no valid IPv6
+entry, the DPU-local DHCPv6 server needs an AAAA record for the NTP hostname to
+advertise NTP in option 56. Relay-facing Kea DHCPv6 gets its NTP addresses from
+`nico-dhcp.dhcp.v6NtpServers`. A site-local recursive resolver (Unbound or
+equivalent) running on your site controller is the recommended approach.
 
 Stock DPU-agent images query `carbide-pxe.forge`, `carbide-ntp.forge`, and
 `socks.forge`, and connect to the API at `carbide-api.forge` by default. The
@@ -214,16 +214,17 @@ Use the name, namespace, and replica count configured for your deployment.
 Provides NTP time synchronisation for DPU agents and managed hosts. The bundled
 service defaults to three pods for redundancy. Configure multiple DNS A
 records pointing to its IPv4 VIPs. For DPU-local DHCPv6 to advertise the
-service in option 56, configure one or more AAAA records pointing to reachable
-IPv6 NTP endpoints.
+service in option 56 when `siteConfig.ntp_servers` has no valid IPv6 entry,
+configure one or more AAAA records pointing to reachable IPv6 NTP endpoints.
 
 **Consumers:**
 
 - The DPU agent (`nico-agent`) resolves `carbide-ntp.forge` at startup. Its
   local DHCP server uses the A records for the IPv4 option 42 fallback and
-  the AAAA records for IPv6 option 56. A valid `siteConfig.ntp_servers` list
-  takes precedence for IPv4. If the lookup fails, the agent logs the error
-  and can still advertise the site IPv4 list.
+  the AAAA records for the IPv6 option 56 fallback. Valid
+  `siteConfig.ntp_servers` entries take precedence independently for each
+  family. If the lookup fails, the agent logs the error and can still
+  advertise the site-configured addresses.
 - Relay-facing Kea DHCPv6 advertises addresses from
   `nico-dhcp.dhcp.v6NtpServers`. Refer to
   [Deploy DHCPv6](../provisioning/dhcpv6-deployment.md).
@@ -396,8 +397,9 @@ Any DNS server that can serve authoritative responses for the required `.nico`
 and `.forge` names on your OOB management network is supported. Create A
 records for each applicable hostname. For NTP, use an A record for the
 DPU-local IPv4 fallback and an AAAA record for the DPU-local IPv6 fallback,
-for each family in use. Point them at reachable site NTP addresses or bundled
-NTP VIPs, using the exact hostname queried by the deployed agent.
+for each family in use that has no valid `siteConfig.ntp_servers` entry. Point
+them at reachable site NTP addresses or bundled NTP VIPs, using the exact
+hostname queried by the deployed agent.
 
 > **Note:** `.nico` and `.forge` are private service zones in this deployment.
 > They should not be forwarded to public resolvers. Configure your DNS server

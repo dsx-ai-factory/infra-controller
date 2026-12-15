@@ -67,6 +67,7 @@ async fn preserved_add_and_show_round_trip_the_policy() {
             request: vec![],
             response: Ok(forge::ExpectedMachineList {
                 expected_machines: vec![expected],
+                allow_delete_with_actual_inventory: false,
             }
             .encode_to_vec()),
         }],
@@ -168,6 +169,7 @@ async fn preserved_patch_example_omits_the_stored_fixed_address() {
                 request: forge::ExpectedMachineRequest {
                     bmc_mac_address: mac.into(),
                     id: None,
+                    allow_delete_with_actual_inventory: false,
                 }
                 .encode_to_vec(),
                 response: Ok(ExpectedMachine {
@@ -242,6 +244,7 @@ async fn preserved_file_update_accepts_named_and_numeric_bmc_policy() {
                     request: forge::ExpectedMachineRequest {
                         bmc_mac_address: mac.into(),
                         id: None,
+                        allow_delete_with_actual_inventory: false,
                     }
                     .encode_to_vec(),
                     response: Ok(ExpectedMachine {

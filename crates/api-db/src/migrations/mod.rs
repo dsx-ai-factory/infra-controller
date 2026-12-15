@@ -23,9 +23,13 @@ use sqlx::migrate::{MigrateError, Migrator};
 #[cfg(test)]
 mod machine_health_history_index;
 #[cfg(test)]
+mod nvlink_logical_partition_multicast_groups_limit;
+#[cfg(test)]
 mod prefix_overlap_scope;
 #[cfg(test)]
 mod preserved_bmc_ip_allocation;
+#[cfg(test)]
+mod rack_id_length;
 #[cfg(test)]
 mod resource_pool_allocation;
 #[cfg(test)]

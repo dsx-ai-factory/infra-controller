@@ -1138,7 +1138,7 @@ impl Redfish for RedfishSimClient {
     fn get_power_metrics<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::power::Power, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn power<'a>(
@@ -1250,7 +1250,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::thermal::Thermal, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn machine_setup<'a>(
@@ -1346,13 +1346,13 @@ impl Redfish for RedfishSimClient {
     fn setup_serial_console<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn serial_console_status<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::Status, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_boot_options<'a>(
@@ -1409,7 +1409,7 @@ impl Redfish for RedfishSimClient {
     }
 
     fn clear_tpm<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn bios<'a>(
@@ -1431,18 +1431,18 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _values: HashMap<String, serde_json::Value>,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pending<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn clear_pending<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pcie_devices<'a>(
@@ -1826,7 +1826,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Assembly, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_manager_ethernet_interfaces<'a>(
@@ -2568,7 +2568,7 @@ impl Redfish for RedfishSimClient {
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<NetworkAdapter, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2595,7 +2595,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<UpdateService, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2631,7 +2631,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<GPUSensors>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2639,7 +2639,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<Drives>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 

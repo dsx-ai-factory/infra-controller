@@ -2523,9 +2523,6 @@ func (mi ManageInstance) resolveSiteInterfaceNetwork(
 		if len(vpcs) == 0 {
 			return nil, fmt.Sprintf("no VPC was found for Controller ID: %s", ifc.controllerVpcID), nil
 		}
-		if vpcs[0].IsCreationPendingOrRejected() {
-			return nil, fmt.Sprintf("VPC creation for Controller ID %s does not establish ownership of the Site VPC", ifc.controllerVpcID), nil
-		}
 		ifc.input.VpcID = &vpcs[0].ID
 		return &vpcs[0].ID, "", nil
 	}
@@ -2899,10 +2896,6 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 
 		if vpc.SiteID != site.ID || vpc.TenantID != tenant.ID {
 			logger.Warn().Msg("unable to create Instance found on Site: VPC differs in REST cache and Site record")
-			return nil, nil
-		}
-		if vpc.IsCreationPendingOrRejected() {
-			logger.Warn().Msg("unable to create Instance found on Site: VPC creation is pending or was rejected in REST")
 			return nil, nil
 		}
 		if existingInstance != nil && existingInstance.VpcID != vpc.ID {

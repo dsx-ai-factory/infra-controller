@@ -1072,15 +1072,28 @@ impl SiteExplorer {
             "update_explored_endpoints_preallocate",
             reconcile_start.elapsed(),
         );
+        let report_load_start = Instant::now();
+        let explored_endpoints =
+            db::explored_endpoints::find_all(&self.database_connection).await?;
+        let report_load_duration = report_load_start.elapsed();
         let (expected_endpoint_index, load_metrics) =
             ExploredEndpointIndex::load(&self.database_connection, expected).await?;
-        metrics.record_endpoint_index_load(load_metrics);
+        metrics.record_endpoint_index_load(
+            load_metrics,
+            report_load_duration,
+            explored_endpoints.len(),
+        );
+        let explored_endpoints = explored_endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint.address, endpoint))
+            .collect::<HashMap<_, _>>();
 
         let ExploredEndpointCandidates {
             eligible: exploration_candidates,
             stale_addresses: stale_endpoints,
         } = ExploredEndpointCandidates::new(
             &expected_endpoint_index,
+            &explored_endpoints,
             &suppressions,
             &self.instrumentation,
         );
@@ -1102,6 +1115,7 @@ impl SiteExplorer {
         let explored_this_run = self
             .update_explored_endpoints(
                 &expected_endpoint_index,
+                &explored_endpoints,
                 exploration_candidates,
                 metrics,
                 &suppressions,
@@ -1782,6 +1796,7 @@ impl SiteExplorer {
     fn prepare_exploration_plan<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         suppressions: &SiteExplorerSuppressions,
     ) -> ExplorationPlan<'a> {
@@ -1789,7 +1804,7 @@ impl SiteExplorer {
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
         let unexplored_endpoints = index
-            .get_unexplored_endpoints()
+            .get_unexplored_endpoints(explored_endpoints)
             .into_iter()
             .filter(|(address, iface)| {
                 !suppressions.should_skip_periodic_probe(
@@ -1812,13 +1827,15 @@ impl SiteExplorer {
     async fn update_explored_endpoints<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> SiteExplorerResult<ExploredThisRun> {
         let plan_start = Instant::now();
-        let plan = self.prepare_exploration_plan(index, candidates, suppressions);
+        let plan =
+            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
@@ -1859,22 +1876,13 @@ impl SiteExplorer {
             self.config.concurrent_explorations,
         ));
 
-        let fw_config_snapshot = self
-            .endpoint_exploration_service
-            .firmware_config_snapshot()
-            .await?;
         let probe_start = Instant::now();
         // Drain all probes before persisting the batch.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
             .map(|endpoint| {
                 self.endpoint_exploration_service
-                    .probe_endpoint(
-                        endpoint,
-                        &concurrency_limiter,
-                        &fw_config_snapshot,
-                        sitewide_bmc_password,
-                    )
+                    .probe_endpoint(endpoint, &concurrency_limiter, sitewide_bmc_password)
                     .in_current_span()
             })
             .collect::<FuturesUnordered<_>>()
@@ -1897,6 +1905,19 @@ impl SiteExplorer {
                 .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
             if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
+            }
+        }
+
+        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+            let firmware = self
+                .endpoint_exploration_service
+                .firmware_config_snapshot()
+                .await?;
+            for report in exploration_results
+                .iter_mut()
+                .filter_map(|probe| probe.result.as_mut().ok())
+            {
+                enrich_endpoint_exploration_report(report, &firmware);
             }
         }
 

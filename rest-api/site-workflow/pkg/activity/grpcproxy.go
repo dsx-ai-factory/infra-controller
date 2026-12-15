@@ -13,7 +13,6 @@ import (
 	cloudutils "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
-	"github.com/rs/zerolog/log"
 )
 
 // jsonInvoker is the connected backend client the proxy activity calls. Both
@@ -95,7 +94,7 @@ func invokeGRPCProxyOnSite(
 	secretKey string,
 	req grpcproxy.Request,
 ) (grpcproxy.Response, error) {
-	logger := log.With().Str("Activity", activityName).Str("Method", req.FullMethod).Logger()
+	logger := activityLogger(ctx, activityName).Str("Method", req.FullMethod).Logger()
 	logger.Info().Msg("Starting activity")
 
 	reqJSON := req.RequestJSON

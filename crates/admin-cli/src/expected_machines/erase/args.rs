@@ -24,8 +24,17 @@ EXAMPLES:
 Erase every expected machine (requires explicit confirmation):
     $ nico-admin-cli expected-machine erase --confirm
 
+Erase every expected machine even if a machine or explored endpoint still exists for a BMC MAC:
+    $ nico-admin-cli expected-machine erase --confirm --allow-delete-with-actual-inventory
+
 ")]
 pub(crate) struct Args {
     #[clap(long, help = "Required to erase all expected machine records.")]
     pub(super) confirm: bool,
+
+    #[clap(
+        long,
+        help = "Allow erase even if a machine or explored endpoint still exists for a BMC MAC."
+    )]
+    pub(super) allow_delete_with_actual_inventory: bool,
 }

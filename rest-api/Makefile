@@ -750,10 +750,18 @@ helm-deploy:
 # Deploy site-agent: install chart first (will CrashLoop), then bootstrap, then stabilize
 helm-deploy-site-agent:
 	@echo "Installing site-agent chart (will CrashLoop until bootstrapped)..."
+	@# One if/else rather than two filters: LOCAL_CORE defaults to empty, and
+	@# filter-out yields nothing for it, so a second filter-out would take
+	@# neither branch and leave the agent on the chart's production Core
+	@# address. Every other LOCAL_CORE test here is a shell != "true".
+	@# No Flow server is deployed in kind, and readiness counts an enabled
+	@# Flow as a dependency, so leaving the chart default on holds the agent
+	@# at 503 forever. The Kustomize flow gets this for free by never setting
+	@# the variable, which the binary reads as disabled.
 	helm upgrade --install nico-rest-site-agent $(SITE_AGENT_CHART)/ \
 		--namespace nico-rest $(HELM_SET) \
-		$(if $(filter true,$(LOCAL_CORE)),--set certificate.enabled=false) \
-		$(if $(filter-out true,$(LOCAL_CORE)),--set envConfig.CORE_GRPC_ADDRESS=nico-rest-mock-core:11079 --set envConfig.CORE_GRPC_SEC_OPT=0) \
+		--set envConfig.FLOW_GRPC_ENABLED=false \
+		$(if $(filter true,$(LOCAL_CORE)),--set certificate.enabled=false,--set envConfig.CORE_GRPC_ADDRESS=nico-rest-mock-core:11079 --set envConfig.CORE_GRPC_SEC_OPT=0) \
 		--timeout 1m || true
 	@echo "Running site bootstrap (setup-local.sh site-agent)..."
 	@# With LOCAL_CORE=true the Site Agent cannot be Ready until
