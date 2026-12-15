@@ -585,6 +585,9 @@ func updateMirroredComponent(ctx context.Context, idb bun.IDB, component *model.
 	}
 	query := idb.NewUpdate().
 		Model((*model.Component)(nil)).
+		// A resurrected row may not keep its old machine link: a live row can
+		// own that ID now. Actual sync relinks it by BMC MAC.
+		Set("external_id = CASE WHEN deleted_at IS NOT NULL THEN NULL ELSE external_id END").
 		Set("name = ?", component.Name).
 		Set("model = ?", component.Model).
 		Set("manufacturer = NULLIF(?::text, '')", component.Manufacturer).

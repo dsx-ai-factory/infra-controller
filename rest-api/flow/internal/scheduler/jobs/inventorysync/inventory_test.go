@@ -524,3 +524,46 @@ func TestSyncMachineIDs_DpuBmcNotLinked(t *testing.T) {
 	assert.NotNil(t, updated.ComponentID)
 	assert.Equal(t, "host-machine", *updated.ComponentID)
 }
+
+// One component's link conflicting with another live row must not stop the
+// others from being linked, and the failure must be reported to the caller.
+func TestSyncMachineIDs_ConflictDoesNotBlockOthers(t *testing.T) {
+	ctx := context.Background()
+
+	if os.Getenv("DB_PORT") == "" {
+		log.Warn().Msgf("Not running unit test due to no DB environment specified")
+		t.SkipNow()
+	}
+
+	dbConf, err := cdb.ConfigFromEnv()
+	assert.Nil(t, err)
+	pool, err := utils.UnitTestDB(ctx, t, dbConf)
+	assert.Nil(t, err)
+
+	owned := "machine-1"
+	owner := model.Component{SerialNumber: "owner", Manufacturer: "TestMfg", ComponentID: &owned}
+	require.NoError(t, owner.Create(ctx, pool.DB))
+	conflicting := model.Component{SerialNumber: "conflicting", Manufacturer: "TestMfg"}
+	require.NoError(t, conflicting.Create(ctx, pool.DB))
+	createTestBMC(ctx, t, pool, conflicting.ID, "aa:bb:cc:dd:0b:01")
+	healthy := model.Component{SerialNumber: "healthy", Manufacturer: "TestMfg"}
+	require.NoError(t, healthy.Create(ctx, pool.DB))
+	createTestBMC(ctx, t, pool, healthy.ID, "aa:bb:cc:dd:0b:02")
+
+	hosts := []nicoapi.MachineDetail{
+		{MachineID: "machine-1", BmcMac: "aa:bb:cc:dd:0b:01", MachineType: corev1.MachineType_HOST.String()},
+		{MachineID: "machine-2", BmcMac: "aa:bb:cc:dd:0b:02", MachineType: corev1.MachineType_HOST.String()},
+	}
+	components, err := model.GetComponentsByType(ctx, pool.DB, devicetypes.ComponentTypeCompute)
+	require.NoError(t, err)
+
+	assert.False(t, syncMachineIDs(ctx, pool, hosts, components))
+
+	var got model.Component
+	require.NoError(t, pool.DB.NewSelect().Model(&got).Where("id = ?", healthy.ID).Scan(ctx))
+	require.NotNil(t, got.ComponentID)
+	assert.Equal(t, "machine-2", *got.ComponentID)
+	var unlinked model.Component
+	require.NoError(t, pool.DB.NewSelect().Model(&unlinked).Where("id = ?", conflicting.ID).Scan(ctx))
+	assert.Nil(t, unlinked.ComponentID)
+}
