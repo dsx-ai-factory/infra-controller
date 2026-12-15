@@ -480,7 +480,7 @@ impl MetricsEmitter for MachineMetricsEmitter {
             meter
                 .u64_observable_gauge("carbide_attestation_standing_waivers_count")
                 .with_description(
-                    "Number of machines with a standing waiver, under which attestation failures do not block allocation.",
+                    "Number of managed hosts and their DPUs with a standing waiver, under which attestation failures do not block allocation.",
                 )
                 .with_callback(move |observer| {
                     metrics.if_available(|metrics, attrs| {
