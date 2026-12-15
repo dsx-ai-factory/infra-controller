@@ -121,10 +121,11 @@ to the [glossary](docs/glossary.md#zero-dpu-host) for both host types.
   </tr>
 </table>
 
-For GB200 NVL72 systems, **NICo Flow** extends all of this to the rack. It
+For supported NVLink systems, **NICo Flow** provides rack-scale operations. It
 treats racks and NVL domains as first-class entities and sequences power and
-firmware operations across trays. NICo also gates instance allocation on
-NVLink fabric health. Refer to [Key Capabilities](docs/overview/capabilities.md) for the
+firmware operations across trays. By default, NICo blocks instance allocation
+on hosts with an active NVLink GPU health alert.
+Refer to [Key Capabilities](docs/overview/capabilities.md) for the
 complete list and to the [Hardware Compatibility List](docs/hcl.md) for
 supported servers and DPUs.
 
