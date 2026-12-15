@@ -163,10 +163,10 @@ impl UrlResolver {
 }
 
 /// The PXE server's addresses, or none when `carbide-pxe.forge` doesn't resolve. The agent
-/// still starts and retries the lookup on each reconcile. Until it resolves, the reconcile
-/// fails where DHCP needs a PXE address: DHCPv4 for a managed host with an IPv4 loopback
-/// needs an IPv4 one even with `booturl` overrides, and host DHCP needs one it can use to
-/// generate a boot URL for an interface with no `booturl` and no tenant DHCP options.
+/// still starts. If DHCP needs a missing PXE address, the agent retries the lookup during
+/// network reconciliation. DHCPv4 for a managed host with an IPv4 loopback needs an IPv4
+/// address even with `booturl` overrides. Host DHCP needs a usable PXE address to generate
+/// a boot URL for an interface with no `booturl` and no tenant DHCP options.
 fn pxe_ips_or_empty(resolved: Result<Vec<IpAddr>, eyre::Report>) -> Vec<IpAddr> {
     match resolved {
         Ok(ips) => {
@@ -177,9 +177,8 @@ fn pxe_ips_or_empty(resolved: Result<Vec<IpAddr>, eyre::Report>) -> Vec<IpAddr> 
         Err(e) => {
             tracing::warn!(
                 error = %e,
-                "carbide-pxe could not be resolved; DHCP will offer no PXE boot address \
-                 until it does. The network reconcile fails for a host with an IPv4 \
-                 loopback, or when host DHCP has to generate a boot URL."
+                "Could not resolve carbide-pxe.forge. DHCPv4 needs an IPv4 PXE address, \
+                 and generated boot URLs need a PXE address DHCP can use."
             );
             vec![]
         }
@@ -230,9 +229,8 @@ impl ServiceAddresses {
         })
     }
 
-    /// Looks up `carbide-pxe.forge` again while there is no PXE address, or no address of a
-    /// family in `required`. The reconcile then recovers once DNS does, without an agent
-    /// restart. Addresses already found are kept.
+    /// Retry `carbide-pxe.forge` while a PXE address family required by DHCP is missing.
+    /// Reconciliation can recover without an agent restart. Addresses already found are kept.
     pub(super) async fn retry_unresolved_pxe(&mut self, required: RequiredPxeFamilies) {
         self.retry_unresolved_pxe_with(required, || async {
             UrlResolver::try_new()?.resolve("carbide-pxe.forge").await
@@ -249,9 +247,8 @@ impl ServiceAddresses {
         Fut: std::future::Future<Output = Result<Vec<IpAddr>, eyre::Report>>,
     {
         let has = |is_family: fn(&IpAddr) -> bool| self.pxe_ips.iter().any(is_family);
-        let missing = self.pxe_ips.is_empty()
-            || (required.ipv4 && !has(IpAddr::is_ipv4))
-            || (required.ipv6 && !has(IpAddr::is_ipv6));
+        let missing =
+            (required.ipv4 && !has(IpAddr::is_ipv4)) || (required.ipv6 && !has(IpAddr::is_ipv6));
         if !missing {
             return;
         }
@@ -455,16 +452,18 @@ mod tests {
 
         addrs
             .retry_unresolved_pxe_with(RequiredPxeFamilies::default(), || async {
-                Err(eyre::eyre!("still no record"))
+                panic!("DHCP does not require a PXE address")
             })
             .await;
         assert!(addrs.pxe_ips.is_empty());
 
         addrs
-            .retry_unresolved_pxe_with(
-                RequiredPxeFamilies::default(),
-                || async move { Ok(vec![ip]) },
-            )
+            .retry_unresolved_pxe_with(NEEDS_IPV4, || async { Err(eyre::eyre!("still no record")) })
+            .await;
+        assert!(addrs.pxe_ips.is_empty());
+
+        addrs
+            .retry_unresolved_pxe_with(NEEDS_IPV4, || async move { Ok(vec![ip]) })
             .await;
         assert_eq!(addrs.pxe_ips, vec![ip]);
 
