@@ -235,6 +235,8 @@ pub(super) async fn control_action(
             && let Some(wait) =
                 initial::defer_mutation(&mut txn, host, operation, target, previous_contact).await?
         {
+            // Scout can immediately publish inventory and lock the same host row.
+            txn.rollback().await?;
             return Ok(wait);
         }
         if submit {
