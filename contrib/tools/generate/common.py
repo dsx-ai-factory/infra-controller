@@ -70,6 +70,35 @@ def extract_id_param(path):
     return None
 
 
+def _classify_current_siblings(operations):
+    """Key a /{param}/ sibling of a /current/ path as the group's item path.
+
+    detect_nested_resource_key drops both ``current`` and placeholders, so
+    /tenant/current/routing-profile and /tenant/{tenantId}/routing-profile
+    share a group, and classify_path calls both collections.  The /current/
+    path stays the collection; a collection path that differs from it only
+    by a placeholder in the ``current`` position becomes the item path keyed
+    by that placeholder.
+    """
+    current_paths = {
+        tuple(op['path'].split('/')) for op in operations
+        if 'current' in op['path'].split('/')
+    }
+    for op in operations:
+        if op['path_type'] != 'collection':
+            continue
+        segments = op['path'].split('/')
+        for current in current_paths:
+            if len(current) != len(segments):
+                continue
+            diffs = [i for i, (a, b) in enumerate(zip(current, segments)) if a != b]
+            if (len(diffs) == 1 and current[diffs[0]] == 'current'
+                    and _PATH_PARAM_RE.fullmatch(segments[diffs[0]])):
+                op['path_type'] = 'item'
+                op['id_param'] = segments[diffs[0]][1:-1]
+                break
+
+
 def resolve_composition(schema, spec):
     """Merge oneOf/allOf variants into a flat schema with combined properties.
 
@@ -227,6 +256,9 @@ def group_paths_by_tag(spec, skip_paths, skip_tags, tag_to_name_fn):
                 'shared_params': shared_params,
             })
 
+    for group in groups.values():
+        _classify_current_siblings(group['operations'])
+
     return groups
 
 
@@ -252,7 +284,7 @@ def analyze_resource(tag, group, spec):
     ``response_schema``, ``create_response_schema``, ``update_response_schema``,
     ``delete_response_schema``, ``path_parameters``, ``list_query_params``,
     ``item_query_params``, ``delete_query_params``, ``collection_path``,
-    ``item_path``, ``id_param``, ``description``.
+    ``item_path``, ``id_param``, ``description``, ``get_summary``.
     """
     module_name = group['module_name']
     operations = group['operations']
@@ -282,6 +314,7 @@ def analyze_resource(tag, group, spec):
         'item_query_params': [],
         'delete_query_params': [],
         'description': '',
+        'get_summary': '',
         'create_summary': '',
         'create_description': '',
         'create_response_schema': None,
@@ -393,6 +426,7 @@ def analyze_resource(tag, group, spec):
             if method == 'GET':
                 resource_info['has_get'] = True
                 resource_info['has_get_by_id'] = True
+                resource_info['get_summary'] = operation.get('summary') or ''
                 for param in operation.get('parameters', []):
                     if param.get('in') == 'query' and param.get('name') not in (
                         'pageNumber', 'pageSize', 'orderBy', 'includeRelation',
