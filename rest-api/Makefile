@@ -278,12 +278,12 @@ test-sdk-simple:
 
 .PHONY: test-sdk-standard
 test-sdk-standard:
-	cd sdk/standard && go test -p 1 $(TEST_PACKAGES) -count=1
+	cd sdk/standard && go test -p 1 ./... -count=1
 
 test-mcp:
 	cd mcp && go test -p 1 ./... -count=1
 
-test: test-ipam test-db test-api test-auth test-common test-cert-manager test-site-workflow test-cli test-site-manager test-workflow test-site-agent test-flow test-powershelf-manager test-nvswitch-manager test-proto test-sdk-simple test-mcp
+test: test-ipam test-db test-api test-auth test-common test-cert-manager test-site-workflow test-cli test-site-manager test-workflow test-site-agent test-flow test-powershelf-manager test-nvswitch-manager test-proto test-sdk-simple test-mcp test-sdk-standard
 
 build:
 	mkdir -p $(BUILD_DIR)

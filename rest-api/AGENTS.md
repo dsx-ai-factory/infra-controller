@@ -63,7 +63,7 @@ PostgreSQL container. Its defaults are `postgres:14.4-alpine` on port `30432`.
 | `test-cli-commands` | Tests the public CLI commands in `cli/pkg`; the interactive TUI in `cli/tui` is outside this target |
 | `test-cli` | Tests all packages under `cli/`, including the TUI |
 | `test-sdk-standard` | Tests the nested standard SDK module separately |
-| `test` | Runs its listed targets, including `test-cli`; excludes `test-sdk-standard` |
+| `test` | Runs its listed targets, including `test-cli` and `test-sdk-standard` |
 
 Without mock servers, site-agent component tests retry on a `40s` backoff until
 the `10m` timeout. Run targets that reset the same database tables one at a

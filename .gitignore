@@ -4,6 +4,8 @@ bluefield/forge-dpu*.deb
 bluefield/forge-dpu*/
 bluefield/otel-dpu*/
 bluefield/otel/go/
+bluefield/otel/.go-install.lock
+bluefield/otel/go-install.*/
 bluefield/otel/ocb
 bluefield/otel/ocb-build/
 bluefield/otel/ocb_config.yaml
