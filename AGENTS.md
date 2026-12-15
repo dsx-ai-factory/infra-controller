@@ -382,6 +382,10 @@ including conditions and failure paths.
   wide tables, Mermaid, and components: the CI Fern preview, GitHub for CLI pages, or
   `make rest-api/preview-openapi` for REST. Local `fern docs dev` omits the NVIDIA
   theme without a token. Lint is not rendered verification.
+- Keep FNN unexpanded in NICo documentation, even on first use. Do not guess
+  what the letters stand for or use expansions from historical references or
+  AI-generated suggestions. For reader context, describe what FNN does using
+  the [glossary entry](docs/glossary.md#fnn).
 
 If a hosted Fern preview must be created manually, create it and remove it after
 review:
