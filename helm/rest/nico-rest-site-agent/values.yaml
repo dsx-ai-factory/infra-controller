@@ -104,7 +104,8 @@ bootstrap:
     tlsSecret: site-manager-tls
 
 # Free-form map of environment variable name to value, rendered into the ConfigMap the
-# Site Agent container loads. The values here are chart defaults.
+# Site Agent container loads. The values here are chart defaults. A `helm upgrade` that
+# changes the rendered ConfigMap restarts the Site Agent pods.
 envConfig:
   DEV_MODE: "true"
   ENABLE_DEBUG: "true"

@@ -46,9 +46,10 @@ tests:
           path: data.GOMEMLIMIT
           value: "off"
 
-  # An unquoted off in a values file reaches the chart as this boolean.
+  # An unquoted off in a values file reaches the chart as this boolean. The render fails on
+  # the StatefulSet, which renders the ConfigMap for its checksum.
   - it: rejects an envConfig GOMEMLIMIT that is not a string
-    template: configmap.yaml
+    template: statefulset.yaml
     set:
       envConfig:
         GOMEMLIMIT: false

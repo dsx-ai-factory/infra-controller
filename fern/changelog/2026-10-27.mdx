@@ -224,7 +224,7 @@ The Site Agent gets higher default resource limits, bounds on its Temporal worke
 
 #### Before upgrading
 
-A namespace quota on limits must allow `1000m` CPU and `1Gi` memory for each Site Agent pod. The new limits change the pod template, so the Site Agent pods restart once during the upgrade. A release that sets both `resources.limits` values itself keeps its pod template and does not restart. The `GOMEMLIMIT` derived from its memory limit then applies at each pod's next restart.
+A namespace quota on limits must allow `1000m` CPU and `1Gi` memory for each Site Agent pod. The upgrade adds a `checksum/config` annotation to the pod template, so the Site Agent pods of every release restart once during the upgrade. That includes a release that sets both `resources.limits` values itself. The `GOMEMLIMIT` derived from the memory limit applies from that restart. The StatefulSet does not replace a pod that is not Ready. Delete that pod to apply the upgrade. The annotation is the checksum of the rendered Site Agent ConfigMap. After the upgrade, a `helm upgrade` that changes that ConfigMap, such as a change to `envConfig.GOMEMLIMIT`, restarts the pods. Refer to [Site Agent resources and sizing](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/deploy/INSTALLATION.md#site-agent-resources-and-sizing) for the full rule.
 
 A Site that sets `INVENTORY_CLOUD_PAGE_SIZE` now applies that value to 18 more inventory types. Refer to [Inventory page size applies to more inventory types](#inventory-page-size-applies-to-more-inventory-types).
 

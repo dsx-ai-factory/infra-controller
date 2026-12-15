@@ -1,13 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-suite: Site Agent registration Secret
+suite: Site Agent StatefulSet
 templates:
+  - configmap.yaml
   - statefulset.yaml
 release:
   namespace: nico-rest
 tests:
   - it: names the mounted registration Secret for OTP rotation
+    template: statefulset.yaml
     set:
       secrets:
         siteRegistration: custom-site-registration
@@ -25,3 +27,10 @@ tests:
             name: site-registration
             secret:
               secretName: custom-site-registration
+
+  - it: annotates the pod with the config checksum
+    template: statefulset.yaml
+    asserts:
+      - matchRegex:
+          path: spec.template.metadata.annotations["checksum/config"]
+          pattern: ^[0-9a-f]{64}$
