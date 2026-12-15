@@ -1,7 +1,10 @@
 listen = "[::]:1079"
 metrics_endpoint = "[::]:1080"
 database_url = "postgres://replaced-by-env-var"
-allowed_principals = ["spiffe-service-id/{{ .Values.auth.apiPrincipal }}", "spiffe-service-id/nv-dps"]
+allowed_principals = ["spiffe-service-id/{{ .Values.auth.apiPrincipal }}",
+  "spiffe-service-id/nv-dps",
+  "spiffe-service-id/fleet-intelligence-oob-collector",
+]
 
 [redirects]
 mode = "follow_same_origin"
@@ -23,6 +26,7 @@ spiffe_trust_domain = "{{ .Values.global.spiffe.trustDomain }}"
 spiffe_service_base_paths = [
   "/{{ .Values.auth.namespace | default (include "nico-bmc-proxy.namespace" .) }}/sa/",
   "/default/sa/",
+  "/fleet-intelligence/sa/",
 ]
 spiffe_machine_base_path = "/{{ .Values.auth.namespace | default (include "nico-bmc-proxy.namespace" .) }}/machine/"
 additional_issuer_cns = []
@@ -95,4 +99,9 @@ additional_issuer_cns = []
   "GET /redfish/v1/TelemetryService/MetricReports",
   "GET /redfish/v1/TelemetryService/MetricReports/NvidiaNMMetrics_0",
   "GET /redfish/v1/TaskService/Tasks/*",
+]
+
+"spiffe-service-id/fleet-intelligence-oob-collector" = [
+  "GET /redfish/v1/**",
+  "POST /redfish/v1/ComponentIntegrity/*/Actions/ComponentIntegrity.SPDMGetSignedMeasurements",
 ]

@@ -209,8 +209,9 @@ type APIPowerTask struct {
 	Operation APIPowerTaskOperation `json:"operation"`
 	// OverrideReadinessCheck is true when the task bypasses the component readiness gate.
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
-	// Targets is the complete recorded selection grouped by component type, or nil when TargetsError is set.
-	Targets []APIPowerTaskTargetGroup `json:"targets"`
+	// Targets is the complete recorded selection grouped by component type, with IDs
+	// in recorded selection order, or nil when TargetsError is set.
+	Targets []APITaskTargetGroup `json:"targets"`
 	// TargetsError explains why RackID and Targets couldn't be read, or is nil on success.
 	TargetsError *APIPowerReadError `json:"targetsError"`
 	// Status is the public task status; Flow `Waiting` and admitted `Pending` tasks both report `Pending`.
@@ -228,15 +229,6 @@ type APIPowerTask struct {
 	// WaitingContext describes other work in the rack for a Flow `Waiting` task, and is nil for every other
 	// task. When an older service doesn't supply it, both lists are empty and Error is `Unsupported`.
 	WaitingContext *APIPowerTaskWaitingContext `json:"waitingContext"`
-}
-
-// APIPowerTaskTargetGroup preserves the recorded selection's type and order,
-// using external IDs read from retained inventory, including soft-deleted rows.
-type APIPowerTaskTargetGroup struct {
-	// Type is the recorded component type.
-	Type string `json:"type"`
-	// ComponentIDs lists external inventory component IDs in recorded selection order.
-	ComponentIDs []string `json:"componentIds"`
 }
 
 // APIPowerTaskWaitingContext supplies scheduling context, without promising a blocker or queue position.
@@ -439,36 +431,11 @@ func (d *APIPowerTask) FromProto(p *flowv1.PowerTaskDetails) {
 		return
 	}
 
-	// Publish identities only after the complete recorded selection matches.
-	// Otherwise a malformed success could make a task appear to target fewer trays.
-	targets := []APIPowerTaskTargetGroup{}
-	nextTarget := 0
-	for _, group := range p.GetTargets().GetGroups() {
-		if len(group.GetComponentIds()) == 0 {
-			continue
-		}
-		componentType, known := ProtoToAPIRackComponentTypeName[group.GetType()]
-		if !known || group.GetType() == flowv1.ComponentType_COMPONENT_TYPE_UNKNOWN {
-			return
-		}
-		entry := APIPowerTaskTargetGroup{Type: componentType, ComponentIDs: []string{}}
-		for range group.GetComponentIds() {
-			if nextTarget >= len(external.Targets) {
-				return
-			}
-			target := external.Targets[nextTarget]
-			if target.GetType() != group.GetType() || target.GetId() == "" {
-				return
-			}
-			entry.ComponentIDs = append(entry.ComponentIDs, target.GetId())
-			nextTarget++
-		}
-		targets = append(targets, entry)
-	}
-	if nextTarget != len(external.Targets) {
+	groups, complete := taskTargetGroupsFromProto(p.GetTargets(), external.Targets)
+	if !complete {
 		return
 	}
-	d.RackID, d.Targets, d.TargetsError = &external.RackId, targets, nil
+	d.RackID, d.Targets, d.TargetsError = &external.RackId, groups, nil
 }
 
 // FromProto clears stale context. Nil input means the service didn't supply

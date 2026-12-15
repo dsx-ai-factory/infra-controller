@@ -217,6 +217,38 @@ mod tests {
         Ok(())
     }
 
+    #[crate::sqlx_test]
+    async fn concurrent_profile_discovery_reuses_the_committed_profile(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use db::measured_boot::profile::match_from_attrs_or_new;
+
+        let attrs = HashMap::from([
+            ("sys_vendor".into(), "same".into()),
+            ("product_name".into(), "same".into()),
+        ]);
+        let mut first = pool.txn_begin().await?;
+        let created = match_from_attrs_or_new(&mut first, &attrs).await?;
+        let first_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(first.as_mut())
+            .await?;
+
+        let mut second = pool.txn_begin().await?;
+        let reused = {
+            let lookup = match_from_attrs_or_new(&mut second, &attrs);
+            tokio::pin!(lookup);
+            tokio::select! {
+                result = &mut lookup => panic!("profile lookup finished before commit: {result:?}"),
+                _ = crate::tests::wait_for_blocked_query(&pool, first_pid, "pg_advisory_xact_lock") => {}
+            }
+            first.commit().await?;
+            lookup.await?
+        };
+        assert_eq!(reused.profile_id, created.profile_id);
+        second.commit().await?;
+        Ok(())
+    }
+
     // test_profile_matching creates a 5 profiles. one with
     // a completely different set of attributes, and four with
     // different (but overlapping) attributes, and then makes sure

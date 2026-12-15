@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use std::time::SystemTime;
+
 use async_trait::async_trait;
 use bmc_platform::{DriverOutcome, OpCx, PlatformError, Power};
 use nv_redfish::core::{ActionError, Bmc};
@@ -10,7 +12,7 @@ use nv_redfish::oem::nvidia::AuxPowerResetType;
 use nv_redfish::resource::ResetType;
 
 use crate::power::standard::StandardPower;
-use crate::power::support::RedfishPowerExt as _;
+use crate::power::support::{RedfishPowerExt as _, RestartLog, restart_logged_since};
 use crate::resources::RedfishResourcesExt as _;
 
 /// NVIDIA OpenBMC platforms cycle auxiliary power through the BMC chassis,
@@ -89,6 +91,51 @@ where
         reset_type: ResetType,
     ) -> Result<DriverOutcome, PlatformError> {
         OpenBmcPower.set(cx, reset_type).await
+    }
+}
+
+/// The event log message a GB200 BMC writes when the host warm reboots.
+const GBX00_RESTART_MESSAGES: &[&str] = &[
+    "The property ResetType was assigned the value 'ForceWarmReboot' due to modification by the service.",
+];
+
+/// NVIDIA GB200 and GB300 trays: OpenBMC power control, with the host's
+/// restarts recorded in the system's event log.
+pub(crate) struct Gbx00Power;
+
+#[async_trait]
+impl<B: Bmc> Power<B> for Gbx00Power
+where
+    B::Error: ActionError,
+{
+    fn standard(&self) -> &dyn Power<B> {
+        &StandardPower
+    }
+
+    async fn ac_power_cycle_supported(&self, cx: &OpCx<'_, B>) -> Result<bool, PlatformError> {
+        OpenBmcPower.ac_power_cycle_supported(cx).await
+    }
+
+    async fn set(
+        &self,
+        cx: &OpCx<'_, B>,
+        reset_type: ResetType,
+    ) -> Result<DriverOutcome, PlatformError> {
+        OpenBmcPower.set(cx, reset_type).await
+    }
+
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        restart_logged_since(
+            cx,
+            RestartLog::System("EventLog"),
+            GBX00_RESTART_MESSAGES,
+            since,
+        )
+        .await
     }
 }
 

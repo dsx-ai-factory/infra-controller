@@ -127,6 +127,9 @@ use crate::logging::service_health_metrics::{
 };
 use crate::machine_update_manager::MachineUpdateManager;
 use crate::measured_boot::metrics_collector::MeasuredBootMetricsCollector;
+use crate::mqtt_state_change_hook::attestation::{
+    AttestationPublisher, AttestationPublisherParams, MAX_PACKET_SIZE,
+};
 use crate::mqtt_state_change_hook::hook::MqttStateChangeHook;
 use crate::mqtt_state_change_hook::republisher::{
     ManagedHostStateRepublisher, ManagedHostStateRepublisherParams,
@@ -1112,6 +1115,16 @@ fn build_dpf_interfaces_and_services(
         carbide_config.dpu_config.num_of_vfs,
         intercept_bridging,
     );
+    // Opt-in: give every static VF a DHCP endpoint. Intercept topologies already chain DHCP on
+    // every selected VF, and Astra keeps its own fixed inventory.
+    let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs
+        && intercept_bridging.is_none()
+        && deployment_type != DpuDeploymentType::Bf4Astra
+    {
+        carbide_dpf::with_dhcp_on_all_static_vfs(interfaces)
+    } else {
+        interfaces
+    };
     let services = carbide_config
         .dpf
         .resolved_services_for(deployment, deployment_type);
@@ -1213,8 +1226,14 @@ fn build_dpf_init_config(
     })
 }
 
-/// Validates DPF startup before lazily constructing resources and reconciles the configured IPv4
-/// platform release before returning operations to callers.
+/// Validates DPF startup before lazily constructing resources and reconciles the configured
+/// service-VPC platform release before returning operations to callers.
+///
+/// # Arguments
+/// * `carbide_config` - Site configuration used for DPF validation and explicit family management.
+/// * `platform_helm_version` - Packaged DHCP chart version required for explicit family management.
+/// * `resource_initialization` - Future awaited after validation when DPF is enabled to create
+///   resources.
 async fn initialize_dpf_sdk(
     carbide_config: &CarbideConfig,
     platform_helm_version: &str,
@@ -1236,27 +1255,22 @@ async fn initialize_dpf_sdk(
         return Ok(None);
     }
 
-    let platform_service_vpc_ipv4 = crate::dpf_services::platform_service_vpc_ipv4(
+    let platform_service_vpc = crate::dpf_services::platform_service_vpc(
         &carbide_config.dpf.resolved_mandatory_services().dhcp_server,
         platform_helm_version,
     )
-    .map_err(|error| {
-        eyre::eyre!("invalid IPv4 service-VPC platform release configuration: {error}")
-    })?;
+    .map_err(|error| eyre::eyre!("invalid service-VPC platform release configuration: {error}"))?;
 
     let dpf_sdk = resource_initialization.await?;
 
     // Omission must leave a stable release from an earlier configuration untouched, while any
     // explicitly configured release must reconcile before callers receive DPF operations.
-    if let Some(platform_service) = platform_service_vpc_ipv4.as_ref() {
-        crate::dpf_services::reconcile_platform_service_vpc_ipv4(
-            dpf_sdk.as_ref(),
-            platform_service,
-        )
-        .await
-        .map_err(|error| {
-            eyre::eyre!("failed to reconcile the IPv4 service-VPC platform release: {error}")
-        })?;
+    if let Some(platform_service) = platform_service_vpc.as_ref() {
+        crate::dpf_services::reconcile_platform_service_vpc(dpf_sdk.as_ref(), platform_service)
+            .await
+            .map_err(|error| {
+                eyre::eyre!("failed to reconcile the service-VPC platform release: {error}")
+            })?;
     }
 
     Ok(Some(dpf_sdk))
@@ -1929,6 +1943,31 @@ async fn initialize_and_start_controllers<'a>(
         txn.commit().await?;
     }
 
+    // A replica that writes attestation results, or a force-delete, can
+    // deadlock with this check. Postgres rolls it back, so it is retried with
+    // a 50, 100, 200, then 400 ms backoff.
+    const MAX_SPDM_STARTUP_ATTEMPTS: u32 = 5;
+    for attempt in 0..MAX_SPDM_STARTUP_ATTEMPTS {
+        match spdm_startup_check(db_pool, carbide_config.spdm.enabled).await {
+            Ok(()) => break,
+            Err(error)
+                if error.is_retryable_transaction_error()
+                    && attempt + 1 < MAX_SPDM_STARTUP_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(50u64 << attempt);
+                tracing::warn!(
+                    attempt_number = attempt + 1,
+                    retry_delay_milliseconds = delay.as_millis(),
+                    pg_sqlstate = error.pg_sqlstate().as_deref().unwrap_or("unknown"),
+                    error = %error,
+                    "SPDM startup check transaction conflict; retrying",
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     if let Some(domain_name) = &carbide_config.initial_domain_name
         && db_init::create_initial_domain(db_pool.clone(), domain_name).await?
     {
@@ -2083,8 +2122,9 @@ async fn initialize_and_start_controllers<'a>(
             && config.enabled
         {
             let options = {
-                let defaults =
-                    mqttea::client::ClientOptions::default().with_qos(mqttea::QoS::AtMostOnce);
+                let defaults = mqttea::client::ClientOptions::default()
+                    .with_qos(mqttea::QoS::AtMostOnce)
+                    .with_max_packet_size(MAX_PACKET_SIZE);
 
                 if let Some(provider) = crate::auth::mqtt_auth::build_credentials_provider(
                     &config.auth,
@@ -2157,6 +2197,19 @@ async fn initialize_and_start_controllers<'a>(
                     publish_timeout: config.publish_timeout,
                     config: config.periodic_state_republish.clone(),
                     host_health_config: carbide_config.host_health,
+                },
+            )
+            .start(join_set, cancel_token.clone())?;
+
+            AttestationPublisher::new(
+                client.clone(),
+                AttestationPublisherParams {
+                    instrumentation: api_service.instrumentation.clone(),
+                    db_pool: db_pool.clone(),
+                    work_lock_manager_handle: work_lock_manager_handle.clone(),
+                    topic_prefix: config.topic_prefix.clone(),
+                    publish_timeout: config.publish_timeout,
+                    republish: config.periodic_state_republish.clone(),
                 },
             )
             .start(join_set, cancel_token.clone())?;
@@ -2404,6 +2457,7 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(
             NetworkSegmentStateHandlerServices {
+                instrumentation: api_service.instrumentation.clone(),
                 db_pool: db_pool.clone(),
                 resource_pool_registry: Arc::new(api_service.resource_pool_registry.clone()),
             }
@@ -2633,6 +2687,19 @@ async fn initialize_and_start_controllers<'a>(
         .build_and_spawn(join_set, cancel_token.clone())
         .expect("Unable to build RackStateController");
 
+    if carbide_config.managed_domain {
+        join_set
+            .build_task()
+            .name("nvlink_domain_default_reconciler")
+            .spawn(carbide_nvlink_domain_controller::reconcile_default_domains(
+                db_pool.clone(),
+                carbide_config
+                    .nvlink_domain_state_controller
+                    .controller
+                    .iteration_time,
+                cancel_token.clone(),
+            ))?;
+    }
     StateController::<NvLinkDomainStateControllerIO>::builder()
         .database(
             db_pool.clone(),
@@ -2677,6 +2744,18 @@ async fn initialize_and_start_controllers<'a>(
                     db::credential_rotation::CredentialRotationType::Bmc,
                 ),
                 bmc_rotation_enabled: carbide_config.bmc_rotation_enabled,
+                // Probe only where the site enabled switch reachability checks.
+                nvos_prober: match carbide_config
+                    .nvlink_config
+                    .as_ref()
+                    .filter(|config| config.switch_reachability_enabled())
+                {
+                    Some(config) => Arc::new(carbide_switch_controller::context::TcpNvosProber {
+                        port: config.switch_reachability.nvos_port,
+                        timeout: config.switch_reachability.probe_timeout,
+                    }),
+                    None => Arc::new(carbide_switch_controller::context::SkipNvosProbe),
+                },
             }
             .into(),
         )
@@ -2884,6 +2963,35 @@ async fn initialize_and_start_controllers<'a>(
     Ok(())
 }
 
+/// With SPDM off, clears the site's attestation state; with SPDM on, records
+/// `SpdmEnabled` for machines whose last message is `SpdmDisabled`.
+async fn spdm_startup_check(
+    db_pool: &sqlx::PgPool,
+    spdm_enabled: bool,
+) -> Result<(), CarbideError> {
+    let mut txn = db_pool.txn_begin().await?;
+    if !spdm_enabled {
+        let machine_ids = db::attestation::health::clear_when_spdm_disabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
+            );
+        }
+    } else {
+        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Recorded attestation messages because SPDM is enabled again",
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2906,6 +3014,50 @@ mod tests {
         InitialObjectsConfig, VmaasConfig, default_hbn_bridge,
     };
     use crate::cfg::load::parse_carbide_config;
+
+    #[test]
+    fn dpf_dhcp_on_all_static_vfs_extends_only_opted_in_static_inventories() {
+        use carbide_dpf::types::DHCP_SERVER_SERVICE_NAME;
+
+        let dhcp_vfs =
+            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition]| {
+                interfaces
+                    .iter()
+                    .filter(|interface| {
+                        interface.name.starts_with("pf0vf")
+                            && interface
+                                .chained_svc_if
+                                .iter()
+                                .flatten()
+                                .any(|(service, _)| service == DHCP_SERVER_SERVICE_NAME)
+                    })
+                    .count()
+            };
+
+        // Omitted and false keep the legacy VF0-VF7 DHCP subset; true covers VF0-VF13.
+        for (input, expected) in [
+            ("", 8),
+            ("dhcp_on_all_static_vfs = false", 8),
+            ("dhcp_on_all_static_vfs = true", 14),
+        ] {
+            let mut config = crate::test_support::default_config::get();
+            config.dpf = toml::from_str(input).unwrap();
+            for deployment_type in [DpuDeploymentType::Bf3, DpuDeploymentType::Bf4Generic] {
+                let (interfaces, _) = build_dpf_interfaces_and_services(
+                    &config,
+                    &config.dpf.deployments.bf3,
+                    deployment_type,
+                    ServiceVpcSlots::default(),
+                    None,
+                );
+                assert_eq!(
+                    dhcp_vfs(&interfaces),
+                    expected,
+                    "{input} {deployment_type:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn dpf_multi_cluster_support_reaches_all_helm_templates() {
@@ -3124,8 +3276,10 @@ mod tests {
         .as_object()
         .cloned();
 
-        // Return an error if polled so the future exposes unwanted DPF resource construction.
+        // Record polling separately so an early return cannot hide unwanted resource construction.
+        let mut resources_polled = false;
         let resource_initialization = async {
+            resources_polled = true;
             Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
                 "DPF resource construction sentinel"
             ))
@@ -3138,6 +3292,7 @@ mod tests {
 
         // Disabled startup returns no operations without touching the resource future.
         assert!(initialized_dpf_sdk.is_none());
+        assert!(!resources_polled);
     }
 
     /// Verifies DPF startup validates platform management before resource initialization because
@@ -3157,8 +3312,10 @@ mod tests {
         .as_object()
         .cloned();
 
-        // Fail if startup polls resource construction before validating the platform control.
+        // Record polling so validation must stop startup before resource construction runs.
+        let mut resources_polled = false;
         let resource_initialization = async {
+            resources_polled = true;
             Err::<Arc<dyn DpfOperations>, eyre::Report>(eyre::eyre!(
                 "DPF resource construction sentinel"
             ))
@@ -3169,7 +3326,8 @@ mod tests {
             .await
             .expect_err("malformed platform management must stop DPF initialization");
 
-        // This diagnostic proves platform validation won before the sentinel future was polled.
+        // The diagnostic and untouched future prove validation stopped resource construction.
+        assert!(!resources_polled);
         let message = error.to_string();
         assert!(
             message.contains("serviceVpcNetworks.ipv4.enabled must be a Boolean"),
@@ -3227,8 +3385,8 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .returning(|_| Ok(None));
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .returning(|_, _| Ok(None));
         dpf_sdk
             .expect_create_dpu_service()
             .times(1)
@@ -3279,7 +3437,7 @@ mod tests {
         .cloned();
 
         // Model an owned stable release whose IPv4 NAD remains enabled from an earlier startup.
-        let desired = crate::dpf_services::platform_service_vpc_ipv4(
+        let desired = crate::dpf_services::platform_service_vpc(
             &config.dpf.resolved_mandatory_services().dhcp_server,
             "test-platform-version",
         )
@@ -3304,14 +3462,14 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .return_once(move |_| Ok(Some(previously_enabled)));
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .return_once(move |_, _| Ok(Some(previously_enabled)));
         dpf_sdk.expect_create_dpu_service().times(0);
         dpf_sdk
             .expect_patch_dpu_service()
             .times(1)
-            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .return_once(move |_, _| Ok(reconciled));
+            .withf(|name, _, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .return_once(move |_, _, _| Ok(reconciled));
         dpf_sdk.expect_delete_dpu_service().times(0);
         let dpf_sdk = Arc::new(dpf_sdk) as Arc<dyn DpfOperations>;
 
@@ -3349,8 +3507,8 @@ mod tests {
         dpf_sdk
             .expect_get_dpu_service()
             .times(1)
-            .withf(|name| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
-            .returning(|_| {
+            .withf(|name, _| name == crate::dpf_services::PLATFORM_SERVICE_VPC_NAME)
+            .returning(|_, _| {
                 Err(DpfError::InvalidState(
                     "injected platform reconciliation failure".to_string(),
                 ))
@@ -3369,7 +3527,7 @@ mod tests {
         // Preserve both startup reconciliation context and the injected DPF error in the diagnostic.
         let message = error.to_string();
         assert!(
-            message.contains("failed to reconcile the IPv4 service-VPC platform release"),
+            message.contains("failed to reconcile the service-VPC platform release"),
             "{message}"
         );
         assert!(

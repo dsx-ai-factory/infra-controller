@@ -10,7 +10,7 @@ nico-admin-cli-domain-create - Create a Domain
 
 ```text
 nico-admin-cli domain create [--default-ttl]
-[--extended] [--sort-by] [-h|--help] <NAME>
+[-h|--help] <NAME>
 ```
 
 ## DESCRIPTION
@@ -21,33 +21,12 @@ On success, JSON mode prints the created domain as pretty JSON. Other
 output modes print labelled fields: ID, NAME, DEFAULT TTL, CREATED,
 UPDATED, and DELETED.
 
-The inherited --extended and --sort-by options have no effect on this
-command.
-
 ## OPTIONS
 
 `--default-ttl <SECONDS>`
 
 Default TTL for the zone's records, 30 to 86400 seconds. Omit for the
 site default
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

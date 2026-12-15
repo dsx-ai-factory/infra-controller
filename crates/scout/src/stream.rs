@@ -24,6 +24,7 @@ use rpc::forge::ScoutStreamApiBoundMessage;
 use rpc::protos::forge::{scout_stream_api_bound_message, scout_stream_scout_bound_message};
 use rpc::protos::mlx_device as mlx_device_pb;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::cfg::Options;
 use crate::metrics::{ScoutStreamConnection, ScoutStreamReconnect, ScoutStreamResponseDropped};
@@ -50,46 +51,52 @@ enum ScoutStreamError {
     ClientError(String),
 }
 
-// start_scout_stream spawns a background task that manages the streaming
-// gRPC connection to carbide-api for scout stream operations.
-pub(super) fn start_scout_stream(
+/// Runs ScoutStream until its Scout service is cancelled.
+pub(super) async fn run(
     machine_id: MachineId,
-    options: &Options,
+    options: Options,
+    reconnect_interval: Duration,
     instrumentation: Instrumentation,
-) -> tokio::task::JoinHandle<()> {
-    let options = options.clone();
-    tokio::spawn(async move {
-        loop {
-            tracing::info!(
-                api_endpoint = %options.api,
-                %machine_id,
-                "scout stream starting",
-            );
+    cancellation: CancellationToken,
+) {
+    while !cancellation.is_cancelled() {
+        tracing::info!(
+            api_endpoint = %options.api,
+            %machine_id,
+            "scout stream starting",
+        );
 
-            match run_scout_stream_loop(machine_id, &options, &instrumentation).await {
-                Ok(_) => {
-                    tracing::info!(
-                        api_endpoint = %options.api,
-                        %machine_id,
-                        "scout stream closed",
-                    );
-                }
-                Err(e) => {
-                    tracing::error!(
-                        api_endpoint = %options.api,
-                        %machine_id,
-                        error = %e,
-                        "scout stream error",
-                    );
-                }
-            }
-            instrumentation.emit(ScoutStreamReconnect {
-                api_endpoint: options.api.clone(),
-                machine_id,
-            });
-            tokio::time::sleep(Duration::from_secs(10)).await;
+        let result =
+            run_scout_stream_loop(machine_id, &options, &instrumentation, &cancellation).await;
+        if cancellation.is_cancelled() {
+            return;
         }
-    })
+        match result {
+            Ok(_) => {
+                tracing::info!(
+                    api_endpoint = %options.api,
+                    %machine_id,
+                    "scout stream closed",
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    api_endpoint = %options.api,
+                    %machine_id,
+                    error = %e,
+                    "scout stream error",
+                );
+            }
+        }
+        instrumentation.emit(ScoutStreamReconnect {
+            api_endpoint: options.api.clone(),
+            machine_id,
+        });
+        tokio::select! {
+            () = cancellation.cancelled() => return,
+            () = tokio::time::sleep(reconnect_interval) => {}
+        }
+    }
 }
 
 // run_scout_stream_loop establishes the scout stream connection,
@@ -98,8 +105,15 @@ async fn run_scout_stream_loop(
     machine_id: MachineId,
     options: &Options,
     instrumentation: &Instrumentation,
+    cancellation: &CancellationToken,
 ) -> Result<(), ScoutStreamError> {
-    let mut client = client::create_forge_client(options).await.map_err(|e| {
+    let Some(client) = cancellation
+        .run_until_cancelled(client::create_forge_client(options))
+        .await
+    else {
+        return Ok(());
+    };
+    let mut client = client.map_err(|e| {
         instrumentation.emit(ScoutStreamConnection {
             outcome: Outcome::Error,
         });
@@ -126,9 +140,13 @@ async fn run_scout_stream_loop(
     })?;
 
     // Now create the response handler.
-    let mut response_stream = client
-        .scout_stream(request_stream)
+    let Some(response) = cancellation
+        .run_until_cancelled(client.scout_stream(request_stream))
         .await
+    else {
+        return Ok(());
+    };
+    let mut response_stream = response
         .map_err(|e| {
             instrumentation.emit(ScoutStreamConnection {
                 outcome: Outcome::Error,
@@ -148,7 +166,15 @@ async fn run_scout_stream_loop(
     );
 
     // ...and start processing streaming updates.
-    while let Some(response) = response_stream.message().await? {
+    loop {
+        let response = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(()),
+            response = response_stream.message() => response?,
+        };
+        let Some(response) = response else {
+            return Err(ScoutStreamError::ConnectionLost);
+        };
         if let Some(request) = response.payload {
             // In the current model, an incoming message must have a flow_uuid associated
             // with it. If it doesn't, reject the message.
@@ -171,19 +197,20 @@ async fn run_scout_stream_loop(
                 instrumentation,
             );
 
-            // And then send the response back to carbide-api.
-            if let Err(e) = tx.send(payload).await {
+            // The hardware command has finished. A blocked reply must not delay shutdown.
+            let Some(sent) = cancellation.run_until_cancelled(tx.send(payload)).await else {
+                return Ok(());
+            };
+            if let Err(e) = sent {
                 instrumentation.emit(ScoutStreamResponseDropped {
                     api_endpoint: options.api.clone(),
                     machine_id,
                     error: e.to_string(),
                 });
-                break;
+                return Err(ScoutStreamError::ConnectionLost);
             }
         }
     }
-
-    Err(ScoutStreamError::ConnectionLost)
 }
 
 // handle_scout_stream_api_bound_message routes incoming oneof-based requests
@@ -438,6 +465,142 @@ mod tests {
 
     const CHILD_DIRECTORY: &str = "SCOUT_STREAM_CLAIM_TEST_DIRECTORY";
     const CHILD_TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[tokio::test]
+    async fn cancellation_stops_an_idle_connection() {
+        use std::sync::Arc;
+
+        use axum::body::Body;
+        use axum::http::Response;
+        use axum::routing::post;
+        use clap::Parser;
+        use futures_util::{StreamExt, stream};
+        use rcgen::{CertificateParams, KeyPair, SanType};
+        use rpc::forge::ScoutStreamScoutBoundMessage;
+        use tokio::sync::Notify;
+        use tokio_stream::wrappers::TcpListenerStream;
+        use tonic::codegen::{BoxFuture, BoxStream};
+        use tonic::transport::{Identity, Server, ServerTlsConfig};
+
+        struct Core(Arc<Notify>);
+        impl tonic::server::StreamingService<ScoutStreamApiBoundMessage> for Core {
+            type Response = ScoutStreamScoutBoundMessage;
+            type ResponseStream = BoxStream<Self::Response>;
+            type Future = BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+
+            fn call(
+                &mut self,
+                request: tonic::Request<tonic::Streaming<ScoutStreamApiBoundMessage>>,
+            ) -> Self::Future {
+                let ping_received = self.0.clone();
+                let mut requests = request.into_inner();
+                Box::pin(async move {
+                    tokio::spawn(async move {
+                        assert!(matches!(
+                            requests.message().await.unwrap().unwrap().payload,
+                            Some(scout_stream_api_bound_message::Payload::Init(_))
+                        ));
+                        assert!(matches!(requests.message().await.unwrap().unwrap().payload,
+                            Some(scout_stream_api_bound_message::Payload::ScoutStreamAgentPingResponse(_))));
+                        ping_received.notify_one();
+                    });
+                    let ping = ScoutStreamScoutBoundMessage::new_flow(
+                        scout_stream_scout_bound_message::Payload::ScoutStreamAgentPingRequest(
+                            Default::default(),
+                        ),
+                    );
+                    let idle: Self::ResponseStream =
+                        Box::pin(stream::iter([Ok(ping)]).chain(stream::pending()));
+                    Ok(tonic::Response::new(idle))
+                })
+            }
+        }
+
+        let ping_received = Arc::new(Notify::new());
+        let routes = axum::Router::new()
+            .route(
+                rpc::service_path!("Version"),
+                post(|| async {
+                    Response::builder()
+                        .header("content-type", "application/grpc")
+                        .header("grpc-status", "0")
+                        .body(Body::from([0; 5].as_slice()))
+                        .unwrap()
+                }),
+            )
+            .route(
+                rpc::service_path!("ScoutStream"),
+                post({
+                    let ping_received = ping_received.clone();
+                    move |request| {
+                        let core = Core(ping_received.clone());
+                        async move {
+                            tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                                .streaming(core, request)
+                                .await
+                                .map(Body::new)
+                        }
+                    }
+                }),
+            );
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.subject_alt_names.push(SanType::URI(
+            "spiffe://test/machine/scout".try_into().unwrap(),
+        ));
+        let cert = params.self_signed(&key).unwrap().pem();
+        let key = key.serialize_pem();
+        let directory = tempfile::tempdir().unwrap();
+        let cert_path = directory.path().join("cert.pem");
+        let key_path = directory.path().join("key.pem");
+        fs::write(&cert_path, &cert).unwrap();
+        fs::write(&key_path, &key).unwrap();
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!(
+            "--api=https://localhost:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let server = tokio::spawn(
+            Server::builder()
+                .tls_config(ServerTlsConfig::new().identity(Identity::from_pem(cert, key)))
+                .unwrap()
+                .add_routes(routes.into())
+                .serve_with_incoming(TcpListenerStream::new(listener)),
+        );
+        let cancellation = CancellationToken::new();
+        let scout = tokio::spawn(run(
+            "fm100ht038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg"
+                .parse()
+                .unwrap(),
+            Options::parse_from([
+                "forge-scout",
+                &api,
+                "--root-ca",
+                cert_path.to_str().unwrap(),
+                "--client-cert",
+                cert_path.to_str().unwrap(),
+                "--client-key",
+                key_path.to_str().unwrap(),
+            ]),
+            Duration::from_secs(30),
+            Instrumentation::noop(),
+            cancellation.clone(),
+        ));
+
+        timeout(CHILD_TIMEOUT, ping_received.notified())
+            .await
+            .expect("Scout answered a ping");
+        cancellation.cancel();
+        timeout(CHILD_TIMEOUT, scout)
+            .await
+            .expect("Scout stops while Core keeps the stream open")
+            .unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     /// Give each exact test its own environment and private claim directory.
     /// The parent checks the child result; only the child runs the test body.

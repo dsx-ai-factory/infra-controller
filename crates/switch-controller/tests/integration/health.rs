@@ -77,6 +77,7 @@ async fn switch_health_history(
             switch_ids: vec![id],
             start_time: None,
             end_time: None,
+            ..Default::default()
         }))
         .await
         .unwrap()

@@ -177,7 +177,7 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	}
 	var err error
 	// Initialize client for publish namespace
-	tLogger := logur.LoggerToKV(zlogadapter.New(zerolog.New(os.Stderr)))
+	tLogger := logur.LoggerToKV(zlogadapter.New(zerolog.New(os.Stderr).With().Timestamp().Logger()))
 
 	host := ManagerAccess.Conf.EB.Temporal.Host
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {

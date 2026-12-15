@@ -20,19 +20,19 @@ import (
 )
 
 type APIExpectedRackGroupMember struct {
-	// CartridgeIndex is required in requests; legacy responses may contain null.
-	CartridgeIndex *uint32 `json:"cartridgeIndex"`
-	Type           string  `json:"type"`
-	Manufacturer   string  `json:"manufacturer"`
-	ID             string  `json:"id"`
+	// Position is the rack-unit (U) position, or nil when unknown.
+	Position     *uint32 `json:"position"`
+	Type         string  `json:"type"`
+	Manufacturer string  `json:"manufacturer"`
+	ID           string  `json:"id"`
 }
 
 func (member APIExpectedRackGroupMember) ToDBModel() cdbm.ExpectedRackGroupMember {
-	return cdbm.ExpectedRackGroupMember{Type: cdbm.ExpectedRackGroupMemberType(member.Type), Manufacturer: member.Manufacturer, ID: member.ID, CartridgeIndex: member.CartridgeIndex}
+	return cdbm.ExpectedRackGroupMember{Type: cdbm.ExpectedRackGroupMemberType(member.Type), Manufacturer: member.Manufacturer, ID: member.ID, Position: member.Position}
 }
 
 func (member *APIExpectedRackGroupMember) FromDBModel(value cdbm.ExpectedRackGroupMember) {
-	*member = APIExpectedRackGroupMember{Type: string(value.Type), Manufacturer: value.Manufacturer, ID: value.ID, CartridgeIndex: value.CartridgeIndex}
+	*member = APIExpectedRackGroupMember{Type: string(value.Type), Manufacturer: value.Manufacturer, ID: value.ID, Position: value.Position}
 }
 
 type APIExpectedRackGroupRack struct {
@@ -61,11 +61,6 @@ func (rack *APIExpectedRackGroupRack) FromDBModel(value cdbm.ExpectedRackGroupRa
 func (group APIExpectedRackGroup) validateRacks(_ interface{}) error {
 	dbModel := cdbm.ExpectedRackGroup{Racks: make([]cdbm.ExpectedRackGroupRack, 0, len(group.Racks))}
 	for _, rack := range group.Racks {
-		for _, member := range rack.Members {
-			if member.CartridgeIndex == nil {
-				return errors.New("member cartridgeIndex is required")
-			}
-		}
 		dbModel.Racks = append(dbModel.Racks, rack.ToDBModel())
 	}
 	return dbModel.Validate()
@@ -225,7 +220,7 @@ type APIExpectedRackGroup struct {
 	// SiteID is the ID of the Site this rack group belongs to.
 	SiteID uuid.UUID `json:"siteId"`
 	// Site is the site information
-	Site *APISite `json:"site"`
+	Site *APISiteSummary `json:"site,omitempty"`
 	// RackGroupID is the operator-supplied identifier for the rack group.
 	RackGroupID string `json:"rackGroupId"`
 	// Topology is the externally declared group-level topology identifier.
@@ -273,8 +268,7 @@ func NewAPIExpectedRackGroup(dbModel *cdbm.ExpectedRackGroup) *APIExpectedRackGr
 		apier.Racks = append(apier.Racks, rack)
 	}
 	if dbModel.Site != nil {
-		site := NewAPISite(*dbModel.Site, []cdbm.StatusDetail{}, nil)
-		apier.Site = &site
+		apier.Site = NewAPISiteSummary(dbModel.Site)
 	}
 
 	return apier

@@ -60,6 +60,8 @@ pub(super) struct HostReconciler {
     resource_pool_registry: ResourcePoolRegistry,
     common_pools: Arc<CommonPools>,
     pub(super) preparation_cancel_token: CancellationToken,
+    #[cfg(feature = "test-support")]
+    pub(super) predicted_host_admission_requested: tokio::sync::Notify,
 }
 
 impl db::TransactionVending for HostReconciler {
@@ -88,6 +90,8 @@ impl HostReconciler {
             resource_pool_registry,
             common_pools,
             preparation_cancel_token: CancellationToken::new(),
+            #[cfg(feature = "test-support")]
+            predicted_host_admission_requested: tokio::sync::Notify::new(),
         }
     }
 
@@ -211,7 +215,7 @@ impl HostReconciler {
         let mac_addresses = report.host_mac_addresses_for_predicted_machine(machine_data);
         let declared_primary = machine_data.and_then(|data| data.declared_primary_mac());
 
-        let mut _admin_admission = None;
+        let _admin_admission;
         let mut txn = self.txn_begin().await?;
         let (machine_id, predicted_id): (HostMachineId, _) =
             match find_zero_dpu_host(txn.as_pgconn(), bmc_interface.mac_address, &mac_addresses)
@@ -228,7 +232,9 @@ impl HostReconciler {
             // Release the read transaction before waiting for admission so the
             // queue cannot occupy pool connections. Revalidate after the wait.
             txn.rollback().await?;
-            _admin_admission = Some(db::machine_interface::admin_lock_admission().await);
+            #[cfg(feature = "test-support")]
+            self.predicted_host_admission_requested.notify_one();
+            _admin_admission = db::machine_interface::admin_lock_admission().await;
             txn = self.txn_begin().await?;
             if !matches!(
                 find_zero_dpu_host(txn.as_pgconn(), bmc_interface.mac_address, &mac_addresses)
@@ -298,6 +304,7 @@ impl HostReconciler {
                     self.instrumentation.clone(),
                 ),
                 PreparedDpuAsn::prepare(
+                    &self.instrumentation,
                     &self.database_connection,
                     &self.resource_pool_registry,
                     &self.common_pools,

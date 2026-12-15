@@ -21,13 +21,14 @@
 //! for this BMC; callers never see drivers or operation contexts.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use bmc_drivers::CatalogError;
 use bmc_platform::{
     Accounts, Attestation, Bios, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, Capability, ClassifyBmcError,
     Console, ConsoleSpec, ConsoleStatus, Dpu, DpuStatus, DriverOutcome, EvidenceProgress, Firmware,
-    FirmwareUpload, HostPrivilegeLevel, Lockdown, LockdownDesiredState, LockdownScope,
+    FirmwareUpload, HostPrivilegeLevel, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope,
     LockdownStatus, ManagerSettings, ManagerSettingsStatus, NicMode, OperationReference,
     PlatformError, Power, RshimState, SecureBoot, SecureBootStatus, Storage, SuperNic, TimeStatus,
 };
@@ -40,7 +41,6 @@ use nv_redfish::schema::computer_system::BootUpdate;
 use nv_redfish::schema::manager_account::ManagerAccount;
 use nv_redfish::schema::secure_boot::SecureBootUpdate;
 use nv_redfish::schema::software_inventory::SoftwareInventory;
-use nv_redfish::schema::update_service::UpdateServiceSimpleUpdateAction;
 
 use crate::ConnectedBmc;
 use crate::observe::{driver_unavailable, observe};
@@ -87,7 +87,9 @@ where
     ) -> Result<BoundDriver<'a, D, B>, CatalogError> {
         driver
             .map(|driver| BoundDriver { driver, bmc: self })
-            .inspect_err(|error| driver_unavailable(self.endpoint(), capability, error))
+            .inspect_err(|error| {
+                driver_unavailable(&self.instrumentation, self.endpoint(), capability, error)
+            })
     }
 }
 
@@ -191,6 +193,7 @@ capability_operations!(bios: Bios {
     fn clear_uefi_password(&self, current_password: &str) -> DriverOutcome => [current_password];
     fn clear_tpm(&self) -> DriverOutcome;
     fn infinite_boot_enabled(&self) -> Option<bool>;
+    fn enable_infinite_boot(&self) -> DriverOutcome;
 });
 
 capability_operations!(bmc_control: BmcControl {
@@ -229,7 +232,7 @@ capability_operations!(dpu: Dpu {
 capability_operations!(firmware: Firmware {
     fn inventory(&self) -> Vec<Arc<SoftwareInventory>>;
     fn multipart_update(&self, upload: FirmwareUpload) -> DriverOutcome;
-    fn simple_update(&self, request: &UpdateServiceSimpleUpdateAction) -> DriverOutcome;
+    fn simple_update(&self, update: &ImageUpdate) -> DriverOutcome;
 });
 
 capability_operations!(lockdown: Lockdown {
@@ -243,6 +246,7 @@ capability_operations!(power: Power {
     fn ac_power_cycle_supported(&self) -> bool;
     fn set(&self, reset_type: ResetType) -> DriverOutcome;
     fn chassis_reset(&self, chassis_id: &str, reset_type: ResetType) -> DriverOutcome;
+    fn restarted_since(&self, since: SystemTime) -> Option<SystemTime>;
 });
 
 capability_operations!(secure_boot: SecureBoot {

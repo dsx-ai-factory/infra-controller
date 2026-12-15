@@ -75,6 +75,8 @@ pub(crate) enum FirmwareUpdateTarget {
     Host,
     /// DPU NIC firmware, applied through DPU reprovisioning.
     DpuNic,
+    /// Selected NIC firmware, applied during initial host preparation.
+    Nic,
     /// SuperNIC firmware, applied through the DPA scout flow.
     SuperNic,
 }
@@ -90,10 +92,10 @@ pub(crate) enum FirmwareUpdatePhase {
 /// A firmware update reached a phase. For the `host` target both phases
 /// fire, so the started-to-completed gap is the in-flight backlog: a started
 /// series that moves while completed stays flat points at updates that never
-/// finish. The `dpu_nic` and `super_nic` targets emit `started` only --
+/// finish. The `nic`, `dpu_nic` and `super_nic` targets emit `started` only --
 /// completion shows in their own state flows -- and a SuperNIC re-counts one
-/// `started` per scout pass while a device stays mismatched, since each pass
-/// issues a real apply command. Host starts and completions emit only after
+/// `started` for each committed Scout handout of an apply command while a
+/// device stays mismatched. Host starts and completions emit only after
 /// the transaction that records the request or clears its markers commits.
 /// A crash between commit and emit can lose that count; these events are not
 /// durably queued or replayed.
@@ -113,13 +115,14 @@ pub(crate) struct FirmwareUpdateProgress {
     #[label]
     pub(crate) phase: FirmwareUpdatePhase,
     /// The host being reprovisioned (Host), the host whose DPUs update
-    /// (DpuNic), or the machine holding the device (SuperNic).
+    /// (DpuNic), the host ingesting selected NIC firmware (Nic), or the machine
+    /// holding the device (SuperNic).
     #[context]
     pub(crate) machine_id: HostMachineId,
     /// What the site knows beyond the machine id: the DPU list with firmware
     /// versions for DpuNic, the device identity and observed/expected
     /// versions for SuperNic. For Host it is empty on automatic starts and
-    /// names the initiator on operator-initiated ones.
+    /// names the initiator on operator-initiated ones. Initial Nic starts leave it empty.
     #[context]
     pub(crate) detail: String,
 }

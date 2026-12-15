@@ -2270,7 +2270,10 @@ async fn load_dpu_reprovisioning_snapshot(
 /// segment locks open across the DPF Kubernetes read. This prevents Site
 /// Explorer from changing attachments between the authorizing snapshot and
 /// the request writes.
-#[allow(txn_held_across_await)]
+#[allow(
+    txn_held_across_await,
+    reason = "Set and Clear hold admin segment locks across the DPF Kubernetes read to prevent concurrent attachment changes"
+)]
 pub(crate) async fn trigger_dpu_reprovisioning(
     api: &Api,
     request: tonic::Request<rpc::DpuReprovisioningRequest>,

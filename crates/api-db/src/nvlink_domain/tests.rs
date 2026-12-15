@@ -12,13 +12,13 @@ async fn inventory(pool: &sqlx::PgPool) -> NvLinkDomain {
     sqlx::raw_sql(
         r#"INSERT INTO expected_rack_groups (rack_group_id, topology, racks)
         VALUES ('group', 'topology', '[{"rack_id":"rack","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","cartridge_index":0},
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-2","cartridge_index":1},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-2","cartridge_index":1}]},
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch","position":0},
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-2","position":1},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-2","position":1}]},
         {"rack_id":"rack-2","members":[
-        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-3","cartridge_index":0},
-        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-3","cartridge_index":0}]}]');"#,
+        {"type":"Compute","manufacturer":"NVIDIA","id":"compute-3","position":0},
+        {"type":"Switch","manufacturer":"NVIDIA","id":"switch-3","position":0}]}]');"#,
     )
     .execute(pool)
     .await
@@ -286,7 +286,7 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
         "DROP TABLE nvlink_domain_members, nvlink_domains,
         nvlink_domain_controller_iteration_ids, nvlink_domain_controller_queued_objects,
         nvlink_domain_state_history;
-        DROP FUNCTION nvlink_domain_state_history_keep_limit();",
+        DROP FUNCTION nvlink_domain_state_history_keep_limit(), set_nvlink_domain_updated();",
     )
     .execute(&pool)
     .await
@@ -337,6 +337,39 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
     .execute(&pool)
     .await
     .unwrap();
+    let historical = NvLinkDomain {
+        id: Uuid::new_v4(),
+        members: vec![],
+        ..domain.clone()
+    };
+    let mut txn = pool.txn_begin().await.unwrap();
+    lifecycle::create(&mut txn, &historical).await.unwrap();
+    txn.commit().await.unwrap();
+
+    sqlx::raw_sql(include_str!(
+        "../../migrations/20261207091500_nvlink_domain_timestamps.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unknown: bool = sqlx::query_scalar(
+        "SELECT created IS NULL AND updated IS NULL FROM nvlink_domains WHERE id=$1",
+    )
+    .bind(domain.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(unknown);
+    let backfilled: bool = sqlx::query_scalar(
+        "SELECT d.created = h.timestamp AND d.updated IS NULL
+         FROM nvlink_domains d JOIN nvlink_domain_state_history h ON h.object_id=d.id::text
+         WHERE d.id=$1",
+    )
+    .bind(historical.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(backfilled);
     let [record]: [_; 1] = find_by_ids(&pool, &[domain.id])
         .await
         .unwrap()
@@ -344,4 +377,32 @@ async fn migration_preserves_existing_inventory(pool: sqlx::PgPool) {
         .unwrap();
     assert_eq!(record.domain, domain);
     assert!(record.controller_state.is_none());
+}
+
+#[crate::sqlx_test]
+async fn domain_timestamps_track_row_writes(pool: sqlx::PgPool) {
+    let domain = inventory(&pool).await;
+    let mut txn = pool.txn_begin().await.unwrap();
+    lifecycle::create(&mut txn, &domain).await.unwrap();
+    let (created, updated): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as("SELECT created, updated FROM nvlink_domains WHERE id=$1")
+            .bind(domain.id)
+            .fetch_one(&mut *txn)
+            .await
+            .unwrap();
+    assert_eq!(updated, created);
+    txn.commit().await.unwrap();
+
+    let mut txn = pool.txn_begin().await.unwrap();
+    delete(&mut txn, domain.id).await.unwrap();
+    let stamped: bool = sqlx::query_scalar(
+        "SELECT created=$2 AND updated=now() AND updated=deleted AND updated > $2
+         FROM nvlink_domains WHERE id=$1",
+    )
+    .bind(domain.id)
+    .bind(created)
+    .fetch_one(&mut *txn)
+    .await
+    .unwrap();
+    assert!(stamped);
 }

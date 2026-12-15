@@ -54,6 +54,12 @@ message RackGroupId {
   string id = 1;
 }
 
+message FirmwareBaselineId {
+  option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::firmware_baseline::FirmwareBaselineId";
+  // `{ProductName}_{milestone Name}`
+  string id = 1;
+}
+
 message SwitchId {
   option (carbide.codegen.v1.message_extern_path) = "::carbide_uuid::switch::SwitchId";
   option (carbide.codegen.v1.message_derive) = "serde::Deserialize";

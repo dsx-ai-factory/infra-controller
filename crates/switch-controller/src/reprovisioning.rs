@@ -241,6 +241,7 @@ pub async fn handle_reprovisioning(
                     Ok(
                         StateHandlerOutcome::transition(SwitchControllerState::Error {
                             cause: cause.clone(),
+                            resume_bring_up: false,
                         })
                         .with_txn(txn),
                     )
@@ -309,6 +310,7 @@ pub async fn handle_reprovisioning(
                     Ok(
                         StateHandlerOutcome::transition(SwitchControllerState::Error {
                             cause: cause.clone(),
+                            resume_bring_up: false,
                         })
                         .with_txn(txn),
                     )
@@ -338,6 +340,7 @@ pub async fn handle_reprovisioning(
                     return Ok(
                         StateHandlerOutcome::transition(SwitchControllerState::Error {
                             cause: cause.clone(),
+                            resume_bring_up: false,
                         })
                         .with_txn(txn),
                     );

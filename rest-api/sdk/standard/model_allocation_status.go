@@ -43,15 +43,8 @@ func (v *AllocationStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := AllocationStatus(value)
-	for _, existing := range AllowedAllocationStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid AllocationStatus", value)
+	*v = AllocationStatus(value)
+	return nil
 }
 
 // NewAllocationStatusFromValue returns a pointer to a valid AllocationStatus

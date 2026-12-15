@@ -656,14 +656,24 @@ Treat a production lint finding as a design problem: finish the transaction befo
 that work outside the transaction. Do not add `#[allow(txn_held_across_await)]` merely to silence the lint.
 
 Test code is an exception to this rule, and so we allow these lints for test builds, since we don't have to worry about
-connection build-up like we do in production. Do not allow the lints individually for each test method and helper,
-instead allow the lints globally for test configurations, at the top of a crate's `lib.rs` or `main.rs`. For example:
+connection build-up like we do in production. Do not allow the lints individually for each test method and helper.
+Instead, allow the lints globally for unit tests at the top of a crate's `lib.rs` or `main.rs`. For the `test-support`
+feature, put the `#[allow(...)]` on `pub mod test_support;` so that `cargo carbide-lints --all-features` still checks
+production code.
+
+Outside the crate root, include a non-blank `reason = "..."` when you use `#[allow(...)]` for `txn_held_across_await`
+or `txn_without_commit`.
 
 ```rust
-#![cfg_attr(
-    any(test, feature = "test-support"),
-    allow(txn_held_across_await, txn_without_commit)
+#![cfg_attr(test, allow(txn_held_across_await, txn_without_commit))]
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(
+    txn_held_across_await,
+    txn_without_commit,
+    reason = "test-support fixtures may hold or drop transactions across awaits"
 )]
+pub mod test_support;
 ```
 
 ### Concurrent updates
@@ -1249,7 +1259,7 @@ Best-effort paths should still make repeated operational failures observable. Fo
 Do not use a panicking operation — including `unwrap()`, `expect()`, `panic!`, `assert!`, or `unreachable!` — when
 failure can be caused by routine or malformed request data, persisted data, configuration, the network, hardware, or a
 recoverable dependency failure. Return a typed error with context so callers retain the option to apply appropriate
-logging, metrics, retry, and API error mapping. Do not leave `todo!` or `unimplemented!` on a reachable production path.
+logging, metrics, retry, and API error mapping. Do not leave `unimplemented!` on a reachable production path (`clippy::todo` is denied workspace-wide in CI).
 
 Tests may use panicking assertions and call `unwrap()` on known-good fixture values when a panic is the intended failure
 report. In production, a task- or process-terminating operation is acceptable only for a proven local invariant or an

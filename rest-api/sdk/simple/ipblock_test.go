@@ -20,7 +20,11 @@ func TestIpBlockManager_GetIpBlocks(t *testing.T) {
 		require.Equal(t, "/v2/org/test-org/nico/ipblock", r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("X-Pagination", `{"pageNumber":1,"pageSize":3,"total":3}`)
-		_, _ = io.WriteString(w, `[{"id":"allocated","managed":true},{"id":"private","managed":false},{"id":"legacy"}]`)
+		_, _ = io.WriteString(w, `[
+			{"id":"allocated","name":"allocated-block","description":null,"siteId":"site-1","infrastructureProviderId":"provider-1","tenantId":"tenant-1","managed":true,"routingType":"Public","prefix":"202.168.1.0","prefixLength":24,"protocolVersion":"IPv4","status":"Ready","statusHistory":[],"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"},
+			{"id":"private","name":"private-block","description":null,"siteId":"site-1","infrastructureProviderId":"provider-1","tenantId":"tenant-1","managed":false,"routingType":"DatacenterOnly","prefix":"10.21.0.0","prefixLength":24,"protocolVersion":"IPv4","status":"Ready","statusHistory":[],"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"},
+			{"id":"legacy","name":"legacy-block","description":null,"siteId":"site-1","infrastructureProviderId":"provider-1","tenantId":"tenant-1","routingType":"Public","prefix":"202.168.1.0","prefixLength":24,"protocolVersion":"IPv4","status":"Ready","statusHistory":[],"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}
+		]`)
 	}))
 	defer server.Close()
 	cfg := standard.NewConfiguration()

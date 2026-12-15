@@ -264,6 +264,9 @@ pub enum CarbideError {
     #[error("attest quote error: {0}")]
     AttestQuoteError(String),
 
+    #[error("{0}")]
+    AttestQuoteAborted(String),
+
     #[error("attest bind key error: {0}")]
     AttestBindKeyError(String),
 
@@ -294,6 +297,10 @@ pub enum CarbideError {
 
     #[error("maximum one association per interface")]
     MaxOneInterfaceAssociation,
+
+    /// Force-delete Machine preparation exceeded its request budget.
+    #[error("force-delete machine database preparation deadline exceeded")]
+    ForceDeletePreparationDeadlineExceeded,
 
     #[error("DPF error: {0}")]
     DpfError(#[from] carbide_dpf::DpfError),
@@ -476,6 +483,9 @@ impl From<DatabaseError> for CarbideError {
                 ExpectedSwitchDuplicateNvosMacAddress(e)
             }
             DatabaseError::FailedPrecondition(e) => FailedPrecondition(e),
+            error @ DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+                FailedPrecondition(error.to_string())
+            }
             DatabaseError::FindOneReturnedManyResultsError(e) => FindOneReturnedManyResultsError(e),
             DatabaseError::FindOneReturnedNoResultsError(e) => FindOneReturnedNoResultsError(e),
             DatabaseError::GenericErrorFromReport(e) => GenericErrorFromReport(e),
@@ -646,7 +656,8 @@ impl OperatorError for CarbideError {
             | CarbideError::DiscoveryContended(_)
             | CarbideError::Ipv6LoopbackBackfillContended { .. } => ErrorCode::nico(Api, 503),
             CarbideError::ResourcePoolCancelled { .. } => ErrorCode::nico(Api, 499),
-            CarbideError::ResourcePoolDeadlineExceeded { .. }
+            CarbideError::ForceDeletePreparationDeadlineExceeded
+            | CarbideError::ResourcePoolDeadlineExceeded { .. }
             | CarbideError::MlxCommandDeadlineExceeded { .. } => ErrorCode::nico(Api, 504),
             CarbideError::ResourcePoolRegistration(error) => ErrorCode::nico(
                 Api,
@@ -884,6 +895,7 @@ impl From<CarbideError> for tonic::Status {
                 tracing::error!(error = %source, "IPv6 loopback backfill contention");
                 Status::unavailable(error.to_string())
             }
+            CarbideError::AttestQuoteAborted(message) => Status::aborted(message),
             CarbideError::DiscoveryContended(message) => Status::unavailable(message),
             CarbideError::ResourcePoolRegistration(registration) => Status::new(
                 registration_status_code(registration),
@@ -914,6 +926,9 @@ impl From<CarbideError> for tonic::Status {
             }
             error @ CarbideError::ClientCertificateMissingInformation(_) => {
                 Status::unauthenticated(error.to_string())
+            }
+            error @ CarbideError::ForceDeletePreparationDeadlineExceeded => {
+                Status::deadline_exceeded(error.to_string())
             }
             CarbideError::UnavailableError(msg) => Status::unavailable(msg),
             CarbideError::ResourcePoolCancelled { operation } => {

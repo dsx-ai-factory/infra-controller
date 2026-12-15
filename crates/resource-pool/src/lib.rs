@@ -198,6 +198,7 @@ impl IntegratedResourcePoolBackend {
     /// could reach a later allocation for the same owner.
     pub async fn release<T>(
         &self,
+        instrumentation: &carbide_instrument::Instrumentation,
         pool: &ResourcePool<T>,
         txn: &mut PgConnection,
         value: T,
@@ -208,7 +209,7 @@ impl IntegratedResourcePoolBackend {
         T: ToString + FromStr + Send + Sync + 'static,
         T::Err: std::error::Error,
     {
-        db::resource_pool::release(pool, txn, value, owner_type, owner_id).await
+        db::resource_pool::release(instrumentation, pool, txn, value, owner_type, owner_id).await
     }
 }
 

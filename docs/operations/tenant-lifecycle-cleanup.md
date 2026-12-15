@@ -124,7 +124,7 @@ configuration. NICo waits for each managed DPU to report the new version.
 **Detach the host from the tenant overlay.** NICo removes the host's tenant
 interface configuration and returns the instance's tenant IPs to their pools.
 NICo retains the per-VPC DPU loopback while an Admin segment references that
-VPC or another host or service interface on the same DPU uses it. Refer to
+VPC or another host or Service VPC interface on the same DPU uses it. Refer to
 [IP Resource Pools](../manuals/networking/ip_resource_pools.md#vpc-dpu-lo--vpc-dpu-loopback-ips)
 for the FNN setting that enables these loopbacks and their retention rules.
 
@@ -157,18 +157,20 @@ that imported those routes through the VPC's route-target receive the withdrawal
 The DPU also removes any BGP session and routing policy specific to that interface.
 
 **Prevent unknown or released hosts from using network resources.** An accepted
-release request marks the instance for deletion; cleanup continues in the
-background. Before releasing network allocations and deleting the instance
+release request marks the instance for deletion, and cleanup continues in the
+background. Before releasing host-network allocations and deleting the instance
 record, the controller waits for each managed DPU to report the desired
-configuration version. After the version check, an alert classified as
-`PreventHostStateChanges` in the host's aggregate health report blocks the
-release from advancing.
+configuration version. If Service VPC interfaces remain after the version check,
+the host stays in `Assigned/WaitingForNetworkReconfig` until cleanup removes them.
+An alert classified as `PreventHostStateChanges` in the host's aggregate health
+report blocks release from advancing after these checks.
 
-Force deletion is different. It requests external fabric cleanup, but a new
-deletion does not wait for DPU acknowledgement by default. Deleting the records
-does not prove that the DPU has stopped forwarding tenant traffic. Refer to the
-[optional DPU acknowledgement wait](../playbooks/force_delete.md#optional-dpu-acknowledgement-wait)
-for when to use the wait and what it confirms.
+Service VPC interface cleanup can reclaim an attachment and its service-network
+allocations while the host still uses tenant networking. Reclamation requires
+current evidence of placement withdrawal, the required DPU network
+acknowledgements, and DPF chain isolation.
+
+Force deletion waits for retained Service VPC interface cleanup by default. Unless Service VPC interfaces remain or a force-delete request saved a `--wait-for-instance-dpu` wait, force deletion requests external fabric cleanup without waiting for DPU acknowledgement. Deleting the records does not independently prove that the DPU has stopped forwarding tenant traffic. The [Force Delete playbook](../playbooks/force_delete.md#default-service-vpc-cleanup) describes default Service VPC interface cleanup, the explicit orphan override, and the separate optional Admin-network wait.
 
 **Understand what release confirms.** Release does not wait for confirmation
 from every fabric. InfiniBand permits deferred cleanup for missing or incomplete
@@ -202,7 +204,7 @@ The status table also lists DPU health alerts. Verify InfiniBand and NVLink
 removal separately when you need confirmation from those fabrics.
 
 If the versions match and the host stays in `Assigned/WaitingForNetworkReconfig`,
-check whether the instance still has any service VPC memberships. NICo waits for
+check whether the instance still has any Service VPC interfaces. NICo waits for
 all of them to clear even when no health alerts block release. Also check DPA
 status, extension services, InfiniBand cleanup, and host health alerts.
 Refer to
@@ -426,7 +428,7 @@ nico-admin-cli -a <core-api-url> machine health-report show <machine-id>
 |---|---|---|
 | `Assigned/BootingWithDiscoveryImage` | The host is rebooting into the discovery image. | Check BMC reachability, host power state, boot order, and repeated reboot metrics. |
 | `Assigned/SwitchToAdminNetwork` | NICo is moving the host out of tenant networking. | Check DPU agent status, DPA status, and admin-network config generation. |
-| `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining service VPC memberships on the instance, extension-service termination, and cleanup-related health reports. |
+| `Assigned/WaitingForNetworkReconfig` | NICo is waiting for network cleanup to finish. | Check DPU and DPA sync, remaining Service VPC interfaces on the instance, extension-service termination, and cleanup-related health reports. |
 | `PostAssignedMeasuring/WaitingForMeasurements` | Attestation is enabled and NICo is waiting for measurements. | Check measured boot machine state, trusted profile or bundle status, and site policy for permissive mode. |
 | `WaitingForCleanup/SecureEraseBoss` | NICo is decommissioning Dell BOSS storage, or skipping the erase because the controller reports zero drives. | Check iDRAC lockdown state, Redfish job status, and BOSS controller reachability. |
 | `WaitingForCleanup/HostCleanup` | NICo is waiting for Scout cleanup completion. | Check Scout logs, cleanup report submission, NVMe/HDD cleanup, memory-overwrite result, and InfiniBand cleanup result. |

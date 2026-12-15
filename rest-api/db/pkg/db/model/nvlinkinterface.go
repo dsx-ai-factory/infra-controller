@@ -113,6 +113,8 @@ type NVLinkInterfaceClearInput struct {
 	NVLinkDomainID    bool
 	Device            bool
 	GpuGUID           bool
+	// Deleted clears the soft-delete timestamp.
+	Deleted bool
 }
 
 // NVLinkInterfaceFilterInput input parameters for Filter method
@@ -126,6 +128,8 @@ type NVLinkInterfaceFilterInput struct {
 	Devices                   []string
 	DeviceInstances           []int
 	SearchQuery               *string
+	// IncludeDeleted returns soft-deleted rows in addition to active rows.
+	IncludeDeleted bool
 }
 
 var _ bun.BeforeAppendModelHook = (*NVLinkInterface)(nil)
@@ -216,6 +220,9 @@ func (nvlisd NVLinkInterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filte
 	nvlis := []NVLinkInterface{}
 
 	query := db.GetIDB(tx, nvlisd.dbSession).NewSelect().Model(&nvlis)
+	if filter.IncludeDeleted {
+		query = query.WhereAllWithDeleted()
+	}
 	if filter.NVLinkInterfaceIDs != nil {
 		query = query.Where("nvli.id IN (?)", bun.In(filter.NVLinkInterfaceIDs))
 	}
@@ -429,10 +436,19 @@ func (nvlisd NVLinkInterfaceSQLDAO) Clear(ctx context.Context, tx *db.Tx, input 
 		updatedFields = append(updatedFields, "gpu_guid")
 	}
 
+	if input.Deleted {
+		nvli.Deleted = nil
+		updatedFields = append(updatedFields, "deleted")
+	}
+
 	if len(updatedFields) > 0 {
 		updatedFields = append(updatedFields, "updated")
 
-		_, err := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().Model(nvli).Column(updatedFields...).Where("id = ?", nvli.ID).Exec(ctx)
+		query := db.GetIDB(tx, nvlisd.dbSession).NewUpdate().Model(nvli).Column(updatedFields...).Where("id = ?", nvli.ID)
+		if input.Deleted {
+			query = query.WhereAllWithDeleted()
+		}
+		_, err := query.Exec(ctx)
 		if err != nil {
 			return nil, err
 		}

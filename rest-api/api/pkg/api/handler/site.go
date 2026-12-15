@@ -127,7 +127,7 @@ func (csh CreateSiteHandler) Handle(c echo.Context) error {
 	ip, err := common.GetInfrastructureProviderForOrg(ctx, nil, csh.dbSession, org)
 	if err != nil {
 		if err == common.ErrOrgInstrastructureProviderNotFound {
-			return cutil.NewAPIErrorResponse(c, http.StatusNotFound,
+			return cutil.NewAPIErrorResponse(c, http.StatusForbidden,
 				fmt.Sprintf("Org '%v' does not have an Infrastructure Provider", org), nil)
 		}
 		logger.Error().Err(err).Msg("error retrieving Infrastructure Provider for this org")
@@ -277,7 +277,7 @@ func (csh CreateSiteHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	apiSite := model.NewAPISite(*st, []cdbm.StatusDetail{*ssd}, nil)
+	apiSite := model.NewAPISite(*st, []cdbm.StatusDetail{*ssd}, nil, true)
 
 	logger.Info().Msg("finishing API handler")
 
@@ -323,7 +323,8 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
 
-	provider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, ush.dbSession, org, dbUser, false, nil)
+	// Tenants have no modifiable Site attributes, so only Provider Admins may update a Site
+	provider, apiErr := common.IsProvider(ctx, logger, ush.dbSession, org, dbUser, false)
 	if apiErr != nil {
 		return c.JSON(apiErr.Code, apiErr)
 	}
@@ -352,7 +353,7 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 	setsTenantSitePrefix := apiRequest.Capabilities != nil && apiRequest.Capabilities.TenantSitePrefix != nil
 
 	// Validate request attributes
-	verr := apiRequest.Validate(provider != nil, tenant != nil)
+	verr := apiRequest.Validate()
 	if verr != nil {
 		logger.Warn().Err(verr).Msg("error validating Site update request data")
 		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Error validating Site update request data", verr)
@@ -368,43 +369,13 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve Site", nil)
 	}
 
-	isAssociated := false
-
-	// Check that Site is associated with Provider
-	if provider != nil {
-		isAssociated = provider.ID == es.InfrastructureProviderID
-	}
-
-	tsDAO := cdbm.NewTenantSiteDAO(ush.dbSession)
-	var ts *cdbm.TenantSite
-
-	if !isAssociated && tenant != nil {
-		// Check if Tenant is associated with Site
-		tss, _, err := tsDAO.GetAll(ctx, nil, cdbm.TenantSiteFilterInput{TenantIDs: []uuid.UUID{tenant.ID}, SiteIDs: []uuid.UUID{siteID}}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
-		if err != nil {
-			logger.Warn().Err(err).Msg("error retrieving TenantSite records from DB")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to determine Tenant's access to Site, DB error", nil)
-		}
-		if len(tss) > 0 {
-			ts = &tss[0]
-			isAssociated = true
-		}
-	}
-
-	if !isAssociated {
-		logger.Warn().Msg("Site is not associated with org's Infrastructure Provider or Tenant")
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Current org is not allowed to modify Site attributes", nil)
-	}
-
-	if setsTenantSitePrefix && (provider == nil || provider.ID != es.InfrastructureProviderID) {
-		logger.Warn().Msg("tenant prefix capability update requires Site ownership")
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Only the Site's Infrastructure Provider can modify tenantSitePrefix", nil)
+	// Check that Site is owned by org's Infrastructure Provider
+	if provider.ID != es.InfrastructureProviderID {
+		logger.Warn().Msg("Site is not owned by org's Infrastructure Provider")
+		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Only the Infrastructure Provider owning the Site may modify Site attributes", nil)
 	}
 
 	renewToken := apiRequest.RenewRegistrationToken != nil && *apiRequest.RenewRegistrationToken
-	if renewToken && (provider == nil || provider.ID != es.InfrastructureProviderID) {
-		return cutil.NewAPIErrorResponse(c, http.StatusForbidden, "Only the Site's Infrastructure Provider can renew its registration token", nil)
-	}
 
 	// Check for name uniqueness for the Site
 	if apiRequest.Name != nil && *apiRequest.Name != es.Name {
@@ -476,64 +447,62 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 			}
 		}
 		// Update Site
-		if provider != nil {
-			siteUpdateInput := cdbm.SiteUpdateInput{
-				SiteID:                        siteID,
-				RegistrationToken:             renewal.RegistrationToken,
-				RegistrationTokenExpiration:   renewal.RegistrationTokenExpiration,
-				Status:                        renewal.Status,
-				Name:                          apiRequest.Name,
-				Description:                   apiRequest.Description,
-				SerialConsoleHostname:         apiRequest.SerialConsoleHostname,
-				IsSerialConsoleEnabled:        apiRequest.IsSerialConsoleEnabled,
-				SerialConsoleIdleTimeout:      apiRequest.SerialConsoleIdleTimeout,
-				SerialConsoleMaxSessionLength: apiRequest.SerialConsoleMaxSessionLength,
+		siteUpdateInput := cdbm.SiteUpdateInput{
+			SiteID:                        siteID,
+			RegistrationToken:             renewal.RegistrationToken,
+			RegistrationTokenExpiration:   renewal.RegistrationTokenExpiration,
+			Status:                        renewal.Status,
+			Name:                          apiRequest.Name,
+			Description:                   apiRequest.Description,
+			SerialConsoleHostname:         apiRequest.SerialConsoleHostname,
+			IsSerialConsoleEnabled:        apiRequest.IsSerialConsoleEnabled,
+			SerialConsoleIdleTimeout:      apiRequest.SerialConsoleIdleTimeout,
+			SerialConsoleMaxSessionLength: apiRequest.SerialConsoleMaxSessionLength,
+		}
+		if apiRequest.Location != nil {
+			siteUpdateInput.Location = &cdbm.SiteLocation{
+				City:    apiRequest.Location.City,
+				State:   apiRequest.Location.State,
+				Country: apiRequest.Location.Country,
 			}
-			if apiRequest.Location != nil {
-				siteUpdateInput.Location = &cdbm.SiteLocation{
-					City:    apiRequest.Location.City,
-					State:   apiRequest.Location.State,
-					Country: apiRequest.Location.Country,
-				}
+		}
+		if apiRequest.Contact != nil {
+			siteUpdateInput.Contact = &cdbm.SiteContact{
+				Email: apiRequest.Contact.Email,
 			}
-			if apiRequest.Contact != nil {
-				siteUpdateInput.Contact = &cdbm.SiteContact{
-					Email: apiRequest.Contact.Email,
-				}
-			}
+		}
 
-			if apiRequest.Capabilities != nil {
-				siteUpdateInput.Config = &cdbm.SiteConfigUpdateInput{
-					TenantSitePrefix:          apiRequest.Capabilities.TenantSitePrefix,
-					NativeNetworking:          apiRequest.Capabilities.NativeNetworking,
-					NetworkSecurityGroup:      apiRequest.Capabilities.NetworkSecurityGroup,
-					Flow:                      apiRequest.Capabilities.Flow,
-					ImageBasedOperatingSystem: apiRequest.Capabilities.ImageBasedOperatingSystem,
-					DPSPowerManagement:        apiRequest.Capabilities.DPSPowerManagement,
-				}
+		if apiRequest.Capabilities != nil {
+			siteUpdateInput.Config = &cdbm.SiteConfigUpdateInput{
+				TenantSitePrefix:          apiRequest.Capabilities.TenantSitePrefix,
+				NativeNetworking:          apiRequest.Capabilities.NativeNetworking,
+				NetworkSecurityGroup:      apiRequest.Capabilities.NetworkSecurityGroup,
+				Flow:                      apiRequest.Capabilities.Flow,
+				ImageBasedOperatingSystem: apiRequest.Capabilities.ImageBasedOperatingSystem,
+				DPSPowerManagement:        apiRequest.Capabilities.DPSPowerManagement,
 			}
+		}
 
-			// Update Site
-			updated, derr := stDAO.Update(ctx, tx, siteUpdateInput)
+		// Update Site
+		updated, derr := stDAO.Update(ctx, tx, siteUpdateInput)
+		if derr != nil {
+			if errors.Is(derr, cdb.ErrDoesNotExist) {
+				return cutil.NewAPIError(http.StatusNotFound, "Could not retrieve Site to update", nil)
+			}
+			return siteMutationError(logger, derr, "Failed to update Site, DB error")
+		}
+		us = updated
+
+		// Rotate only after the capability write succeeds on the active Site.
+		if renewToken && setsTenantSitePrefix {
+			apiErr := renewSiteRegistrationToken(ctx, logger, us, ush.cfg.GetSiteManagerEndpoint(), &renewal)
+			if apiErr != nil {
+				return apiErr
+			}
+			us, derr = stDAO.Update(ctx, tx, renewal)
 			if derr != nil {
-				if errors.Is(derr, cdb.ErrDoesNotExist) {
-					return cutil.NewAPIError(http.StatusNotFound, "Could not retrieve Site to update", nil)
-				}
-				return siteMutationError(logger, derr, "Failed to update Site, DB error")
-			}
-			us = updated
-
-			// Rotate only after the capability write succeeds on the active Site.
-			if renewToken && setsTenantSitePrefix {
-				apiErr := renewSiteRegistrationToken(ctx, logger, us, ush.cfg.GetSiteManagerEndpoint(), &renewal)
-				if apiErr != nil {
-					return apiErr
-				}
-				us, derr = stDAO.Update(ctx, tx, renewal)
-				if derr != nil {
-					logger.Error().Err(derr).Msg("error storing renewed Site token")
-					return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Site, DB error", nil)
-				}
+				logger.Error().Err(derr).Msg("error storing renewed Site token")
+				return cutil.NewAPIError(http.StatusInternalServerError, "Failed to update Site, DB error", nil)
 			}
 		}
 
@@ -562,7 +531,7 @@ func (ush UpdateSiteHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	apiSite := model.NewAPISite(*us, ssds, ts)
+	apiSite := model.NewAPISite(*us, ssds, nil, true)
 
 	logger.Info().Msg("finishing API handler")
 
@@ -725,7 +694,8 @@ func (gsh GetSiteHandler) Handle(c echo.Context) error {
 	}
 
 	// Create response
-	ast := model.NewAPISite(*st, ssds, ts)
+	isProvider := provider != nil && provider.ID == st.InfrastructureProviderID
+	ast := model.NewAPISite(*st, ssds, ts, isProvider)
 
 	return c.JSON(http.StatusOK, ast)
 }
@@ -969,7 +939,8 @@ func (gash GetAllSiteHandler) Handle(c echo.Context) error {
 	// Create response
 	apiSites := []model.APISite{}
 	for _, site := range sites {
-		apiSite := model.NewAPISite(site, ssdMap[site.ID.String()], tsMap[site.ID])
+		isProvider := provider != nil && provider.ID == site.InfrastructureProviderID
+		apiSite := model.NewAPISite(site, ssdMap[site.ID.String()], tsMap[site.ID], isProvider)
 		// Requested stats are populated even when the Site has nothing to count.
 		if includeMachineStats {
 			apiSite.MachineStats = machineStats[site.ID]

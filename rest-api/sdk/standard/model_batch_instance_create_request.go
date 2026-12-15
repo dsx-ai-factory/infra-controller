@@ -31,7 +31,7 @@ type BatchInstanceCreateRequest struct {
 	// Description applied to all instances in the batch, optional
 	Description NullableString `json:"description,omitempty"`
 	// ID of the Tenant creating the Instances
-	TenantId string `json:"tenantId"`
+	TenantId *string `json:"tenantId,omitempty"`
 	// ID of the Instance Type to use for all Instances in the batch
 	InstanceTypeId string `json:"instanceTypeId"`
 	// Optional exact-match selector applied to Machine labels during placement. Property names are arbitrary Machine label keys rather than predefined selector fields. Every supplied key/value pair must match (AND semantics). An omitted or empty object does not restrict placement. The selector constrains placement only; it is not persisted on the created Instances.  A non-empty object requires the Tenant to have effective `targetedInstanceCreation` capability for the selected Site; otherwise the request is rejected with 403. Selection occurs before topology optimization. When `topologyOptimized` is true, all selected Machines must both match the selector and belong to the same NVLink domain. If too few matching Machines are available, the request is rejected with 409.
@@ -82,11 +82,10 @@ type _BatchInstanceCreateRequest BatchInstanceCreateRequest
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewBatchInstanceCreateRequest(namePrefix string, count int32, tenantId string, instanceTypeId string, vpcId string) *BatchInstanceCreateRequest {
+func NewBatchInstanceCreateRequest(namePrefix string, count int32, instanceTypeId string, vpcId string) *BatchInstanceCreateRequest {
 	this := BatchInstanceCreateRequest{}
 	this.NamePrefix = namePrefix
 	this.Count = count
-	this.TenantId = tenantId
 	this.InstanceTypeId = instanceTypeId
 	this.VpcId = vpcId
 	var topologyOptimized bool = true
@@ -195,28 +194,36 @@ func (o *BatchInstanceCreateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
-// GetTenantId returns the TenantId field value
+// GetTenantId returns the TenantId field value if set, zero value otherwise.
 func (o *BatchInstanceCreateRequest) GetTenantId() string {
-	if o == nil {
+	if o == nil || IsNil(o.TenantId) {
 		var ret string
 		return ret
 	}
-
-	return o.TenantId
+	return *o.TenantId
 }
 
-// GetTenantIdOk returns a tuple with the TenantId field value
+// GetTenantIdOk returns a tuple with the TenantId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *BatchInstanceCreateRequest) GetTenantIdOk() (*string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.TenantId) {
 		return nil, false
 	}
-	return &o.TenantId, true
+	return o.TenantId, true
 }
 
-// SetTenantId sets field value
+// HasTenantId returns a boolean if a field has been set.
+func (o *BatchInstanceCreateRequest) HasTenantId() bool {
+	if o != nil && !IsNil(o.TenantId) {
+		return true
+	}
+
+	return false
+}
+
+// SetTenantId gets a reference to the given string and assigns it to the TenantId field.
 func (o *BatchInstanceCreateRequest) SetTenantId(v string) {
-	o.TenantId = v
+	o.TenantId = &v
 }
 
 // GetInstanceTypeId returns the InstanceTypeId field value
@@ -956,7 +963,9 @@ func (o BatchInstanceCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
-	toSerialize["tenantId"] = o.TenantId
+	if !IsNil(o.TenantId) {
+		toSerialize["tenantId"] = o.TenantId
+	}
 	toSerialize["instanceTypeId"] = o.InstanceTypeId
 	if !IsNil(o.MachineLabelSelector) {
 		toSerialize["machineLabelSelector"] = o.MachineLabelSelector
@@ -1020,31 +1029,6 @@ func (o BatchInstanceCreateRequest) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *BatchInstanceCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"namePrefix",
-		"count",
-		"tenantId",
-		"instanceTypeId",
-		"vpcId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varBatchInstanceCreateRequest := _BatchInstanceCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -1057,6 +1041,39 @@ func (o *BatchInstanceCreateRequest) UnmarshalJSON(data []byte) (err error) {
 	*o = BatchInstanceCreateRequest(varBatchInstanceCreateRequest)
 
 	return err
+}
+
+func (o *BatchInstanceCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"namePrefix",
+		"count",
+		"instanceTypeId",
+		"vpcId",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into BatchInstanceCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varBatchInstanceCreateRequest := _BatchInstanceCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varBatchInstanceCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = BatchInstanceCreateRequest(varBatchInstanceCreateRequest)
+	return nil
 }
 
 type NullableBatchInstanceCreateRequest struct {

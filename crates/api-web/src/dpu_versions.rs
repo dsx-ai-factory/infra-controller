@@ -38,8 +38,9 @@ struct DpuVersions {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 struct Row {
-    host_machine_id: String,
+    // Kept first so derived `Ord` sorts rows by DPU machine ID before pagination.
     dpu_machine_id: String,
+    host_machine_id: String,
     state: String,
     dpu_type: String,
     dpu_agent_version: String,
@@ -112,14 +113,20 @@ impl From<forgerpc::Machine> for Row {
 }
 
 async fn fetch_dpus(api: &Arc<Api>) -> Result<Vec<Row>, tonic::Status> {
-    let mut machines = machine::fetch_machines(api.clone(), true, false).await?;
-    machines
-        .machines
-        .retain(|m| m.machine_type == forgerpc::MachineType::Dpu as i32);
+    let machines = machine::fetch_machines(
+        api.clone(),
+        forgerpc::MachineSearchConfig {
+            include_dpus: true,
+            exclude_hosts: true,
+            ..Default::default()
+        },
+    )
+    .await?;
 
-    let machines = machines.machines.into_iter().map(Row::from).collect();
+    let mut rows: Vec<Row> = machines.machines.into_iter().map(Row::from).collect();
+    rows.sort_unstable();
 
-    Ok(machines)
+    Ok(rows)
 }
 
 pub(super) async fn list_html(
@@ -155,3 +162,57 @@ pub(super) async fn list_json(AxumState(state): AxumState<Arc<Api>>) -> impl Int
 }
 
 impl super::Base for DpuVersions {}
+
+#[cfg(test)]
+mod tests {
+    use carbide_test_support::value_scenarios;
+
+    use super::*;
+
+    const DPU_FIRST: &str = "fm100dsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g";
+    const DPU_MIDDLE: &str = "fm100dt038bg3qsho433vkg684heguv282qaggmrsh2ugn1qk096n2c6hcg";
+    const DPU_LAST: &str = "fm100dtjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0";
+    const HOST_EARLIER: &str = "fm100hsasb5dsh6e6ogogslpovne4rj82rp9jlf00qd7mcvmaadv85phk3g";
+    const HOST_LATER: &str = "fm100htjtiaehv1n5vh67tbmqq4eabcjdng40f7jupsadbedhruh6rag1l0";
+
+    fn dpu_machine(id: &str, host_id: Option<&str>) -> forgerpc::Machine {
+        forgerpc::Machine {
+            id: Some(id.parse().unwrap()),
+            status: Some(forgerpc::MachineStatus {
+                associated_host_machine_id: host_id.map(|h| h.parse().unwrap()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn row_ord_sorts_by_dpu_machine_id() {
+        let expected = vec![
+            (DPU_FIRST.to_string(), HOST_LATER.to_string()),
+            (DPU_MIDDLE.to_string(), String::new()),
+            (DPU_LAST.to_string(), HOST_EARLIER.to_string()),
+        ];
+
+        value_scenarios!(run = |machines: Vec<forgerpc::Machine>| {
+            let mut rows: Vec<Row> = machines.into_iter().map(Row::from).collect();
+            rows.sort_unstable();
+            rows.into_iter()
+                .map(|row| (row.dpu_machine_id, row.host_machine_id))
+                .collect::<Vec<_>>()
+        };
+            "permutations and inverse host IDs sort strictly by dpu_machine_id" {
+                vec![
+                    dpu_machine(DPU_LAST, Some(HOST_EARLIER)),
+                    dpu_machine(DPU_FIRST, Some(HOST_LATER)),
+                    dpu_machine(DPU_MIDDLE, None),
+                ] => expected.clone(),
+                vec![
+                    dpu_machine(DPU_MIDDLE, None),
+                    dpu_machine(DPU_LAST, Some(HOST_EARLIER)),
+                    dpu_machine(DPU_FIRST, Some(HOST_LATER)),
+                ] => expected,
+            }
+        );
+    }
+}

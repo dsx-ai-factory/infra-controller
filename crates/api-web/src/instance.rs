@@ -225,6 +225,8 @@ struct InstanceDetail {
     nvlink_gpus: Vec<InstanceNvLinkGpu>,
     nvlink_config_synced: String,
     nvlink_config_version: String,
+    spx_config_synced: String,
+    spx_config_version: String,
     metadata_detail: super::MetadataDetail,
 }
 
@@ -451,6 +453,14 @@ impl From<forgerpc::Instance> for InstanceDetail {
                 .map(|state| format!("{state:?}"))
                 .unwrap_or_default(),
             nvlink_config_version: instance.nvlink_config_version,
+            spx_config_synced: instance
+                .status
+                .as_ref()
+                .and_then(|status| status.spx_status.as_ref())
+                .and_then(|status| forgerpc::SyncState::try_from(status.configs_synced).ok())
+                .map(|state| format!("{state:?}"))
+                .unwrap_or_default(),
+            spx_config_version: instance.spx_config_version,
         }
     }
 }
@@ -797,6 +807,56 @@ mod tests {
         );
         assert!(html.contains(&format!("/admin/vpc/{vpc_id}")));
         assert!(!html.contains("href=\"/admin/network-segment/\""));
+
+        Ok(())
+    }
+
+    #[test]
+    fn instance_detail_renders_spx_config_version_and_sync_state() -> eyre::Result<()> {
+        // The SPX stat, like InfiniBand and NVLink, appears only when the instance reports an
+        // SPX status; the version row is always present.
+        let spx_stat = |html: &str| {
+            html.split(r#"entity-summary-label">SPX</span>"#)
+                .nth(1)
+                .and_then(|rest| rest.split("</div>").next())
+                .map(str::trim)
+                .map(str::to_string)
+        };
+        let spx_version = "V2-T1748645613333260";
+
+        for (spx_status, expected_stat) in [
+            (
+                Some(forgerpc::SyncState::Pending),
+                Some(r#"<span class="bubble warning">Pending</span>"#),
+            ),
+            (
+                Some(forgerpc::SyncState::Synced),
+                Some(r#"<span class="bubble success">Synced</span>"#),
+            ),
+            (None, None),
+        ] {
+            let instance = forgerpc::Instance {
+                status: Some(forgerpc::InstanceStatus {
+                    spx_status: spx_status.map(|state| forgerpc::InstanceSpxStatus {
+                        attachment_statuses: Vec::new(),
+                        configs_synced: state.into(),
+                    }),
+                    ..Default::default()
+                }),
+                spx_config_version: spx_version.to_string(),
+                ..Default::default()
+            };
+
+            let html = InstanceDetail::from(instance).render()?;
+
+            assert_eq!(spx_stat(&html).as_deref(), expected_stat, "{spx_status:?}");
+            let version_row = html
+                .split("<dt>SPX</dt>")
+                .nth(1)
+                .and_then(|rest| rest.split("</dd>").next())
+                .unwrap_or_default();
+            assert!(version_row.contains(spx_version), "{spx_status:?}");
+        }
 
         Ok(())
     }

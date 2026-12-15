@@ -49,6 +49,67 @@ mod tests {
         values
     }
 
+    #[crate::sqlx_test]
+    async fn revoke_bundle_rolls_back_when_report_topology_lacks_dmi(
+        pool: sqlx::PgPool,
+    ) -> eyre::Result<()> {
+        use measured_boot::records::{MeasurementBundleState, MeasurementMachineState};
+        let env = create_test_env(pool).await;
+        let mut txn = env.api.txn_begin().await?;
+        let mut topology = load_topology_json("dell_r750.json");
+        let machine = create_test_machine(
+            txn.as_mut(),
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530",
+            &topology,
+        )
+        .await?;
+        let id = machine.machine_id;
+        let report = db::measured_boot::report::new(
+            &mut txn,
+            id,
+            &[PcrRegisterValue {
+                pcr_register: 0,
+                sha_any: "aa".into(),
+            }],
+        )
+        .await?;
+        let active =
+            db::measured_boot::report::create_active_bundle(&mut txn, &report, &None).await?;
+        let before = db::measured_boot::journal::get_latest_for_machine_id(&mut txn, id)
+            .await?
+            .unwrap();
+        assert_eq!(before.bundle_id, Some(active.bundle_id));
+        assert_eq!(before.state, MeasurementMachineState::Measured);
+        txn.commit().await?;
+
+        let mut refresh = env.api.txn_begin().await?;
+        topology.dmi_data = None;
+        db::machine_topology::set_topology_update_needed(refresh.as_mut(), &id, true).await?;
+        db::machine_topology::create_or_update(refresh.as_mut(), &id, &topology).await?;
+        refresh.commit().await?;
+
+        let request = mbrpc::UpdateMeasurementBundleRequest {
+            selector: Some(
+                mbrpc::update_measurement_bundle_request::Selector::BundleId(active.bundle_id),
+            ),
+            state: mbrpc::MeasurementBundleStatePb::Revoked.into(),
+        };
+        let err = bundle::handle_update_measurement_bundle(&env.api, request)
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("machine missing dmi data"), "{err}");
+
+        let mut observed = env.api.txn_begin().await?;
+        let bundle = db::measured_boot::bundle::from_id(&mut observed, active.bundle_id).await?;
+        assert_eq!(bundle.state, MeasurementBundleState::Active);
+        let after = db::measured_boot::journal::get_latest_for_machine_id(&mut observed, id)
+            .await?
+            .unwrap();
+        assert_eq!(after.journal_id, before.journal_id);
+        assert_eq!(after.state, MeasurementMachineState::Measured);
+        Ok(())
+    }
+
     // test_measurement_system_profiles is used to test all of the different
     // API handler functions that work with measured boot system profiles,
     // going through the steps of making profiles, making sure they can
@@ -519,6 +580,24 @@ mod tests {
         assert_eq!(
             mbrpc::MeasurementBundleStatePb::Revoked as i32,
             bundle.state
+        );
+
+        let req = mbrpc::ShowMeasurementJournalRequest {
+            selector: Some(
+                mbrpc::show_measurement_journal_request::Selector::LatestForMachineId(
+                    princess_network.machine_id.to_string(),
+                ),
+            ),
+        };
+        let latest = journal::handle_show_measurement_journal(api, req)
+            .await?
+            .journal
+            .unwrap();
+        assert_eq!(latest.report_id, report.report_id);
+        assert_eq!(latest.bundle_id, bundle.bundle_id);
+        assert_eq!(
+            latest.state,
+            mbrpc::MeasurementMachineStatePb::MeasuringFailed as i32
         );
 
         // And make sure there are now 2 bundles!

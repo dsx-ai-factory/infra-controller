@@ -27,7 +27,7 @@ use model::tenant::TenantOrganizationId;
 use sqlx::{PgConnection, Postgres};
 
 use crate::DatabaseError;
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 
 #[cfg(test)]
 mod test_explicit_columns;
@@ -247,17 +247,15 @@ pub async fn find_retained_attachments(
 /// Queries the DB for the NSG propagation status across sets of objects
 ///
 /// VPC results include host interfaces using VPC policy and active service interfaces;
-/// instance results count only host interfaces using instance policy.
+/// instance results count only host interfaces using instance policy. Returns `(vpcs, instances)`.
 ///
-/// * `txn`                        - A reference to an active DB transaction
-/// * `network_security_group_ids` - A list of NetworkSecurityGroupId values to use for
-///   querying the Db for active NetworkSecurityGroup records
-/// * `tenant_organization_id`     - Optional reference to a TenantOrganizationId for the
-///   tenant org to match against NetworkSecurityGroup records.
-/// * `vpc_ids`                    - Optional list of VpcId to query for propagation status
-/// * `instance_ids`               - Optional list of InstanceId to query for propagation status
-///          
-pub async fn get_propagation_status<DB>(
+/// Both queries borrow the supplied [`AsDbReader`]; no transaction is started here.
+/// A shared snapshot depends on the caller's handle and isolation level.
+///
+/// Each optional ID list limits its corresponding results: `None` leaves that filter unset,
+/// while an empty list matches nothing. `network_security_group_ids` filters both lists by
+/// their attached NSG, and `tenant_organization_id` filters by the NSG's owning tenant.
+pub async fn get_propagation_status<DB: AsDbReader>(
     conn: &mut DB,
     network_security_group_ids: Option<&[NetworkSecurityGroupId]>,
     tenant_organization_id: Option<&TenantOrganizationId>,
@@ -269,10 +267,7 @@ pub async fn get_propagation_status<DB>(
         Vec<NetworkSecurityGroupPropagationObjectStatus>,
     ),
     DatabaseError,
->
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+> {
     let mut vpc_query_builder = sqlx::QueryBuilder::new(
         // Querying for VPC status is slightly more complicated because
         // instance records don't have a vpc_id column, so we need to
@@ -454,13 +449,13 @@ where
 
     let vpcs = vpc_query_builder
         .build_query_as()
-        .fetch_all(&mut *conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|err| DatabaseError::query(vpc_query_builder.sql(), err))?;
 
     let instances = instance_query_builder
         .build_query_as()
-        .fetch_all(conn)
+        .fetch_all(conn.as_db_reader())
         .await
         .map_err(|err| DatabaseError::query(instance_query_builder.sql(), err))?;
 

@@ -64,6 +64,11 @@ const CONTROLLED_DEVICE_LABEL: &str = "carbide.nvidia.com/controlled.device";
 /// IPv4 uses dotted decimal; IPv6 uses eight four-digit hexadecimal groups separated by hyphens.
 pub const HOST_BMC_IP_LABEL: &str = "carbide.nvidia.com/host-bmc-ip";
 
+/// Label key used by [`CarbideDPFLabeler`] to stamp the carbide `MachineId` of
+/// the host onto its DPUNode. Registration may stamp a predicted host ID;
+/// host discovery replaces it with the stable ID.
+pub const HOST_MACHINE_ID_LABEL: &str = "carbide.nvidia.com/host-machine-id";
+
 /// Trait for DPF SDK operations used by Carbide.
 ///
 /// The DPF operator owns provisioning; Carbide declares setup (deployment, devices, node),
@@ -207,6 +212,16 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         deployment_type: DpuDeploymentType,
     ) -> Result<bool, DpfError>;
 
+    /// Sets the host machine ID label on an existing DPUNode.
+    /// Registration can label the node with a predicted host ID; this replaces it
+    /// once discovery has committed the stable ID. A missing DPUNode returns a
+    /// not-found error.
+    async fn set_dpu_node_host_machine_id(
+        &self,
+        node_name: &str,
+        host_machine_id: &str,
+    ) -> Result<(), DpfError>;
+
     /// Atomically moves a DPUNode from one deployment selector to another.
     ///
     /// A completed transfer does nothing, while a node matching neither selector
@@ -260,23 +275,26 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         service: &DetachedDpuServiceDefinition,
     ) -> Result<DpuServiceObservation, DpfError>;
 
-    /// Get any observed DPUService by name for ownership and convergence checks.
+    /// Get a DPUService by name and namespace for ownership and convergence checks.
     async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError>;
 
-    /// Apply an RFC 6902 JSON Patch to a detached DPUService.
+    /// Apply an RFC 6902 JSON Patch to a detached DPUService in the supplied namespace.
     async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError>;
 
-    /// Delete the exact detached DPUService identified by Kubernetes preconditions.
+    /// Delete the detached DPUService in the supplied namespace using Kubernetes preconditions.
     async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError>;
 
@@ -473,7 +491,8 @@ pub async fn dpf_dpudevices_and_dpunode_crs_noexist(
 /// - DPUNode static labels (`node_labels`) are used by DPUDeployment's
 ///   `dpuNodeSelector` to match nodes, and also propagate to DPU CRs.
 /// - DPUNode contextual labels (`node_context_labels`) are only set at
-///   creation and propagate to DPU CRs, but are not part of selectors.
+///   creation and propagate to DPU CRs, but are not part of selectors. The host
+///   machine ID label is replaced once host discovery commits the stable ID.
 pub struct CarbideDPFLabeler {
     node_label_key: String,
     /// Per-deployment-type node selector labels: DpuDeploymentType → labels.
@@ -542,10 +561,16 @@ impl ResourceLabeler for CarbideDPFLabeler {
     }
 
     fn node_context_labels(&self, info: &DpuNodeInfo) -> BTreeMap<String, String> {
-        BTreeMap::from([(
-            HOST_BMC_IP_LABEL.to_string(),
-            host_bmc_ip_label_value(info.host_bmc_ip),
-        )])
+        BTreeMap::from([
+            (
+                HOST_BMC_IP_LABEL.to_string(),
+                host_bmc_ip_label_value(info.host_bmc_ip),
+            ),
+            (
+                HOST_MACHINE_ID_LABEL.to_string(),
+                info.host_machine_id.clone(),
+            ),
+        ])
     }
 
     fn dpu_label_selector(&self) -> Option<String> {
@@ -1403,6 +1428,22 @@ impl DpfOperations for DpfSdkOps {
             .await
     }
 
+    async fn set_dpu_node_host_machine_id(
+        &self,
+        node_name: &str,
+        host_machine_id: &str,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .merge_dpu_node_labels(
+                node_name,
+                BTreeMap::from([(
+                    HOST_MACHINE_ID_LABEL.to_string(),
+                    host_machine_id.to_string(),
+                )]),
+            )
+            .await
+    }
+
     async fn transfer_dpu_node_deployment_labels(
         &self,
         node_name: &str,
@@ -1487,25 +1528,30 @@ impl DpfOperations for DpfSdkOps {
     async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError> {
-        self.sdk.get_dpu_service(service_name).await
+        self.sdk.get_dpu_service(service_name, namespace).await
     }
 
     async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError> {
-        self.sdk.patch_dpu_service(service_name, patch).await
+        self.sdk
+            .patch_dpu_service(service_name, namespace, patch)
+            .await
     }
 
     async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError> {
         self.sdk
-            .delete_dpu_service(service_name, preconditions)
+            .delete_dpu_service(service_name, namespace, preconditions)
             .await
     }
 
@@ -2051,6 +2097,7 @@ mod label_tests {
             let node = DpuNodeInfo {
                 node_id: "node-1".to_string(),
                 host_bmc_ip,
+                host_machine_id: "host-machine-1".to_string(),
                 device_ids: vec![device.device_id.clone()],
                 deployment_type: DpuDeploymentType::Bf3,
             };
@@ -2064,5 +2111,21 @@ mod label_tests {
                 host_bmc_ip
             );
         }
+    }
+
+    #[test]
+    fn node_context_labels_identify_host_machine() {
+        let labeler = CarbideDPFLabeler::new("test/deployment".to_string());
+        let node = DpuNodeInfo {
+            node_id: "node-1".to_string(),
+            host_bmc_ip: "192.0.2.10".parse().unwrap(),
+            host_machine_id: "host-machine-1".to_string(),
+            device_ids: vec!["device-1".to_string()],
+            deployment_type: DpuDeploymentType::Bf3,
+        };
+        assert_eq!(
+            labeler.node_context_labels(&node)[HOST_MACHINE_ID_LABEL],
+            "host-machine-1"
+        );
     }
 }

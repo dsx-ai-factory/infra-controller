@@ -92,6 +92,8 @@ fn provisioning_mock_with_dpu_count(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -133,6 +135,8 @@ async fn test_missing_dpf_credential_retries_registration(pool: sqlx::PgPool) {
             ))
         }
     });
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -226,6 +230,8 @@ fn source_deployment_mock_with_phase_reader(
     let mut mock = MockDpfOperations::new();
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -618,8 +624,7 @@ async fn set_started_partial_dpf_reprovision(
     .await;
 }
 
-/// Recreates a complete request set that an older controller has already
-/// advanced unevenly during a rolling update.
+/// Sets up a full-host request after the first DPU has started waiting.
 async fn set_started_complete_dpf_reprovision_with_progress(
     pool: &sqlx::PgPool,
     mh: &TestManagedHost,
@@ -844,6 +849,8 @@ fn capturing_mock(
             Ok(())
         });
 
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
@@ -949,6 +956,8 @@ async fn test_gb200_b3240_pair_uses_specialized_deployment_from_report_or_rack(p
     expect_dpf_service_inventory(&mut mock);
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     let registered_deployments_for_mock = registered_deployments.clone();
     mock.expect_register_dpu_node().returning(move |info| {
         registered_deployments_for_mock
@@ -1166,6 +1175,8 @@ async fn test_gb200_deployment_migration_requires_every_dpu(pool: sqlx::PgPool) 
     expect_dpf_service_inventory(&mut mock);
     mock.expect_register_dpu_device()
         .returning(|_, _, _| Ok(()));
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
     let released_holds_for_mock = released_holds.clone();
     mock.expect_release_maintenance_hold().returning(move |_| {
@@ -1237,6 +1248,7 @@ async fn test_gb200_deployment_migration_requires_every_dpu(pool: sqlx::PgPool) 
                             let observation = if index == 1 {
                                 DpuPhaseObservation {
                                     phase: DpuPhase::Error,
+                                    latest_condition: None,
                                     failure: Some(failure.as_ref().clone()),
                                 }
                             } else {
@@ -1921,6 +1933,8 @@ async fn test_mixed_dpu_deployment_types_fail_without_registration(pool: sqlx::P
         registered_devices_for_mock.fetch_add(1, Ordering::SeqCst);
         Ok(())
     });
+    mock.expect_set_dpu_node_host_machine_id()
+        .returning(|_, _| Ok(()));
     let registered_nodes_for_mock = registered_nodes.clone();
     mock.expect_register_dpu_node().returning(move |_| {
         registered_nodes_for_mock.fetch_add(1, Ordering::SeqCst);
@@ -1997,64 +2011,82 @@ async fn test_mixed_dpu_deployment_types_fail_without_registration(pool: sqlx::P
     }
 }
 
-/// Reprovisioning with multiple DPUs: each DPU in Reprovisioning is
-/// reprovisioned when its DpfState is reconciled. Run iterations until
-/// all DPUs have been reprovisioned.
+/// An already migrated GB200 host must delete the second DPU before the
+/// first DPU checks both CRs against the current deployment.
 #[crate::sqlx_test]
-async fn test_multi_dpu_reprovisioning_calls_all_dpus(pool: sqlx::PgPool) {
-    let device_ready = Arc::new(AtomicBool::new(true));
-    let registered_devices = Arc::new(Mutex::new(Vec::new()));
-    let reprovisioned_devices = Arc::new(Mutex::new(Vec::new()));
-    let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(capturing_mock(
-        device_ready.clone(),
-        registered_devices,
-        reprovisioned_devices.clone(),
-        2,
-    ));
-    let mut config = get_config();
+async fn test_gb200_reprovision_deletes_peer_before_readiness_check(pool: sqlx::PgPool) {
+    let deleted_device = Arc::new(Mutex::new(None));
+    let deleted_for_mock = deleted_device.clone();
+    let mut mock = provisioning_mock_with_dpu_count(Arc::new(AtomicBool::new(true)), 2);
+    mock.expect_reprovision_dpu()
+        .once()
+        .returning(move |device, _| {
+            *deleted_for_mock.lock().unwrap() = Some(device.to_string());
+            Ok(())
+        });
+    let deleted_for_mock = deleted_device.clone();
+    mock.expect_get_dpu_phase_observations_for_deployment_type()
+        .once()
+        .returning(move |devices, _, deployment| {
+            assert_eq!(deployment, DpuDeploymentType::Bf3Gb200);
+            assert_eq!(devices.len(), 2);
+            if deleted_for_mock.lock().unwrap().is_none() {
+                return Err(DpfError::InvalidState(
+                    "the Ready peer has the old flavor".into(),
+                ));
+            }
+            Ok(Some(
+                devices
+                    .iter()
+                    .map(|device| (device.clone(), phase_observation(DpuPhase::Ready)))
+                    .collect(),
+            ))
+        });
+    let mut config = get_config_with_rack_profiles();
     config.dpf = dpf_config();
-
     let env = create_test_env_with_overrides(
         pool.clone(),
-        TestEnvOverrides::with_config(config).with_dpf_sdk(dpf_sdk),
+        TestEnvOverrides::with_config(config).with_dpf_sdk(Arc::new(mock)),
     )
     .await;
-
     let mh = timeout(TEST_TIMEOUT, create_managed_host_with_dpf_multi(&env, 2))
         .await
         .expect("timed out during initial provisioning");
-    assert_eq!(mh.dpu_ids.len(), 2, "Expected 2 DPUs");
+    configure_gb200_b3240_host(&pool, &mh).await;
+    let snapshot = mh.snapshot(&mut env.db_reader()).await;
+    let first = &snapshot.dpu_snapshots[0];
+    let peer = &snapshot.dpu_snapshots[1];
+    set_started_complete_dpf_reprovision_with_progress(&pool, &mh, first.id).await;
 
-    device_ready.store(false, Ordering::SeqCst);
-    set_reprovision_dpf_state(&pool, &mh.id, &mh.dpu_ids, DpfState::Reprovisioning).await;
-
-    let expected = dpu_device_names(&pool, &mh).await;
-    for _ in 0..10 {
-        timeout(TEST_TIMEOUT, env.run_machine_state_controller_iteration())
-            .await
-            .expect("timed out during state controller iteration");
-        let reprovisioned: HashSet<String> = reprovisioned_devices
-            .lock()
-            .unwrap()
-            .clone()
-            .into_iter()
-            .collect();
-        if reprovisioned == expected {
-            break;
-        }
-    }
-
-    let reprovisioned: HashSet<String> = reprovisioned_devices
-        .lock()
-        .unwrap()
-        .clone()
-        .into_iter()
-        .collect();
+    timeout(
+        TEST_TIMEOUT,
+        env.run_machine_state_controller_iteration_no_requeue(),
+    )
+    .await
+    .expect("timed out while deleting the sibling DPU");
+    assert_eq!(*deleted_device.lock().unwrap(), peer.dpf_id());
     assert_eq!(
-        reprovisioned, expected,
-        "Every DPU marked for reprovisioning must be reprovisioned when its DpfState is reconciled.\n\
-         Reprovisioned: {reprovisioned:?}\n\
-         Expected:      {expected:?}"
+        get_host_state(&env, &mh)
+            .await
+            .as_reprovision_state(&peer.id),
+        Some(&ReprovisionState::DpfStates {
+            substate: DpfState::WaitingForReady { phase_detail: None },
+        })
+    );
+
+    timeout(
+        TEST_TIMEOUT,
+        env.run_machine_state_controller_iteration_no_requeue(),
+    )
+    .await
+    .expect("timed out while checking the replacement DPUs");
+    assert_eq!(
+        get_host_state(&env, &mh)
+            .await
+            .as_reprovision_state(&first.id),
+        Some(&ReprovisionState::DpfStates {
+            substate: DpfState::DeviceReady
+        })
     );
 }
 

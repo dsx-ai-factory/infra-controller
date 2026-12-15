@@ -2039,6 +2039,11 @@ fn not_allocatable_error(
         }
         NotAllocatableReason::MaintenanceMode => CarbideError::MaintenanceMode,
         NotAllocatableReason::HealthAlert(_) => CarbideError::UnhealthyHost,
+        NotAllocatableReason::DpuNetworkConfigNotApplied => {
+            CarbideError::FailedPrecondition(format!(
+                "machine {machine_id} has a DPU that has not applied the current network configuration; retry after it has been applied"
+            ))
+        }
     }
 }
 
@@ -2278,6 +2283,7 @@ pub(crate) async fn batch_allocate_instances(
                 NotAllocatableReason::PendingBootConfiguration
                     | NotAllocatableReason::DpuReprovisioningStarted
                     | NotAllocatableReason::PendingDecommission
+                    | NotAllocatableReason::DpuNetworkConfigNotApplied
             ) {
                 tracing::info!(
                     %machine_id,
@@ -2877,11 +2883,7 @@ pub(crate) async fn batch_allocate_instances(
     }
 
     // ==== Phase 9: Load final instances ====
-    let machine_id_refs: Vec<&HostMachineId> = processed_requests
-        .iter()
-        .map(|(r, _)| &r.machine_id)
-        .collect();
-    let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_id_refs).await?;
+    let final_instances = db::instance::find_by_machine_ids(&mut txn, &machine_ids).await?;
     let mut final_instance_map: HashMap<_, _> = final_instances
         .into_iter()
         .map(|i| (i.machine_id, i))
@@ -4464,6 +4466,13 @@ mod tests {
                     input: NotAllocatableReason::DpuReprovisioningStarted,
                     expect: Yields(format!(
                         "machine {machine_id} has started DPU reprovisioning; retry after it has completed"
+                    )),
+                },
+                Case {
+                    scenario: "unapplied DPU network configuration requires acknowledgement",
+                    input: NotAllocatableReason::DpuNetworkConfigNotApplied,
+                    expect: Yields(format!(
+                        "machine {machine_id} has a DPU that has not applied the current network configuration; retry after it has been applied"
                     )),
                 },
             ],

@@ -29,6 +29,8 @@ pub mod defaults;
 
 pub mod downloader;
 
+pub mod firmware_baseline;
+
 #[cfg(feature = "test-support")]
 pub mod test_support;
 

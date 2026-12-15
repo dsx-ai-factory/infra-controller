@@ -213,6 +213,11 @@ async fn poll_firmware_task() {
     let mut config = options(&std::env::var("SCOUT_TEST_API").unwrap());
     let machine = TEST_MACHINE.parse().unwrap();
     let mut lookup = FirmwareScriptLookup::default();
+    let control = RunControl::default();
+    let timings = |poll_interval| ScoutTimings {
+        poll_interval,
+        ..Default::default()
+    };
     let mut wait = POLL_INTERVAL;
     match std::env::var("SCOUT_TEST_CASE").unwrap().as_str() {
         // Explicit standalone commands only use the initial contact with Core.
@@ -221,7 +226,7 @@ async fn poll_firmware_task() {
             for (command, uses_script) in [("reset", false), ("auto-detect", true)] {
                 config.subcmd = Options::parse_from(["forge-scout", command]).subcmd;
                 let (response, poll) = lookup
-                    .poll(&config, &machine, POLL_INTERVAL)
+                    .poll(&config, &machine, ScoutTimings::default(), None, &control)
                     .await
                     .unwrap()
                     .unwrap();
@@ -249,7 +254,10 @@ async fn poll_firmware_task() {
                 assert!(ready.send(locked).is_ok());
             };
             let (action, _) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(lookup.poll(&config, &machine, wait), finish_read)
+                tokio::join!(
+                    lookup.poll(&config, &machine, timings(wait), None, &control),
+                    finish_read
+                )
             })
             .await
             .expect("the stalled unary responses must yield the pass");
@@ -263,11 +271,13 @@ async fn poll_firmware_task() {
             config.mode = Mode::Standalone;
             config.subcmd = Options::parse_from(["forge-scout", "auto-detect"]).subcmd;
             let started = tokio::time::Instant::now();
-            let action =
-                tokio::time::timeout(Duration::from_secs(5), lookup.poll(&config, &machine, wait))
-                    .await
-                    .expect("a Core Retry on confirmation must yield the pass")
-                    .unwrap();
+            let action = tokio::time::timeout(
+                Duration::from_secs(5),
+                lookup.poll(&config, &machine, timings(wait), None, &control),
+            )
+            .await
+            .expect("a Core Retry on confirmation must yield the pass")
+            .unwrap();
             assert!(action.is_none());
             assert!(started.elapsed() >= wait);
         }
@@ -321,19 +331,45 @@ async fn poll_firmware_task() {
             );
             running.await.unwrap();
             let wait = Duration::from_millis(500);
+            let mut discovery = discovery::DiscoveryAction::default();
+            discovery
+                .run(
+                    std::future::ready(Ok(())),
+                    std::future::ready(Err::<(), _>(CarbideClientError::AttestQuoteAborted(
+                        tonic::Status::aborted("fresh quote required"),
+                    ))),
+                    async { panic!("an aborted quote cannot complete Discovery") },
+                )
+                .await
+                .unwrap_err();
+            assert!(discovery.awaiting_quote());
             for _ in 0..2 {
                 assert!(
                     lookup
-                        .poll(&config, &machine, wait)
+                        .poll(
+                            &config,
+                            &machine,
+                            timings(wait),
+                            Some(&mut discovery),
+                            &control
+                        )
                         .await
                         .unwrap()
                         .is_none()
                 );
                 assert_eq!(SCRIPT_RECEIPT_LOOKUP.available_permits(), 0);
+                assert!(
+                    !discovery.awaiting_quote(),
+                    "the firmware offer withdrew Discovery"
+                );
             }
             config.mode = Mode::Standalone;
             config.subcmd = Options::parse_from(["forge-scout", "auto-detect"]).subcmd;
-            let (response, receipt) = lookup.poll(&config, &machine, wait).await.unwrap().unwrap();
+            let (response, receipt) = lookup
+                .poll(&config, &machine, timings(wait), None, &control)
+                .await
+                .unwrap()
+                .unwrap();
             assert!(matches!(response.action, Some(fac::Action::Noop(_))));
             assert!(receipt.is_none());
             return;
@@ -347,7 +383,11 @@ async fn poll_firmware_task() {
         // An interrupted confirmation relinquishes the receipt before the next
         // request. A later pass must reacquire it to execute the confirmed task.
         let started = tokio::time::Instant::now();
-        if let Some(action) = lookup.poll(&config, &machine, wait).await.unwrap() {
+        if let Some(action) = lookup
+            .poll(&config, &machine, timings(wait), None, &control)
+            .await
+            .unwrap()
+        {
             break action;
         }
         assert!(
@@ -380,9 +420,14 @@ async fn poll_firmware_task() {
         action,
         &machine,
         uuid::Uuid::nil(),
-        &config,
-        &Instrumentation::noop(),
+        ActionContext {
+            config: &config,
+            platform: &LinuxScout,
+            instrumentation: &Instrumentation::noop(),
+        },
         script_poll,
+        None,
+        &mut false,
     ))
     .await;
     assert!(!format!("{logs:?}").contains("staging-path-signature"));
@@ -391,7 +436,11 @@ async fn poll_firmware_task() {
             matches!(result, Err(CarbideClientError::StdIo(error)) if error.kind() == std::io::ErrorKind::TimedOut)
         );
         // The same service can poll Core again before the late writer releases the flock.
-        let (next, receipt) = lookup.poll(&config, &machine, wait).await.unwrap().unwrap();
+        let (next, receipt) = lookup
+            .poll(&config, &machine, timings(wait), None, &control)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(matches!(next.action, Some(fac::Action::Noop(_))));
         assert!(receipt.is_none());
         let root = PathBuf::from(std::env::var_os("MLX_FIRMWARE_STATE_DIRECTORY").unwrap());

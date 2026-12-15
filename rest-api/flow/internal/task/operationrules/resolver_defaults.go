@@ -10,6 +10,8 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
 
+const builtinFirmwarePollTimeout = "2h"
+
 // hardcodedRuleMap contains pre-built default rules, initialized once at startup
 var hardcodedRuleMap map[string]*OperationRule
 
@@ -460,18 +462,19 @@ func buildFirmwareUpgradeRule() *OperationRule {
 				{
 					ComponentType: devicetypes.ComponentTypeCompute,
 					Stage:         1,
-					MaxParallel:   0,
+					MaxParallel:   4, // Limit concurrency to avoid overwhelming BMC HMC proxies
 					Timeout:       45 * time.Minute,
 					RetryPolicy: &RetryPolicy{
-						MaxAttempts:        2,
+						MaxAttempts:        5, // Retry transient errors over several minutes
 						InitialInterval:    30 * time.Second,
-						BackoffCoefficient: 1.5,
+						BackoffCoefficient: 2.0,
+						MaxInterval:        5 * time.Minute,
 					},
 					MainOperation: ActionConfig{
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -479,18 +482,19 @@ func buildFirmwareUpgradeRule() *OperationRule {
 				{
 					ComponentType: devicetypes.ComponentTypeNVSwitch,
 					Stage:         2,
-					MaxParallel:   0,
+					MaxParallel:   2, // NVSwitch trays typically fewer, limit to 2
 					Timeout:       45 * time.Minute,
 					RetryPolicy: &RetryPolicy{
-						MaxAttempts:        2,
+						MaxAttempts:        5,
 						InitialInterval:    30 * time.Second,
-						BackoffCoefficient: 1.5,
+						BackoffCoefficient: 2.0,
+						MaxInterval:        5 * time.Minute,
 					},
 					MainOperation: ActionConfig{
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},
@@ -853,7 +857,7 @@ func buildBringUpRule() *OperationRule {
 						Name: ActionFirmwareControl,
 						Parameters: map[string]any{
 							ParamPollInterval: "2m",
-							ParamPollTimeout:  "60m",
+							ParamPollTimeout:  builtinFirmwarePollTimeout,
 						},
 					},
 				},

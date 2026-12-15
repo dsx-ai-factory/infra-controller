@@ -32,8 +32,12 @@ mod fill;
 mod fixture;
 mod gate;
 mod harness;
+// The command runner and the secret reader the checklists and `run` share.
+mod probe;
 mod register;
 mod report;
+mod run_cmd;
+mod secrets;
 mod setup_cmd;
 // The schema is the foundation; the checklists that read every field fill in behind it.
 #[allow(
@@ -82,7 +86,7 @@ enum Command {
     /// Step 3: each site controller over Redfish, before the control-plane DPU is provisioned
     Host(ChecklistArgs),
     /// Step 4: the fabric from a site controller and its DPU, against the datacenter worksheet
-    Fabric(ChecklistArgs),
+    Fabric(FabricArgs),
     /// Step 5: the Kubernetes cluster before setup.sh
     Platform(ChecklistArgs),
     /// Step 6: NICo as a system after setup.sh, nothing ingested
@@ -98,8 +102,24 @@ enum Command {
     SiteDef(SiteDefArgs),
     /// The check catalogue: every registered check by id, implemented or not
     Checks(ChecksArgs),
+    /// Run one command on another host over ssh, as the checklists do: try a host, a jump, a probe
+    Run(run_cmd::RunArgs),
     /// Print the tool version
     Version,
+}
+
+/// The fabric checklist's arguments: the common ones, and the flag only it has.
+#[derive(Args, Clone)]
+struct FabricArgs {
+    #[command(flatten)]
+    common: ChecklistArgs,
+    /// Run only the checks that can run before the fabric is up, from this host, and report the
+    /// others as deferred: `services` is DNS, NTP and the DHCP relay, from this host (the staging
+    /// host) and the BMC probe host, before any site controller is on the fabric; `pre-dpu` is
+    /// the MTU, DNS and NTP checks on the admin segment, from a site controller's installed OS
+    /// before its DPU is set up. A check named in `--only` that the scope leaves out is an error
+    #[arg(long, value_enum)]
+    scope: Option<checklists::fabric::Scope>,
 }
 
 /// The config checklist's arguments: the common ones, and the flag only it has.
@@ -147,6 +167,8 @@ struct ChecklistArgs {
     /// A sizing table to judge the control plane by, instead of the built-in `register/sizing.yaml`
     #[arg(long, value_name = "PATH")]
     sizing_table: Option<PathBuf>,
+    #[command(flatten)]
+    ssh: probe::SshOptions,
 }
 
 #[derive(Args, Clone)]
@@ -186,8 +208,9 @@ struct SiteDefArgs {
     #[arg(long = "site-def", value_name = "PATH", requires = "template")]
     site_def: Option<PathBuf>,
     /// Experimental: answer every REQUIRED of this file at the prompt, saved in place as you
-    /// go. Writes the template first when the file does not exist; refreshes a file from an
-    /// older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
+    /// go. When the file does not exist it asks `Create it from the template? [y/N]` and writes
+    /// the template only on yes (anything else writes nothing and exits 3); refreshes a file from
+    /// an older schema, keeping the original beside it. Needs a terminal on stdin. Validation is
     /// the separate `validate` step.
     #[arg(long, value_name = "PATH")]
     fill: Option<PathBuf>,
@@ -254,7 +277,10 @@ fn main() -> std::process::ExitCode {
         Command::Build(a) => run_checklist(Checklist::Build, &a),
         Command::Stage(a) => run_checklist(Checklist::Stage, &a),
         Command::Host(a) => run_checklist(Checklist::Host, &a),
-        Command::Fabric(a) => run_checklist(Checklist::Fabric, &a),
+        Command::Fabric(a) => {
+            checklists::fabric::configure_scope(a.scope);
+            run_checklist(Checklist::Fabric, &a.common)
+        }
         Command::Platform(a) => run_checklist(Checklist::Platform, &a),
         Command::Install(a) => run_checklist(Checklist::Install, &a),
         Command::Ingest(a) => run_checklist(Checklist::Ingest, &a),
@@ -270,6 +296,17 @@ fn main() -> std::process::ExitCode {
                 }
             );
             ExitCode::Pass
+        }
+        Command::Run(a) => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            run_cmd::execute(
+                &a,
+                &a.runner(),
+                &|name| std::env::var(name).ok(),
+                &cwd,
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )
         }
         Command::Version => {
             println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
@@ -296,6 +333,7 @@ fn expand_alias(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
 
 fn run_checklist(checklist: Checklist, args: &ChecklistArgs) -> ExitCode {
     let started = Utc::now();
+    probe::configure(args.ssh.runner());
     let reg = Register::builtin();
     let (site, rows, gate_blocked, results_dir) = match sitedef::load(&args.site_def) {
         Err(e) => (
@@ -491,8 +529,6 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     Ok(true)
 }
 
-/// The site-definition gate on its own: exit 0 when the file is usable by
-/// every checklist, 3 when it is not. Writes no result file.
 /// `config --show-derived`: the gate first, as every checklist; then the derived values in
 /// place of the checks. Nothing is written.
 fn show_derived(args: &ChecklistArgs) -> ExitCode {
@@ -532,6 +568,8 @@ fn show_derived(args: &ChecklistArgs) -> ExitCode {
     ExitCode::Pass
 }
 
+/// The site-definition gate on its own: exit 0 when the file is usable by
+/// every checklist, 3 when it is not. Writes no result file.
 fn validate(args: &ValidateArgs) -> ExitCode {
     let started = Utc::now();
     let reg = Register::builtin();
@@ -686,6 +724,38 @@ fn site_def_template(args: &SiteDefArgs) -> ExitCode {
 mod tests {
     use super::*;
 
+    /// `--scope` is a flag of `fabric` only, takes `services` or `pre-dpu`, and is optional.
+    #[test]
+    fn scope_is_a_fabric_flag() {
+        use checklists::fabric::Scope;
+        let parse = |args: &[&str]| {
+            let mut argv = vec!["nico-pre"];
+            argv.extend_from_slice(args);
+            Cli::try_parse_from(argv)
+        };
+        let scope = |args: &[&str]| match parse(args).expect("parses").command {
+            Command::Fabric(a) => a.scope,
+            _ => panic!("not fabric"),
+        };
+        assert_eq!(scope(&["fabric", "--site-def", "s.yaml"]), None);
+        assert_eq!(
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "services"]),
+            Some(Scope::Services)
+        );
+        assert_eq!(
+            scope(&["fabric", "--site-def", "s.yaml", "--scope", "pre-dpu"]),
+            Some(Scope::PreDpu)
+        );
+        let err = parse(&["fabric", "--site-def", "s.yaml", "--scope", "underlay"])
+            .err()
+            .expect("refused");
+        assert!(
+            err.to_string().contains("services") && err.to_string().contains("pre-dpu"),
+            "{err}"
+        );
+        assert!(parse(&["config", "--site-def", "s.yaml", "--scope", "services"]).is_err());
+    }
+
     /// The publish path without hard links: the name is taken exclusively with the content,
     /// and a name already in use is reported, not replaced.
     #[test]
@@ -721,6 +791,7 @@ mod tests {
             evidence: None,
             results: Some(results.path().to_path_buf()),
             sizing_table: Some(results.path().join("missing.yaml")),
+            ssh: probe::SshOptions::default(),
         };
         let exit = run_checklist(Checklist::from_name("config").unwrap(), &args);
         assert_eq!(exit, ExitCode::ToolFailure);

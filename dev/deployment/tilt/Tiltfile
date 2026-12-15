@@ -12,6 +12,7 @@ if not cluster_context.startswith('kind-'):
 repo_root = os.path.realpath(os.path.join(os.path.dirname(__file__), '../../..'))
 tilt_dir = os.path.join(repo_root, 'dev/deployment/tilt')
 core_charts = os.path.join(repo_root, 'helm/charts')
+common_chart = os.path.join(core_charts, 'nico-helm-common')
 rest_charts = os.path.join(repo_root, 'helm/rest')
 rest_api_dir = os.path.join(repo_root, 'rest-api')
 dpf_crd_dir = os.path.join(repo_root, 'crates/dpf/crds')
@@ -173,7 +174,8 @@ def helm_chart(
         links=[],
         manual=False,
         wait=True,
-        timeout='5m'):
+        timeout='5m',
+        dependency_charts=[]):
     flags = ['--create-namespace'] + helm_json_flags(values)
     if wait:
         flags.extend(['--wait', '--wait-for-jobs', '--timeout=%s' % timeout])
@@ -182,7 +184,8 @@ def helm_chart(
         chart=chart,
         release_name=name,
         namespace=namespace,
-        deps=[chart, values_file],
+        deps=[chart, values_file] + dependency_charts,
+        build_dependencies=bool(dependency_charts),
         resource_deps=resource_deps,
         image_deps=image_deps,
         image_keys=image_keys,
@@ -1137,17 +1140,19 @@ if enable_dsx_exchange:
     nico_api_values['dsxExchangeEventBusConfig'] = tilt_values['dsxExchange']['nicoApiConfig']
     nico_api_dependencies.append('dsx-exchange')
 
+# Keep API startup aligned with the Tilt profile when the API defaults to DPF.
+nico_api_values['siteConfig']['nicoApiSiteConfig'] += '\n[dpf]\nenabled = %s\n' % encode_json(enable_dpf)
 if enable_dpf:
     # The DPF SDK authenticates with the pod's ServiceAccount token, which the
     # Tilt values otherwise leave unmounted.
     nico_api_values['automountServiceAccountToken'] = True
     nico_api_values['dpf'] = {'rbacCreate': True}
-    nico_api_values['siteConfig']['nicoApiSiteConfig'] += '\n[dpf]\nenabled = true\n'
     nico_api_dependencies.extend(['nico-dpf-namespace', 'dpf-crds-ready'])
 
 helm_chart(
     name='nico-api',
     chart=os.path.join(core_charts, 'nico-api'),
+    dependency_charts=[common_chart],
     namespace=core_namespace,
     values=nico_api_values,
     resource_deps=nico_api_dependencies,
@@ -1295,6 +1300,7 @@ ssh_console_values['serviceMonitor'] = {'enabled': enable_observability}
 helm_chart(
     name='nico-ssh-console-rs',
     chart=os.path.join(core_charts, 'nico-ssh-console-rs'),
+    dependency_charts=[common_chart],
     namespace=core_namespace,
     values=ssh_console_values,
     resource_deps=[

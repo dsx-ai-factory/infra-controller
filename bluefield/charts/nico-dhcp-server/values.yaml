@@ -24,6 +24,9 @@ serviceVpcNetworks:
     enabled: false
     name: nico-service-vpc-ipv4
     mtu: 9000
+  # Static IPv6 IPAM runs on the host and does not use the IPv4 DHCP CNI daemon.
+  ipv6:
+    enabled: false
 
 ### Service specific values ###
 ## OTLP/gRPC collector endpoint. Empty leaves span export off.

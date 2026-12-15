@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the ExploredComputerSystemAttributes type satisfies the MappedNullable interface at compile time
@@ -22,15 +24,18 @@ var _ MappedNullable = &ExploredComputerSystemAttributes{}
 
 // ExploredComputerSystemAttributes ComputerSystem attributes from Redfish.
 type ExploredComputerSystemAttributes struct {
-	NicMode NullableString `json:"nicMode,omitempty"`
+	NicMode NullableString `json:"nicMode"`
 }
+
+type _ExploredComputerSystemAttributes ExploredComputerSystemAttributes
 
 // NewExploredComputerSystemAttributes instantiates a new ExploredComputerSystemAttributes object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredComputerSystemAttributes() *ExploredComputerSystemAttributes {
+func NewExploredComputerSystemAttributes(nicMode NullableString) *ExploredComputerSystemAttributes {
 	this := ExploredComputerSystemAttributes{}
+	this.NicMode = nicMode
 	return &this
 }
 
@@ -42,16 +47,18 @@ func NewExploredComputerSystemAttributesWithDefaults() *ExploredComputerSystemAt
 	return &this
 }
 
-// GetNicMode returns the NicMode field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetNicMode returns the NicMode field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredComputerSystemAttributes) GetNicMode() string {
-	if o == nil || IsNil(o.NicMode.Get()) {
+	if o == nil || o.NicMode.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.NicMode.Get()
 }
 
-// GetNicModeOk returns a tuple with the NicMode field value if set, nil otherwise
+// GetNicModeOk returns a tuple with the NicMode field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredComputerSystemAttributes) GetNicModeOk() (*string, bool) {
@@ -61,28 +68,9 @@ func (o *ExploredComputerSystemAttributes) GetNicModeOk() (*string, bool) {
 	return o.NicMode.Get(), o.NicMode.IsSet()
 }
 
-// HasNicMode returns a boolean if a field has been set.
-func (o *ExploredComputerSystemAttributes) HasNicMode() bool {
-	if o != nil && o.NicMode.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetNicMode gets a reference to the given NullableString and assigns it to the NicMode field.
+// SetNicMode sets field value
 func (o *ExploredComputerSystemAttributes) SetNicMode(v string) {
 	o.NicMode.Set(&v)
-}
-
-// SetNicModeNil sets the value for NicMode to be an explicit nil
-func (o *ExploredComputerSystemAttributes) SetNicModeNil() {
-	o.NicMode.Set(nil)
-}
-
-// UnsetNicMode ensures that no value is present for NicMode, not even an explicit nil
-func (o *ExploredComputerSystemAttributes) UnsetNicMode() {
-	o.NicMode.Unset()
 }
 
 func (o ExploredComputerSystemAttributes) MarshalJSON() ([]byte, error) {
@@ -95,10 +83,54 @@ func (o ExploredComputerSystemAttributes) MarshalJSON() ([]byte, error) {
 
 func (o ExploredComputerSystemAttributes) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.NicMode.IsSet() {
-		toSerialize["nicMode"] = o.NicMode.Get()
-	}
+	toSerialize["nicMode"] = o.NicMode.Get()
 	return toSerialize, nil
+}
+
+func (o *ExploredComputerSystemAttributes) UnmarshalJSON(data []byte) (err error) {
+	varExploredComputerSystemAttributes := _ExploredComputerSystemAttributes{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredComputerSystemAttributes)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredComputerSystemAttributes(varExploredComputerSystemAttributes)
+
+	return err
+}
+
+func (o *ExploredComputerSystemAttributes) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredComputerSystemAttributes")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["nicMode"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "nicMode")
+	}
+
+	varExploredComputerSystemAttributes := _ExploredComputerSystemAttributes{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredComputerSystemAttributes)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredComputerSystemAttributes(varExploredComputerSystemAttributes)
+	return nil
 }
 
 type NullableExploredComputerSystemAttributes struct {

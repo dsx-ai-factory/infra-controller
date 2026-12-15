@@ -19,7 +19,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use bmc_platform::PlatformError;
+use bmc_platform::{PlatformError, ServiceRootIdentity};
 use bmc_runtime::{DriverConnector, ExploredConnectError};
 use carbide_redfish::libredfish::{
     DirectRedfishPool, RedfishAuth, RedfishClientCreationError, RedfishClientPool,
@@ -193,7 +193,10 @@ impl BmcConnector {
     /// through the same pool as [`Self::connect_with_credentials`]: a
     /// readiness probe that spends no login attempt, so it works against a BMC
     /// still on its factory password.
-    pub async fn anonymous_service_root(&self, address: SocketAddr) -> Result<(), PlatformError> {
+    pub async fn anonymous_service_root(
+        &self,
+        address: SocketAddr,
+    ) -> Result<ServiceRootIdentity, PlatformError> {
         match self {
             Self::Libredfish(pool) | Self::LibredfishSplit { direct: pool, .. } => {
                 let client = pool
@@ -205,13 +208,20 @@ impl BmcConnector {
                     )
                     .await
                     .map_err(client_creation_error)?;
-                client
-                    .get_service_root()
-                    .await
-                    .map(drop)
-                    .map_err(platform_error)
+                let root = client.get_service_root().await.map_err(platform_error)?;
+                let mut oem_keys: Vec<String> = root
+                    .oem
+                    .into_iter()
+                    .flat_map(|oem| oem.into_keys())
+                    .collect();
+                oem_keys.sort();
+                Ok(ServiceRootIdentity {
+                    vendor: root.vendor,
+                    product: root.product,
+                    oem_keys,
+                })
             }
-            Self::Drivers(drivers) => drivers.anonymous_service_root(address).await.map(drop),
+            Self::Drivers(drivers) => drivers.anonymous_service_root(address).await,
         }
     }
 

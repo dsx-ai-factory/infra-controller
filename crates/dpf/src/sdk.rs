@@ -127,7 +127,7 @@ use crate::types::{
     HostDpfSnapshot, InitDpfResourcesConfig, MAX_BLUEFIELD_VFS_PER_PF, OTEL_COLLECTOR_SERVICE_NAME,
     PF_TOTAL_SF_BF4_ASTRA_FUDGE, SERVICE_VPC_CHAIN_REGISTRATION_UID_LABEL,
     SERVICE_VPC_CHAIN_SELECTOR_VERSION_ANNOTATION, ServiceConfigPortProtocol, ServiceDefinition,
-    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion,
+    ServiceNAD, ServiceNADResourceType, ServiceTemplateVersion, latest_condition,
 };
 #[cfg(test)]
 use crate::types::{DEFAULT_PF_TOTAL_SF_RESERVED, InitDpfResourcesConfigBuilder};
@@ -1541,6 +1541,41 @@ pub fn build_effective_dpu_interfaces(
             chained_svc_if: Some(chained_svc_if),
         }
     }));
+    interfaces
+}
+
+/// Extends a topology-free static inventory so every retained static VF chains the DHCP server.
+///
+/// The legacy static inventory gives VF0 through VF7 both HBN and DHCP endpoints, while VF8
+/// through VF13 are HBN-only, so tenants on those VFs get no address unless they configure a
+/// static IP. This opt-in adds the missing `d_pf0vfN_if` DHCP endpoint to every static VF that
+/// already has an HBN endpoint. Each added endpoint consumes one SF from the legacy
+/// `dpf.pf_total_sf_reserved` pool and adds one DHCP ServiceInterface, so enabling it on an
+/// existing site is an inventory transition that requires DPU re-ingestion. The function is
+/// idempotent and leaves physical ports, PFs and intercept-topology inventories unchanged.
+pub fn with_dhcp_on_all_static_vfs(
+    mut interfaces: Vec<DpuServiceInterfaceTemplateDefinition>,
+) -> Vec<DpuServiceInterfaceTemplateDefinition> {
+    for interface in &mut interfaces {
+        if !matches!(interface.iface_type, DpuServiceInterfaceTemplateType::Vf) {
+            continue;
+        }
+        let Some(chains) = interface.chained_svc_if.as_mut() else {
+            continue;
+        };
+        let has_hbn = chains
+            .iter()
+            .any(|(service, _)| service == DOCA_HBN_SERVICE_NAME);
+        let has_dhcp = chains
+            .iter()
+            .any(|(service, _)| service == DHCP_SERVER_SERVICE_NAME);
+        if has_hbn && !has_dhcp {
+            chains.push((
+                DHCP_SERVER_SERVICE_NAME.to_string(),
+                format!("d_{}_if", interface.name),
+            ));
+        }
+    }
     interfaces
 }
 
@@ -3111,18 +3146,19 @@ impl<R: DpuServiceChainRepository, L> DpfSdk<R, L> {
 }
 
 impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
-    /// Get any observed DPUService from this SDK's namespace.
+    /// Get any observed DPUService from the supplied namespace.
     pub async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError> {
-        DpuServiceRepository::get(&*self.repo, service_name, &self.namespace)
+        DpuServiceRepository::get(&*self.repo, service_name, namespace)
             .await?
             .map(dpu_service_from_resource)
             .transpose()
     }
 
-    /// Create a direct, detached DPUService in this SDK's namespace.
+    /// Create a direct, detached DPUService in the definition's namespace.
     ///
     /// The caller decides how to handle an `AlreadyExists` response, because
     /// the object must be checked for its particular ownership contract.
@@ -3130,37 +3166,34 @@ impl<R: DpuServiceRepository, L> DpfSdk<R, L> {
         &self,
         service: &DetachedDpuServiceDefinition,
     ) -> Result<DpuServiceObservation, DpfError> {
-        let mut resource = dpu_service_to_resource(service);
-        resource.metadata.namespace = Some(self.namespace.clone());
+        // Kubernetes namespace admission rejects creation when the target namespace is absent.
+        let resource = dpu_service_to_resource(service);
         let created = DpuServiceRepository::create(&*self.repo, &resource).await?;
         dpu_service_from_resource(created)
     }
 
-    /// Apply an RFC 6902 JSON Patch to a detached DPUService in this SDK's namespace.
+    /// Apply an RFC 6902 JSON Patch in the target namespace.
     pub async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError> {
         let patched =
-            DpuServiceRepository::patch(&*self.repo, service_name, &self.namespace, patch).await?;
+            DpuServiceRepository::patch(&*self.repo, service_name, namespace, patch).await?;
         dpu_service_from_resource(patched)
     }
 
-    /// Deletes the exact detached DPUService previously observed in this SDK's namespace.
+    /// Deletes the exact detached DPUService previously observed in the supplied namespace.
     /// Kubernetes preconditions prevent a same-name replacement from being removed after a race.
     pub async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError> {
-        DpuServiceRepository::delete_if_current(
-            &*self.repo,
-            service_name,
-            &self.namespace,
-            preconditions,
-        )
-        .await
+        DpuServiceRepository::delete_if_current(&*self.repo, service_name, namespace, preconditions)
+            .await
     }
 }
 
@@ -3848,6 +3881,17 @@ impl<R: DpuNodeRepository, L: ResourceLabeler> DpfSdk<R, L> {
         DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
     }
 
+    /// Adds or replaces labels on an existing DPUNode; other labels are preserved.
+    /// A missing DPUNode returns a not-found error.
+    pub async fn merge_dpu_node_labels(
+        &self,
+        node_name: &str,
+        labels: BTreeMap<String, String>,
+    ) -> Result<(), DpfError> {
+        let patch = json!({ "metadata": { "labels": labels } });
+        DpuNodeRepository::patch(&*self.repo, node_name, &self.namespace, patch).await
+    }
+
     /// Check if reboot is required for a DPU node.
     pub async fn is_reboot_required(&self, node_name: &str) -> Result<bool, DpfError> {
         let node = DpuNodeRepository::get(&*self.repo, node_name, &self.namespace).await?;
@@ -3897,6 +3941,7 @@ impl DpuPhaseObservation {
         if dpu.metadata.deletion_timestamp.is_some() {
             return Ok(Self {
                 phase: DpuPhase::Deleting,
+                latest_condition: None,
                 failure: None,
             });
         }
@@ -3910,6 +3955,7 @@ impl DpuPhaseObservation {
             .clone()
             .ok_or_else(|| DpfError::InvalidState(format!("DPU {cr_name} has no status phase")))?;
         let phase = DpuPhase::from(phase);
+        let latest_condition = latest_condition(&status);
         let failure = (phase == DpuPhase::Error).then(|| DpuFailureObservation {
             name: dpu.metadata.name,
             namespace: dpu.metadata.namespace,
@@ -3927,7 +3973,11 @@ impl DpuPhaseObservation {
             blue_field_software: dpu.spec.blue_field_software,
             status,
         });
-        Ok(Self { phase, failure })
+        Ok(Self {
+            phase,
+            latest_condition,
+            failure,
+        })
     }
 }
 
@@ -5333,6 +5383,67 @@ mod tests {
                 126 => (14, 18, 18, 9, 1),
             }
         );
+    }
+
+    /// Verifies the opt-in chains DHCP on every retained static VF without touching other entries.
+    #[test]
+    fn dhcp_on_all_static_vfs_chains_every_retained_static_vf() {
+        let legacy = build_effective_dpu_interfaces(16, None);
+        let extended = with_dhcp_on_all_static_vfs(legacy.clone());
+
+        // VF8 through VF13 gain a DHCP endpoint: 9 legacy DHCP endpoints become 15.
+        assert_eq!(interface_counts(&legacy), (14, 18, 18, 9, 1));
+        assert_eq!(interface_counts(&extended), (14, 18, 18, 15, 1));
+        for vf_id in 0..=13 {
+            let name = format!("pf0vf{vf_id}");
+            let interface = extended
+                .iter()
+                .find(|interface| interface.name == name)
+                .expect("static VF should be present");
+            let chains = interface
+                .chained_svc_if
+                .as_ref()
+                .expect("VF should chain services");
+            assert!(chains.contains(&(DOCA_HBN_SERVICE_NAME.to_string(), format!("{name}_if"))));
+            assert!(
+                chains.contains(&(DHCP_SERVER_SERVICE_NAME.to_string(), format!("d_{name}_if"))),
+                "{name} should chain the DHCP server"
+            );
+        }
+
+        // Physical ports and PFs are unchanged, and applying the opt-in twice adds nothing.
+        for (before, after) in legacy.iter().zip(&extended) {
+            if !matches!(before.iface_type, DpuServiceInterfaceTemplateType::Vf) {
+                assert_eq!(before, after);
+            }
+        }
+        assert_eq!(with_dhcp_on_all_static_vfs(extended.clone()), extended);
+    }
+
+    /// Verifies the opt-in respects the provisioned VF count and leaves intercept inventories alone.
+    #[test]
+    fn dhcp_on_all_static_vfs_follows_inventory_it_is_given() {
+        // With eight hardware VFs, only VF0 through VF7 exist and already have DHCP.
+        let eight = build_effective_dpu_interfaces(8, None);
+        assert_eq!(with_dhcp_on_all_static_vfs(eight.clone()), eight);
+
+        // A configured intercept inventory already chains DHCP on every selected VF.
+        let topology = configured_topology();
+        let configured = build_effective_dpu_interfaces(16, Some(&topology));
+        assert_eq!(with_dhcp_on_all_static_vfs(configured.clone()), configured);
+    }
+
+    /// Verifies the extra DHCP endpoints must fit the legacy pool, so a too-small pool fails at
+    /// startup instead of leaving DHCP pods without SFs on the DPU.
+    #[test]
+    fn dhcp_on_all_static_vfs_must_fit_legacy_sf_pool() {
+        let interfaces = with_dhcp_on_all_static_vfs(build_deployment_dpu_interfaces(
+            DpuDeploymentType::Bf3,
+            16,
+            None,
+        ));
+        assert!(calculate_pf_total_sf(&interfaces, None, DEFAULT_PF_TOTAL_SF_RESERVED, 0).is_err());
+        assert_eq!(calculate_pf_total_sf(&interfaces, None, 40, 0).unwrap(), 40);
     }
 
     /// Verifies configured intercept bridging is the complete PF/VF inventory and service policy.
@@ -8058,6 +8169,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string(), "dpu-002".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8115,6 +8227,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8184,6 +8297,30 @@ mod tests {
                 (deployment_label.to_string(), "true".to_string()),
             ]))
         }
+    }
+
+    /// Merging DPUNode labels sends a merge patch naming only the given labels,
+    /// so Kubernetes keeps every other label on the node.
+    #[tokio::test]
+    async fn merge_dpu_node_labels_patches_only_given_labels() {
+        let mock = SdkMock::new();
+        let sdk = DpfSdkBuilder::new(mock.clone(), TEST_NAMESPACE, String::new())
+            .with_labeler(TestLabeler)
+            .build_without_resources()
+            .await
+            .unwrap();
+
+        sdk.merge_dpu_node_labels(
+            "node-host-001",
+            BTreeMap::from([("test/host".to_string(), "stable".to_string())]),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *mock.node_patches.read().unwrap(),
+            vec![json!({ "metadata": { "labels": { "test/host": "stable" } } })]
+        );
     }
 
     /// Builds the existing DPUNode used to exercise a deployment label
@@ -8442,6 +8579,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -8468,6 +8606,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9355,7 +9494,10 @@ mod tests {
             .services
             .read()
             .unwrap()
-            .get(&SdkMock::ns_key(TEST_NAMESPACE, "detached-service"))
+            .get(&SdkMock::ns_key(
+                &desired_service.namespace,
+                "detached-service",
+            ))
             .cloned()
             .expect("created service must be stored");
         let stored_document = serde_json::to_value(stored_service).unwrap();
@@ -9367,7 +9509,7 @@ mod tests {
 
         // Reread through the public SDK operation to prove persistence preserves both omissions.
         let persisted_service = sdk
-            .get_dpu_service("detached-service")
+            .get_dpu_service("detached-service", &desired_service.namespace)
             .await
             .unwrap()
             .expect("created service must be observable");
@@ -9421,17 +9563,20 @@ mod tests {
             .unwrap();
         let service = test_dpu_service("extension-service");
 
-        // Creation rewrites the caller's namespace and retains every detached contract field.
+        // Creation preserves the requested namespace even when the SDK uses another namespace.
         let created = sdk.create_dpu_service(&service).await.unwrap();
         assert_eq!(created.name.as_deref(), Some("extension-service"));
-        assert_eq!(created.namespace.as_deref(), Some(TEST_NAMESPACE));
+        assert_eq!(
+            created.namespace.as_deref(),
+            Some(service.namespace.as_str())
+        );
         assert_eq!(created.uid.as_deref(), Some("created-service-uid"));
         assert_eq!(created.resource_version.as_deref(), Some("1"));
         let resource = mock
             .services
             .read()
             .unwrap()
-            .get(&SdkMock::ns_key(TEST_NAMESPACE, "extension-service"))
+            .get(&SdkMock::ns_key(&service.namespace, "extension-service"))
             .cloned()
             .unwrap();
         assert_eq!(
@@ -9442,7 +9587,7 @@ mod tests {
                 "metadata": {
                     "labels": {"nico/extension-service-id": "id"},
                     "name": "extension-service",
-                    "namespace": TEST_NAMESPACE,
+                    "namespace": service.namespace,
                     "resourceVersion": "1",
                     "uid": "created-service-uid",
                 },
@@ -9474,9 +9619,17 @@ mod tests {
             })
         );
 
+        // A lookup in the SDK's default namespace must not observe the custom resource.
+        assert!(
+            sdk.get_dpu_service("extension-service", TEST_NAMESPACE)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
         // Derive deletion preconditions from the metadata returned by the repository.
         let observed = sdk
-            .get_dpu_service("extension-service")
+            .get_dpu_service("extension-service", &service.namespace)
             .await
             .unwrap()
             .expect("created service can be observed");
@@ -9491,12 +9644,12 @@ mod tests {
         mock.services
             .write()
             .unwrap()
-            .get_mut(&SdkMock::ns_key(TEST_NAMESPACE, "extension-service"))
+            .get_mut(&SdkMock::ns_key(&service.namespace, "extension-service"))
             .expect("created service is retained by the mock")
             .metadata
             .deletion_timestamp = Some(terminating_timestamp());
         assert!(
-            sdk.get_dpu_service("extension-service")
+            sdk.get_dpu_service("extension-service", &service.namespace)
                 .await
                 .unwrap()
                 .expect("finalizer-held service can be observed")
@@ -9509,7 +9662,7 @@ mod tests {
             {"op": "add", "path": "/spec/paused", "value": true},
         ]);
         let patched = sdk
-            .patch_dpu_service("extension-service", patch.clone())
+            .patch_dpu_service("extension-service", &service.namespace, patch.clone())
             .await
             .unwrap();
         assert_eq!(patched.paused, Some(true));
@@ -9519,26 +9672,26 @@ mod tests {
             *mock.service_patch.read().unwrap(),
             Some((
                 "extension-service".to_string(),
-                TEST_NAMESPACE.to_string(),
+                service.namespace.clone(),
                 patch,
             ))
         );
 
         // Conditional delete forwards both observed identities before removing the namespaced
         // object.
-        sdk.delete_dpu_service("extension-service", &preconditions)
+        sdk.delete_dpu_service("extension-service", &service.namespace, &preconditions)
             .await
             .unwrap();
         assert_eq!(
             *mock.service_delete_preconditions.read().unwrap(),
             Some((
                 "extension-service".to_string(),
-                TEST_NAMESPACE.to_string(),
+                service.namespace.clone(),
                 preconditions,
             ))
         );
         assert!(
-            sdk.get_dpu_service("extension-service")
+            sdk.get_dpu_service("extension-service", &service.namespace)
                 .await
                 .unwrap()
                 .is_none()
@@ -9702,6 +9855,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -9742,6 +9896,7 @@ mod tests {
         let info = DpuNodeInfo {
             node_id: "host-001".to_string(),
             host_bmc_ip: "10.0.0.1".parse().unwrap(),
+            host_machine_id: "host-machine-001".to_string(),
             device_ids: vec!["dpu-001".to_string()],
             deployment_type: DpuDeploymentType::Bf3,
         };
@@ -10167,6 +10322,7 @@ mod tests {
                 sdk.register_dpu_node(DpuNodeInfo {
                     node_id: "host-001".to_string(),
                     host_bmc_ip: "10.0.0.1".parse().unwrap(),
+                    host_machine_id: "host-machine-001".to_string(),
                     device_ids: vec!["dpu-001".to_string()],
                     deployment_type: DpuDeploymentType::Bf3,
                 })

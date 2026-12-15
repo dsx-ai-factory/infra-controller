@@ -19,6 +19,9 @@
 //! Selection APIs keep the existing table and constraint names so outgoing
 //! readers can use the same storage during deployment.
 
+pub mod initial;
+pub mod initial_capacity;
+
 use std::collections::HashSet;
 
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
@@ -34,6 +37,8 @@ use sqlx::PgConnection;
 
 use crate::db_read::DbReader;
 use crate::{BIND_LIMIT, DatabaseError, DatabaseResult};
+
+pub mod baseline;
 
 const KIND: &str = "NIC firmware profile";
 

@@ -1561,6 +1561,7 @@ pub(in crate::tests) async fn register_expected_machine(
         .create_expected_machines(tonic::Request::new(
             rpc::forge::BatchExpectedMachineOperationRequest {
                 expected_machines: Some(rpc::forge::ExpectedMachineList {
+                    allow_delete_with_actual_inventory: false,
                     expected_machines: vec![em.into()],
                 }),
                 accept_partial_results: false,

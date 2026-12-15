@@ -76,9 +76,9 @@ use model::site_explorer::{
     derive_hardware_class,
 };
 use nv_redfish::computer_system::BootOption;
-use nv_redfish::core::ODataId;
+use nv_redfish::core::{BmcError as _, BmcErrorClass, ODataId};
 use nv_redfish::oem::ami::config_bmc::{
-    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState, LockoutHostControlState,
+    LockdownBiosSettingsChangeState, LockdownBiosUpgradeDowngradeState,
 };
 use nv_redfish::oem::lenovo::computer_system::{FpMode, PortSwitchingTo};
 use nv_redfish::oem::lenovo::manager::KcsState;
@@ -122,6 +122,10 @@ fn is_bluefield_system_id(id: &str) -> bool {
     matches!(id, "Bluefield" | "BlueField_0")
 }
 
+fn is_hgx_baseboard_system_id(id: &str) -> bool {
+    id.starts_with("HGX_Baseboard_")
+}
+
 /// Selects a Redfish chassis whose Assembly link should be followed.
 pub type ChassisAssemblyFilter<'a> =
     &'a (dyn Fn(&nv_redfish::schema::chassis::Chassis) -> bool + Sync);
@@ -144,8 +148,7 @@ pub fn is_bf4_product(product: Option<Product<&str>>) -> bool {
     product == Some(Product::new("B4240V")) || product == Some(Product::new("BlueField-4"))
 }
 
-/// BlueField-4 BMC firmware reports a non-UUID value (`STATIC:1026:0:MCTP_EID:101`)
-/// in the `UUID` of the IRoT NIC chassis. skip it for now. TODO: remove this once we have a fix.
+/// Exclude the IRoT NIC chassis from BlueField-4 exploration.
 fn should_fetch_bf4_chassis_except_irot_nic(odata_id: &ODataId) -> bool {
     odata_id.last_segment() != Some("BlueField_IRoT_NIC_0")
 }
@@ -173,7 +176,6 @@ fn build_chassis_explore_config<'a, B: Bmc>(
         // with ERoT chassis. It stucks sometimes until next request
         // of BlueField_ERoT. Because carbide doesn't need
         // BlueField_ERoT we just skip it.
-        // BlueField-4: skip IRoT NIC (invalid STATIC UUID breaks parsing).
         // GB200/GB300 host BMCs: the BMC's ERoT chassis intermittently
         // times out the same way, and carbide doesn't need it either.
         lazy_fetch: if is_nvidia_vendor && is_bf4_product(root.product()) {
@@ -195,10 +197,11 @@ fn build_chassis_explore_config<'a, B: Bmc>(
     }
 }
 
-/// Index of the host system among a BMC's systems. BMCs that list a host
-/// beside baseboards report a BIOS only on the host, so the first system after
-/// the first that reports one wins, otherwise the first. `None` when the BMC
-/// lists no systems.
+/// Index of the host system among a BMC's systems: the first that reports a
+/// BIOS and is not an HGX GPU baseboard, otherwise the first. BMCs list
+/// baseboards before or after the host, and a baseboard can carry a BIOS link
+/// aggregated from the HMC, so neither member order nor the link alone
+/// identifies the host. `None` when the BMC lists no systems.
 pub fn primary_system_index<B: Bmc>(
     systems: &[nv_redfish::computer_system::ComputerSystem<B>],
 ) -> Option<usize> {
@@ -208,10 +211,10 @@ pub fn primary_system_index<B: Bmc>(
     Some(
         systems
             .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, system)| system.raw().bios.is_some())
-            .map_or(0, |(index, _)| index),
+            .position(|system| {
+                system.raw().bios.is_some() && !is_hgx_baseboard_system_id(&system.raw().id)
+            })
+            .unwrap_or(0),
     )
 }
 
@@ -338,6 +341,26 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
     let manager = managers.swap_remove(manager_index);
 
     let hw_type = hw_type(&root, explored_system, &explored_chassis);
+    if hw_type == Some(hw::HwType::Hpe) {
+        // Keep the remaining inventory when the individual read fails, but
+        // never use a possibly stale expanded order to report boot readiness.
+        let system_id = &explored_system.system.raw().odata_id;
+        let order = bmc_platform::HpeBootOrder::read(&root, system_id).await;
+        if let Err(error) = &order {
+            // Raw errors can contain response bodies or boot URI credentials.
+            // Preserve the failure category/status without publishing those bytes.
+            let error_class = match error {
+                nv_redfish::Error::Bmc(error) => error.error_class(),
+                nv_redfish::Error::Json(_) | nv_redfish::Error::Decode(_) => {
+                    BmcErrorClass::ResponseParse
+                }
+                _ => BmcErrorClass::Other,
+            };
+            tracing::warn!(%system_id, ?error_class, "Unable to read HPE persistent boot order");
+        }
+        explored_systems[0].hpe_order = Some(order);
+    }
+    let explored_system = &explored_systems[0];
     let explored_drives = if config.explore_drive_firmware {
         Some(ExploredDrives::explore(&explored_system.system).await)
     } else {
@@ -428,7 +451,8 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
                 | hw::HwType::LiteonPowerShelf
                 | hw::HwType::DeltaPowerShelf
                 | hw::HwType::NvSwitch
-                | hw::HwType::Sushy,
+                | hw::HwType::Sushy
+                | hw::HwType::Lpx,
             ) => false,
             None => false,
         })
@@ -674,6 +698,15 @@ pub(crate) fn hw_type<B: Bmc>(
 
     if root.product() == Some(Product::new("VR NVL72")) {
         return Some(hw::HwType::VeraRubin);
+    }
+
+    if root.vendor() == Some(Vendor::new("NVIDIA"))
+        && matches!(
+            root.product(),
+            Some(product) if product.into_inner() == "LP30"
+        )
+    {
+        return Some(hw::HwType::Lpx);
     }
 
     root.vendor()
@@ -1006,12 +1039,6 @@ fn lenovo_ami_lockdown_status(
 ) -> LockdownStatus {
     let descr = [
         (
-            "LockoutHostControl",
-            attrs
-                .lockout_host_control
-                .map(|v| v == LockoutHostControlState::Enable),
-        ),
-        (
             "LockdownBiosSettingsChange",
             attrs
                 .lockdown_bios_settings_change
@@ -1175,10 +1202,31 @@ fn machine_setup_status<B: Bmc>(
                     .iter()
                     .flat_map(|expected| explored_system.verify_bios_attr(expected)),
             );
-            if let Some(mac) = boot_interface_mac
-                && let Some(diff) = explored_system.check_boot_by_uefi_prefix(mac)
-            {
-                diffs.push(diff)
+            if let Some(mac) = boot_interface_mac {
+                // References identify firmware entries; neither collection
+                // position nor a resource Id can stand in for BootOrder.
+                let order = explored_system.persistent_order().unwrap_or_default();
+                let expected = order.iter().find(|entry| {
+                    explored_system.boot_options.iter().flatten().any(|option| {
+                        option.raw().boot_option_reference.as_deref() == Some(*entry.inner())
+                            && bmc_platform::hpe_http_boot_option_matches(option, mac)
+                    })
+                });
+                let first = order.first();
+                if expected.is_none() || expected != first {
+                    diffs.push(MachineSetupDiff {
+                        key: "boot_first".into(),
+                        expected: expected
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| format!("IPv4 HTTP on {mac}")),
+                        actual: first.map(ToString::to_string).unwrap_or_else(|| {
+                            match explored_system.hpe_order.as_ref() {
+                                Some(Err(_)) => "Unable to read the persistent boot order".into(),
+                                _ => "Not found".into(),
+                            }
+                        }),
+                    });
+                }
             }
         }
 
@@ -1409,24 +1457,7 @@ fn machine_setup_status<B: Bmc>(
             );
             // Boot order
             if let Some(mac) = boot_interface_mac {
-                // Looking for UEFI Device path:
-                // VenHw(REDACTED)/MemoryMapped(REDACTED)/PciRoot(0x6)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)/Pci(0x0,0x0)/MAC(020304050607,0x1)/IPv4(0.0.0.0)/Uri()
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
+                diffs.extend(gbx00_boot_diff(explored_system, mac));
             }
         }
 
@@ -1468,6 +1499,38 @@ fn machine_setup_status<B: Bmc>(
             }
         }
 
+        hw::HwType::Lpx => {
+            if explored_system
+                .secure_boot_status()
+                .is_ok_and(|s| s.is_some_and(|s| s.is_enabled))
+            {
+                diffs.push(MachineSetupDiff {
+                    key: "SecureBoot".to_string(),
+                    expected: "false".to_string(),
+                    actual: "true".to_string(),
+                })
+            }
+            if let Some(mac) = boot_interface_mac {
+                let mac_str = uefi_mac_needle(mac);
+                let actual = explored_system.boot_order_first_option();
+                let expected = actual.filter(|option| {
+                    option.enabled() != Some(false)
+                        && option.uefi_device_path().is_some_and(|path| {
+                            path.inner()
+                                .split_once("/Uri(")
+                                .is_some_and(|(device, uri)| {
+                                    device.contains(&mac_str)
+                                        && device.contains("/IPv4(")
+                                        && uri.ends_with(')')
+                                })
+                        })
+                });
+                if let Some(diff) = compare_boot_options(expected, actual) {
+                    diffs.push(diff)
+                }
+            }
+        }
+
         hw::HwType::DgxGb300 => {
             // DGX GB300 on the NVIDIA "GB BMC" uses the platform-level setup expectations:
             // secure boot off and boot order by MAC.
@@ -1483,22 +1546,7 @@ fn machine_setup_status<B: Bmc>(
                 })
             }
             if let Some(mac) = boot_interface_mac {
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
+                diffs.extend(gbx00_boot_diff(explored_system, mac));
             }
         }
 
@@ -1512,22 +1560,7 @@ fn machine_setup_status<B: Bmc>(
                     .flat_map(|expected| explored_system.verify_bios_attr(expected)),
             );
             if let Some(mac) = boot_interface_mac {
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
+                diffs.extend(gbx00_boot_diff(explored_system, mac));
             }
         }
     }
@@ -1581,6 +1614,39 @@ fn dell_boot_option_match<B: Bmc>(
         return Some(DellBootOptionMatch::Http);
     }
     linked.then_some(DellBootOptionMatch::Linked)
+}
+
+/// Collection order is not boot order. Two IPv4 HTTP options can both be
+/// valid for the same NIC; report drift only if the active first one is not.
+fn gbx00_boot_diff<B: Bmc>(
+    system: &ExploredComputerSystem<B>,
+    mac: MacAddress,
+) -> Option<MachineSetupDiff> {
+    let order = system
+        .system
+        .boot_order()
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let options = system.boot_options.as_deref().unwrap_or_default();
+    let Ok(listed) = bmc_platform::gbx00_ordered_boot_options(&order, options) else {
+        return Some(MachineSetupDiff {
+            key: "boot_first".into(),
+            expected: format!("IPv4 HTTP on {mac}"),
+            actual: "BootOrder includes an unresolved option".into(),
+        });
+    };
+    let actual = listed.first().copied();
+    if actual.is_some_and(|option| bmc_platform::gbx00_http_boot_option_matches(option, mac)) {
+        return None;
+    }
+    let expected = system
+        .boot_options
+        .iter()
+        .flatten()
+        .find(|option| bmc_platform::gbx00_http_boot_option_matches(option, mac));
+    compare_boot_options(expected, actual)
 }
 
 fn compare_boot_options<B: Bmc>(
@@ -1641,7 +1707,7 @@ mod tests {
         ] {
             let attrs = serde_json::from_value(serde_json::json!({
                 "@odata.id": "/redfish/v1/Managers/Self/Oem/ConfigBMC",
-                "LockoutHostControl": value,
+                "LockoutHostControl": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockoutBiosVariableWriteMode": if value == "Enable" { "Disable" } else { "Enable" },
                 "LockdownBiosSettingsChange": value,
                 "LockdownBiosUpgradeDowngrade": value,

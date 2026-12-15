@@ -119,10 +119,11 @@ func TestExpectedMachine_FromProto(t *testing.T) {
 			},
 		},
 		{
-			name: "invalid ID preserves identity and absent fields reset the receiver",
+			name: "invalid ID preserves identity and absent or empty fields reset the receiver",
 			proto: &corev1.ExpectedMachine{
 				Id:            &corev1.UUID{Value: "not-a-uuid"},
 				BmcMacAddress: "aa:bb",
+				ServerName:    cutil.GetPtr(""),
 			},
 			want: ExpectedMachine{ID: id, SiteID: siteID, BmcMacAddress: "aa:bb", Interfaces: []ExpectedMachineInterface{}, DpuPolicy: cutil.GetPtr(ExpectedMachineDpuPolicyInherit)},
 		},

@@ -15,6 +15,8 @@
  * limitations under the License.
  */
 
+mod source;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
@@ -23,13 +25,15 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use nv_redfish::core::{Bmc, EntityTypeRef, ODataId, ToSnakeCase};
+use glob::{MatchOptions, Pattern};
+use nv_redfish::core::{Bmc, EntityTypeRef, NavProperty, ODataId, ToSnakeCase};
 use nv_redfish::schema::sensor::Sensor;
 use nv_redfish::sensor::SensorLink;
 
+use self::source::{SensorSource, is_chassis_sensor};
 use crate::HealthError;
 use crate::bmc::CollectorSweep;
-use crate::collectors::inventory::{DiscoveredEntity, SharedInventory};
+use crate::collectors::inventory::{DiscoveredEntity, EntityInventory, SharedInventory};
 use crate::collectors::runtime::{IterationResult, PeriodicCollector};
 use crate::endpoint::BmcEndpoint;
 use crate::metrics::{MetricLabel, sanitize_unit};
@@ -102,6 +106,7 @@ pub struct SensorCollectorConfig<B: Bmc> {
     pub request_concurrency: NonZeroUsize,
 
     pub include_sensor_thresholds: bool,
+    pub(crate) include_sensor_paths: Arc<Vec<Pattern>>,
 }
 
 /// Sensor collector for a single BMC endpoint
@@ -112,6 +117,9 @@ pub struct SensorCollector<B: Bmc> {
     data_sink: Option<Arc<dyn DataSink>>,
     request_concurrency: usize,
     include_sensor_thresholds: bool,
+    include_sensor_paths: Arc<Vec<Pattern>>,
+    sensor_paths_unmatched: bool,
+
     // Discovery can temporarily omit a sensor. Keep its warning suppressed
     // until this runner gets a usable reading for the same resource.
     warned_incomplete: Mutex<HashSet<ODataId>>,
@@ -126,6 +134,7 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
         config: Self::Config,
     ) -> Result<Self, HealthError> {
         let event_context = EventContext::from_endpoint(endpoint.as_ref(), "sensor_collector");
+
         Ok(Self {
             endpoint,
             event_context,
@@ -133,6 +142,8 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
             data_sink: config.data_sink,
             request_concurrency: config.request_concurrency.get(),
             include_sensor_thresholds: config.include_sensor_thresholds,
+            include_sensor_paths: config.include_sensor_paths,
+            sensor_paths_unmatched: false,
             warned_incomplete: Mutex::default(),
         })
     }
@@ -199,31 +210,24 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
             }
         }
 
-        // Collect the sensors to fetch, borrowing from the shared snapshot, and
-        // create each fetch future only when a `request_concurrency` slot frees
-        // up: a fetch future is several KiB, so building one per sensor up
-        // front multiplies sweep memory by the sensor count. Each future
-        // borrows `&self`, the entity, and its sensor (all alive for as long as
-        // `inventory` is held here). No closure is held across an await, which
-        // keeps this future `Send`. When probing, take just the first sensor:
-        // one fetch is enough to test reachability and re-arm or clear the
-        // breaker.
-        let sensors: Vec<_> = inventory
-            .entities
-            .iter()
-            .flat_map(|entity| entity.sensors().iter().map(move |sensor| (entity, sensor)))
-            .take(sensor_limit.unwrap_or(usize::MAX))
-            .collect();
+        // Create each fetch future only when a request slot is available.
+        // Building a future per sensor up front multiplies sweep memory.
+        let sensors = self.select_sensors(&inventory, sensor_limit);
+
+        let source = (!self.include_sensor_paths.is_empty())
+            .then(|| SensorSource::new(self.endpoint.bmc(), probe_only));
 
         let mut in_flight = FuturesUnordered::new();
         let mut processed = 0;
+
         for (entity, sensor) in sensors {
             if in_flight.len() == self.request_concurrency
                 && let Some(count) = in_flight.next().await
             {
                 processed += count;
             }
-            in_flight.push(self.update_sensor(entity, sensor, &fetch_failures));
+
+            in_flight.push(self.update_sensor(entity, sensor, source.as_ref(), &fetch_failures));
         }
         while let Some(count) = in_flight.next().await {
             processed += count;
@@ -248,6 +252,51 @@ impl<B: Bmc + 'static> PeriodicCollector<B> for SensorCollector<B> {
 }
 
 impl<B: Bmc + 'static> SensorCollector<B> {
+    fn select_sensors<'a>(
+        &mut self,
+        inventory: &'a EntityInventory<B>,
+        sensor_limit: Option<usize>,
+    ) -> Vec<(&'a DiscoveredEntity<B>, &'a SensorLink<B>)> {
+        let sensors = inventory
+            .entities
+            .iter()
+            .flat_map(|entity| entity.sensors().iter().map(move |sensor| (entity, sensor)));
+
+        let limit = sensor_limit.unwrap_or(usize::MAX);
+
+        if self.include_sensor_paths.is_empty() {
+            return sensors.take(limit).collect();
+        }
+
+        let options = MatchOptions {
+            require_literal_separator: true,
+            ..MatchOptions::new()
+        };
+
+        let selected_sensors: Vec<_> = sensors
+            .filter(|(_, sensor)| {
+                let path = sensor.odata_id().to_string();
+                self.include_sensor_paths
+                    .iter()
+                    .any(|pattern| pattern.matches_with(&path, options))
+            })
+            .take(limit)
+            .collect();
+
+        let unmatched = selected_sensors.is_empty();
+
+        if unmatched && !self.sensor_paths_unmatched {
+            tracing::warn!(
+                bmc_address = ?self.endpoint.addr,
+                "Sensor path patterns matched no sensors. Skipping sensor reads"
+            );
+        }
+
+        self.sensor_paths_unmatched = unmatched;
+
+        selected_sensors
+    }
+
     fn emit_event(&self, event: CollectorEvent) {
         if let Some(data_sink) = &self.data_sink {
             data_sink.handle_event(&self.event_context, &event);
@@ -284,9 +333,22 @@ impl<B: Bmc + 'static> SensorCollector<B> {
         &self,
         entity: &DiscoveredEntity<B>,
         sensor_link: &SensorLink<B>,
+        source: Option<&SensorSource<'_>>,
         fetch_failures: &AtomicUsize,
     ) -> usize {
-        let sensor = match sensor_link.fetch().await {
+        let selected_source = source
+            .filter(|_| matches!(sensor_link.nav(), NavProperty::Reference(_)))
+            .and_then(|source| {
+                let uri = sensor_link.odata_id().to_string();
+                is_chassis_sensor(&uri).then_some((source, uri))
+            });
+
+        let result = match selected_source {
+            Some((source, uri)) => source.read(&uri).await,
+            None => sensor_link.fetch().await.map_err(HealthError::from),
+        };
+
+        let sensor = match result {
             Ok(s) => s,
             Err(e) => {
                 fetch_failures.fetch_add(1, Ordering::Relaxed);
@@ -526,15 +588,16 @@ mod tests {
 
     use arc_swap::ArcSwapOption;
     use bmc_mock::injection::{Action, Rule, RuleId, Selector};
-    use bmc_mock::test_support::{TestBmc, TestBmcHandle, liteon_powershelf_bmc};
-    use carbide_instrument::testing::capture_logs_async;
+    use bmc_mock::test_support::{TestBmc, liteon_powershelf_bmc};
+    use carbide_instrument::testing::{capture_logs, capture_logs_async};
     use carbide_test_support::Outcome::Yields;
     use carbide_test_support::{Case, Check, check_cases, check_cases_async, check_values};
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::collectors::inventory::EntityInventory;
     use crate::endpoint::test_support::{mac, test_endpoint};
+    use crate::metrics::MetricsManager;
+    use crate::processor::{EventProcessingPipeline, HealthReportProcessor};
 
     const SENSOR_PATH: &str = "/redfish/v1/Chassis/powershelf/Sensors/Temp_1";
 
@@ -619,6 +682,7 @@ mod tests {
         Metric(Box<ObservedMetric>),
         End,
         Removed,
+        SensorHealthReport(Vec<String>),
     }
 
     #[derive(Default)]
@@ -649,11 +713,26 @@ mod tests {
                 ))),
                 CollectorEvent::MetricCollectionEnd => Some(ObservedEvent::End),
                 CollectorEvent::CollectorRemoved => Some(ObservedEvent::Removed),
+                CollectorEvent::HealthReport(report) => {
+                    let mut targets: Vec<_> = report
+                        .successes
+                        .iter()
+                        .filter_map(|success| success.target.clone())
+                        .chain(
+                            report
+                                .alerts
+                                .iter()
+                                .filter_map(|alert| alert.target.clone()),
+                        )
+                        .collect();
+
+                    targets.sort_unstable();
+                    Some(ObservedEvent::SensorHealthReport(targets))
+                }
                 CollectorEvent::Log(_)
                 | CollectorEvent::Firmware(_)
                 | CollectorEvent::ResourceStatusObservation(_)
-                | CollectorEvent::ResourceStatus(_)
-                | CollectorEvent::HealthReport(_) => None,
+                | CollectorEvent::ResourceStatus(_) => None,
             };
 
             if let Some(observed) = observed {
@@ -1176,9 +1255,10 @@ mod tests {
         events: Vec<ObservedEvent>,
     }
 
-    async fn first_chassis(handle: &TestBmcHandle) -> Arc<nv_redfish::chassis::Chassis<TestBmc>> {
-        let collection = handle
-            .service_root
+    async fn first_chassis<B: Bmc>(
+        root: &nv_redfish::ServiceRoot<B>,
+    ) -> Arc<nv_redfish::chassis::Chassis<B>> {
+        let collection = root
             .chassis()
             .await
             .expect("chassis collection")
@@ -1194,10 +1274,7 @@ mod tests {
         )
     }
 
-    fn store_inventory(
-        shared: &SharedInventory<TestBmc>,
-        entities: Vec<DiscoveredEntity<TestBmc>>,
-    ) {
+    fn store_inventory<B: Bmc>(shared: &SharedInventory<B>, entities: Vec<DiscoveredEntity<B>>) {
         shared.store(Some(Arc::new(EntityInventory {
             entities,
             discovered_at: Instant::now(),
@@ -1217,6 +1294,8 @@ mod tests {
             data_sink: Some(sink.clone()),
             request_concurrency: 2,
             include_sensor_thresholds: true,
+            include_sensor_paths: Arc::default(),
+            sensor_paths_unmatched: false,
             warned_incomplete: Mutex::default(),
         };
 
@@ -1224,7 +1303,8 @@ mod tests {
             CollectionCase::MissingInventory => {}
             CollectionCase::EmptyInventory => store_inventory(&shared, Vec::new()),
             CollectionCase::Sensor | CollectionCase::SensorFetchFailure => {
-                let chassis = first_chassis(&handle).await;
+                let chassis = first_chassis(&handle.service_root).await;
+
                 let sensor = chassis
                     .sensor_links()
                     .await
@@ -1264,7 +1344,9 @@ mod tests {
                     action: Action::JsonMerge(json!({ "Model": "PSU-3KW" })),
                     remaining: None,
                 });
-                let chassis = first_chassis(&handle).await;
+
+                let chassis = first_chassis(&handle.service_root).await;
+
                 let power_supply = Arc::new(
                     chassis
                         .power_supplies()
@@ -1431,6 +1513,523 @@ mod tests {
         .await;
     }
 
+    struct SensorPathFixture {
+        server: bmc_mock::CombinedServer,
+        endpoint: Arc<BmcEndpoint>,
+        requests: Arc<std::sync::Mutex<Vec<String>>>,
+        shared: SharedInventory<crate::bmc::BmcClient>,
+        paths: Vec<String>,
+    }
+
+    async fn sensor_path_fixture(router: axum::Router) -> SensorPathFixture {
+        use std::sync::Mutex;
+
+        use bmc_mock::test_support::serve_https;
+
+        use crate::endpoint::test_support::endpoint_with_creds;
+        use crate::endpoint::{BmcAddr, BmcCredentials};
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = requests.clone();
+
+        let router = router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = observed.clone();
+
+                async move {
+                    assert_eq!(request.method(), http::Method::GET);
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(request.uri().path().to_owned());
+
+                    next.run(request).await
+                }
+            },
+        ));
+
+        let (server, url) = serve_https("health-filtered-sensors", router);
+
+        let endpoint = Arc::new(endpoint_with_creds(
+            BmcAddr {
+                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                port: url.port(),
+                mac: Some(mac("00:11:22:33:44:55")),
+            },
+            BmcCredentials::UsernamePassword {
+                username: bmc_mock::DUMMY_FACTORY_USERNAME.to_string(),
+                password: Some(bmc_mock::DUMMY_FACTORY_PASSWORD.to_string()),
+            },
+            None,
+            None,
+        ));
+
+        let root = nv_redfish::ServiceRoot::new(endpoint.bmc().clone())
+            .await
+            .expect("fixture service root");
+
+        let chassis = first_chassis(&root).await;
+
+        let sensors: Vec<_> = chassis
+            .sensor_links()
+            .await
+            .expect("sensor links")
+            .expect("fixture has sensors")
+            .into_iter()
+            .take(3)
+            .collect();
+
+        assert_eq!(sensors.len(), 3, "fixture has at least 3 sensors");
+
+        let paths: Vec<_> = sensors
+            .iter()
+            .map(|sensor| sensor.odata_id().to_string())
+            .collect();
+
+        let shared = Arc::new(ArcSwapOption::empty());
+
+        store_inventory(
+            &shared,
+            vec![DiscoveredEntity::Chassis {
+                entity: chassis,
+                sensors,
+                shelf_power: None,
+                gpu: None,
+            }],
+        );
+
+        SensorPathFixture {
+            server,
+            endpoint,
+            requests,
+            shared,
+            paths,
+        }
+    }
+
+    fn fixture_sensor_id(path: &str) -> &str {
+        path.rsplit_once('/').expect("fixture sensor path").1
+    }
+
+    fn sensor_path_test_collector(
+        endpoint: &Arc<BmcEndpoint>,
+        shared: &SharedInventory<crate::bmc::BmcClient>,
+        patterns: &[String],
+    ) -> (SensorCollector<crate::bmc::BmcClient>, Arc<CapturingSink>) {
+        let sink = Arc::new(CapturingSink::default());
+
+        let pipeline = EventProcessingPipeline::new(
+            vec![Arc::new(HealthReportProcessor::new())],
+            sink.clone(),
+            Arc::new(MetricsManager::new("sensor_path_filter").expect("metrics manager")),
+        );
+
+        let collector = SensorCollector::new_runner(
+            endpoint.bmc().clone(),
+            endpoint.clone(),
+            SensorCollectorConfig {
+                data_sink: Some(Arc::new(pipeline)),
+                shared: shared.clone(),
+                request_concurrency: NonZeroUsize::MIN,
+                include_sensor_thresholds: true,
+                include_sensor_paths: Arc::new(
+                    patterns
+                        .iter()
+                        .map(|pattern| Pattern::new(pattern).expect("valid glob"))
+                        .collect(),
+                ),
+            },
+        )
+        .expect("sensor collector");
+
+        (collector, sink)
+    }
+
+    #[tokio::test]
+    async fn sensor_path_filter_limits_requests_and_health_reports() {
+        let (router, fixture) = bmc_mock::test_support::liteon_powershelf_router_with_auth();
+
+        let SensorPathFixture {
+            mut server,
+            endpoint,
+            requests,
+            shared,
+            paths,
+        } = sensor_path_fixture(router).await;
+
+        let first_id = fixture_sensor_id(&paths[0]);
+        let second_id = fixture_sensor_id(&paths[1]);
+
+        let selected = [
+            format!("/redfish/v1/Chassis/*/Sensors/{second_id}"),
+            paths[2].clone(),
+            paths[0].to_ascii_uppercase(),
+            format!("/redfish/v1/Chassis/*{first_id}"),
+        ];
+
+        let unmatched = ["/redfish/v1/Chassis/absent/Sensors/*".to_string()];
+
+        let unversioned = Action::Replace(serde_json::json!({
+            "@odata.id": paths[1],
+            "Id": second_id, "Name": "Power", "Reading": 10.0,
+            "ReadingType": "Power", "ReadingUnits": "W", "Status": {"Health": "OK"},
+        }));
+
+        fixture.injection.upsert(Rule {
+            id: RuleId::from("service root unavailable after discovery"),
+            selector: Selector::Path {
+                method: Some("GET".to_string()),
+                glob: "/redfish/v1".to_string(),
+            },
+            action: Action::Status(401),
+            remaining: None,
+        });
+
+        for (description, patterns, probe, fault, expected_failures, requests_made, reported) in [
+            (
+                "unfiltered accepts a sensor without a versioned type",
+                &[][..],
+                false,
+                Some((unversioned.clone(), 1)),
+                0,
+                &[0, 1, 2][..],
+                &[0, 1, 2][..],
+            ),
+            ("selected", &selected[..], false, None, 0, &[1, 2], &[1, 2]),
+            ("no matches", &unmatched[..], false, None, 0, &[], &[]),
+            (
+                "forbidden sensor leaves the sibling readable",
+                &selected[..],
+                false,
+                Some((Action::Status(403), 2)),
+                1,
+                &[1, 1, 2],
+                &[2],
+            ),
+            (
+                "upstream rejects a sensor without a versioned type",
+                &selected[..],
+                false,
+                Some((unversioned.clone(), 1)),
+                1,
+                &[1, 2],
+                &[2],
+            ),
+            (
+                "probe accepts a sensor without a versioned type",
+                &selected[..],
+                true,
+                Some((unversioned, 1)),
+                0,
+                &[1],
+                &[1],
+            ),
+            (
+                "probe with no matches",
+                &unmatched[..],
+                true,
+                None,
+                0,
+                &[],
+                &[],
+            ),
+        ] {
+            let (mut collector, sink) = sensor_path_test_collector(&endpoint, &shared, patterns);
+
+            if probe {
+                endpoint.bmc().reject_credentials_for_test();
+                endpoint.bmc().credentials_changed();
+                assert_eq!(endpoint.bmc().collector_sweep(), CollectorSweep::Probe);
+            }
+
+            if let Some((action, remaining)) = fault {
+                fixture.injection.upsert(Rule {
+                    id: RuleId::from(description),
+                    selector: Selector::OdataId(paths[1].clone()),
+                    action,
+                    remaining: Some(remaining),
+                });
+            }
+
+            requests.lock().unwrap().clear();
+
+            let result = collector
+                .run_iteration()
+                .await
+                .expect("sensor collection succeeds");
+
+            assert_eq!(result.fetch_failures, expected_failures, "{description}");
+
+            let requested = std::mem::take(&mut *requests.lock().unwrap());
+
+            let expected_requests: Vec<_> = requests_made
+                .iter()
+                .map(|&index| paths[index].as_str())
+                .collect();
+
+            assert_eq!(requested, expected_requests, "{description}");
+
+            let mut expected_targets: Vec<_> = reported
+                .iter()
+                .map(|&index| fixture_sensor_id(&paths[index]).to_owned())
+                .collect();
+
+            expected_targets.sort_unstable();
+
+            assert!(
+                sink.events()
+                    .contains(&ObservedEvent::SensorHealthReport(expected_targets)),
+                "{description}"
+            );
+        }
+
+        server.stop().await.expect("stop fixture BMC");
+    }
+
+    #[tokio::test]
+    async fn sensor_path_filter_keeps_readable_members_after_http_timeouts() {
+        let (router, fixture) = bmc_mock::test_support::liteon_powershelf_router_with_auth();
+
+        let SensorPathFixture {
+            mut server,
+            endpoint,
+            requests,
+            shared,
+            paths,
+        } = sensor_path_fixture(router).await;
+
+        fixture.injection.upsert(Rule {
+            id: RuleId::from("two sensor timeouts"),
+            selector: Selector::Any(vec![
+                Selector::OdataId(paths[0].clone()),
+                Selector::OdataId(paths[1].clone()),
+            ]),
+            action: Action::Status(408),
+            remaining: Some(2),
+        });
+
+        let (mut collector, sink) = sensor_path_test_collector(&endpoint, &shared, &paths);
+        requests.lock().unwrap().clear();
+
+        let result = collector.run_iteration().await.expect("sensor collection");
+
+        assert_eq!(result.fetch_failures, 2);
+
+        let requested = std::mem::take(&mut *requests.lock().unwrap());
+        let (healthy, timed_out) = requested.split_last().expect("sensor requests");
+
+        assert_eq!(healthy, &paths[2]);
+        assert_eq!(timed_out.len(), 2);
+        assert!(paths[..2].iter().all(|path| timed_out.contains(path)));
+
+        assert!(
+            sink.events()
+                .contains(&ObservedEvent::SensorHealthReport(vec![
+                    fixture_sensor_id(&paths[2]).to_string(),
+                ]))
+        );
+
+        server.stop().await.expect("stop fixture BMC");
+    }
+
+    #[tokio::test]
+    async fn sensor_path_filter_reuses_etag_across_recovery_probe() {
+        const ETAG: &str = "\"sensor-v1\"";
+
+        let (router, fixture) = bmc_mock::test_support::liteon_powershelf_router_with_auth();
+        let conditional_headers = Arc::new(StdMutex::new(Vec::new()));
+        let observed = conditional_headers.clone();
+
+        let router = router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let observed = observed.clone();
+
+                async move {
+                    if is_chassis_sensor(request.uri().path()) {
+                        let etag = request.headers().get(http::header::IF_NONE_MATCH);
+                        observed.lock().unwrap().push(etag.cloned());
+
+                        if etag.is_some_and(|value| value == ETAG) {
+                            return http::Response::builder()
+                                .status(http::StatusCode::NOT_MODIFIED)
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                    }
+
+                    next.run(request).await
+                }
+            },
+        ));
+
+        let SensorPathFixture {
+            mut server,
+            endpoint,
+            requests,
+            shared,
+            paths,
+        } = sensor_path_fixture(router).await;
+
+        fixture.injection.upsert(Rule {
+            id: RuleId::from("sensor ETag"),
+            selector: Selector::OdataId(paths[0].clone()),
+            action: Action::JsonMerge(serde_json::json!({"@odata.etag": ETAG})),
+            remaining: None,
+        });
+
+        let selected = std::slice::from_ref(&paths[0]);
+        let (mut collector, _) = sensor_path_test_collector(&endpoint, &shared, selected);
+
+        requests.lock().unwrap().clear();
+
+        let bmc = endpoint.bmc();
+        for sweep in [
+            CollectorSweep::Full,
+            CollectorSweep::Probe,
+            CollectorSweep::Full,
+        ] {
+            if sweep == CollectorSweep::Probe {
+                bmc.reject_credentials_for_test();
+                bmc.credentials_changed();
+            }
+
+            assert_eq!(bmc.collector_sweep(), sweep);
+            let result = collector.run_iteration().await.unwrap();
+            assert_eq!(result.entity_count, Some(1));
+            assert_eq!(result.fetch_failures, 0);
+        }
+
+        let etag = http::HeaderValue::from_static(ETAG);
+
+        assert_eq!(*requests.lock().unwrap(), [paths[0].as_str(); 3]);
+
+        assert_eq!(
+            *conditional_headers.lock().unwrap(),
+            [None, Some(etag.clone()), Some(etag)]
+        );
+
+        server.stop().await.expect("stop fixture BMC");
+    }
+
+    #[tokio::test]
+    async fn selected_sensor_failures_keep_safe_diagnostics() {
+        let (router, fixture) = bmc_mock::test_support::liteon_powershelf_router_with_auth();
+
+        let SensorPathFixture {
+            mut server,
+            endpoint,
+            requests,
+            paths,
+            ..
+        } = sensor_path_fixture(router).await;
+
+        fixture.injection.upsert(Rule {
+            id: RuleId::from("invalid Sensor reading"),
+            selector: Selector::OdataId(paths[0].clone()),
+            action: Action::JsonMerge(serde_json::json!({"Reading": "invalid-reading"})),
+            remaining: Some(2),
+        });
+
+        let bmc = endpoint.bmc().clone();
+
+        let source = SensorSource::new(&bmc, false);
+        let probe_source = SensorSource::new(&bmc, true);
+
+        requests.lock().unwrap().clear();
+
+        for reader in [&source, &probe_source] {
+            let error = reader.read(&paths[0]).await.expect_err("invalid Sensor");
+            let diagnostic = format!("{error:?}");
+
+            assert!(
+                diagnostic.contains("Redfish response did not match the Sensor schema at Reading")
+            );
+
+            assert!(!diagnostic.contains("invalid-reading"));
+        }
+
+        assert_eq!(*requests.lock().unwrap(), [paths[0].as_str(); 2]);
+
+        bmc.reject_credentials_for_test();
+        requests.lock().unwrap().clear();
+
+        let error = source.read(&paths[1]).await.expect_err("auth circuit open");
+
+        assert!(matches!(
+            error,
+            HealthError::GenericError(ref detail)
+                if detail.contains("authentication circuit is open; request skipped")
+        ));
+
+        assert!(requests.lock().unwrap().is_empty());
+
+        server.stop().await.expect("stop fixture BMC");
+    }
+
+    #[tokio::test]
+    async fn sensor_path_filter_warns_once_per_unmatched_period() {
+        let handle = liteon_powershelf_bmc().await;
+        let chassis = first_chassis(&handle.service_root).await;
+
+        let mut sensors = chassis
+            .sensor_links()
+            .await
+            .expect("sensor links")
+            .expect("fixture has sensors")
+            .into_iter();
+
+        let first = sensors.next().expect("first sensor");
+        let second = sensors.next().expect("second sensor");
+        let endpoint = Arc::new(test_endpoint(mac("00:11:22:33:44:55")));
+
+        let mut collector = SensorCollector::new_runner(
+            handle.bmc.clone(),
+            endpoint,
+            SensorCollectorConfig {
+                data_sink: None,
+                shared: Arc::new(ArcSwapOption::empty()),
+                request_concurrency: NonZeroUsize::MIN,
+                include_sensor_thresholds: true,
+                include_sensor_paths: Arc::new(vec![
+                    first.odata_id().to_string().parse().expect("valid glob"),
+                ]),
+            },
+        )
+        .expect("sensor collector");
+
+        let inventory = |sensor| EntityInventory {
+            entities: vec![DiscoveredEntity::Chassis {
+                entity: chassis.clone(),
+                sensors: vec![sensor],
+                shelf_power: None,
+                gpu: None,
+            }],
+            discovered_at: Instant::now(),
+            generation: 1,
+        };
+
+        let matching = inventory(first);
+        let unmatched = inventory(second);
+
+        for (inventory, expected_warnings) in [
+            (&unmatched, 1),
+            (&unmatched, 0),
+            (&matching, 0),
+            (&unmatched, 1),
+        ] {
+            let logs = capture_logs(|| {
+                collector.select_sensors(inventory, None);
+            });
+
+            assert_eq!(
+                logs.iter()
+                    .filter(|log| log.level == tracing::Level::WARN)
+                    .count(),
+                expected_warnings
+            );
+        }
+    }
+
     #[tokio::test]
     async fn incomplete_sensor_warns_once_until_a_complete_reading() {
         let handle = liteon_powershelf_bmc().await;
@@ -1444,12 +2043,15 @@ mod tests {
                     shared: shared.clone(),
                     request_concurrency: NonZeroUsize::new(2).unwrap(),
                     include_sensor_thresholds: false,
+                    include_sensor_paths: Arc::default(),
                 },
             )
             .expect("sensor collector")
         };
+
         let mut collector = new_collector(test_endpoint(mac("00:11:22:33:44:55")));
-        let chassis = first_chassis(&handle).await;
+        let chassis = first_chassis(&handle.service_root).await;
+
         let sensors: Vec<_> = chassis
             .sensor_links()
             .await
@@ -1594,6 +2196,8 @@ mod tests {
             data_sink: Some(Arc::new(CapturingSink::default())),
             request_concurrency: 2,
             include_sensor_thresholds: true,
+            include_sensor_paths: Arc::default(),
+            sensor_paths_unmatched: false,
             warned_incomplete: Mutex::default(),
         };
         handle.state.injection.upsert(Rule {
@@ -1602,7 +2206,9 @@ mod tests {
             action: Action::Status(500),
             remaining: None,
         });
-        let chassis = first_chassis(&handle).await;
+
+        let chassis = first_chassis(&handle.service_root).await;
+
         let sensors: Vec<_> = chassis
             .sensor_links()
             .await

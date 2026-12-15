@@ -38,9 +38,9 @@ An optional companion pool, `lo-ip-v6` (`type = "ipv6"`), supplies IPv6 DPU loop
 
 ### `vpc-dpu-lo` — VPC DPU Loopback IPs
 
-In `[fnn]`, set `use_vpc_vrf_loopback = true` to allocate a loopback in each VPC’s VRF on the DPU. The default is `false`. When disabled, Core skips allocation and omits the loopback from the DPU configuration. Existing addresses follow the cleanup rules below. FNN Admin, tenant, and active service interfaces on the same DPU share one address when they use the same VPC. The DPU uses its separate `lo-ip` address as the VXLAN tunnel source.
+In `[fnn]`, set `use_vpc_vrf_loopback = true` to allocate a loopback in each VPC’s VRF on the DPU. The default is `false`. When disabled, Core skips allocation and omits the loopback from the DPU configuration. Existing addresses follow the cleanup rules below. FNN Admin, tenant, and active Service VPC interfaces on the same DPU share one address when they use the same VPC. The DPU uses its separate `lo-ip` address as the VXLAN tunnel source.
 
-When `fnn.admin_vpc.enabled` is true, an unassigned host can already use an Admin loopback. Removing a tenant or service interface keeps the address while that VPC still has an Admin segment or another interface uses the pair. A terminating service endpoint holds its address until reclamation removes the endpoint. Final DPU deletion releases all of its pairs.
+When `fnn.admin_vpc.enabled` is true, an unassigned host can already use an Admin loopback. Removing a tenant interface or Service VPC interface keeps the address while that VPC still has an Admin segment or another interface uses the pair. A terminating Service VPC interface holds its address until reclamation removes the interface. Final DPU deletion releases all of its pairs.
 
 ---
 
@@ -121,7 +121,7 @@ For example, 100 hosts with 2 DPUs each require 200 addresses.
 
 ### `vpc-dpu-lo`
 
-Count each distinct VPC once per DPU. When FNN Admin is enabled, include its VPC on every DPU that renders the Admin interface, including DPUs serving tenants. Include service endpoints awaiting reclamation. Interfaces on the same DPU share an address when they use the same VPC. The following formula gives the upper bound when every DPU participates in every VPC.
+Count each distinct VPC once per DPU. When FNN Admin is enabled, include its VPC on every DPU that renders the Admin interface, including DPUs serving tenants. Include Service VPC interfaces awaiting reclamation. Interfaces on the same DPU share an address when they use the same VPC. The following formula gives the upper bound when every DPU participates in every VPC.
 
 ```text
 vpc-dpu-lo pool size (worst case) = number of VPCs × total number of DPUs

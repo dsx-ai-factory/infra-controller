@@ -125,3 +125,4 @@ mockdpa = []
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
+todo = "deny"

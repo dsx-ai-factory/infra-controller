@@ -22,7 +22,7 @@ import (
 // checks if the MachineInstanceTypeCreateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &MachineInstanceTypeCreateRequest{}
 
-// MachineInstanceTypeCreateRequest Associates one or more Machines with an Instance Type.  Each capability specified by the Instance Type must have a matching capability on the Machine. Specified fields—including count, cores, and threads—require exact equality; omitted or null optional fields impose no constraint. The Machine may have additional capabilities that the Instance Type does not specify.
+// MachineInstanceTypeCreateRequest Associates one or more Machines with an Instance Type.  Each capability specified by the Instance Type must have a matching capability on the Machine. Specified fields (including count, cores and threads) require exact equality; omitted optional fields impose no constraint. The Machine may have additional capabilities that the Instance Type does not specify.
 type MachineInstanceTypeCreateRequest struct {
 	// ID of the Machine
 	MachineIds []string `json:"machineIds"`
@@ -87,27 +87,6 @@ func (o MachineInstanceTypeCreateRequest) ToMap() (map[string]interface{}, error
 }
 
 func (o *MachineInstanceTypeCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"machineIds",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMachineInstanceTypeCreateRequest := _MachineInstanceTypeCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -120,6 +99,36 @@ func (o *MachineInstanceTypeCreateRequest) UnmarshalJSON(data []byte) (err error
 	*o = MachineInstanceTypeCreateRequest(varMachineInstanceTypeCreateRequest)
 
 	return err
+}
+
+func (o *MachineInstanceTypeCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"machineIds",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MachineInstanceTypeCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMachineInstanceTypeCreateRequest := _MachineInstanceTypeCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMachineInstanceTypeCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = MachineInstanceTypeCreateRequest(varMachineInstanceTypeCreateRequest)
+	return nil
 }
 
 type NullableMachineInstanceTypeCreateRequest struct {

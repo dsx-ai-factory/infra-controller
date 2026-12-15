@@ -31,17 +31,21 @@ mod super_nic;
 
 pub use accounts::Accounts;
 pub use attestation::{Attestation, EvidenceProgress};
-pub use bios::{Bios, BiosDiff, BiosSettings, BiosStatus};
+pub use bios::{Bios, BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus, FixedBiosSettings};
 pub use bmc_control::{
     BmcControl, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus, TimeStatus,
 };
-pub use boot_order::{BootInterfaceSelector, BootOrder, BootOrderStatus};
+pub use boot_order::{
+    BootInterfaceSelector, BootOrder, BootOrderStatus, HpeBootOrder,
+    gbx00_http_boot_option_matches, gbx00_ordered_boot_options, hpe_http_boot_option_matches,
+    matches_http_ipv4_device_path,
+};
 pub use console::{
     Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus,
     EscapeSeq, NonEmptyBytes, NonEmptyBytesError, SshShellSpec,
 };
 pub use dpu::{Dpu, DpuStatus, HostPrivilegeLevel, NicMode, RshimState};
-pub use firmware::{Firmware, FirmwareComponent, FirmwareUpload};
+pub use firmware::{Firmware, FirmwareComponent, FirmwareFile, FirmwareUpload, ImageUpdate};
 pub use lockdown::{Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus};
 pub use power::{BootProgress, BootProgressTypes, Power};
 pub use secure_boot::{SecureBoot, SecureBootStatus};

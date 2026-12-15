@@ -20,13 +20,13 @@ func TestClient_GetVpc(t *testing.T) {
 	}{
 		{
 			name:   "returns site, labels and status",
-			body:   `{"siteId":"site-2","labels":{"nvlink_partition_id":"partition-1","env":"dev"},"status":"Deleting"}`,
+			body:   `{"id":"vpc-1","name":"vpc-1","description":null,"org":"test-org","infrastructureProviderId":"provider-1","tenantId":"tenant-1","siteId":"site-2","controllerVpcId":null,"networkVirtualizationType":null,"slaacEnabled":false,"routingProfile":null,"powerResourceGroup":null,"routingProfileOverrides":null,"requestedVni":null,"vni":null,"networkSecurityGroupId":null,"networkSecurityGroupPropagationDetails":null,"nvLinkLogicalPartitionId":null,"labels":{"nvlink_partition_id":"partition-1","env":"dev"},"status":"Deleting","statusHistory":[],"created":"2026-01-15T12:00:00Z","updated":"2026-01-15T12:00:00Z"}`,
 			siteID: "site-2",
 			labels: map[string]string{"nvlink_partition_id": "partition-1", "env": "dev"},
 			status: "Deleting",
 		},
 		{
-			name: "omitted metadata",
+			name: "omitted metadata from partial response",
 			body: `{}`,
 		},
 	}
