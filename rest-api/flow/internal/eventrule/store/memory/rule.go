@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	converterdao "github.com/NVIDIA/infra-controller/rest-api/flow/internal/converter/dao"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/eventrule"
@@ -39,11 +40,24 @@ func (s *Store) List(
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	var boundRuleIDs map[uuid.UUID]struct{}
+	if request.Filter.Bound != nil {
+		boundRuleIDs = make(map[uuid.UUID]struct{})
+		for _, binding := range s.bindings {
+			boundRuleIDs[binding.RuleID] = struct{}{}
+		}
+	}
 	rules := make([]*eventrule.Rule, 0, len(s.rules))
 	for _, persisted := range s.rules {
 		rule, err := converterdao.EventRuleFrom(&persisted)
 		if err != nil {
 			return eventrule.RuleListPage{}, err
+		}
+		if request.Filter.Bound != nil {
+			_, bound := boundRuleIDs[rule.ID]
+			if *request.Filter.Bound != bound {
+				continue
+			}
 		}
 		if request.Filter.Matches(rule) {
 			rules = append(rules, rule)
@@ -88,100 +102,71 @@ func (s *Store) Create(
 	if err != nil {
 		return nil, err
 	}
+	for _, existing := range s.rules {
+		if existing.Name == canonical.Name {
+			return nil, &eventrule.RuleNameConflictError{ID: existing.ID, Name: existing.Name}
+		}
+	}
 	s.rules[canonical.ID] = *persisted
 	return &canonical, nil
 }
 
-// UpdateMetadata updates one persisted rule's metadata.
-func (s *Store) UpdateMetadata(
-	_ context.Context,
-	id uuid.UUID,
-	metadata eventrule.RuleMetadata,
-) error {
-	return s.updateRule(id, func(rule *eventrule.Rule) {
-		rule.Name = metadata.Name
-		rule.Description = metadata.Description
-	})
+// Update applies mutable fields and returns an independent snapshot under the lock.
+func (s *Store) Update(_ context.Context, id uuid.UUID, update eventrule.RuleUpdate) (*eventrule.Rule, error) {
+	err := update.Validate()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", eventrule.ErrInvalidRuleInput, err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	persisted, ok := s.rules[id]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", eventrule.ErrRuleNotFound, id)
+	}
+	rule, err := converterdao.EventRuleFrom(&persisted)
+	if err != nil {
+		return nil, fmt.Errorf("read event rule for update: %w", err)
+	}
+	changed := false
+	if update.Description != nil && rule.Description != *update.Description {
+		rule.Description = *update.Description
+		changed = true
+	}
+	if update.Enabled != nil && rule.Enabled != *update.Enabled {
+		rule.Enabled = *update.Enabled
+		changed = true
+	}
+	if !changed {
+		return rule, nil
+	}
+	now := s.now().UTC()
+	if !now.After(rule.UpdatedAt) {
+		// A real change must advance the timestamp even if the clock stalls
+		// or moves backward. Memory timestamps retain nanosecond precision.
+		now = rule.UpdatedAt.Add(time.Nanosecond)
+	}
+	rule.UpdatedAt = now
+	updated, err := converterdao.EventRuleTo(rule)
+	if err != nil {
+		return nil, fmt.Errorf("encode updated event rule: %w", err)
+	}
+	s.rules[id] = *updated
+	return rule, nil
 }
 
-// ReplaceActions replaces all actions belonging to one persisted rule.
-func (s *Store) ReplaceActions(
-	_ context.Context,
-	id uuid.UUID,
-	actions []eventrule.Action,
-) error {
-	return s.updateRule(id, func(rule *eventrule.Rule) {
-		rule.Actions = eventrule.CloneActions(actions)
-	})
-}
-
-// Delete atomically deletes a persisted rule and all of its bindings.
+// Delete atomically removes an unbound policy, preserving any bound policy.
 func (s *Store) Delete(_ context.Context, id uuid.UUID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	if _, ok := s.rules[id]; !ok {
-		return fmt.Errorf("%w: %s", eventrule.ErrRuleNotFound, id)
+	_, ok := s.rules[id]
+	if !ok {
+		return eventrule.ErrRuleNotFound
 	}
-	bindingIDs := make([]uuid.UUID, 0)
-	for bindingID, persisted := range s.bindings {
-		if persisted.RuleID == id {
-			bindingIDs = append(bindingIDs, bindingID)
+	for _, binding := range s.bindings {
+		if binding.RuleID == id {
+			return fmt.Errorf("%w: policy still has bindings", eventrule.ErrBindingConflict)
 		}
 	}
 	delete(s.rules, id)
-	for _, bindingID := range bindingIDs {
-		delete(s.bindings, bindingID)
-	}
-	return nil
-}
-
-// SetEnabled changes one persisted rule's enabled state.
-func (s *Store) SetEnabled(_ context.Context, id uuid.UUID, enabled bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	persisted, ok := s.rules[id]
-	if !ok {
-		return fmt.Errorf("%w: %s", eventrule.ErrRuleNotFound, id)
-	}
-	if persisted.Enabled == enabled {
-		return nil
-	}
-
-	rule, err := converterdao.EventRuleFrom(&persisted)
-	if err != nil {
-		return err
-	}
-	rule.Enabled = enabled
-	rule.UpdatedAt = s.now().UTC()
-	updated, err := converterdao.EventRuleTo(rule)
-	if err != nil {
-		return err
-	}
-	s.rules[id] = *updated
-
-	return nil
-}
-
-func (s *Store) updateRule(id uuid.UUID, mutate func(*eventrule.Rule)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	persisted, ok := s.rules[id]
-	if !ok {
-		return fmt.Errorf("%w: %s", eventrule.ErrRuleNotFound, id)
-	}
-	rule, err := converterdao.EventRuleFrom(&persisted)
-	if err != nil {
-		return err
-	}
-	mutate(rule)
-	rule.UpdatedAt = s.now().UTC()
-	updated, err := converterdao.EventRuleTo(rule)
-	if err != nil {
-		return err
-	}
-	s.rules[id] = *updated
 	return nil
 }

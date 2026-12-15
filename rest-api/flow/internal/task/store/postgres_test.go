@@ -276,6 +276,18 @@ func TestPostgresStore_ClaimBatchDispatch(t *testing.T) {
 }
 
 func TestPostgresStore_ListTasks(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "component membership", run: testListTasksComponentMembership},
+		{name: "event filters", run: testListTasksEventFilters},
+	} {
+		t.Run(test.name, test.run)
+	}
+}
+
+func testListTasksComponentMembership(t *testing.T) {
 	if os.Getenv("DB_PORT") == "" {
 		t.Skip("no PostgreSQL test environment")
 	}

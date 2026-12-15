@@ -32,7 +32,17 @@ import (
 // --- Minimal mock for inventorymanager.Manager ---
 
 type mockManager struct {
+	rackIDLookupCalls        int
+	rackIDLookupArgs         []identifier.Identifier
+	rackIDLookupErr          error
+	rackLookupCalls          int
+	rackExternalIDCalls      int
+	rackExternalIDArgs       []uuid.UUID
+	rackExternalIDErr        error
+	componentExternalIDCalls int
 	inventorymanager.Manager // embed to satisfy the interface; unimplemented methods will panic
+	rackLookupErr            error
+	componentLookupErr       error
 
 	components      map[uuid.UUID]*component.Component
 	componentsByMAC map[string]*component.Component
@@ -51,11 +61,29 @@ func newMockManager() *mockManager {
 	}
 }
 
+func (m *mockManager) ResolveRackID(_ context.Context, ref identifier.Identifier) (uuid.UUID, error) {
+	m.rackIDLookupCalls++
+	m.rackIDLookupArgs = append(m.rackIDLookupArgs, ref)
+	if m.rackIDLookupErr != nil {
+		return uuid.Nil, m.rackIDLookupErr
+	}
+	for id, r := range m.racks {
+		if (ref.ID != uuid.Nil && ref.ID == id) || (ref.ExternalID != "" && ref.ExternalID == r.ExternalID) {
+			return id, nil
+		}
+	}
+	return uuid.Nil, status.Error(codes.NotFound, "rack not found")
+}
+
 func (m *mockManager) GetRackByIdentifier(
 	_ context.Context,
 	id identifier.Identifier,
 	_ bool,
 ) (*rack.Rack, error) {
+	m.rackLookupCalls++
+	if m.rackLookupErr != nil {
+		return nil, m.rackLookupErr
+	}
 	if id.ExternalID != "" {
 		for _, r := range m.racks {
 			if r.ExternalID == id.ExternalID {
@@ -113,6 +141,22 @@ func (m *mockManager) GetRackByExternalID(
 	return nil, status.Error(codes.NotFound, "rack not found")
 }
 
+func (m *mockManager) GetRackExternalIDs(_ context.Context, ids []uuid.UUID) (map[uuid.UUID]string, error) {
+	m.rackExternalIDCalls++
+	m.rackExternalIDArgs = append([]uuid.UUID(nil), ids...)
+	if m.rackExternalIDErr != nil {
+		return nil, m.rackExternalIDErr
+	}
+	result := make(map[uuid.UUID]string)
+	for _, id := range ids {
+		r := m.racks[id]
+		if r != nil && r.ExternalID != "" {
+			result[id] = r.ExternalID
+		}
+	}
+	return result, nil
+}
+
 func (m *mockManager) GetRacksByIDs(
 	_ context.Context,
 	ids []uuid.UUID,
@@ -143,6 +187,10 @@ func (m *mockManager) GetComponentByID(_ context.Context, id uuid.UUID) (*compon
 }
 
 func (m *mockManager) GetComponentsByExternalIDs(_ context.Context, externalIDs []string) ([]*component.Component, error) {
+	m.componentExternalIDCalls++
+	if m.componentLookupErr != nil {
+		return nil, m.componentLookupErr
+	}
 	lookup := make(map[string]bool, len(externalIDs))
 	for _, id := range externalIDs {
 		lookup[id] = true
