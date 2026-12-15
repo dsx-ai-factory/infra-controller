@@ -6,7 +6,7 @@ use carbide_uuid::rack::{RackId, RackProfileId};
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::expected_rack::ExpectedRack;
 use model::machine::ManagedHostState;
-use model::rack::RackConfig;
+use model::rack::{MaintenanceScope, RackConfig};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -39,6 +39,7 @@ async fn rack_id_length_preserves_expected_machine_and_discovery_writes(
         let (expected_machine_id, machine_id, rack_id) =
             create_inventory(&mut connection, length, fixture).await?;
         assert_persisted_rack_id(&pool, expected_machine_id, &machine_id, &rack_id).await?;
+        assert_maintenance_action(&mut connection, &rack_id).await?;
     }
     Ok(())
 }
@@ -127,5 +128,30 @@ async fn assert_persisted_rack_id(
     assert_eq!(&expected, rack_id);
     assert_eq!(&machine, rack_id);
     assert_eq!(&rack, rack_id);
+    Ok(())
+}
+
+async fn assert_maintenance_action(
+    connection: &mut PgConnection,
+    rack_id: &RackId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config = RackConfig {
+        maintenance_requested: Some(MaintenanceScope {
+            requested_at: Some("2026-12-15T12:00:00Z".parse()?),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let action_id = crate::rack::update(&mut *connection, rack_id, &config)
+        .await?
+        .config
+        .maintenance_requested
+        .and_then(|scope| scope.action_id)
+        .expect("maintenance action exists");
+    let action_rack_id: RackId = sqlx::query_scalar("SELECT rack_id FROM cm_actions WHERE id = $1")
+        .bind(action_id)
+        .fetch_one(connection)
+        .await?;
+    assert_eq!(&action_rack_id, rack_id);
     Ok(())
 }
