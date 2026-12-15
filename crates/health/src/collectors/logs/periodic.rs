@@ -1485,7 +1485,7 @@ mod tests {
     }
 
     fn entry(id: impl std::fmt::Display, body: &str) -> Value {
-        json!({"@odata.id":format!("/entries/{id}"), "Id":id.to_string(), "Name":"Entry", "EntryType":"Event", "Message":body})
+        json!({"@odata.id":format!("/entries/{id}"), "Id":id.to_string(), "Name":"Entry", "EntryType":"Event", "Message":body, "Created":"2026-12-01T00:00:00+00:00"})
     }
 
     #[tokio::test]
@@ -1743,18 +1743,20 @@ mod tests {
         assert_eq!(*rig.sink.0.lock().unwrap(), ["psu1 off", "new PSU 5 off"]);
 
         // Without timestamps the listed message is unconfirmed, so the entry's own read is used.
+        let untimed = |body: &str| {
+            let mut value = entry(5, body);
+            value.as_object_mut().unwrap().remove("Created");
+            value
+        };
+
         {
             let mut source = rig.source.lock().unwrap();
-            source.entries = vec![
-                first.clone(),
-                replacement.clone(),
-                entry(5, "old PSU 5 off"),
-            ];
+            source.entries = vec![first.clone(), replacement.clone(), untimed("old PSU 5 off")];
 
             source.reset_on_read = Some((
                 "/entries".to_string(),
                 1,
-                vec![first, replacement, entry(5, "new PSU 6 off")],
+                vec![first, replacement, untimed("new PSU 6 off")],
             ));
         }
 
