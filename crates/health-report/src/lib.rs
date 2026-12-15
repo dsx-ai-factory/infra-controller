@@ -388,8 +388,7 @@ impl HealthProbeAlert {
         self.target.hash(hasher);
         self.message.hash(hasher);
         self.tenant_message.hash(hasher);
-        let sorted_classifications: BTreeSet<_> = self.classifications.iter().collect();
-        sorted_classifications.hash(hasher);
+        BTreeSet::from_iter(&self.classifications).hash(hasher);
     }
 
     /// Creates a HeartbeatTimeout alert
