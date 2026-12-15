@@ -190,10 +190,11 @@ func TestDBReader_GetStatusesByExternalIDsIgnoresDeleted(t *testing.T) {
 	require.NoError(t, err)
 	live, err := json.Marshal(inUseStatus())
 	require.NoError(t, err)
-	_, err = session.DB.ExecContext(ctx, "INSERT INTO component (type, external_id, status, deleted_at) VALUES ('Compute', 'core-1', ?::jsonb, now()), ('Compute', 'core-1', ?::jsonb, NULL)", string(deleted), string(live))
+	_, err = session.DB.ExecContext(ctx, "INSERT INTO component (type, external_id, status, deleted_at) VALUES ('Compute', 'core-1', ?::jsonb, now()), ('Compute', 'core-1', ?::jsonb, NULL), ('Compute', 'core-2', ?::jsonb, now())", string(deleted), string(live), string(deleted))
 	require.NoError(t, err)
 
-	got, err := NewDBReader(session.DB).GetStatusesByExternalIDs(ctx, []string{"core-1"})
+	got, err := NewDBReader(session.DB).GetStatusesByExternalIDs(ctx, []string{"core-1", "core-2"})
 	require.NoError(t, err)
 	require.True(t, got["core-1"].Blocks(types.OperationTypePowerControl))
+	require.NotContains(t, got, "core-2")
 }

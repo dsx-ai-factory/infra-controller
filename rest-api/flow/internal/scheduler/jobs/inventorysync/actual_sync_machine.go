@@ -125,7 +125,8 @@ func syncMachines(
 	// DPU ownership derived from them would be wrong; skip it this cycle.
 	dpuSyncOK := linkOK
 	if linkOK {
-		if err := reconcileDpuBMCs(ctx, pool, allMachineDetails, components); err != nil {
+		err := reconcileDpuBMCs(ctx, pool, allMachineDetails, components)
+		if err != nil {
 			log.Error().Err(err).Msg("Unable to reconcile Core DPU inventory")
 			dpuSyncOK = false
 		}
@@ -370,18 +371,20 @@ func syncMachineIDs(
 		ids = append(ids, cur.ID)
 	}
 	updated := 0
-	if err := pool.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewUpdate().
+	err := pool.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		_, err := tx.NewUpdate().
 			Model((*model.Component)(nil)).
 			Set("external_id = NULL").
 			Where("id IN (?)", bun.In(ids)).
-			Exec(ctx); err != nil {
+			Exec(ctx)
+		if err != nil {
 			return fmt.Errorf("release machine IDs: %w", err)
 		}
 		for _, cur := range toUpdate {
-			if err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 				return setComponentExternalID(ctx, tx, cur.ID, *cur.ComponentID)
-			}); err != nil {
+			})
+			if err != nil {
 				log.Error().
 					Err(err).
 					Str("component_id", cur.ID.String()).
@@ -392,7 +395,8 @@ func syncMachineIDs(
 			updated++
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		log.Error().Err(err).Msg("Unable to update components with BMC MAC")
 		return false
 	}
@@ -413,10 +417,12 @@ func setComponentExternalID(ctx context.Context, idb bun.IDB, id uuid.UUID, exte
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil {
+	rows, err := result.RowsAffected()
+	if err != nil {
 		return err
-	} else if n != 1 {
-		return fmt.Errorf("affected %d rows, expected 1", n)
+	}
+	if rows != 1 {
+		return fmt.Errorf("affected %d rows, expected 1", rows)
 	}
 	return nil
 }
