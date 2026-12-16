@@ -217,6 +217,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::bios::ami::ingrasys_vera_rubin::IngrasysVeraRubinBios;
     use crate::bios::ami::megarac::MegaRacBios;
     use crate::bios::dell::idrac::IdracBios;
     use crate::bios::giga_computing::ami::GigaComputingAmiBios;
@@ -289,6 +290,12 @@ mod tests {
             (
                 "NVIDIA Vera Rubin",
                 &VeraRubinBios,
+                host(json!({})),
+                Some(json!({"EmbeddedUefiShell": "Disabled"})),
+            ),
+            (
+                "Ingrasys Vera Rubin",
+                &IngrasysVeraRubinBios,
                 host(json!({})),
                 Some(json!({"EmbeddedUefiShell": "Disabled"})),
             ),
