@@ -662,7 +662,7 @@ pub struct CarbideConfig {
     pub rack_state_controller: RackStateControllerConfig,
 
     /// Create a default NVLink Domain for each expected rack group that has no Domain.
-    #[serde(default)]
+    #[serde(default = "default_to_true")]
     pub managed_domain: bool,
 
     /// NVLink Domain controller scheduling, independent of the Rack controller.
