@@ -297,3 +297,82 @@ async fn maintenance_jobs_round_trip_without_invalidating_the_iteration(pool: sq
     assert!(cleared.firmware_upgrade_jobs.is_empty());
     assert_eq!(cleared.nvos_update_jobs.len(), 1);
 }
+
+#[crate::sqlx_test]
+async fn maintenance_initiator_failure_follows_its_domain_or_rack(pool: sqlx::PgPool) {
+    use model::nvlink_domain::nvlink_domain_maintenance_initiator;
+    use model::rack::{RackConfig, RackState};
+
+    let domain = declaration(&pool).await;
+    let rack_id = RackId::new("rack-a");
+    let mut txn = pool.txn_begin().await.unwrap();
+    create(&mut txn, &domain).await.unwrap();
+    let rack = crate::rack::create(&mut txn, &rack_id, None, &RackConfig::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::rack::try_update_controller_state(
+            &mut txn,
+            &rack_id,
+            rack.controller_state.version,
+            rack.controller_state.version.increment(),
+            &RackState::Error {
+                cause: "rack failed".into(),
+                certificate_failure: None,
+                recovery_policy: Default::default(),
+            },
+        )
+        .await
+        .unwrap(),
+        ConditionalWrite::Applied(())
+    );
+    txn.commit().await.unwrap();
+    let failed = |initiator: String| {
+        let pool = pool.clone();
+        let rack_id = rack_id.clone();
+        async move {
+            maintenance_initiator_failed(
+                &mut crate::db_read::PgPoolReader::from(pool),
+                &initiator,
+                Some(&rack_id),
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let domain_initiator = nvlink_domain_maintenance_initiator(&domain.id);
+
+    // A Domain request follows its Domain, not the rack the device sits in.
+    assert!(!failed(domain_initiator.clone()).await);
+    let version = find_snapshot(&pool, &domain.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .controller_state
+        .version;
+    let mut txn = pool.txn_begin().await.unwrap();
+    assert_eq!(
+        try_update_controller_state(
+            &mut txn,
+            &domain.id,
+            version,
+            version.increment(),
+            &NvLinkDomainState::Error {
+                cause: "domain failed".into(),
+            },
+        )
+        .await
+        .unwrap(),
+        ConditionalWrite::Applied(())
+    );
+    txn.commit().await.unwrap();
+    assert!(failed(domain_initiator).await);
+    // A removed Domain can never finish the request.
+    assert!(
+        failed(nvlink_domain_maintenance_initiator(&NvLinkDomainId::new(
+            "missing"
+        )))
+        .await
+    );
+    assert!(failed(format!("rack-{rack_id}")).await);
+}

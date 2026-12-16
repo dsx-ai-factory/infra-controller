@@ -201,9 +201,9 @@ pub struct NvosUpdateSwitchStatus {
 ///
 /// The state starts at [`Self::NotStarted`], advances to [`Self::InProgress`]
 /// after the backend accepts a recovery job, and reaches [`Self::Completed`]
-/// after the backend confirms the desired password. A backend-reported failure
-/// transitions the rack to [`RackState::Error`]. An unresolved job returns the
-/// state to [`Self::NotStarted`] so the same credentials can be resubmitted.
+/// after the backend confirms the desired password, or [`Self::Failed`] when
+/// recovery cannot succeed. An unresolved job returns the state to
+/// [`Self::NotStarted`] so the same credentials can be resubmitted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum NvosPasswordUpdateState {
@@ -219,6 +219,22 @@ pub enum NvosPasswordUpdateState {
 
     /// RMS confirmed the desired password.
     Completed,
+
+    /// Recovery cannot succeed for this switch; it is not retried.
+    Failed {
+        /// Backend job that reported the failure; None when recovery could not
+        /// be submitted.
+        job_id: Option<String>,
+        /// Why recovery failed.
+        cause: String,
+    },
+}
+
+impl NvosPasswordUpdateState {
+    /// Whether recovery has finished, successfully or not.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed { .. })
+    }
 }
 
 /// Per-device input passed to RMS when starting a firmware upgrade.
@@ -955,6 +971,11 @@ pub struct MaintenanceScope {
     /// this request's result from a leftover of the previous one.
     #[serde(default)]
     pub requested_at: Option<DateTime<Utc>>,
+    /// Rack the request was made through, stamped by the server on acceptance.
+    /// Selected devices always belong to it, so a scope that is not full-rack
+    /// applies only to this rack of its NVLink Domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_rack_id: Option<RackId>,
 }
 
 impl MaintenanceScope {
@@ -962,6 +983,13 @@ impl MaintenanceScope {
     /// maintenance applies to every device in the rack.
     pub fn is_full_rack(&self) -> bool {
         self.machine_ids.is_empty() && self.switch_ids.is_empty() && self.power_shelf_ids.is_empty()
+    }
+
+    /// Whether this request applies to `rack_id`: a full-rack request covers
+    /// every rack of the Domain, any other covers only the rack it was made
+    /// through.
+    pub fn applies_to_rack(&self, rack_id: &RackId) -> bool {
+        self.is_full_rack() || self.requested_rack_id.as_ref() == Some(rack_id)
     }
 
     /// Selects an activity; PowerSequence requires explicit membership even
@@ -977,10 +1005,11 @@ impl MaintenanceScope {
     /// (`AlreadyPending`) from a different one arriving while it is still in
     /// flight (`Busy`).
     ///
-    /// This deliberately ignores [`Self::requested_at`]. That field is stamped
-    /// on acceptance, so the pending scope always carries one and an incoming
-    /// scope never does; comparing it would make every resubmission look like a
-    /// different request and turn an idempotent retry into a spurious `Busy`.
+    /// This deliberately ignores [`Self::requested_at`] and
+    /// [`Self::requested_rack_id`]. They are stamped on acceptance, so the
+    /// pending scope always carries them and an incoming scope never does;
+    /// comparing them would make every resubmission look like a different
+    /// request and turn an idempotent retry into a spurious `Busy`.
     pub fn same_request(&self, other: &Self) -> bool {
         let Self {
             machine_ids,
@@ -988,6 +1017,7 @@ impl MaintenanceScope {
             power_shelf_ids,
             activities,
             requested_at: _,
+            requested_rack_id: _,
             action_id: _,
         } = self;
         *machine_ids == other.machine_ids
@@ -1107,6 +1137,38 @@ mod tests {
     use carbide_uuid::switch::{SwitchIdSource, SwitchType};
 
     use super::*;
+
+    #[test]
+    fn maintenance_scope_applies_to_selected_rack() {
+        use carbide_test_support::value_scenarios;
+
+        let rack_a = RackId::new("rack-a");
+        let rack_b = RackId::new("rack-b");
+        let gpu_on_a = MaintenanceScope {
+            machine_ids: vec![
+                "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+                    .parse()
+                    .unwrap(),
+            ],
+            requested_rack_id: Some(rack_a.clone()),
+            ..Default::default()
+        };
+        value_scenarios!(
+            run = |(scope, rack): (MaintenanceScope, &RackId)| scope.applies_to_rack(rack);
+            "a full-rack request covers every rack of the Domain" {
+                (MaintenanceScope::default(), &rack_b) => true,
+            }
+            "a device request covers the rack it was made through" {
+                (gpu_on_a.clone(), &rack_a) => true,
+            }
+            "a device request does not cover the other racks" {
+                (gpu_on_a.clone(), &rack_b) => false,
+            }
+            "a device request without a requested rack covers none" {
+                (MaintenanceScope { requested_rack_id: None, ..gpu_on_a }, &rack_a) => false,
+            }
+        );
+    }
 
     #[test]
     fn rack_firmware_summary_preserves_evidence_and_override_semantics() {

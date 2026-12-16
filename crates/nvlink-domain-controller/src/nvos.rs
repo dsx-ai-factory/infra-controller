@@ -18,15 +18,15 @@ use carbide_secrets::credentials::CredentialKey;
 use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
-use component_manager::NvosUpdateRequest;
 use component_manager::error::ComponentManagerError;
 use component_manager::nv_switch_manager::SwitchPasswordRotationState;
+use component_manager::{NvosUpdateManager, NvosUpdateRequest};
 use db::{TransactionVending as _, switch as db_switch};
 use model::nvlink_domain::{NvLinkDomainSnapshot, nvlink_domain_maintenance_initiator};
 use model::rack::{
     MaintenanceActivity, MaintenanceScope, NvosPasswordUpdateState, NvosUpdateJob, NvosUpdateState,
-    NvosUpdateSwitchStatus, RackMaintenanceState, RackPowerState, SwitchNvosUpdateState,
-    SwitchNvosUpdateStatus,
+    NvosUpdateSwitchStatus, RackMaintenanceState, RackNvosUpdateRequest, RackPowerState,
+    SwitchNvosUpdateState, SwitchNvosUpdateStatus,
 };
 use sqlx::PgConnection;
 use state_controller::CheckApplied;
@@ -234,6 +234,7 @@ async fn start(
         match result {
             Ok(mut job) => {
                 job.started_at.get_or_insert_with(chrono::Utc::now);
+                job.request = nvos_request(state, rack_id, scope, &job, rack.switch_ids.clone());
                 jobs.insert(rack_id.clone(), job);
                 submitted_switch_ids.extend(rack.switch_ids.iter().copied());
             }
@@ -255,16 +256,25 @@ async fn start(
                     "Domain NVOS update submission failed for member rack"
                 );
                 let now = chrono::Utc::now();
-                jobs.insert(
-                    rack_id.clone(),
-                    NvosUpdateJob {
-                        firmware_id: format!("submission failed: {e}"),
-                        status: Some("failed".into()),
-                        started_at: Some(now),
-                        completed_at: Some(now),
-                        ..Default::default()
-                    },
-                );
+                let mut job = NvosUpdateJob {
+                    firmware_id: format!("submission failed: {e}"),
+                    status: Some("failed".into()),
+                    started_at: Some(now),
+                    completed_at: Some(now),
+                    ..Default::default()
+                };
+                job.request = nvos_request(
+                    state,
+                    rack_id,
+                    scope,
+                    &NvosUpdateJob::default(),
+                    rack.switch_ids.clone(),
+                )
+                .map(|request| RackNvosUpdateRequest {
+                    failure: Some(format!("NVOS update submission failed: {e}")),
+                    ..request
+                });
+                jobs.insert(rack_id.clone(), job);
                 break;
             }
         }
@@ -289,6 +299,38 @@ async fn start(
         nvos_update: NvosUpdateState::WaitForComplete,
     })
     .with_txn(txn))
+}
+
+/// Records the request this rack job serves, so its result stays readable after
+/// the Domain clears the request.
+fn nvos_request(
+    state: &NvLinkDomainSnapshot,
+    rack_id: &RackId,
+    scope: &MaintenanceScope,
+    job: &NvosUpdateJob,
+    switch_ids: Vec<SwitchId>,
+) -> Option<RackNvosUpdateRequest> {
+    let requested_at = scope.requested_at?;
+    let firmware_job = state
+        .firmware_upgrade_jobs
+        .get(rack_id)
+        .filter(|firmware_job| {
+            scope.should_run(&MaintenanceActivity::FirmwareUpgrade {
+                firmware_version: None,
+                components: vec![],
+                force_update: false,
+            }) && firmware_job.started_at.is_some_and(|at| at >= requested_at)
+        });
+    Some(RackNvosUpdateRequest {
+        target_version: firmware_job
+            .and_then(|firmware_job| firmware_job.firmware_id.clone())
+            .or_else(|| (!job.firmware_id.is_empty()).then(|| job.firmware_id.clone())),
+        requested_at,
+        switch_ids,
+        firmware: firmware_job.is_some(),
+        skipped: false,
+        failure: None,
+    })
 }
 
 async fn job_switch_id(
@@ -316,10 +358,15 @@ async fn job_switch_id(
 }
 
 fn switch_status(job: &NvosUpdateJob, switch: &NvosUpdateSwitchStatus) -> SwitchNvosUpdateStatus {
-    let recovered = switch.password_update == NvosPasswordUpdateState::Completed;
-    let status = match (recovered, switch.status.as_str()) {
-        (true, "completed") => SwitchNvosUpdateState::Completed,
-        (true, "failed") => SwitchNvosUpdateState::Failed {
+    let image_terminal = matches!(switch.status.as_str(), "completed" | "failed");
+    let status = match (&switch.password_update, switch.status.as_str()) {
+        (NvosPasswordUpdateState::Failed { cause, .. }, _) if image_terminal => {
+            SwitchNvosUpdateState::Failed {
+                cause: format!("NVOS password recovery failed: {cause}"),
+            }
+        }
+        (NvosPasswordUpdateState::Completed, "completed") => SwitchNvosUpdateState::Completed,
+        (NvosPasswordUpdateState::Completed, "failed") => SwitchNvosUpdateState::Failed {
             cause: switch
                 .error_message
                 .clone()
@@ -337,97 +384,102 @@ fn switch_status(job: &NvosUpdateJob, switch: &NvosUpdateSwitchStatus) -> Switch
         image_filename: job.image_filename.clone(),
         status,
         started_at: job.started_at,
-        ended_at: (recovered && matches!(switch.status.as_str(), "completed" | "failed"))
-            .then(chrono::Utc::now),
+        ended_at: (image_terminal && switch.password_update.is_terminal()).then(chrono::Utc::now),
     }
 }
 
 /// Polls one rack job and advances desired-password recovery once every image
-/// is terminal. Returns a recovery failure, if the backend reported one.
+/// is terminal. Returns the job with every switch's progress so far, and the
+/// transient errors that stopped some of it; those switches are retried on the
+/// next iteration. A recovery that cannot succeed is recorded on its switch.
 async fn poll_rack(
     rack_id: &RackId,
     job: &NvosUpdateJob,
     services: &NvLinkDomainStateHandlerServices,
-) -> Result<Result<NvosUpdateJob, (NvosUpdateJob, String)>, StateHandlerError> {
+) -> Result<(NvosUpdateJob, Vec<String>), StateHandlerError> {
     let manager = services
         .nvos_update_manager
         .as_deref()
         .ok_or_else(|| generic("RMS client not configured"))?;
-    let mut job = manager.get_nvos_update_status(job).await.map_err(generic)?;
+    let mut job = match manager.get_nvos_update_status(job).await {
+        Ok(job) => job,
+        Err(e) => {
+            return Ok((
+                job.clone(),
+                vec![format!("rack {rack_id}: NVOS status poll failed: {e}")],
+            ));
+        }
+    };
     let images_terminal = job
         .all_switches()
         .all(|switch| matches!(switch.status.as_str(), "completed" | "failed"));
     if !images_terminal {
-        return Ok(Ok(job));
+        return Ok((job, Vec::new()));
     }
-    let Some(profile) = rack_profile(rack_id, services).await? else {
-        return Ok(Err((
-            job,
-            format!(
-                "rack {rack_id} profile is missing or unknown; cannot recover NVOS credentials"
-            ),
-        )));
-    };
-    let mut failure = None;
-    for switch in job.all_switches_mut() {
-        match switch.password_update.clone() {
-            NvosPasswordUpdateState::Completed => continue,
-            NvosPasswordUpdateState::InProgress { job_id } => {
-                switch.password_update = match manager
-                    .get_nvos_password_update_status(&job_id)
-                    .await
-                    .map_err(generic)?
-                {
-                    SwitchPasswordRotationState::Completed => NvosPasswordUpdateState::Completed,
-                    SwitchPasswordRotationState::Pending => {
-                        NvosPasswordUpdateState::InProgress { job_id }
-                    }
-                    SwitchPasswordRotationState::Failed => {
-                        failure = Some(format!(
-                            "NVOS password recovery job {job_id} failed for switch {}",
-                            switch.node_id
-                        ));
-                        break;
-                    }
-                    SwitchPasswordRotationState::NotFound
-                    | SwitchPasswordRotationState::Unknown => NvosPasswordUpdateState::NotStarted,
-                };
-                continue;
-            }
-            NvosPasswordUpdateState::NotStarted => {}
+    let profile = match rack_profile(rack_id, services).await {
+        Ok(profile) => profile,
+        Err(e) => {
+            return Ok((
+                job,
+                vec![format!("rack {rack_id}: rack profile lookup failed: {e}")],
+            ));
         }
-        let switch_id: SwitchId = switch
-            .node_id
-            .parse()
-            .map_err(|e| generic(format!("invalid switch ID in NVOS job: {e}")))?;
-        let bmc_mac = switch
-            .mac
-            .parse()
-            .map_err(|e| generic(format!("invalid switch MAC in NVOS job: {e}")))?;
-        let nvos_ip = switch
-            .nvos_ip
-            .parse()
-            .map_err(|e| generic(format!("invalid NVOS IP in NVOS job: {e}")))?;
-        let credentials = services
-            .credential_manager
-            .get_credentials(&CredentialKey::SwitchNvosAdmin {
-                bmc_mac_address: bmc_mac,
-            })
-            .await
-            .map_err(generic)?
-            .ok_or_else(|| {
-                generic(format!(
-                    "switch {switch_id} has no desired NVOS credentials"
-                ))
-            })?;
-        let job_id = manager
-            .start_nvos_password_update(rack_id, &profile, &switch_id, nvos_ip, &credentials)
-            .await
-            .map_err(generic)?;
-        switch.password_update = NvosPasswordUpdateState::InProgress { job_id };
-    }
-    if let Some(cause) = failure {
-        return Ok(Err((job, cause)));
+    };
+    let mut errors = Vec::new();
+    for switch in job.all_switches_mut() {
+        let Some(profile) = profile.as_ref() else {
+            if !switch.password_update.is_terminal() {
+                switch.password_update = NvosPasswordUpdateState::Failed {
+                    job_id: None,
+                    cause: format!(
+                        "rack {rack_id} profile is missing or unknown; cannot recover NVOS credentials"
+                    ),
+                };
+            }
+            continue;
+        };
+        match switch.password_update.clone() {
+            NvosPasswordUpdateState::Completed | NvosPasswordUpdateState::Failed { .. } => {}
+            NvosPasswordUpdateState::InProgress { job_id } => {
+                match manager.get_nvos_password_update_status(&job_id).await {
+                    Ok(SwitchPasswordRotationState::Completed) => {
+                        switch.password_update = NvosPasswordUpdateState::Completed;
+                    }
+                    Ok(SwitchPasswordRotationState::Pending) => {}
+                    Ok(SwitchPasswordRotationState::Failed) => {
+                        switch.password_update = NvosPasswordUpdateState::Failed {
+                            cause: format!(
+                                "NVOS password recovery job {job_id} failed for switch {}",
+                                switch.node_id
+                            ),
+                            job_id: Some(job_id),
+                        };
+                    }
+                    Ok(
+                        SwitchPasswordRotationState::NotFound
+                        | SwitchPasswordRotationState::Unknown,
+                    ) => switch.password_update = NvosPasswordUpdateState::NotStarted,
+                    Err(e) => errors.push(format!(
+                        "switch {}: NVOS password recovery poll failed: {e}",
+                        switch.node_id
+                    )),
+                }
+            }
+            NvosPasswordUpdateState::NotStarted => {
+                match start_password_recovery(rack_id, profile, switch, manager, services).await {
+                    Ok(Ok(job_id)) => {
+                        switch.password_update = NvosPasswordUpdateState::InProgress { job_id };
+                    }
+                    Ok(Err(cause)) => {
+                        switch.password_update = NvosPasswordUpdateState::Failed {
+                            job_id: None,
+                            cause,
+                        };
+                    }
+                    Err(e) => errors.push(format!("switch {}: {e}", switch.node_id)),
+                }
+            }
+        }
     }
     if job
         .all_switches()
@@ -436,7 +488,43 @@ async fn poll_rack(
         job.status = Some("in_progress".into());
         job.completed_at = None;
     }
-    Ok(Ok(job))
+    Ok((job, errors))
+}
+
+/// Submits desired-password recovery for one switch. The outer error is
+/// transient; the inner one means recovery cannot be submitted for this switch.
+async fn start_password_recovery(
+    rack_id: &RackId,
+    profile: &model::rack_type::RackProfile,
+    switch: &NvosUpdateSwitchStatus,
+    manager: &dyn NvosUpdateManager,
+    services: &NvLinkDomainStateHandlerServices,
+) -> Result<Result<String, String>, String> {
+    let switch_id: SwitchId = match switch.node_id.parse() {
+        Ok(id) => id,
+        Err(e) => return Ok(Err(format!("invalid switch ID in NVOS job: {e}"))),
+    };
+    let bmc_mac = match switch.mac.parse() {
+        Ok(mac) => mac,
+        Err(e) => return Ok(Err(format!("invalid switch MAC in NVOS job: {e}"))),
+    };
+    let nvos_ip = match switch.nvos_ip.parse() {
+        Ok(ip) => ip,
+        Err(e) => return Ok(Err(format!("invalid NVOS IP in NVOS job: {e}"))),
+    };
+    let credentials = services
+        .credential_manager
+        .get_credentials(&CredentialKey::SwitchNvosAdmin {
+            bmc_mac_address: bmc_mac,
+        })
+        .await
+        .map_err(|e| format!("desired NVOS credential lookup failed: {e}"))?
+        .ok_or_else(|| format!("switch {switch_id} has no desired NVOS credentials"))?;
+    manager
+        .start_nvos_password_update(rack_id, profile, &switch_id, nvos_ip, &credentials)
+        .await
+        .map(Ok)
+        .map_err(|e| format!("NVOS password recovery submission failed: {e}"))
 }
 
 async fn wait_for_complete(
@@ -453,22 +541,18 @@ async fn wait_for_complete(
         return Ok(error("RMS client not configured"));
     }
 
+    // Every rack's progress is kept, so an error polling one rack does not
+    // discard handles another rack's backend already accepted.
     let mut jobs = BTreeMap::new();
-    let mut recovery_failure = None;
+    let mut poll_errors = Vec::new();
     for (rack_id, job) in &state.nvos_update_jobs {
         if is_submission_failure(job) {
             jobs.insert(rack_id.clone(), job.clone());
             continue;
         }
-        match poll_rack(rack_id, job, ctx.services).await? {
-            Ok(job) => {
-                jobs.insert(rack_id.clone(), job);
-            }
-            Err((job, cause)) => {
-                jobs.insert(rack_id.clone(), job);
-                recovery_failure.get_or_insert(cause);
-            }
-        }
+        let (job, errors) = poll_rack(rack_id, job, ctx.services).await?;
+        jobs.insert(rack_id.clone(), job);
+        poll_errors.extend(errors);
     }
 
     let mut txn = ctx.services.db_pool.txn_begin().await?;
@@ -493,9 +577,13 @@ async fn wait_for_complete(
     db::nvlink_domain::lifecycle::update_nvos_update_jobs(&mut txn, &state.domain.id, &jobs)
         .await?;
 
-    if let Some(cause) = recovery_failure {
+    if !poll_errors.is_empty() {
         state.nvos_update_jobs = jobs;
-        return Ok(error(cause).with_txn(txn));
+        return Ok(StateHandlerOutcome::wait(format!(
+            "nvos update: retrying after errors: {}",
+            poll_errors.join("; ")
+        ))
+        .with_txn(txn));
     }
 
     let switches = jobs
@@ -509,10 +597,18 @@ async fn wait_for_complete(
         .iter()
         .filter(|s| matches!(s.status.as_str(), "completed" | "failed"))
         .count();
-    let recovered = switches
+    let recovery_settled = switches
         .iter()
-        .filter(|s| s.password_update == NvosPasswordUpdateState::Completed)
+        .filter(|s| s.password_update.is_terminal())
         .count();
+    let mut recovery_failures = switches
+        .iter()
+        .filter_map(|s| match &s.password_update {
+            NvosPasswordUpdateState::Failed { cause, .. } => Some(cause.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    recovery_failures.sort();
     let mut failed = switches
         .iter()
         .filter(|s| s.status == "failed")
@@ -530,9 +626,14 @@ async fn wait_for_complete(
         StateHandlerOutcome::wait(format!(
             "nvos update: {completed}/{total} switches completed"
         ))
-    } else if recovered < total {
+    } else if recovery_settled < total {
         StateHandlerOutcome::wait(format!(
-            "nvos password recovery: {recovered}/{total} switches completed"
+            "nvos password recovery: {recovery_settled}/{total} switches settled"
+        ))
+    } else if !recovery_failures.is_empty() {
+        error(format!(
+            "NVOS password recovery failed: {}",
+            recovery_failures.join("; ")
         ))
     } else if !failed.is_empty() {
         error(format!(

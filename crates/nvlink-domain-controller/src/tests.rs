@@ -22,6 +22,7 @@ use crate::{
 
 mod firmware;
 mod nmx;
+mod nvos;
 mod power_sequence;
 mod requests;
 

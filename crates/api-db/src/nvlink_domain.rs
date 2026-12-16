@@ -122,10 +122,24 @@ pub async fn find_by_ids(
 /// Load every declaration without a pending deletion, in UUID order, with membership.
 /// Declarations predating lifecycle adoption are included.
 pub async fn find_not_deleted(txn: impl DbReader<'_>) -> DatabaseResult<Vec<NvLinkDomain>> {
+    find_declarations(txn, false).await
+}
+
+/// Load every declaration, including those pending deletion, in ID order, with
+/// membership. A Domain pending deletion still holds its members until it is removed.
+pub async fn find_all(txn: impl DbReader<'_>) -> DatabaseResult<Vec<NvLinkDomain>> {
+    find_declarations(txn, true).await
+}
+
+async fn find_declarations(
+    txn: impl DbReader<'_>,
+    include_deleted: bool,
+) -> DatabaseResult<Vec<NvLinkDomain>> {
     let query = format!(
-        "SELECT d.id, d.rack_group_id, d.name, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE d.deleted IS NULL ORDER BY d.id"
+        "SELECT d.id, d.rack_group_id, d.name, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE $1 OR d.deleted IS NULL ORDER BY d.id"
     );
     sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .bind(include_deleted)
         .fetch_all(txn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))

@@ -90,7 +90,7 @@ async fn switches_in_two_racks_fail_nmx_configuration(pool: PgPool) {
                 2,
             ),
             (
-                "sw100nsner0op5osl6n85t7772j010jmhafm934n7oej4mlome3okrn9b61",
+                "sw100ntp3cjkejbr97jqsqmmge529nn3eicofll0eud2vipdk7285tk9220",
                 "rack-b",
                 2,
             ),

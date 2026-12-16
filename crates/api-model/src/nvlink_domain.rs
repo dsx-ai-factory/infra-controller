@@ -261,6 +261,14 @@ pub fn nvlink_domain_maintenance_initiator(domain_id: &NvLinkDomainId) -> String
     format!("{NVLINK_DOMAIN_MAINTENANCE_INITIATOR_PREFIX}{domain_id}")
 }
 
+/// The Domain whose maintenance posted a device request, if a Domain did.
+pub fn nvlink_domain_id_from_initiator(initiator: &str) -> Option<NvLinkDomainId> {
+    initiator
+        .strip_prefix(NVLINK_DOMAIN_MAINTENANCE_INITIATOR_PREFIX)?
+        .parse()
+        .ok()
+}
+
 const RACK_MAINTENANCE_INITIATOR_PREFIX: &str = "rack-";
 const NVLINK_DOMAIN_MAINTENANCE_INITIATOR_PREFIX: &str = "nvlink-domain-";
 

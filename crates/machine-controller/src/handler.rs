@@ -11890,8 +11890,8 @@ impl std::fmt::Debug for HostUpgradeState {
     }
 }
 
-/// If the machine's parent rack is in `RackState::Error`, clear
-/// `host_reprovisioning_requested` and short-circuit back to the machine's
+/// If the rack or NVLink Domain maintenance that requested this update has
+/// failed, clear `host_reprovisioning_requested` and short-circuit back to the machine's
 /// pre-reprovisioning steady state (`Ready`, or `Assigned { instance_state:
 /// Ready }` if currently assigned). The rack will never advance the
 /// remaining `HostReprovision` sub-states once it has bailed out.
@@ -11903,26 +11903,21 @@ async fn rack_failed_abort_host_reprovision_outcome(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     machine_id: &HostMachineId,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
-    if !is_rack_level_reprovisioning(state) {
-        return Ok(None);
-    }
-
-    let Some(rack_id) = state.host_snapshot.rack_id.as_ref() else {
+    let Some(request) = state
+        .host_snapshot
+        .host_reprovision_requested
+        .as_ref()
+        .filter(|request| is_rack_firmware_initiator(&request.initiator))
+    else {
         return Ok(None);
     };
-
-    let racks = db::rack::find_by(
-        &ctx.services.db_pool,
-        db::ObjectColumnFilter::One(db::rack::IdColumn, rack_id),
+    if !db::nvlink_domain::lifecycle::maintenance_initiator_failed(
+        &mut db::db_read::PgPoolReader::from(ctx.services.db_pool.clone()),
+        &request.initiator,
+        state.host_snapshot.rack_id.as_ref(),
     )
-    .await?;
-    let Some(rack) = racks.into_iter().next() else {
-        return Ok(None);
-    };
-    if !matches!(
-        rack.controller_state.value,
-        model::rack::RackState::Error { .. }
-    ) {
+    .await?
+    {
         return Ok(None);
     }
 
@@ -11937,10 +11932,10 @@ async fn rack_failed_abort_host_reprovision_outcome(
 
     tracing::info!(
         machine_id = %machine_id,
-        rack_id = %rack_id,
+        initiator = %request.initiator,
         previous_state = ?state.managed_state,
         next_state = ?target_state,
-        "Rack is in Error; aborting machine HostReprovision and returning to Ready",
+        "Requesting rack or Domain maintenance failed; aborting machine HostReprovision and returning to Ready",
     );
 
     let mut txn = ctx

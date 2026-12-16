@@ -40,6 +40,7 @@ carbide-instrument = { path = "../instrument" }
 carbide-macros = { path = "../macros" }
 carbide-sqlx-testing = { path = "../sqlx-testing" }
 chrono = { workspace = true }
+librms = { workspace = true }
 state-controller = { path = "../state-controller", features = ["test-support"] }
 
 [lints]

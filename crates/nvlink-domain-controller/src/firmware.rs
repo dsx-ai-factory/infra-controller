@@ -11,7 +11,7 @@
 //! A rack shared by several Domains is not supported yet: each of them would
 //! request the same power shelves.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use carbide_rack::firmware_object::rack_maintenance_access_token_key;
 use carbide_rack::firmware_update::{
@@ -156,13 +156,13 @@ pub(crate) async fn rack_power_shelf_ids(
 }
 
 async fn desired_off_machine_ids(
-    pool: &sqlx::PgPool,
+    reader: impl db::db_read::DbReader<'_>,
     machine_ids: &[HostMachineId],
 ) -> Result<Vec<HostMachineId>, StateHandlerError> {
     if machine_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let mut ids = db_power_options::get_by_ids(machine_ids, pool)
+    let mut ids = db_power_options::get_by_ids(machine_ids, reader)
         .await?
         .into_iter()
         .filter(|options| options.desired_power_state == PowerState::Off)
@@ -745,14 +745,24 @@ async fn wait_for_complete(
     let mut machine_ids = Vec::new();
     let mut switch_ids = Vec::new();
     let mut power_shelf_ids = Vec::new();
+    let mut device_racks = HashMap::new();
     for (rack_id, job) in jobs.iter().filter(|(_, job)| !is_submission_failure(job)) {
         let rack = targets.get(rack_id);
-        machine_ids.extend(
-            rack.iter()
-                .flat_map(|rack| rack.machine_ids.iter().copied()),
-        );
-        switch_ids.extend(rack.iter().flat_map(|rack| rack.switch_ids.iter().copied()));
+        let machines = rack
+            .iter()
+            .flat_map(|rack| rack.machine_ids.iter().copied());
+        let switches = rack.iter().flat_map(|rack| rack.switch_ids.iter().copied());
         let shelves = rack_power_shelf_ids(&mut txn, rack_id, scope).await?;
+        device_racks.extend(
+            machines
+                .clone()
+                .map(|id| id.to_string())
+                .chain(switches.clone().map(|id| id.to_string()))
+                .chain(shelves.iter().map(ToString::to_string))
+                .map(|id| (id, rack_id.clone())),
+        );
+        machine_ids.extend(machines);
+        switch_ids.extend(switches);
         record_device_statuses(&mut txn, rack_id, job, &shelves).await?;
         power_shelf_ids.extend(shelves);
     }
@@ -780,27 +790,26 @@ async fn wait_for_complete(
         })
         .map(|machine| machine.id)
         .collect::<Vec<_>>();
-    let power_blocked = desired_off_machine_ids(&ctx.services.db_pool, &ready_requested).await?;
-    if !power_blocked.is_empty() {
-        for machine_id in &power_blocked {
-            db_host_machine_update::clear_ready_host_reprovisioning_request(
-                &mut txn, machine_id, &initiator,
-            )
-            .await?;
-        }
-        finish_jobs(&mut jobs, FirmwareProgressState::Failed);
-        db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
-            &mut txn,
-            &state.domain.id,
-            &jobs,
+    let power_blocked = desired_off_machine_ids(&mut *txn, &ready_requested).await?;
+    // A blocked host fails in its own rack's job, which keeps the result across
+    // iterations; accepted work elsewhere is still followed to completion.
+    for machine_id in &power_blocked {
+        db_host_machine_update::clear_ready_host_reprovisioning_request(
+            &mut txn, machine_id, &initiator,
         )
         .await?;
-        state.firmware_upgrade_jobs = jobs;
-        return Ok(error(format!(
-            "domain firmware upgrade cannot progress because target machines are Ready with desired power state Off: {}",
-            join_ids(&power_blocked)
-        ))
-        .with_txn(txn));
+        if let Some(job) = device_racks
+            .get(&machine_id.to_string())
+            .and_then(|rack_id| jobs.get_mut(rack_id))
+        {
+            let device = fail_machine(
+                job,
+                machine_id,
+                "machine is Ready with desired power state Off".into(),
+            );
+            let status = device_status(job, &device);
+            db_machine::update_rack_fw_details(&mut txn, machine_id, Some(&status)).await?;
+        }
     }
 
     let switches = if switch_ids.is_empty() {
@@ -822,21 +831,46 @@ async fn wait_for_complete(
         .await?
     };
 
+    // A device its rack job records as failed has finished, whatever its own
+    // controller shows.
+    let failed_in_job = jobs
+        .values()
+        .flat_map(FirmwareUpgradeJob::all_devices)
+        .filter(|device| device.status == FirmwareProgressState::Failed)
+        .map(|device| device.node_id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect::<HashSet<_>>();
+    // Hosts blocked in this iteration were loaded before their requests were
+    // cleared.
+    let blocked = power_blocked
+        .iter()
+        .map(ToString::to_string)
+        .collect::<HashSet<_>>();
+    let settle = |id: String, outcome: DeviceOutcome| {
+        let outcome = match outcome {
+            _ if blocked.contains(&id) => DeviceOutcome::Failed,
+            DeviceOutcome::Completed if failed_in_job.contains(id.as_str()) => {
+                DeviceOutcome::Failed
+            }
+            outcome => outcome,
+        };
+        (id, outcome)
+    };
     let mut outcomes = Vec::new();
     outcomes.extend(
         machines
             .iter()
-            .map(|m| (m.id.to_string(), machine_outcome(m))),
+            .map(|m| settle(m.id.to_string(), machine_outcome(m))),
     );
     outcomes.extend(
         switches
             .iter()
-            .map(|s| (s.id.to_string(), switch_outcome(s))),
+            .map(|s| settle(s.id.to_string(), switch_outcome(s))),
     );
     outcomes.extend(
         power_shelves
             .iter()
-            .map(|p| (p.id.to_string(), power_shelf_outcome(p))),
+            .map(|p| settle(p.id.to_string(), power_shelf_outcome(p))),
     );
     let ids_with = |wanted: DeviceOutcome| {
         let mut ids = outcomes
@@ -869,8 +903,14 @@ async fn wait_for_complete(
         .with_txn(txn));
     }
 
+    let failed_racks = failed
+        .iter()
+        .filter_map(|id| device_racks.get(id))
+        .cloned()
+        .collect::<HashSet<_>>();
+    finish_jobs(&mut jobs, &failed_racks);
+
     if !failed.is_empty() {
-        finish_jobs(&mut jobs, FirmwareProgressState::Failed);
         db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
             &mut txn,
             &state.domain.id,
@@ -888,7 +928,6 @@ async fn wait_for_complete(
 
     if jobs.values().any(is_submission_failure) {
         let cause = submission_failure(&jobs);
-        finish_jobs(&mut jobs, FirmwareProgressState::Failed);
         db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(
             &mut txn,
             &state.domain.id,
@@ -899,7 +938,6 @@ async fn wait_for_complete(
         return Ok(error(cause).with_txn(txn));
     }
 
-    finish_jobs(&mut jobs, FirmwareProgressState::Completed);
     db::nvlink_domain::lifecycle::update_firmware_upgrade_jobs(&mut txn, &state.domain.id, &jobs)
         .await?;
     state.firmware_upgrade_jobs = jobs;
@@ -937,10 +975,57 @@ fn submission_failure(jobs: &BTreeMap<RackId, FirmwareUpgradeJob>) -> String {
     )
 }
 
-fn finish_jobs(jobs: &mut BTreeMap<RackId, FirmwareUpgradeJob>, status: FirmwareProgressState) {
+/// Settles each submitted rack from its own devices once none is pending: a
+/// rack fails only when one of its devices failed, so a failure elsewhere in
+/// the Domain does not overwrite a rack that finished.
+fn finish_jobs(jobs: &mut BTreeMap<RackId, FirmwareUpgradeJob>, failed_racks: &HashSet<RackId>) {
     let now = chrono::Utc::now();
-    for job in jobs.values_mut() {
-        job.status = Some(status.clone());
+    for (rack_id, job) in jobs.iter_mut() {
+        if is_submission_failure(job) {
+            continue;
+        }
+        let failed = failed_racks.contains(rack_id)
+            || job
+                .all_devices()
+                .any(|device| device.status == FirmwareProgressState::Failed);
+        job.status = Some(if failed {
+            FirmwareProgressState::Failed
+        } else {
+            FirmwareProgressState::Completed
+        });
         job.completed_at.get_or_insert(now);
     }
+}
+
+/// Records `machine_id` as failed in its rack job, adding it when the backend
+/// did not report it, and returns the recorded device.
+fn fail_machine(
+    job: &mut FirmwareUpgradeJob,
+    machine_id: &HostMachineId,
+    cause: String,
+) -> FirmwareUpgradeDeviceStatus {
+    let node_id = machine_id.to_string();
+    let index = match job
+        .machines
+        .iter()
+        .position(|device| device.node_id == node_id)
+    {
+        Some(index) => index,
+        None => {
+            job.machines.push(FirmwareUpgradeDeviceStatus {
+                node_id,
+                mac: String::new(),
+                bmc_ip: String::new(),
+                status: FirmwareProgressState::Failed,
+                job_id: None,
+                parent_job_id: None,
+                error_message: None,
+            });
+            job.machines.len() - 1
+        }
+    };
+    let device = &mut job.machines[index];
+    device.status = FirmwareProgressState::Failed;
+    device.error_message = Some(cause);
+    device.clone()
 }

@@ -3143,6 +3143,7 @@ dependencies = [
  "component-manager",
  "config-version",
  "eyre",
+ "librms",
  "mac_address",
  "serde",
  "serde_json",

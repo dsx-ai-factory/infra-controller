@@ -195,6 +195,54 @@ pub async fn find_snapshot(
     }))
 }
 
+/// Whether the maintenance that posted a rack-firmware device request has
+/// failed, so the device must stop waiting for it: the posting Domain is in
+/// Error or no longer exists, or the posting rack is in Error.
+pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
+    db: &mut DB,
+    initiator: &str,
+    rack_id: Option<&RackId>,
+) -> DatabaseResult<bool> {
+    if let Some(domain_id) = model::nvlink_domain::nvlink_domain_id_from_initiator(initiator) {
+        return Ok(find_snapshot(db.as_db_reader(), &domain_id)
+            .await?
+            .is_none_or(|domain| {
+                matches!(
+                    domain.controller_state.value,
+                    NvLinkDomainState::Error { .. }
+                )
+            }));
+    }
+    let Some(rack_id) = rack_id else {
+        return Ok(false);
+    };
+    Ok(crate::rack::find_by(
+        db.as_db_reader(),
+        crate::ObjectColumnFilter::One(crate::rack::IdColumn, rack_id),
+    )
+    .await?
+    .pop()
+    .is_some_and(|rack| {
+        matches!(
+            rack.controller_state.value,
+            model::rack::RackState::Error { .. }
+        )
+    }))
+}
+
+/// Lock an adopted Domain row until the caller's transaction ends.
+/// Returns false when no such Domain exists.
+pub async fn lock_for_update(txn: &mut PgConnection, id: &NvLinkDomainId) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM nvlink_domains WHERE id=$1 AND controller_state IS NOT NULL
+        AND controller_state_version IS NOT NULL AND version IS NOT NULL FOR UPDATE";
+    let locked: Option<NvLinkDomainId> = sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(locked.is_some())
+}
+
 /// Lock a current snapshot until the iteration's state, history, and outcome commit.
 /// Configuration or state changes invalidate the entire iteration.
 pub async fn lock_snapshot(
@@ -263,6 +311,34 @@ pub async fn update_controller_state_outcome(
             kind: "nvlink_domain",
             id: id.to_string(),
         });
+    }
+    Ok(())
+}
+
+/// Replace the Domain's requests on behalf of an API caller and advance the
+/// configuration version, so an in-flight controller iteration that loaded
+/// the older configuration cannot persist over it. The caller holds the row
+/// lock from [`lock_for_update`].
+pub async fn request_config(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    current_version: ConfigVersion,
+    config: &NvLinkDomainConfig,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET config=$2, version=$3 WHERE id=$1 AND version=$4";
+    let result = sqlx::query(query)
+        .bind(id)
+        .bind(Json(config))
+        .bind(current_version.increment())
+        .bind(current_version)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if result.rows_affected() != 1 {
+        return Err(DatabaseError::ConcurrentModificationError(
+            "nvlink_domain",
+            current_version.to_string(),
+        ));
     }
     Ok(())
 }
