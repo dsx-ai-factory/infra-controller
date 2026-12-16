@@ -260,7 +260,7 @@ impl<B: Bmc> BootOrder<B> for SmcBootOrder {
                 name: "FixedBootOrder".to_string(),
                 entries: resource.fixed_boot_order().unwrap_or_default().to_vec(),
             }),
-            Err(PlatformError::Unsupported) => {}
+            Err(PlatformError::Unsupported | PlatformError::Bmc { status: 404, .. }) => {}
             Err(error) => return Err(error),
         }
         Ok(current)
@@ -413,18 +413,22 @@ mod tests {
         );
     }
 
-    /// A model that rejects the boot options read keeps its standard order,
-    /// each entry unresolved.
+    /// A model that rejects the boot options read, and answers 404 for the
+    /// fixed boot order it links, keeps its standard order, each entry
+    /// unresolved.
     #[tokio::test]
-    async fn current_keeps_the_order_when_the_boot_options_read_is_rejected() {
+    async fn current_keeps_the_order_when_the_other_reads_fail() {
         const SYSTEM: &str = "/redfish/v1/Systems/1";
         const OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
+        const FIXED: &str = "/redfish/v1/Systems/1/Oem/Supermicro/FixedBootOrder";
         let bmc = Fixture::new("Supermicro", "", "1", "1")
             .document(
                 SYSTEM,
                 json!({"@odata.id": SYSTEM, "Id": "1", "Name": "System",
-                       "Boot": {"BootOrder": ["Boot0001"], "BootOptions": {"@odata.id": OPTIONS}}}),
+                       "Boot": {"BootOrder": ["Boot0001"], "BootOptions": {"@odata.id": OPTIONS}},
+                       "Oem": {"Supermicro": {"FixedBootOrder": {"@odata.id": FIXED}}}}),
             )
+            .respond(Method::GET, FIXED, StatusCode::NOT_FOUND, None)
             .respond(
                 Method::GET,
                 OPTIONS,
