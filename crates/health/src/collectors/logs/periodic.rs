@@ -801,6 +801,12 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         for (member_uri, listed) in members {
             let (anchor, mut record, occurrence) = self.read_entry(service, &member_uri).await?;
 
+            // Taken before a listed record can replace this one.
+            let fingerprint = match &anchor {
+                Some(anchor) => anchor.fingerprint,
+                None => entry_fingerprint(&record)?,
+            };
+
             // A bare reference keeps the record from its own read.
             if let Some((page, index)) = &listed
                 && let ListedMember::Entry(listed_entry) = &page.members[*index]
@@ -838,11 +844,6 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             }
 
             if !baseline {
-                let fingerprint = match &anchor {
-                    Some(anchor) => anchor.fingerprint,
-                    None => entry_fingerprint(&record)?,
-                };
-
                 record.attributes.push((
                     Cow::Borrowed("entry_fingerprint"),
                     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(fingerprint),
