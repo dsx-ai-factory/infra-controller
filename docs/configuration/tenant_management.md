@@ -581,6 +581,26 @@ nicocli allocation delete <allocation-id>
 
 Deletion is blocked if the tenant has active instances, VPC Prefixes, or Subnets consuming resources from the allocation. Terminate dependent resources first.
 
+In legacy or recovered data, the provider may already have retired the allocation's tenant IP Block (`derivedResourceId`). Inventory can then finish deleting its VPC Prefix once the Site stops reporting the prefix. A later allocation may have reused the same range. When IPAM cannot distinguish the owner, inventory retains the reservation and records it in the REST database. After the prefix is deleted, its status history is unavailable through the VPC Prefix API. Operators with read access to the REST database can find the recorded retention decisions with this query.
+
+```sql
+SELECT created, entity_id AS vpc_prefix_id, message
+FROM status_detail
+WHERE status = 'Deleted'
+  AND message LIKE 'IPAM reservation % was retained after provider IP Block %'
+ORDER BY created DESC;
+```
+
+To look up a known VPC Prefix, add `AND entity_id = '<vpc-prefix-uuid>'` to the `WHERE` clause. Each row records a past retention decision. To check whether IPAM still holds the CIDR, substitute the CIDR and namespace from the message into this read-only query.
+
+```sql
+SELECT cidr, namespace
+FROM prefixes
+WHERE cidr = '<cidr>' AND namespace = '<namespace>';
+```
+
+If the query returns a row, use the provider and Site IDs in the `routingType/providerID/siteID` namespace to check active allocations, Subnets, and VPC Prefixes for the range. A later allocation may own it. If the reservation appears orphaned, contact support with the VPC Prefix ID and recorded message.
+
 ### Multiple Allocations per Tenant
 
 A tenant can have multiple allocations at the same site with different resource types or instance types. The aggregate compute quota for a given instance type is the sum of all allocation constraints for that type across the tenant's allocations at that site.
@@ -659,8 +679,11 @@ nicocli vpc list --output table
 
 ### VPC Prefix Creation for FNN
 
-An `FNN` VPC uses a VPC Prefix carved from a tenant IP Block. Create the VPC
-Prefix after the parent VPC reaches `Ready`:
+Create a VPC Prefix after the `FNN` VPC and its tenant IP Block reach `Ready`
+at the same Registered Site. For a provider-allocated block (`managed: true`),
+use `--prefix-length` to allocate an available CIDR. The length must be at
+least the block's prefix length. An equal length reserves the entire block
+if it is unused.
 
 ```bash
 nicocli vpc-prefix create \
@@ -670,10 +693,21 @@ nicocli vpc-prefix create \
   --prefix-length 28
 ```
 
-For the supported IPv4 creation path, `--prefix-length` accepts 8 through 31
-and must be greater than the selected parent IP Block's prefix length. REST
-support for creating IPv6 FNN VPC Prefixes is tracked by
-[#5407](https://github.com/NVIDIA/infra-controller/issues/5407).
+To reserve a specific available CIDR in a provider-allocated block, use
+`--prefix` with a network-aligned CIDR contained by the block. Specifying the
+block's CIDR reserves the entire block.
+
+For either selector, the provider-allocated block determines the address family.
+IPv4 prefix lengths are `/8` through `/31`. IPv6 lengths are `/8` through
+`/63` when the VPC enables SLAAC and `/8` through `/126` otherwise.
+
+For a tenant-created block (`managed: false`), the Tenant needs Site access
+and the Site must enable `tenantSitePrefix`. Specify an exact RFC1918 IPv4
+CIDR within that block. For example, use `--prefix 10.20.16.0/24` in place
+of `--prefix-length 28` if the block contains that network.
+See [Update Site](/infra-controller/rest-api-reference/api-reference/site/update-site)
+for the capability and [Create IP Block](/infra-controller/rest-api-reference/api-reference/ip-block/create-ipblock)
+for tenant block creation.
 
 ### IPv4 Subnet Creation for ETHERNET_VIRTUALIZER
 
@@ -1210,6 +1244,8 @@ nicocli vpc create --name <n> --site-id <site-uuid> --routing-profile internal -
 
 ### Step 8: Create a VPC Prefix (Tenant Admin)
 
+Use the provider-allocated IP Block from the network allocation. For the tenant-created block workflow, see [VPC Prefix Creation for FNN](#vpc-prefix-creation-for-fnn).
+
 ```bash
 nicocli vpc-prefix create --name <n> --vpc-id <vpc-uuid> --ip-block-id <ip-block-uuid> --prefix-length 28
 ```
@@ -1313,7 +1349,7 @@ Flag-first ordering -- always put flags before positional args.
 | Delete allocation | `nicocli allocation delete <alloc-id>` | Provider Admin |
 | List instance types | `nicocli instance-type list` | Provider or Tenant Admin |
 | Create FNN VPC | `nicocli vpc create --name <n> --site-id <id> --routing-profile internal --network-virtualization-type FNN` | Tenant Admin |
-| Create FNN VPC Prefix | `nicocli vpc-prefix create --name <n> --vpc-id <id> --ip-block-id <id> --prefix-length 28` | Tenant Admin |
+| Create FNN VPC Prefix from a provider allocation | `nicocli vpc-prefix create --name <n> --vpc-id <id> --ip-block-id <id> --prefix-length 28` | Tenant Admin |
 | Create Ethernet virtualizer IPv4 Subnet | `nicocli subnet create --name <n> --vpc-id <id> --ipv4block-id <id> --prefix-length 28` | Tenant Admin |
 | Create instance | `nicocli instance create --data-file <file>` (interfaces are array-typed) | Tenant Admin |
 | Reboot instance | `nicocli instance update --trigger-reboot=true <instance-id>` | Tenant Admin |
