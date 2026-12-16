@@ -17,6 +17,8 @@
 // Keep these suites in one executable so libtest can run their environments in parallel.
 use db::TransactionVending as _;
 mod decommission;
+#[cfg(target_os = "linux")]
+mod mat_attestation;
 mod rack;
 
 use std::collections::{BTreeMap, HashMap};
@@ -2553,6 +2555,7 @@ where
         bmc_mock_certs_dir: None,
         configure_carbide_bmc_proxy_host: None,
         persist_dir: None,
+        tpm: None,
         cleanup_on_quit: false,
         register_expected_machines: true,
         host_bmc_password: None,
