@@ -23,6 +23,7 @@ use crate::{
 mod firmware;
 mod nmx;
 mod power_sequence;
+mod requests;
 
 /// Fetcher for tests whose rack profiles select no firmware object.
 #[derive(Debug)]

@@ -267,6 +267,17 @@ pub async fn update_controller_state_outcome(
     Ok(())
 }
 
+/// Replace the Domain's persisted requests in the caller's transaction.
+/// The caller holds the snapshot lock, so the configuration version is kept.
+pub async fn update_config(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    config: &NvLinkDomainConfig,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET config=$2 WHERE id=$1";
+    update_column(txn, id, query, Some(Json(config))).await
+}
+
 /// Replace the Domain's per-rack firmware jobs in the caller's transaction.
 /// An empty map clears them.
 pub async fn update_firmware_upgrade_jobs(
@@ -275,7 +286,7 @@ pub async fn update_firmware_upgrade_jobs(
     jobs: &BTreeMap<RackId, FirmwareUpgradeJob>,
 ) -> DatabaseResult<()> {
     let query = "UPDATE nvlink_domains SET firmware_upgrade_jobs=$2 WHERE id=$1";
-    update_jobs(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
+    update_column(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
 }
 
 /// Replace the Domain's per-rack NVOS jobs in the caller's transaction.
@@ -286,10 +297,10 @@ pub async fn update_nvos_update_jobs(
     jobs: &BTreeMap<RackId, NvosUpdateJob>,
 ) -> DatabaseResult<()> {
     let query = "UPDATE nvlink_domains SET nvos_update_jobs=$2 WHERE id=$1";
-    update_jobs(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
+    update_column(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
 }
 
-async fn update_jobs<T: serde::Serialize + Send + Sync>(
+async fn update_column<T: serde::Serialize + Send + Sync>(
     txn: &mut PgConnection,
     id: &NvLinkDomainId,
     query: &'static str,

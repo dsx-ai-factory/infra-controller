@@ -13,9 +13,11 @@
 
 use std::collections::BTreeMap;
 
+use carbide_rack::firmware_object::rack_maintenance_access_token_key;
 use carbide_rack::firmware_update::{
     load_compute_firmware_inventory, load_switch_firmware_device_info,
 };
+use carbide_secrets::credentials::Credentials;
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
@@ -133,7 +135,7 @@ pub(crate) async fn member_targets(
 }
 
 /// Power shelves in a member rack that the scope selects.
-async fn rack_power_shelf_ids(
+pub(crate) async fn rack_power_shelf_ids(
     txn: &mut PgConnection,
     rack_id: &RackId,
     scope: &MaintenanceScope,
@@ -175,6 +177,62 @@ pub(crate) fn join_ids<T: std::fmt::Display>(ids: &[T]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The rack's configured profile, if it names a known one.
+pub(crate) async fn rack_profile(
+    rack_id: &RackId,
+    services: &NvLinkDomainStateHandlerServices,
+) -> Result<Option<model::rack_type::RackProfile>, StateHandlerError> {
+    let rack = db_rack::find_by(
+        &services.db_pool,
+        db::ObjectColumnFilter::One(db_rack::IdColumn, rack_id),
+    )
+    .await?
+    .pop();
+    Ok(rack
+        .and_then(|rack| rack.rack_profile_id)
+        .and_then(|profile_id| services.rack_profiles.get(profile_id.as_str()).cloned()))
+}
+
+/// The operator access token stored with a maintenance request that names its
+/// own SOT JSON. The request API stores it under every member rack's key.
+pub(crate) async fn requested_access_token(
+    rack_id: &RackId,
+    services: &NvLinkDomainStateHandlerServices,
+) -> Result<String, String> {
+    match services
+        .credential_manager
+        .get_credentials(&rack_maintenance_access_token_key(rack_id))
+        .await
+    {
+        Ok(Some(Credentials::UsernamePassword { password, .. })) => Ok(password),
+        Ok(None) => Err(format!(
+            "rack {rack_id} maintenance access token is not available"
+        )),
+        Err(e) => Err(format!(
+            "failed to load rack {rack_id} maintenance access token: {e}"
+        )),
+    }
+}
+
+/// A firmware source for one member rack: the operator's requested SOT JSON
+/// with the rack's profile, or the profile's configured firmware object.
+/// Returns Err with a Domain error cause when a requested source cannot be used.
+pub(crate) async fn rack_source(
+    rack_id: &RackId,
+    requested: Option<&str>,
+    services: &NvLinkDomainStateHandlerServices,
+) -> Result<Result<Option<(model::rack_type::RackProfile, String)>, String>, StateHandlerError> {
+    let Some(config_json) = requested else {
+        return Ok(Ok(profile_firmware_object(rack_id, services).await?));
+    };
+    Ok(match rack_profile(rack_id, services).await? {
+        Some(profile) => Ok(Some((profile, config_json.to_string()))),
+        None => Err(format!(
+            "rack {rack_id} profile is missing or unknown; cannot build RMS node descriptors"
+        )),
+    })
 }
 
 /// Loads a rack profile's default firmware object. A rack without a known
@@ -220,24 +278,24 @@ async fn start(
     scope: &MaintenanceScope,
     ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Outcome {
-    let (components, force_update) = match scope.activities.iter().find_map(|activity| {
-        match activity {
+    let (requested, components, force_update) = scope
+        .activities
+        .iter()
+        .find_map(|activity| match activity {
             MaintenanceActivity::FirmwareUpgrade {
                 firmware_version,
                 components,
                 force_update,
-            } => Some((firmware_version.clone(), components.clone(), *force_update)),
+            } => Some((
+                firmware_version
+                    .clone()
+                    .filter(|json| !json.trim().is_empty()),
+                components.clone(),
+                *force_update,
+            )),
             _ => None,
-        }
-    }) {
-        Some((Some(_), _, _)) => {
-            return Ok(error(
-                "Domain maintenance does not support a requested firmware source; rack profiles select Domain firmware",
-            ));
-        }
-        Some((None, components, force_update)) => (components, force_update),
-        None => (Vec::new(), false),
-    };
+        })
+        .unwrap_or_default();
 
     let Some(targets) = member_targets(state, scope, ctx.services).await? else {
         return Ok(StateHandlerOutcome::wait(
@@ -250,9 +308,10 @@ async fn start(
         if rack.machine_ids.is_empty() && rack.switch_ids.is_empty() {
             continue;
         }
-        if let Some((profile, config_json)) = profile_firmware_object(rack_id, ctx.services).await?
-        {
-            sources.push((rack_id, rack, profile, config_json));
+        match rack_source(rack_id, requested.as_deref(), ctx.services).await? {
+            Ok(Some((profile, config_json))) => sources.push((rack_id, rack, profile, config_json)),
+            Ok(None) => {}
+            Err(cause) => return Ok(error(cause)),
         }
     }
     if sources.is_empty() {
@@ -279,8 +338,21 @@ async fn start(
         return Ok(error("rack firmware update manager not configured"));
     };
 
-    let mut jobs = BTreeMap::new();
-    let mut submitted = Vec::new();
+    // Load every token before submitting, so a missing one fails the Domain
+    // before any rack job runs.
+    let mut access_tokens = BTreeMap::new();
+    if requested.is_some() {
+        for (rack_id, _, _, _) in &sources {
+            match requested_access_token(rack_id, ctx.services).await {
+                Ok(token) => access_tokens.insert((*rack_id).clone(), token),
+                Err(cause) => return Ok(error(cause)),
+            };
+        }
+    }
+
+    // Load every rack's inventory before submitting, so a read failure cannot
+    // strand a job the backend already accepted for an earlier rack.
+    let mut prepared = Vec::with_capacity(sources.len());
     for (rack_id, rack, profile, config_json) in sources {
         let machines = load_compute_firmware_inventory(
             &ctx.services.db_pool,
@@ -301,6 +373,12 @@ async fn start(
                 .map_err(generic)?,
             );
         }
+        prepared.push((rack_id, profile, config_json, machines, switches));
+    }
+
+    let mut jobs = BTreeMap::new();
+    let mut submitted = Vec::new();
+    for (rack_id, profile, config_json, machines, switches) in prepared {
         tracing::info!(
             domain_id = %state.domain.id,
             %rack_id,
@@ -314,7 +392,7 @@ async fn start(
                 rack_id,
                 profile: &profile,
                 config_json: &config_json,
-                access_token: None,
+                access_token: access_tokens.get(rack_id).map(String::as_str),
                 force_update,
                 components: &components,
                 machines,

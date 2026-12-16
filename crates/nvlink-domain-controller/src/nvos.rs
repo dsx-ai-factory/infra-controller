@@ -21,14 +21,13 @@ use carbide_uuid::switch::SwitchId;
 use component_manager::NvosUpdateRequest;
 use component_manager::error::ComponentManagerError;
 use component_manager::nv_switch_manager::SwitchPasswordRotationState;
-use db::{TransactionVending as _, rack as db_rack, switch as db_switch};
+use db::{TransactionVending as _, switch as db_switch};
 use model::nvlink_domain::{NvLinkDomainSnapshot, nvlink_domain_maintenance_initiator};
 use model::rack::{
     MaintenanceActivity, MaintenanceScope, NvosPasswordUpdateState, NvosUpdateJob, NvosUpdateState,
     NvosUpdateSwitchStatus, RackMaintenanceState, RackPowerState, SwitchNvosUpdateState,
     SwitchNvosUpdateStatus,
 };
-use model::rack_type::RackProfile;
 use sqlx::PgConnection;
 use state_controller::CheckApplied;
 use state_controller::state_handler::{
@@ -36,7 +35,8 @@ use state_controller::state_handler::{
 };
 
 use crate::firmware::{
-    Outcome, error, generic, member_targets, profile_firmware_object, transition,
+    Outcome, error, generic, member_targets, rack_profile, rack_source, requested_access_token,
+    transition,
 };
 use crate::maintenance::{domain_scope, next_state_after_nvos};
 use crate::{NvLinkDomainStateHandlerContext, NvLinkDomainStateHandlerServices};
@@ -92,21 +92,6 @@ fn submission_failure(jobs: &BTreeMap<RackId, NvosUpdateJob>) -> String {
     )
 }
 
-async fn rack_profile(
-    rack_id: &RackId,
-    services: &NvLinkDomainStateHandlerServices,
-) -> Result<Option<RackProfile>, StateHandlerError> {
-    let rack = db_rack::find_by(
-        &services.db_pool,
-        db::ObjectColumnFilter::One(db_rack::IdColumn, rack_id),
-    )
-    .await?
-    .pop();
-    Ok(rack
-        .and_then(|rack| rack.rack_profile_id)
-        .and_then(|profile_id| services.rack_profiles.get(profile_id.as_str()).cloned()))
-}
-
 /// Whether a member switch of this Domain already waits for an NVOS image.
 async fn switch_waiting_for_nvos(
     services: &NvLinkDomainStateHandlerServices,
@@ -140,15 +125,12 @@ async fn start(
     scope: &MaintenanceScope,
     ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
 ) -> Outcome {
-    if scope
-        .activities
-        .iter()
-        .any(|activity| matches!(activity, MaintenanceActivity::NvosUpdate { config_json } if !config_json.is_empty()))
-    {
-        return Ok(error(
-            "Domain maintenance does not support a requested NVOS source; rack profiles select Domain NVOS images",
-        ));
-    }
+    let requested = scope.activities.iter().find_map(|activity| match activity {
+        MaintenanceActivity::NvosUpdate { config_json } if !config_json.trim().is_empty() => {
+            Some(config_json.clone())
+        }
+        _ => None,
+    });
     if !scope.is_full_rack() && scope.switch_ids.is_empty() {
         return Ok(transition(next_state_after_nvos(scope)));
     }
@@ -163,9 +145,10 @@ async fn start(
         if rack.switch_ids.is_empty() {
             continue;
         }
-        match profile_firmware_object(rack_id, ctx.services).await? {
-            Some((profile, config_json)) => sources.push((rack_id, rack, profile, config_json)),
-            None => {
+        match rack_source(rack_id, requested.as_deref(), ctx.services).await? {
+            Err(cause) => return Ok(error(cause)),
+            Ok(Some((profile, config_json))) => sources.push((rack_id, rack, profile, config_json)),
+            Ok(None) => {
                 if switch_waiting_for_nvos(ctx.services, &state.domain.id, &rack.switch_ids).await?
                 {
                     return Ok(error(format!(
@@ -186,10 +169,24 @@ async fn start(
     let Some(manager) = ctx.services.nvos_update_manager.clone() else {
         return Ok(error("RMS client not configured"));
     };
-    let access_token = rms_access_token_or_noauth(None);
+    // Load every token before submitting, so a missing one fails the Domain
+    // before any rack job runs.
+    let mut access_tokens = BTreeMap::new();
+    for (rack_id, _, _, _) in &sources {
+        let token = if requested.is_some() {
+            match requested_access_token(rack_id, ctx.services).await {
+                Ok(token) => token,
+                Err(cause) => return Ok(error(cause)),
+            }
+        } else {
+            rms_access_token_or_noauth(None)
+        };
+        access_tokens.insert((*rack_id).clone(), token);
+    }
 
-    let mut jobs = BTreeMap::new();
-    let mut submitted_switch_ids = Vec::new();
+    // Check every rack before submitting, so a profile or inventory failure
+    // cannot strand a job the backend already accepted for an earlier rack.
+    let mut prepared = Vec::with_capacity(sources.len());
     for (rack_id, rack, profile, config_json) in sources {
         if let Err(e) = switch_node_identity_for_profile(&profile) {
             return Ok(error(e.to_string()));
@@ -213,6 +210,12 @@ async fn start(
             }
             switches.push(switch);
         }
+        prepared.push((rack_id, rack, profile, config_json, switches));
+    }
+
+    let mut jobs = BTreeMap::new();
+    let mut submitted_switch_ids = Vec::new();
+    for (rack_id, rack, profile, config_json, switches) in prepared {
         tracing::info!(
             domain_id = %state.domain.id,
             %rack_id,
@@ -224,7 +227,7 @@ async fn start(
                 rack_id,
                 profile: &profile,
                 config_json: &config_json,
-                access_token: &access_token,
+                access_token: &access_tokens[rack_id],
                 switches,
             })
             .await;

@@ -23,6 +23,7 @@ use crate::maintenance::handle_maintenance;
 use crate::nmx::handle_configure_nmx_cluster;
 use crate::nvos::handle_nvos_update;
 use crate::ready::handle_ready;
+use crate::termination::{finish_request, terminate};
 use crate::validating::handle_validating;
 
 /// Reconciles deletion intent while retaining lifecycle state for phase-specific handlers.
@@ -58,25 +59,26 @@ impl NvLinkDomainStateHandler {
     }
 }
 
-#[async_trait::async_trait]
-impl StateHandler for NvLinkDomainStateHandler {
-    type ObjectId = NvLinkDomainId;
-    type State = NvLinkDomainSnapshot;
-    type ControllerState = NvLinkDomainState;
-    type ContextObjects = NvLinkDomainStateHandlerContext;
-
-    async fn handle_object_state(
-        &self,
-        _id: &NvLinkDomainId,
+impl NvLinkDomainStateHandler {
+    async fn run(
         state: &mut NvLinkDomainSnapshot,
         controller_state: &NvLinkDomainState,
-        ctx: &mut StateHandlerContext<Self::ContextObjects>,
+        ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
     ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
-        // Firmware, NVOS and NMX-C steps call the backend, which must not run
-        // while the Domain row is locked; they lock the row before persisting.
         if state.deleted.is_none()
             && let NvLinkDomainState::Maintenance { maintenance_state } = controller_state
         {
+            if state.config.maintenance_termination_requested {
+                let mut txn = ctx.services.db_pool.txn_begin().await?;
+                db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
+                    .await?
+                    .check_applied()?;
+                return Ok(terminate(&mut txn, state, maintenance_state)
+                    .await?
+                    .with_txn(txn));
+            }
+            // Firmware, NVOS and NMX-C steps call the backend, which must not
+            // run while the Domain row is locked; they lock it before persisting.
             match maintenance_state {
                 RackMaintenanceState::FirmwareUpgrade {
                     rack_firmware_upgrade,
@@ -99,5 +101,24 @@ impl StateHandler for NvLinkDomainStateHandler {
         Ok(Self::next_outcome(&mut txn, state, controller_state, ctx)
             .await?
             .with_txn(txn))
+    }
+}
+
+#[async_trait::async_trait]
+impl StateHandler for NvLinkDomainStateHandler {
+    type ObjectId = NvLinkDomainId;
+    type State = NvLinkDomainSnapshot;
+    type ControllerState = NvLinkDomainState;
+    type ContextObjects = NvLinkDomainStateHandlerContext;
+
+    async fn handle_object_state(
+        &self,
+        _id: &NvLinkDomainId,
+        state: &mut NvLinkDomainSnapshot,
+        controller_state: &NvLinkDomainState,
+        ctx: &mut StateHandlerContext<Self::ContextObjects>,
+    ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
+        let outcome = Self::run(state, controller_state, ctx).await?;
+        finish_request(state, controller_state, outcome, ctx.services).await
     }
 }

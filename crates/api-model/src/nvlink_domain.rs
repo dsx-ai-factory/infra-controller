@@ -231,6 +231,10 @@ pub struct NvLinkDomainConfig {
     /// Requests termination of the current maintenance operation.
     #[serde(default)]
     pub maintenance_termination_requested: bool,
+    /// The request API is still storing the pending request's access tokens;
+    /// maintenance does not start until they are stored.
+    #[serde(default)]
+    pub maintenance_credentials_pending: bool,
 }
 
 /// Declaration and runtime state loaded together for one controller iteration.

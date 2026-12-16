@@ -23,6 +23,34 @@ use state_controller::state_handler::{
 
 use crate::NvLinkDomainStateHandlerContext;
 
+/// Starts operator-requested maintenance from Ready or Error. Activities the
+/// scope does not select are skipped by each step.
+pub(crate) fn start_requested_maintenance(
+    state: &NvLinkDomainSnapshot,
+) -> Option<StateHandlerOutcome<NvLinkDomainState>> {
+    let scope = state.config.maintenance_requested.as_ref()?;
+    if state.config.maintenance_credentials_pending {
+        return Some(StateHandlerOutcome::wait(
+            "waiting for maintenance access tokens to be stored".into(),
+        ));
+    }
+    tracing::info!(
+        domain_id = %state.domain.id,
+        machine_count = scope.machine_ids.len(),
+        switch_count = scope.switch_ids.len(),
+        power_shelf_count = scope.power_shelf_ids.len(),
+        activity_count = scope.activities.len(),
+        "Domain maintenance requested, entering Maintenance"
+    );
+    Some(StateHandlerOutcome::transition(
+        NvLinkDomainState::Maintenance {
+            maintenance_state: RackMaintenanceState::FirmwareUpgrade {
+                rack_firmware_upgrade: model::rack::FirmwareUpgradeState::Start,
+            },
+        },
+    ))
+}
+
 pub(crate) async fn handle_maintenance(
     txn: &mut PgConnection,
     state: &mut NvLinkDomainSnapshot,
@@ -60,6 +88,14 @@ pub(crate) async fn handle_maintenance(
                 Some(machine_ids) => wait_for_compute_host_restarts(txn, state, machine_ids).await,
             },
         },
+        RackMaintenanceState::Completed => {
+            // The handler clears the request when maintenance is left.
+            tracing::info!(
+                domain_id = %state.domain.id,
+                "Domain maintenance completed, entering Ready"
+            );
+            Ok(StateHandlerOutcome::transition(NvLinkDomainState::Ready))
+        }
         _ => Ok(StateHandlerOutcome::wait(
             "waiting for domain maintenance".into(),
         )),

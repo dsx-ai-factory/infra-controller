@@ -28,7 +28,7 @@ use component_manager::error::ComponentManagerError;
 use component_manager::nv_switch_manager::{
     ScaleUpFabricManagerJobStatus, SwitchCertificateEndpoint,
 };
-use db::{TransactionVending as _, rack as db_rack, switch as db_switch};
+use db::{TransactionVending as _, switch as db_switch};
 use model::component_manager::ConfigureSwitchCertificateState;
 use model::nvlink_domain::NvLinkDomainSnapshot;
 use model::rack::{
@@ -40,7 +40,7 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
-use crate::firmware::{Outcome, error, generic, member_targets, transition};
+use crate::firmware::{Outcome, error, generic, member_targets, rack_profile, transition};
 use crate::maintenance::domain_scope;
 use crate::{NvLinkDomainStateHandlerContext, NvLinkDomainStateHandlerServices};
 
@@ -145,21 +145,6 @@ async fn fabric_rack(
         1 => FabricRack::One(racks.pop().expect("one rack")),
         _ => FabricRack::Several(racks),
     })
-}
-
-async fn rack_profile(
-    rack_id: &RackId,
-    services: &NvLinkDomainStateHandlerServices,
-) -> Result<Option<RackProfile>, StateHandlerError> {
-    let rack = db_rack::find_by(
-        &services.db_pool,
-        db::ObjectColumnFilter::One(db_rack::IdColumn, rack_id),
-    )
-    .await?
-    .pop();
-    Ok(rack
-        .and_then(|rack| rack.rack_profile_id)
-        .and_then(|profile_id| services.rack_profiles.get(profile_id.as_str()).cloned()))
 }
 
 enum EndpointError {

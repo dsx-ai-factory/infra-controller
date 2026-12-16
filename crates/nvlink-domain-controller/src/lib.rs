@@ -18,6 +18,7 @@ mod nmx;
 mod nvos;
 mod ready;
 mod reconcile;
+mod termination;
 mod validating;
 
 pub use context::{NvLinkDomainStateHandlerContext, NvLinkDomainStateHandlerServices};
