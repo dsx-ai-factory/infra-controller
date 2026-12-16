@@ -130,7 +130,7 @@ Indicates that an already-ingested Managed Host's BMC MAC is no longer listed in
 
 ## Hardware/BMC health probe identifiers
 
-`nico-hardware-health` reports sensor-based hardware health with a single probe ID:
+`nico-hardware-health` reports hardware health from BMC readings and events.
 
 ### `BmcSensor`
 
@@ -159,6 +159,19 @@ power_supply 'PSU0_OutputPower': Critical - reading 1320.00W (power), valid rang
 Indicates that a BMC event reports an asserted intrusion sensor. The target is
 the host BMC. The alert prevents allocations until a matching normal or cleared
 event removes it.
+
+### `DriveHealth`
+
+Reports one alert per failed Redfish drive under the machine health report
+source `hardware-health.drive-health`. The `target` is the drive's Redfish
+`@odata.id`, which distinguishes drives with the same bay ID on different
+backplanes. The `message` includes the drive ID and the failure condition or
+conditions. When available, it also includes the manufacturer, model, serial
+number, and bay number or location label.
+
+The only classification is `Hardware`; this alert does not block allocations.
+For configuration and detection criteria, see
+[Drive Health](../../operations/monitoring-health.md#drive-health).
 
 ## Leak detection health probe identifiers
 
