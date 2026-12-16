@@ -20,7 +20,7 @@ use carbide_instrument::testing::MetricsCapture;
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialWriter, Credentials,
 };
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkPartitionId};
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -458,7 +458,7 @@ async fn add_rack_power_shelf(pool: &sqlx::PgPool, rack_id: &RackId) -> PowerShe
 async fn switch_nvlink_domain_uuid(
     pool: &sqlx::PgPool,
     switch_id: &SwitchId,
-) -> Option<NvLinkDomainId> {
+) -> Option<NvLinkFabricId> {
     let switch = db_switch::find_by_id(pool, switch_id)
         .await
         .expect("load switch")
@@ -469,7 +469,7 @@ async fn switch_nvlink_domain_uuid(
 async fn power_shelf_nvlink_domain_uuid(
     pool: &sqlx::PgPool,
     shelf_id: &PowerShelfId,
-) -> Option<NvLinkDomainId> {
+) -> Option<NvLinkFabricId> {
     let shelf = db::power_shelf::find_by_id(pool, shelf_id)
         .await
         .expect("load power shelf")
@@ -1936,7 +1936,7 @@ async fn test_partition_monitor_removes_stale_physical_partition_rows(pool: sqlx
             name: model::nvl_partition::NvlPartitionName::try_from("old-domain".to_string())
                 .unwrap(),
             logical_partition_id,
-            domain_uuid: NvLinkDomainId::new(),
+            domain_uuid: NvLinkFabricId::new(),
             nmx_c_partition_id: 1,
             multicast_groups_limit: None,
         },

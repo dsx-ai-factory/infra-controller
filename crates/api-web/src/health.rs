@@ -23,7 +23,7 @@ use axum::extract::{self, Path as AxumPath, State as AxumState};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use carbide_api_core::{Api, AuthContext};
 use carbide_uuid::machine::MachineId;
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -149,7 +149,7 @@ struct LabeledHealthReport {
 #[derive(Clone)]
 enum HealthObject {
     Machine(MachineId),
-    NvLinkDomain(NvLinkDomainId),
+    NvLinkDomain(NvLinkFabricId),
     PowerShelf(PowerShelfId),
     Rack(RackId),
     Switch(SwitchId),
@@ -215,7 +215,7 @@ impl HealthObject {
 }
 
 /// Builds the admin health URL for an NVLink domain.
-pub(super) fn nvlink_domain_health_url(domain_id: &NvLinkDomainId) -> String {
+pub(super) fn nvlink_domain_health_url(domain_id: &NvLinkFabricId) -> String {
     HealthObject::NvLinkDomain(*domain_id).health_url()
 }
 
@@ -274,7 +274,7 @@ pub(super) async fn nvlink_domain_health(
     AxumState(state): AxumState<Arc<Api>>,
     AxumPath(domain_id): AxumPath<String>,
 ) -> Response {
-    let Ok(domain_id) = NvLinkDomainId::from_str(&domain_id) else {
+    let Ok(domain_id) = NvLinkFabricId::from_str(&domain_id) else {
         return (StatusCode::BAD_REQUEST, "invalid NVLink domain id").into_response();
     };
 
@@ -288,7 +288,7 @@ pub(super) async fn nvlink_domain_health(
 
 /// Redirect NVLink domain details to the health page.
 pub(super) async fn nvlink_domain_detail(AxumPath(domain_id): AxumPath<String>) -> Response {
-    let Ok(domain_id) = NvLinkDomainId::from_str(&domain_id) else {
+    let Ok(domain_id) = NvLinkFabricId::from_str(&domain_id) else {
         return (StatusCode::BAD_REQUEST, "invalid NVLink domain id").into_response();
     };
 
@@ -542,7 +542,7 @@ async fn fetch_switch_health_page_data(
 )]
 async fn fetch_nvlink_domain_health_page_data(
     api: &Api,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
 ) -> Result<HealthPageData, Response> {
     match db::nvlink_domain_health_report::find(api.db_reader().as_mut(), domain_id).await {
         Ok(Some(_)) => {}
@@ -669,7 +669,7 @@ async fn list_switch_health_report_entries(
 
 async fn list_nvlink_domain_health_report_entries(
     api: &Api,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
 ) -> Result<Vec<::rpc::forge::HealthReportEntry>, tonic::Status> {
     Ok(api
         .list_nv_link_domain_health_reports(tonic::Request::new(
@@ -994,7 +994,7 @@ pub(super) async fn add_nvlink_domain_health_report(
     auth_context: Option<axum::Extension<AuthContext>>,
     extract::Json(payload): extract::Json<HealthReportEntry>,
 ) -> Response {
-    let domain_id = match domain_id.parse::<NvLinkDomainId>() {
+    let domain_id = match domain_id.parse::<NvLinkFabricId>() {
         Ok(id) => id,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
@@ -1159,7 +1159,7 @@ pub(super) async fn remove_nvlink_domain_health_report(
     AxumPath(domain_id): AxumPath<String>,
     extract::Json(payload): extract::Json<RemoveHealthReport>,
 ) -> Response {
-    let domain_id = match domain_id.parse::<NvLinkDomainId>() {
+    let domain_id = match domain_id.parse::<NvLinkFabricId>() {
         Ok(id) => id,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };

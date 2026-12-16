@@ -62,8 +62,7 @@ use model::rack::{
     FirmwareUpgradeJob, FirmwareUpgradeState, MaintenanceActivity, MaintenanceScope,
     NvosPasswordUpdateState, NvosUpdateState, NvosUpdateSwitchStatus, Rack,
     RackErrorRecoveryPolicy, RackFirmwareUpgradeState, RackFirmwareUpgradeStatus,
-    RackMaintenanceState, RackPowerState, RackState, SwitchNvosUpdateState,
-    SwitchNvosUpdateStatus,
+    RackMaintenanceState, RackPowerState, RackState, SwitchNvosUpdateState, SwitchNvosUpdateStatus,
 };
 use model::rack_type::RackProfile;
 use state_controller::state_handler::{

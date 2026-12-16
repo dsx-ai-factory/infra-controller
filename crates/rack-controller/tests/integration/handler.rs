@@ -1501,10 +1501,7 @@ async fn test_ingestion_ignores_compute_and_power_shelf_counts(
     .await?;
     env.run_rack_controller_iteration().await;
     let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert_eq!(
-        rack.controller_state.value,
-        RackState::Ready
-    );
+    assert_eq!(rack.controller_state.value, RackState::Ready);
     assert!(!rack.config.ingestion_in_progress);
     Ok(())
 }
@@ -1698,10 +1695,7 @@ async fn test_maintenance_completed_transitions_to_validation(
     match outcome {
         StateHandlerOutcome::Transition { next_state, .. } => {
             assert!(
-                matches!(
-                    next_state,
-                    RackState::Ready
-                ),
+                matches!(next_state, RackState::Ready),
                 "Maintenance::Completed should transition to Ready, got {:?}",
                 next_state
             );
@@ -2220,10 +2214,7 @@ async fn compute_hosts_restart_before_nmx_workflow(
         assert!(machine.machine_maintenance_requested.is_none());
     }
     let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(matches!(
-        rack.controller_state.value,
-        RackState::Ready
-    ));
+    assert!(matches!(rack.controller_state.value, RackState::Ready));
     let machine = db::machine::find_one(&pool, &machine_ids[1], Default::default())
         .await?
         .unwrap();
@@ -4872,10 +4863,7 @@ async fn ingestion_reopens_firmware_workflow(
 
     env.run_rack_controller_iteration().await;
     let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert_eq!(
-        rack.controller_state.value,
-        RackState::Ready
-    );
+    assert_eq!(rack.controller_state.value, RackState::Ready);
     assert!(!rack.config.ingestion_in_progress);
     assert!(rack.nvos_update_job.is_none());
     let assigned = db::machine::find_one(&pool, &assigned.host_snapshot.id, Default::default())
@@ -7590,10 +7578,7 @@ async fn run_configure_nmx_cluster_v2_workflow(
     );
 
     let rack = get_db_rack(&env.pool, rack_id).await;
-    assert!(matches!(
-        rack.controller_state.value,
-        RackState::Ready
-    ));
+    assert!(matches!(rack.controller_state.value, RackState::Ready));
 
     Ok(())
 }

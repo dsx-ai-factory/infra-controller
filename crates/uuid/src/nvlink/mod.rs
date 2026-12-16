@@ -37,15 +37,16 @@ impl UuidSubtype for NvLinkLogicalPartitionIdMarker {
 /// NvLinkLogicalPartitionId is a strongly typed UUID for NvLink logical partitions.
 pub type NvLinkLogicalPartitionId = TypedUuid<NvLinkLogicalPartitionIdMarker>;
 
-/// Marker type for NvLinkDomainId
-pub struct NvLinkDomainIdMarker;
+/// Marker type for NvLinkFabricId
+pub struct NvLinkFabricIdMarker;
 
-impl UuidSubtype for NvLinkDomainIdMarker {
-    const TYPE_NAME: &'static str = "NvLinkDomainId";
+impl UuidSubtype for NvLinkFabricIdMarker {
+    const TYPE_NAME: &'static str = "NvLinkFabricId";
 }
 
-/// NvLinkDomainId is a strongly typed UUID for NvLink domains.
-pub type NvLinkDomainId = TypedUuid<NvLinkDomainIdMarker>;
+/// NvLinkFabricId is the NVLink fabric domain UUID that NMX-C reports for a
+/// switch tray, as opposed to a Core NVLink Domain declaration.
+pub type NvLinkFabricId = TypedUuid<NvLinkFabricIdMarker>;
 
 #[cfg(test)]
 mod nvlink_partition_id_tests {
@@ -65,5 +66,5 @@ mod nvlink_logical_partition_id_tests {
 mod nvlink_domain_id_tests {
     use super::*;
     use crate::typed_uuid_tests;
-    typed_uuid_tests!(NvLinkDomainId, "NvLinkDomainId", "id");
+    typed_uuid_tests!(NvLinkFabricId, "NvLinkFabricId", "id");
 }

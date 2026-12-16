@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use model::machine::ManagedHostStateSnapshot;
 use model::machine::nvlink::nvlink_config_synced;
 
@@ -54,7 +54,7 @@ pub(super) struct GroupReconcileState {
     last_health: NmxcMetrics,
     /// NVLink domain UUID published to the rack's switches and power shelves
     /// at the last full check. Chassis groups have none.
-    rack_domain_uuid: Option<NvLinkDomainId>,
+    rack_domain_uuid: Option<NvLinkFabricId>,
 }
 
 /// What a full check leaves behind for the next skip decision.
@@ -65,7 +65,7 @@ pub(super) struct FullCheckOutcome {
     pub(super) check_ok: bool,
     pub(super) applied_changes: bool,
     pub(super) health: NmxcMetrics,
-    pub(super) rack_domain_uuid: Option<NvLinkDomainId>,
+    pub(super) rack_domain_uuid: Option<NvLinkFabricId>,
 }
 
 impl GroupReconcileState {
@@ -111,7 +111,7 @@ impl GroupReconcileState {
         &self.last_health
     }
 
-    pub(super) fn rack_domain_uuid(&self) -> Option<NvLinkDomainId> {
+    pub(super) fn rack_domain_uuid(&self) -> Option<NvLinkFabricId> {
         self.rack_domain_uuid
     }
 }
@@ -201,7 +201,7 @@ pub(super) fn group_fingerprint(input: &ProcessMachineGroupInput<'_>) -> u64 {
     let mut partitions: Vec<_> = input
         .db_nvl_partitions
         .iter()
-        .filter(|partition| domains.contains::<NvLinkDomainId>(&partition.domain_uuid))
+        .filter(|partition| domains.contains::<NvLinkFabricId>(&partition.domain_uuid))
         .collect();
     partitions.sort_by_key(|partition| partition.id);
     let mut referenced_logical_partitions = HashSet::new();

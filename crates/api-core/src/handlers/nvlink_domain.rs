@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use db::nvlink_domain as domains;
 use health_report::HealthReportApplyMode;
 use model::health::HealthReportSources;
@@ -236,7 +236,7 @@ pub(crate) async fn remove_nv_link_domain_health_report(
 
 async fn remove_by_source(
     txn: &mut db::Transaction<'_>,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
     health_reports: &HealthReportSources,
     source: String,
 ) -> Result<(), CarbideError> {
