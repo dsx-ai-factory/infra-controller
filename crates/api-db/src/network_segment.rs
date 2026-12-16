@@ -25,7 +25,7 @@ use futures::StreamExt;
 use ipnetwork::IpNetwork;
 use model::address_selection_strategy::AddressSelectionStrategy;
 use model::controller_outcome::PersistentStateHandlerOutcome;
-use model::network_prefix::NewNetworkPrefix;
+use model::network_prefix::{NetworkPrefix, NewNetworkPrefix};
 use model::network_segment::{
     NetworkDefinition, NetworkSegment, NetworkSegmentControllerState, NetworkSegmentSearchConfig,
     NetworkSegmentType, NewNetworkSegment,
@@ -322,6 +322,80 @@ where
         Some(segment) => Ok(segment),
         None => static_assignments(&mut *conn).await,
     }
+}
+
+// A physical SVI and AssignStaticAddress can see different segments before a
+// new prefix commits. Both hold this exact IP key through the ownership write.
+fn physical_address_lock_key(address: IpAddr) -> String {
+    format!("physical_address.{address}")
+}
+
+async fn try_lock_physical_address(
+    txn: &mut crate::Transaction<'_>,
+    address: IpAddr,
+) -> DatabaseResult<bool> {
+    let query = "SELECT pg_try_advisory_xact_lock(hashtextextended($1::text, 0))";
+    sqlx::query_scalar(query)
+        .bind(physical_address_lock_key(address))
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Order a manual assignment against a physical SVI using the same IP. Take
+/// this lock before resolving the segment or locking the interface. Read the
+/// prefix in a subsequent READ COMMITTED statement to see an SVI that committed
+/// during the wait. Startup backfill can also wait here without other locks.
+/// The server bounds a contended lock wait to two minutes or a shorter site
+/// timeout; the rest of the transaction keeps its original timeout.
+pub async fn lock_static_assignment_address(
+    txn: &mut crate::Transaction<'_>,
+    address: IpAddr,
+) -> DatabaseResult<()> {
+    if try_lock_physical_address(txn, address).await? {
+        return Ok(());
+    }
+    // Match the bundled PostgreSQL lock timeout even when an external
+    // database leaves it disabled. Only a contended claim needs the cap.
+    wait_for_physical_address(txn, address, 120_000).await
+}
+
+async fn wait_for_physical_address(
+    txn: &mut crate::Transaction<'_>,
+    address: IpAddr,
+    max_wait_ms: i32,
+) -> DatabaseResult<()> {
+    let query = "SELECT setting, set_config('lock_timeout',
+                     LEAST(NULLIF(setting::int, 0), $1)::text, true)
+                 FROM pg_settings WHERE name = 'lock_timeout'";
+    let (prior_timeout, _): (String, String) = sqlx::query_as(query)
+        .bind(max_wait_ms)
+        .fetch_one(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+
+    let query = "SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))";
+    sqlx::query(query)
+        .bind(physical_address_lock_key(address))
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| {
+            let error = DatabaseError::query(query, error);
+            if error.is_lock_not_available() {
+                DatabaseError::FailedPrecondition(format!(
+                    "timed out waiting for physical address {address}; retry the assignment"
+                ))
+            } else {
+                error
+            }
+        })?;
+    let query = "SELECT set_config('lock_timeout', $1, true)";
+    sqlx::query(query)
+        .bind(prior_timeout)
+        .execute(txn.as_mut())
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(())
 }
 
 /// Returns all network segments that contain at least one relay/gateway IP.
@@ -1362,9 +1436,9 @@ pub async fn mark_as_deleted_no_validation(
 /// prefix's SVI address. Existing assignments are left unchanged.
 ///
 /// A prefix reserving at least three addresses designates the third as its SVI.
-/// On physical networks, a MAC reservation at that address must be resolved
-/// before retrying. Other prefixes use the next available address. Contention
-/// with physical DHCP allocation returns a retryable FailedPrecondition.
+/// On physical networks, the designated address must not belong to an interface
+/// or a parked MAC reservation. Other prefixes use the next available address.
+/// A conflicting allocation in progress can return a retryable FailedPrecondition.
 pub async fn allocate_svi_ip(
     value: &NetworkSegment,
     txn: &mut crate::Transaction<'_>,
@@ -1430,31 +1504,23 @@ pub async fn allocate_svi_ip(
             let address = prefix.prefix.iter().nth(2).ok_or_else(|| {
                 DatabaseError::internal(format!("Prefix {} does not have 3 valid IPs.", prefix.id))
             })?;
-            // HostInband shares physical ownership despite using the instance
-            // allocator below. Tenant VPCs have independent address namespaces.
-            // A designated SVI cannot move to another IP when a MAC reserves it.
-            if value.config.segment_type != NetworkSegmentType::Tenant
-                && crate::machine_interface_address::is_reserved(txn.as_mut(), address).await?
-            {
-                return Err(DatabaseError::FailedPrecondition(format!(
-                    "SVI address {address} in prefix {} has a MAC reservation",
-                    prefix.prefix
-                )));
+            if value.config.segment_type != NetworkSegmentType::Tenant {
+                match claim_physical_svi_address(txn, address).await? {
+                    SviAddress::Available => {}
+                    SviAddress::Assigned => {
+                        return Err(DatabaseError::FailedPrecondition(format!(
+                            "SVI address {address} in prefix {} belongs to a machine interface or MAC reservation",
+                            prefix.prefix
+                        )));
+                    }
+                    SviAddress::Busy => {
+                        return Err(DatabaseError::SviAddressBusy(address));
+                    }
+                }
             }
             address
         } else {
-            // Build a single-prefix segment view so the allocator only looks
-            // at this prefix (avoids the cross-prefix bug for dual-stack).
-            let single_prefix_segment = NetworkSegment {
-                prefixes: vec![prefix.clone()],
-                ..value.clone()
-            };
-            let (_, svi_ip) = if !value.config.segment_type.is_tenant() {
-                crate::machine_interface::allocate_svi_ip(txn, &single_prefix_segment).await?
-            } else {
-                crate::instance_address::allocate_svi_ip(txn, &single_prefix_segment).await?
-            };
-            svi_ip
+            allocate_svi_from_pool(txn, value, prefix).await?
         };
 
         crate::network_prefix::set_svi_ip(txn, prefix.id, &svi_ip).await?;
@@ -1468,6 +1534,76 @@ pub async fn allocate_svi_ip(
         kind: "prefix",
         id: value.id.to_string(),
     })
+}
+
+/// An SVI can use a physical IP only after taking its lock and finding no owner.
+enum SviAddress {
+    Available,
+    Assigned,
+    Busy,
+}
+
+/// A VPC update can already hold rows needed by a manual assignment, so try
+/// the address lock without waiting. A separate READ COMMITTED ownership read
+/// includes an assignment that finished after the pool was scanned.
+async fn claim_physical_svi_address(
+    txn: &mut crate::Transaction<'_>,
+    address: IpAddr,
+) -> DatabaseResult<SviAddress> {
+    if !try_lock_physical_address(txn, address).await? {
+        return Ok(SviAddress::Busy);
+    }
+    if crate::machine_interface_address::is_owned(txn.as_mut(), address).await? {
+        return Ok(SviAddress::Assigned);
+    }
+    Ok(SviAddress::Available)
+}
+
+/// A physical gateway must skip in-flight static assignments as well as
+/// committed owners. Tenant VPCs have independent address spaces.
+async fn allocate_svi_from_pool(
+    txn: &mut crate::Transaction<'_>,
+    segment: &NetworkSegment,
+    prefix: &NetworkPrefix,
+) -> DatabaseResult<IpAddr> {
+    let physical = UsedAdminNetworkIpResolver {
+        segment_id: segment.id,
+    };
+    let used = if segment.config.segment_type.is_tenant() {
+        let busy_ips = if segment.config.segment_type == NetworkSegmentType::HostInband {
+            physical.used_ips(txn.as_mut()).await?
+        } else {
+            Vec::new()
+        };
+        // Keep whole instance allocations; their host IP alone does not cover
+        // the other addresses in an FNN subnet.
+        UsedOverlayNetworkIpResolver {
+            segment_id: segment.id,
+            busy_ips,
+        }
+        .used_prefixes(txn.as_mut())
+        .await?
+    } else {
+        physical.used_prefixes(txn.as_mut()).await?
+    };
+    let mut busy_address = None;
+    for candidate in crate::ip_allocator::svi_candidates(prefix, &used)? {
+        let address = candidate?.ip();
+        if segment.config.segment_type == NetworkSegmentType::Tenant {
+            return Ok(address);
+        }
+        match claim_physical_svi_address(txn, address).await? {
+            SviAddress::Available => return Ok(address),
+            SviAddress::Busy => {
+                busy_address.get_or_insert(address);
+            }
+            SviAddress::Assigned => {}
+        }
+    }
+    if let Some(address) = busy_address {
+        return Err(DatabaseError::SviAddressBusy(address));
+    }
+    Err(crate::ip_allocator::DhcpError::PrefixExhausted(prefix.prefix.ip()).into())
 }
 
 #[cfg(test)]
@@ -1751,12 +1887,12 @@ mod tests {
         Ok(())
     }
 
-    #[crate::sqlx_test]
-    async fn admin_free_counts_include_parked_and_other_segment_owners(
-        pool: sqlx::PgPool,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut txn = pool.txn_begin().await?;
-        let static_assignments = persist(
+    /// External assignments live on this segment even when a new managed
+    /// prefix later contains their IP.
+    async fn persist_static_assignments_segment(
+        txn: &mut crate::Transaction<'_>,
+    ) -> DatabaseResult<NetworkSegment> {
+        persist(
             NewNetworkSegment {
                 name: STATIC_ASSIGNMENTS_SEGMENT_NAME.to_string(),
                 subdomain_id: None,
@@ -1776,10 +1912,18 @@ mod tests {
                 allocation_strategy: model::network_segment::AllocationStrategy::Reserved,
                 infer_slaac_eui64_addresses: false,
             },
-            &mut txn,
+            txn,
             NetworkSegmentControllerState::Ready,
         )
-        .await?;
+        .await
+    }
+
+    #[crate::sqlx_test]
+    async fn admin_free_counts_include_parked_and_other_segment_owners(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let static_assignments = persist_static_assignments_segment(&mut txn).await?;
         let active_address: IpAddr = "192.0.2.2".parse()?;
         let parked_address: IpAddr = "192.0.2.3".parse()?;
         crate::machine_interface::preallocate_machine_interface(
@@ -2274,6 +2418,205 @@ mod tests {
             "failed final deletion must retain the segment",
         );
         txn.rollback().await?;
+        Ok(())
+    }
+
+    /// A held physical IP must time out on the server, even when the site
+    /// disables lock_timeout. A shorter operator limit still takes precedence.
+    #[crate::sqlx_test]
+    async fn static_assignment_address_wait_respects_the_shorter_lock_timeout(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let address = "192.0.2.2".parse()?;
+        let mut holder = pool.txn_begin().await?;
+        lock_static_assignment_address(&mut holder, address).await?;
+
+        // Keep the holder live across both attempts. The outer timer only
+        // catches a broken cap; the expected error must come from PostgreSQL.
+        for (operator_ms, cap_ms) in [("0", 25), ("25", 30_000)] {
+            let mut waiter = pool.txn_begin().await?;
+            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                .bind(operator_ms)
+                .execute(waiter.as_mut())
+                .await?;
+            let error = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                wait_for_physical_address(&mut waiter, address, cap_ms),
+            )
+            .await?
+            .expect_err("the holder still owns the IP");
+            assert!(
+                matches!(&error, DatabaseError::FailedPrecondition(message) if message.contains(&address.to_string())),
+                "operator limit {operator_ms}, app limit {cap_ms}: {error}"
+            );
+            waiter.rollback().await?;
+        }
+        holder.rollback().await?;
+
+        // The competing owner can finish before the blocking query starts.
+        // A successful wait must leave later statements at the site's limit.
+        let mut waiter = pool.txn_begin().await?;
+        sqlx::query("SET LOCAL lock_timeout = '5s'")
+            .execute(waiter.as_mut())
+            .await?;
+        wait_for_physical_address(&mut waiter, address, 25).await?;
+        let restored: String =
+            sqlx::query_scalar("SELECT setting FROM pg_settings WHERE name = 'lock_timeout'")
+                .fetch_one(waiter.as_mut())
+                .await?;
+        assert_eq!(restored, "5000");
+        waiter.rollback().await?;
+        Ok(())
+    }
+
+    /// An unmarked static address stays with its interface when a physical
+    /// segment is introduced over it. The pool can also skip another
+    /// assignment in progress, while a Tenant SVI is independent of either.
+    #[crate::sqlx_test]
+    async fn svi_selection_respects_committed_and_pending_static_assignments(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut setup = pool.txn_begin().await?;
+        let anchor = persist_static_assignments_segment(&mut setup).await?;
+        let vpc_id = crate::test_support::vpc::insert_vpc(setup.as_mut(), "svi-over-static").await;
+        let address: IpAddr = "192.0.2.2".parse()?;
+        let interface = crate::machine_interface::create(
+            setup.as_mut(),
+            &[anchor],
+            &"02:00:00:00:98:92".parse()?,
+            true,
+            AddressSelectionStrategy::StaticAddress(address),
+            None,
+        )
+        .await?;
+        setup.commit().await?;
+
+        // Hold consecutive manual assignment keys without publishing any rows.
+        // A pool with space past that busy run must still select a free IP.
+        let mut pending = pool.txn_begin().await?;
+        for octet in 3..=10 {
+            lock_static_assignment_address(&mut pending, IpAddr::from([192, 0, 2, octet])).await?;
+        }
+        let next = "192.0.2.11".parse()?;
+        for (segment_type, reserved, expected_svi) in [
+            (NetworkSegmentType::Admin, 3, None),
+            (NetworkSegmentType::Admin, 2, Some(next)),
+            (NetworkSegmentType::HostInband, 2, Some(next)),
+            (NetworkSegmentType::Tenant, 3, Some(address)),
+        ] {
+            // A Tenant gateway may use exactly the IP a physical writer is claiming.
+            if segment_type == NetworkSegmentType::Tenant {
+                lock_static_assignment_address(&mut pending, address).await?;
+            }
+            // Roll back each prefix so the next case sees the same committed interface.
+            let mut txn = pool.txn_begin().await?;
+            let definition = NewNetworkSegment {
+                segment_type,
+                vpc_id: Some(vpc_id),
+                ..crate::test_support::network_segment::admin_segment(
+                    "svi-over-static",
+                    "192.0.2.0/28",
+                    "192.0.2.1",
+                    reserved,
+                )
+            };
+            let segment =
+                persist(definition, &mut txn, NetworkSegmentControllerState::Ready).await?;
+            let allocation = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                allocate_svi_ip(&segment, &mut txn),
+            )
+            .await?;
+            match expected_svi {
+                Some(expected) => assert_eq!(allocation?, expected, "{segment_type}"),
+                None => assert!(
+                    matches!(
+                        allocation, Err(DatabaseError::FailedPrecondition(message))
+                            if message.contains(&address.to_string())
+                    ),
+                    "a designated physical SVI cannot move to another address"
+                ),
+            }
+            let prefix = crate::network_prefix::find(txn.as_mut(), segment.prefixes[0].id).await?;
+            assert_eq!(prefix.svi_ip, expected_svi, "{segment_type}");
+            let owner = crate::machine_interface::find_one(txn.as_mut(), interface.id).await?;
+            assert_eq!(owner.addresses, [address], "{segment_type}");
+            assert_eq!(owner.segment_id, interface.segment_id, "{segment_type}");
+            txn.rollback().await?;
+        }
+        pending.rollback().await?;
+        Ok(())
+    }
+
+    /// The last pool candidate can be temporarily busy or permanently owned.
+    /// A retry is useful only in the former case.
+    #[crate::sqlx_test]
+    async fn physical_svi_distinguishes_a_busy_pool_from_an_exhausted_one(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut setup = pool.txn_begin().await?;
+        let segment = persist(
+            crate::test_support::network_segment::admin_segment(
+                "tight-svi",
+                "192.0.2.0/30",
+                "192.0.2.1",
+                2,
+            ),
+            &mut setup,
+            NetworkSegmentControllerState::Ready,
+        )
+        .await?;
+        setup.commit().await?;
+
+        let only_address = "192.0.2.2".parse()?;
+        let mut manual = pool.txn_begin().await?;
+        lock_static_assignment_address(&mut manual, only_address).await?;
+        let deadline = std::time::Duration::from_secs(10);
+        let mut allocation = pool.txn_begin().await?;
+        let error = tokio::time::timeout(deadline, allocate_svi_ip(&segment, &mut allocation))
+            .await?
+            .expect_err("the only candidate is being assigned");
+        assert!(
+            matches!(error, DatabaseError::SviAddressBusy(ip) if ip == only_address),
+            "{error}"
+        );
+        allocation.rollback().await?;
+
+        // Commit the pending assignment, then retry from a fresh transaction.
+        let owner = crate::machine_interface::create(
+            manual.as_mut(),
+            std::slice::from_ref(&segment),
+            &"02:00:00:00:98:92".parse()?,
+            true,
+            AddressSelectionStrategy::StaticAddress(only_address),
+            None,
+        )
+        .await?;
+        manual.commit().await?;
+        let mut retry = pool.txn_begin().await?;
+        let exhausted = allocate_svi_ip(&segment, &mut retry)
+            .await
+            .expect_err("the pool has no remaining address");
+        assert!(
+            matches!(
+                exhausted,
+                DatabaseError::DhcpError(crate::ip_allocator::DhcpError::PrefixExhausted(_))
+            ),
+            "{exhausted}"
+        );
+        retry.rollback().await?;
+        assert_eq!(
+            crate::network_prefix::find(&pool, segment.prefixes[0].id)
+                .await?
+                .svi_ip,
+            None
+        );
+        assert_eq!(
+            crate::machine_interface::find_one(&pool, owner.id)
+                .await?
+                .addresses,
+            [only_address]
+        );
         Ok(())
     }
 

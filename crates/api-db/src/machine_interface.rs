@@ -24,7 +24,7 @@ use carbide_uuid::domain::DomainId;
 use carbide_uuid::machine::{
     AsMachineId, DpuMachineId, MachineId, MachineIdSubtypeTrait, MachineInterfaceId,
 };
-use carbide_uuid::network::{NetworkPrefixId, NetworkSegmentId};
+use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::switch::SwitchId;
 use chrono::{DateTime, Utc};
@@ -47,7 +47,7 @@ use sqlx::{FromRow, PgConnection};
 use super::{ColumnInfo, FilterableQueryBuilder, ObjectColumnFilter};
 use crate::db_read::DbReader;
 use crate::host_naming::{self, NamingContext};
-use crate::ip_allocator::{IpAllocator, UsedIpResolver};
+use crate::ip_allocator::UsedIpResolver;
 use crate::machine_interface_address::{AddressAlreadyInUseError, MachineInterfaceAddressWithType};
 use crate::{DatabaseError, DatabaseResult, Transaction, network_segment as db_network_segment};
 
@@ -2980,34 +2980,6 @@ pub async fn admin_lock_admission() -> tokio::sync::OwnedSemaphorePermit {
         .acquire_owned()
         .await
         .expect("admin-lock admission semaphore is never closed")
-}
-
-pub async fn allocate_svi_ip(
-    txn: &mut crate::Transaction<'_>,
-    segment: &NetworkSegment,
-) -> DatabaseResult<(NetworkPrefixId, IpAddr)> {
-    let dhcp_handler = UsedAdminNetworkIpResolver {
-        segment_id: segment.id,
-    };
-
-    // Prevent other allocations from happening concurrently in this network segment
-    lock_network_segment_exclusive(txn, segment).await?;
-
-    let mut addresses_allocator = IpAllocator::new(
-        txn.as_mut(),
-        segment,
-        dhcp_handler,
-        AddressSelectionStrategy::NextAvailableIp,
-    )
-    .await?;
-    match addresses_allocator.next() {
-        Some((id, Ok(address))) => Ok((id, address.ip())),
-        Some((_, Err(err))) => Err(err),
-        _ => Err(DatabaseError::ResourceExhausted(format!(
-            "SVI IP not found for {}.",
-            segment.id
-        ))),
-    }
 }
 
 /// Find a single machine_interface by IP, while locking the machine_interfaces and
