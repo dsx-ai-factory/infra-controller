@@ -638,6 +638,9 @@ fn boot_source_patch(
     }
 }
 
+/// The override as the system reports it. A system that never had an override reports it
+/// Disabled, as BMCs do, so clients that require an inactive override before they set one
+/// can read that state.
 fn boot_source_override_json(
     settings: BootSourceOverride,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -648,7 +651,11 @@ fn boot_source_override_json(
         ),
         (
             "BootSourceOverrideEnabled",
-            settings.duration.map(|duration| json!(duration)),
+            Some(json!(
+                settings
+                    .duration
+                    .unwrap_or(BootSourceOverrideEnabled::Disabled)
+            )),
         ),
         (
             "BootSourceOverrideTarget",
@@ -1786,6 +1793,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_system_without_an_override_reports_it_disabled() {
+        let (router, state) = dell_router();
+        let system_id = "System.Embedded.1";
+        assert_eq!(
+            state
+                .system_state
+                .find(system_id)
+                .unwrap()
+                .boot_source_override()
+                .duration,
+            None
+        );
+        let system = get_json(&router, &resource(system_id).odata_id).await;
+        assert_eq!(system["Boot"]["BootSourceOverrideEnabled"], "Disabled");
     }
 
     #[tokio::test]

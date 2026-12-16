@@ -16226,19 +16226,87 @@ paths:
       tags:
         - Rack
   '/v2/org/{org}/nico/rack/{id}/firmware':
-    parameters:
-      - schema:
-          type: string
-        name: org
-        in: path
-        required: true
-        description: Name of the Org
-      - schema:
-          type: string
-        name: id
-        in: path
-        required: true
-        description: ID of the Rack
+    get:
+      summary: Get Rack firmware state
+      operationId: get-rack-firmware-state
+      description: |-
+        Read installed and expected firmware for every current rack inventory member, with recorded actions and outstanding firmware tasks. Accepts an external inventory rack ID, not a rack name or internal UUID. This request does not start an update.
+
+        Org must have an Infrastructure Provider entity. User must have the Provider Admin role in that Org. The Site must belong to that Provider and have the `flow` capability enabled.
+
+        Root `actual` and `desired` count collection availability independently. `reporting` includes empty collections and collections containing failed entries; `unsupported` counts unsupported inventory kinds or explicit unsupported backend reads; `unavailable` counts other missing collections. These categories sum to `total`. The counts do not summarize installed versions, update completion, or whether firmware matches its expectations. An empty rack has zero counts and an empty `components` list.
+
+        Every current, non-deleted inventory member appears in `components`, including unlinked and unsupported types. Known types follow `Unknown`, `Compute`, `NVSwitch`, `PowerShelf`, `TORSwitch`, `UMS`, `CDU`, with deterministic inventory order within each type rather than external ID order. Future service types displayed as `Unknown` retain their service position. An unlinked component's position is not a stable identity across reads. Installed and expected firmware use the same fields as the tray endpoint.
+
+        Each component keeps its own actions and action read errors. Root `operations.tasks` contains each outstanding firmware task once, ordered by creation time then task UUID. Component task references follow that root order and identify recorded selections, including unlinked or unsupported members. Firmware work on a shelf does not imply selection of other rack members. Task selections can include moved or removed members when retained inventory still resolves their identities. Target identities come from inventory at read time, including soft-deleted rows; they are not historical copies saved with the task. Unavailable identities set the task's `rackId` and `targets` to null with `targetsError`, preserving its other metadata. Internal inventory UUIDs never substitute for external IDs.
+
+        Servers emit every response field they support, including explicit null values. Null indicates unavailable or inapplicable data as documented on each field. Successful empty lists are arrays with a null corresponding read error. Missing firmware and operation sections report `Unsupported`; missing coverage summaries have zero counts. Installed firmware, expectations, actions and tasks are read independently and can reflect different instants. A `Running` task does not prove hardware dispatch or correlate to an action. A component whose read fails or reaches its deadline reports that error; other components keep their collected results, and tasks remain independently available.
+
+        The site service gives inventory and dependency reads a shared budget of at most 30 seconds. An inventory deadline fails the request with HTTP 504; a deadline in an independently collected section can instead appear as `DeadlineExceeded` in an HTTP 200 response. The HTTP wait is separate: a caller deadline or disconnect can stop the wait while the bounded site read continues, and a retry can join that read. An explicit response that the firmware state method is unimplemented returns HTTP 501; a site worker that cannot execute the request can instead time out.
+
+        More than 256 outstanding firmware tasks across the rack reports `operations.tasksError: LimitExceeded`, also reflected in component task references. Context is collected only for firmware tasks waiting for admission, which have REST status `Pending`. Admitted pending tasks and running tasks have null `waitingContext`. The separate context limit is 256 nonterminal tasks of all types; exceeding it reports `waitingContext.error: LimitExceeded` while retaining firmware tasks. Flow limits the encoded proxy response to 1,991,680 bytes, independently of HTTP response size. It first replaces nonempty successful waiting-context lists with `LimitExceeded`, preserving empty contexts and existing errors. If the response still exceeds the allowance, the request fails with HTTP 429. Components, tasks, actions and complete target selections are never truncated to fit.
+      parameters:
+        - schema:
+            type: string
+          name: org
+          in: path
+          required: true
+          description: Name of the Org
+        - name: id
+          in: path
+          required: true
+          description: External inventory Rack ID. The decoded ID must be valid UTF-8 without NUL characters. Preserve its exact spelling, including case, spaces and literal percent escapes.
+          schema:
+            type: string
+            minLength: 1
+            pattern: '^[^\x00]*$'
+        - name: siteId
+          in: query
+          required: true
+          description: ID of the Site that owns the rack.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Rack firmware coverage and independently available component and operation details.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RackFirmwareState'
+        '400':
+          description: Missing or invalid site selector, unknown Site, uninitialized Provider, or empty or malformed rack identifier.
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: No current rack matches the external inventory ID.
+          $ref: '#/components/responses/GenericHttpError'
+        '412':
+          description: Flow is disabled for the Site.
+          $ref: '#/components/responses/GenericHttpError'
+        '429':
+          description: Request throttling, or the encoded Flow response still exceeds its allowance after nonempty successful waiting-context lists were replaced with LimitExceeded. Retrying may resolve throttling, but an unchanged oversized rack response will still fail. This GET has no filters; supported trays can be read individually through GET /tray/{id}/firmware.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          description: Internal or dependency failure.
+          $ref: '#/components/responses/GenericHttpError'
+        '501':
+          description: Flow or the site-agent proxy explicitly reports that the firmware state method is unimplemented.
+          $ref: '#/components/responses/GenericHttpError'
+        '502':
+          description: Flow returned a response without rack firmware state.
+          $ref: '#/components/responses/GenericHttpError'
+        '503':
+          description: Flow or inventory reports an Unavailable status. Other connection failures can return HTTP 500.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          description: The inventory read, workflow start or proxy execution reached its deadline, or the REST caller stopped waiting. A deadline in an independently collected section can instead appear as a read error in an HTTP 200 response.
+          $ref: '#/components/responses/GatewayTimeoutError'
+      tags:
+        - Rack
     patch:
       summary: Firmware update a Rack
       operationId: firmware-update-rack
@@ -16248,6 +16316,19 @@ paths:
         Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
+      parameters:
+        - schema:
+            type: string
+          name: org
+          in: path
+          required: true
+          description: Name of the Org
+        - schema:
+            type: string
+          name: id
+          in: path
+          required: true
+          description: External inventory Rack ID
       requestBody:
         required: true
         content:
@@ -32374,6 +32455,221 @@ components:
           actionsError: NotLinked
           tasks: []
           tasksError: null
+    RackFirmwareState:
+      title: RackFirmwareState
+      type: object
+      description: Installed and expected firmware for every current rack inventory member, with independent collection
+        counts and shared outstanding tasks. No rack firmware version or compliance verdict is inferred.
+      required: [id, actual, desired, operations, components]
+      properties:
+        id:
+          type: [string, 'null']
+          description: External inventory rack ID, or null when the service omits it; never an internal UUID fallback.
+        actual:
+          $ref: '#/components/schemas/RackFirmwareCoverage'
+          description: Availability of installed firmware collections, independent of desired firmware.
+        desired:
+          $ref: '#/components/schemas/RackFirmwareCoverage'
+          description: Availability of effective expected firmware collections, independent of installed firmware.
+        operations:
+          $ref: '#/components/schemas/RackFirmwareOperations'
+          description: Outstanding firmware tasks shared by component references.
+        components:
+          type: array
+          description: Every current non-deleted inventory member, including unsupported and unlinked members.
+            Known types follow `Unknown`, `Compute`, `NVSwitch`, `PowerShelf`, `TORSwitch`, `UMS`, `CDU`, with
+            deterministic inventory order within each type rather than external ID order. Future service types
+            displayed as `Unknown` retain their service position. Empty for a rack with no current members.
+          items:
+            $ref: '#/components/schemas/RackComponentFirmwareState'
+      example:
+        id: rack-01
+        actual: {total: 2, reporting: 1, unsupported: 0, unavailable: 1}
+        desired: {total: 2, reporting: 1, unsupported: 0, unavailable: 1}
+        operations:
+          tasks:
+          - id: bbbbbbbb-2222-4222-8222-222222222222
+            rackId: rack-01
+            operation: Upgrade
+            targets: [{type: Compute, componentIds: [fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g]}]
+            targetsError: null
+            status: Running
+            created: '2026-12-03T17:59:00Z'
+            updated: '2026-12-03T18:00:00Z'
+            started: '2026-12-03T17:59:59Z'
+            requestedTargets: {shared: {kind: ConfiguredDefault, value: null}, byType: null}
+            subTargets: [BMC]
+            overrideReadinessCheck: false
+            overrideVersionCheck: false
+            requestedWindowStart: null
+            requestedWindowEnd: null
+            waitingContext: null
+          tasksError: null
+        components:
+        - id: fm100ht4v4mce2qstjnl8970nnj3ie6ecek4mtjn27pea4kre5gsa49jg0g
+          type: Compute
+          actual:
+            source: Redfish
+            observed: '2026-12-03T18:00:02Z'
+            entries:
+            - inventoryId: BMC
+              component: {id: BMC, name: BMC Firmware, version: '24.09'}
+              error: null
+            error: null
+          desired:
+            observed: null
+            host:
+              vendor: dell
+              model: PowerEdge R750
+              entries: [{type: BMC, driveModel: null, version: '24.10'}]
+            comparisons: null
+            error: null
+          operations:
+            actions: []
+            actionsError: null
+            tasks: [{id: bbbbbbbb-2222-4222-8222-222222222222}]
+            tasksError: null
+        - id: null
+          type: PowerShelf
+          actual: {source: null, observed: null, entries: [], error: NotLinked}
+          desired: {observed: null, host: null, comparisons: null, error: NotLinked}
+          operations:
+            actions: []
+            actionsError: {read: NotLinked, stored: null, rackContext: null, backend: null}
+            tasks: []
+            tasksError: null
+    RackFirmwareCoverage:
+      title: RackFirmwareCoverage
+      type: object
+      description: Collection availability for one firmware section. Reporting, unsupported and unavailable sum to total.
+        Empty collections and collections containing failed entries count as reporting. Individual categories can be zero
+        for a populated rack. These counts do not establish update completion or whether firmware matches its expectations.
+        Counts are supplied by the service rather than recomputed from REST errors; an omitted summary has zero counts.
+        Use the response's `components` list to determine rack membership.
+      required: [total, reporting, unsupported, unavailable]
+      properties:
+        total:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: All current inventory members, including unlinked and unsupported types.
+        reporting:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Members with a received collection, including empty collections and collections containing failed entries.
+        unsupported:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Unsupported inventory kinds or explicit unsupported backend reads. Missing RPCs or sections count as unavailable instead.
+        unavailable:
+          type: integer
+          format: uint64
+          minimum: 0
+          description: Other missing collections, including unlinked members, failed reads, missing RPCs and missing required sections.
+      example: {total: 4, reporting: 2, unsupported: 1, unavailable: 1}
+    RackFirmwareOperations:
+      title: RackFirmwareOperations
+      type: object
+      description: Each outstanding firmware task once. Components keep their own actions and compact references to these
+        full task records. Task status does not establish hardware dispatch or a link to an action.
+      required: [tasks, tasksError]
+      properties:
+        tasks:
+          type: array
+          description: Each outstanding firmware task once, in creation-time then task UUID order. Selections can include
+            moved or removed members when retained inventory resolves their identities. Unresolved identities leave the
+            task's rackId and targets null with targetsError. Empty when tasksError is set.
+          items:
+            $ref: '#/components/schemas/FirmwareTask'
+        tasksError:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareReadError'
+          - type: 'null'
+          description: Failure to read the task list, not failure of a firmware operation. Null on success, including an empty
+            list. Missing service data reports `Unsupported`; more than 256 outstanding firmware tasks reports `LimitExceeded`.
+            A rack response that exceeds the encoded size allowance after removing optional waiting references fails with
+            HTTP 429 instead of removing tasks or their target selections.
+      example: {tasks: [], tasksError: null}
+    RackComponentFirmwareState:
+      title: RackComponentFirmwareState
+      type: object
+      description: One current inventory member, including unsupported types and members without a managed Core identity.
+        Installed firmware, expectations and operations remain independently available.
+      required: [id, type, actual, desired, operations]
+      properties:
+        id:
+          type: [string, 'null']
+          description: Stored external component ID, or null when absent. A present ID can still have a read error if
+            the stored link is invalid or Core cannot resolve it. No internal UUID fallback.
+        type:
+          type: string
+          enum: [Compute, NVSwitch, PowerShelf, TORSwitch, UMS, CDU, Unknown]
+          description: Inventory component type. Known types without firmware reads retain their names;
+            `Unknown` also covers future or unrecognized service values.
+        actual:
+          $ref: '#/components/schemas/FirmwareObservation'
+          description: This member's installed firmware or collection error.
+        desired:
+          $ref: '#/components/schemas/ExpectedFirmware'
+          description: This member's effective expected firmware or collection error.
+        operations:
+          $ref: '#/components/schemas/RackComponentFirmwareOperations'
+          description: This member's actions and references to the rack's firmware tasks.
+      example:
+        id: null
+        type: NVSwitch
+        actual: {source: null, observed: null, entries: [], error: NotLinked}
+        desired: {observed: null, host: null, comparisons: null, error: NotLinked}
+        operations:
+          actions: []
+          actionsError: {read: NotLinked, stored: null, rackContext: null, backend: null}
+          tasks: []
+          tasksError: null
+    RackComponentFirmwareOperations:
+      title: RackComponentFirmwareOperations
+      type: object
+      description: Independently available actions and references to the rack's full firmware task records.
+      required: [actions, actionsError, tasks, tasksError]
+      properties:
+        actions:
+          type: array
+          description: Current work, requests, jobs, then unresolved references, preserving service order within each category.
+            Usable actions remain visible beside independent action read failures.
+          items:
+            $ref: '#/components/schemas/FirmwareAction'
+        actionsError:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareActionReadErrors'
+          - type: 'null'
+          description: Independent action read failures. Null when all action sections were available, including successful
+            empty reads; absent service data reports `Unsupported` in the read field.
+        tasks:
+          type: array
+          description: References to root tasks whose recorded selection includes this member's inventory identity and type,
+            in root task order. Unlinked and unsupported members can have references. Shelf firmware tasks do not imply
+            selection of other rack members. Empty when tasksError is set.
+          items:
+            $ref: '#/components/schemas/FirmwareTaskReference'
+        tasksError:
+          oneOf:
+          - $ref: '#/components/schemas/FirmwareReadError'
+          - type: 'null'
+          description: Failure to read task references, not a failed task. Mirrors a failed rack task read. Null on successful
+            empty references; absent service data reports `Unsupported`.
+      example: {actions: [], actionsError: null, tasks: [], tasksError: null}
+    FirmwareTaskReference:
+      title: FirmwareTaskReference
+      type: object
+      description: A recorded selection of this component by a full task in the rack's operations.tasks list.
+      required: [id]
+      properties:
+        id:
+          type: string
+          format: uuid
+          description: Public task UUID matching a root task ID.
+      example: {id: bbbbbbbb-2222-4222-8222-222222222222}
     TrayFirmwareState:
       title: TrayFirmwareState
       type: object
@@ -32419,6 +32715,7 @@ components:
         type: NVSwitch
         rackId: rack-01
         actual:
+          source: null
           observed: null
           entries: []
           error: NotLinked
@@ -32441,8 +32738,14 @@ components:
       type: object
       description: Live firmware inventory. Individual member failures remain alongside healthy members.
         Reported versions do not establish active or staged image choice, or update completion.
-      required: [observed, entries, error]
+      required: [source, observed, entries, error]
       properties:
+        source:
+          oneOf:
+            - $ref: '#/components/schemas/FirmwareSource'
+            - type: 'null'
+          description: Selected hardware reader, including when preparation or collection fails. Null before reader selection
+            or when the source is unavailable or unrecognized.
         observed:
           type: [string, 'null']
           format: date-time
@@ -32459,6 +32762,7 @@ components:
             - type: 'null'
           description: Collection read failure, or null on success. Individual member failures remain in entries.
       example:
+        source: Redfish
         observed: '2026-11-30T18:00:02Z'
         entries:
           - inventoryId: BMC_Firmware
@@ -32468,6 +32772,12 @@ components:
             component: null
             error: ReadFailed
         error: null
+    FirmwareSource:
+      title: FirmwareSource
+      type: string
+      description: Hardware reader selected for installed firmware. Selection does not establish that a hardware call was made.
+      enum: [Redfish, RMS]
+      example: Redfish
     FirmwareInventoryEntry:
       title: FirmwareInventoryEntry
       type: object
@@ -32884,8 +33194,8 @@ components:
     FirmwareCurrentWork:
       title: FirmwareCurrentWork
       type: object
-      description: Recorded controller target and job handles. A saved handle does not prove that the backend is executing
-        it.
+      description: Recorded controller target, job handle, and start time. A saved handle does not prove that the backend is
+        executing it.
       required:
       - target
       - jobId
@@ -33051,7 +33361,7 @@ components:
     FirmwareNVOSTarget:
       title: FirmwareNVOSTarget
       type: object
-      description: Recorded NVOS system-image target, independent of password recovery.
+      description: Recorded NVOS system-image target.
       required:
       - objectId
       - version
@@ -33222,18 +33532,20 @@ components:
           description: Whether the request asked to bypass the updater version check. The effect depends on backend support.
         requestedWindowStart:
           type:
-          - integer
+          - string
           - 'null'
-          description: Recorded requested execution-window start in Unix seconds. Omitted or stored-zero bounds are null;
-            the requested window does not establish whether the selected backend enforces it.
-          format: int64
+          description: Requested execution window start as an RFC 3339 UTC timestamp, distinct from `started`.
+            Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999.
+            This value does not establish whether the selected backend enforces the window.
+          format: date-time
         requestedWindowEnd:
           type:
-          - integer
+          - string
           - 'null'
-          description: Recorded requested execution-window end in Unix seconds. Omitted or stored-zero bounds are null;
-            the requested window does not establish whether the selected backend enforces it.
-          format: int64
+          description: Requested execution window end as an RFC 3339 UTC timestamp, distinct from `started`.
+            Null when no bound was requested, recorded Unix seconds are zero, or the date falls outside years 0001 through 9999.
+            This value does not establish whether the selected backend enforces the window.
+          format: date-time
         waitingContext:
           oneOf:
           - $ref: '#/components/schemas/FirmwareTaskWaitingContext'
@@ -33262,8 +33574,8 @@ components:
         - BMC
         overrideReadinessCheck: false
         overrideVersionCheck: false
-        requestedWindowStart: null
-        requestedWindowEnd: null
+        requestedWindowStart: '2026-12-03T18:05:00Z'
+        requestedWindowEnd: '2026-12-03T18:35:00Z'
         waitingContext:
           activeConflicts:
           - id: aaaaaaaa-1111-4111-8111-111111111111

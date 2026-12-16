@@ -306,9 +306,6 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         .acquire_timeout(Duration::from_secs(60))
         .after_connect(|connection, _| {
             Box::pin(async move {
-                // Keep server cleanup short after advancing the Tokio budget.
-                // `deployment_reads_bound_server_work_and_preserve_operator_limits`
-                // separately checks the production SQL cap.
                 sqlx::query(
                     "SELECT set_config('statement_timeout', '5s', false), \
                      set_config('lock_timeout', '0', false)",
@@ -321,6 +318,15 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         .connect_with(f.env.pool.connect_options().as_ref().clone())
         .await
         .unwrap();
+    // The abandoned backend waits for this cap before exiting. Leave time for
+    // both lock observations, and keep the 5s default on replacement sessions.
+    // `deployment_reads_bound_server_work_and_preserve_operator_limits`
+    // separately checks the production SQL cap.
+    let (reader_pid, _): (i32, String) =
+        sqlx::query_as("SELECT pg_backend_pid(), set_config('statement_timeout', '2s', false)")
+            .fetch_one(&reader_pool)
+            .await
+            .unwrap();
     let mut blocker = f.env.db_txn().await;
     sqlx::query("LOCK TABLE expected_machines IN ACCESS EXCLUSIVE MODE")
         .execute(blocker.as_mut())
@@ -340,6 +346,10 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         result = &mut admission => panic!("inventory read did not wait for the table lock: {result:?}"),
         pid = wait_for_blocked_query(&f.env.pool, blocker_pid, "expected_machines") => pid,
     };
+    assert_eq!(
+        blocked_pid, reader_pid,
+        "the original inventory read must remain blocked until observation"
+    );
     // The real query is blocked. Admission must finish on its Tokio deadline,
     // before PostgreSQL's separate wall-clock cap can release the query.
     tokio::time::pause();
@@ -349,8 +359,16 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         "blocked inventory must not fail before the compatibility deadline"
     );
     tokio::time::advance(Duration::from_secs(2)).await;
-    let timed_out_admission = timeout(Duration::from_millis(100), &mut admission).await;
+    let timed_out_admission = timeout(Duration::from_millis(100), &mut admission)
+        .await
+        .expect("admission must stop on its deadline while the database query is still blocked")
+        .unwrap();
     tokio::time::resume();
+    assert_eq!(
+        reader_pool.size(),
+        0,
+        "cancelled inventory read must release local capacity immediately"
+    );
     let still_blocked: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
          WHERE pid = $1 AND wait_event_type = 'Lock' \
@@ -365,12 +383,7 @@ async fn automatic_update_times_out_blocked_inventory_and_recovers(pool: sqlx::P
         still_blocked,
         "admission must stop before PostgreSQL releases the blocked query"
     );
-    assert!(
-        timed_out_admission
-            .expect("admission must stop on its deadline while the database query is still blocked")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(timed_out_admission.is_empty());
     assert_eq!(f.label_reads.load(Ordering::SeqCst), 0);
     let connection = timeout(Duration::from_secs(5), reader_pool.acquire())
         .await

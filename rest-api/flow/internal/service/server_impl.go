@@ -816,22 +816,61 @@ func (rs *FlowServerImpl) GetRacksForNVLDomain(
 	return &pb.GetRacksForNVLDomainResponse{Racks: results}, err
 }
 
+func powerOnInfo(req *pb.PowerOnRackRequest) *operations.PowerControlTaskInfo {
+	return &operations.PowerControlTaskInfo{
+		Operation:              operations.PowerOperationPowerOn,
+		OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
+	}
+}
+
+func powerOffInfo(req *pb.PowerOffRackRequest) *operations.PowerControlTaskInfo {
+	op := operations.PowerOperationPowerOff
+	if req.GetForced() {
+		op = operations.PowerOperationForcePowerOff
+	}
+	return &operations.PowerControlTaskInfo{
+		Operation:              op,
+		Forced:                 req.GetForced(),
+		OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
+	}
+}
+
+func powerResetInfo(req *pb.PowerResetRackRequest) *operations.PowerControlTaskInfo {
+	op := operations.PowerOperationRestart
+	if req.GetForced() {
+		op = operations.PowerOperationForceRestart
+	}
+	return &operations.PowerControlTaskInfo{
+		Operation:              op,
+		Forced:                 req.GetForced(),
+		OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
+	}
+}
+
+func acPowerCycleInfo(req *pb.ACPowerCycleRackRequest) *operations.PowerControlTaskInfo {
+	return &operations.PowerControlTaskInfo{
+		Operation:              operations.PowerOperationColdReset,
+		OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
+	}
+}
+
 func (rs *FlowServerImpl) PowerOnRack(
 	ctx context.Context,
 	req *pb.PowerOnRackRequest,
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
-		ctx,
-		req.GetTargetSpec(),
-		req.GetDescription(),
-		req.GetQueueOptions(),
-		req.GetRuleId(),
-		&operations.PowerControlTaskInfo{
-			Operation:              operations.PowerOperationPowerOn,
-			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
-		},
-		req.ExecutionMode,
-		req.GetDeviceCredentialOverrides(),
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
+	)
+}
+
+func (rs *FlowServerImpl) PreviewPowerOnRack(
+	ctx context.Context,
+	req *pb.PowerOnRackRequest,
+) (*pb.PreviewTaskResponse, error) {
+	return rs.previewPowerControlTask(
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -839,23 +878,19 @@ func (rs *FlowServerImpl) PowerOffRack(
 	ctx context.Context,
 	req *pb.PowerOffRackRequest,
 ) (*pb.SubmitTaskResponse, error) {
-	op := operations.PowerOperationPowerOff
-	if req.GetForced() {
-		op = operations.PowerOperationForcePowerOff
-	}
 	return rs.handlePowerControlTask(
-		ctx,
-		req.GetTargetSpec(),
-		req.GetDescription(),
-		req.GetQueueOptions(),
-		req.GetRuleId(),
-		&operations.PowerControlTaskInfo{
-			Operation:              op,
-			Forced:                 req.GetForced(),
-			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
-		},
-		req.ExecutionMode,
-		req.GetDeviceCredentialOverrides(),
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
+	)
+}
+
+func (rs *FlowServerImpl) PreviewPowerOffRack(
+	ctx context.Context,
+	req *pb.PowerOffRackRequest,
+) (*pb.PreviewTaskResponse, error) {
+	return rs.previewPowerControlTask(
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -863,23 +898,19 @@ func (rs *FlowServerImpl) PowerResetRack(
 	ctx context.Context,
 	req *pb.PowerResetRackRequest,
 ) (*pb.SubmitTaskResponse, error) {
-	op := operations.PowerOperationRestart
-	if req.GetForced() {
-		op = operations.PowerOperationForceRestart
-	}
 	return rs.handlePowerControlTask(
-		ctx,
-		req.GetTargetSpec(),
-		req.GetDescription(),
-		req.GetQueueOptions(),
-		req.GetRuleId(),
-		&operations.PowerControlTaskInfo{
-			Operation:              op,
-			Forced:                 req.GetForced(),
-			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
-		},
-		req.ExecutionMode,
-		req.GetDeviceCredentialOverrides(),
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
+	)
+}
+
+func (rs *FlowServerImpl) PreviewPowerResetRack(
+	ctx context.Context,
+	req *pb.PowerResetRackRequest,
+) (*pb.PreviewTaskResponse, error) {
+	return rs.previewPowerControlTask(
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -889,17 +920,18 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 	req *pb.ACPowerCycleRackRequest,
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
-		ctx,
-		req.GetTargetSpec(),
-		req.GetDescription(),
-		req.GetQueueOptions(),
-		req.GetRuleId(),
-		&operations.PowerControlTaskInfo{
-			Operation:              operations.PowerOperationColdReset,
-			OverrideReadinessCheck: req.GetOverrideReadinessCheck(),
-		},
-		req.ExecutionMode,
-		req.GetDeviceCredentialOverrides(),
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
+	)
+}
+
+func (rs *FlowServerImpl) PreviewACPowerCycleRack(
+	ctx context.Context,
+	req *pb.ACPowerCycleRackRequest,
+) (*pb.PreviewTaskResponse, error) {
+	return rs.previewPowerControlTask(
+		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
+		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -1095,8 +1127,9 @@ func (rs *FlowServerImpl) decommissionRackImpl(
 	}, nil
 }
 
-func (rs *FlowServerImpl) handlePowerControlTask(
-	ctx context.Context,
+// powerControlRequest builds the task request shared by a power control
+// submission and its preview.
+func (rs *FlowServerImpl) powerControlRequest(
 	targetSpec *pb.OperationTargetSpec,
 	description string,
 	queueOptions *pb.QueueOptions,
@@ -1104,7 +1137,7 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
 	credentials *pb.DeviceCredentialOverrides,
-) (*pb.SubmitTaskResponse, error) {
+) (*operation.Request, error) {
 	if rs.taskManager == nil {
 		return nil, errors.New("task manager is not available")
 	}
@@ -1143,6 +1176,23 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	if err != nil {
 		return nil, err
 	}
+	return req, nil
+}
+
+func (rs *FlowServerImpl) handlePowerControlTask(
+	ctx context.Context,
+	targetSpec *pb.OperationTargetSpec,
+	description string,
+	queueOptions *pb.QueueOptions,
+	pbRuleID *pb.UUID,
+	info *operations.PowerControlTaskInfo,
+	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
+) (*pb.SubmitTaskResponse, error) {
+	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode, credentials)
+	if err != nil {
+		return nil, err
+	}
 
 	// Task Manager handles resolve + split by rack + create tasks
 	taskIDs, err := rs.taskManager.SubmitTask(ctx, req)
@@ -1155,6 +1205,28 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	}
 
 	return &pb.SubmitTaskResponse{TaskIds: protobuf.UUIDsTo(taskIDs)}, nil
+}
+
+func (rs *FlowServerImpl) previewPowerControlTask(
+	ctx context.Context,
+	targetSpec *pb.OperationTargetSpec,
+	description string,
+	queueOptions *pb.QueueOptions,
+	pbRuleID *pb.UUID,
+	info *operations.PowerControlTaskInfo,
+	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
+) (*pb.PreviewTaskResponse, error) {
+	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode, credentials)
+	if err != nil {
+		return nil, err
+	}
+
+	previews, err := rs.taskManager.PreviewTask(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &pb.PreviewTaskResponse{WouldBeTasks: wouldBeTasksTo(previews)}, nil
 }
 
 // convertTargetSpecToOperationRequest converts pb.OperationTargetSpec to internal operation.Request.

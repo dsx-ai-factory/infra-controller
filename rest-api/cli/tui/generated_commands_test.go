@@ -1374,6 +1374,7 @@ func TestRunGeneratedTUICommand(t *testing.T) {
 		{name: "rule JSON input", run: testGeneratedRuleCreate_OpaqueJSONPreservesAuthoredSite},
 		{name: "rack and tray Site selection", run: testGeneratedRackAndTrayPaths_SelectSiteBeforeResource},
 		{name: "tray state selectors", run: testGeneratedTrayState_Selectors},
+		{name: "rack firmware state selectors", run: testGeneratedRackFirmwareState_Selectors},
 		{name: "optional query filters", run: testGeneratedOptionalQueryFiltersAreNotForced},
 		{name: "guided create resource names", run: testGeneratedTUICommandGuidedBodyResolvesNamesToIDs},
 		{name: "resource selectors", run: testRunGeneratedTUICommand_ResourceSelectors},
@@ -1567,6 +1568,136 @@ func TestResolveGeneratedResource_MatchesCaseByResourceType(t *testing.T) {
 			}
 			require.NoError(t, err)
 			assert.Equal(t, test.wantID, item.ID)
+		})
+	}
+}
+
+// testGeneratedRackFirmwareState_Selectors preserves exact external IDs so
+// resolving a supplied or completed ID cannot select a different rack. Picker
+// results, explicit Site selection and dash-prefixed IDs must also survive the
+// generated CLI's parse without changing which rack the user selected.
+func testGeneratedRackFirmwareState_Selectors(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		args            []string
+		completionInput string
+		wantSuggestions []string
+		listResponse    string
+		escapedPath     string
+		listCalls       int32
+		initialScope    *Scope
+		cachedRacks     []NamedItem
+	}{
+		{
+			// Spaces and case belong to the supplied ID; inventory must not replace it.
+			name: "explicit ID", args: []string{" Rack-A "},
+			listResponse: `[{"id":"rack-a","name":"Lowercase rack"},{"id":"Rack-A","name":"Mixed case rack"}]`,
+			escapedPath:  "/v2/org/acme/nico/rack/%20Rack-A%20/firmware",
+		},
+		{
+			// A display name that is another rack's ID must not change the selection.
+			name:            "completion inserts the selected ID",
+			completionInput: "rack firmware-state get rack-b",
+			wantSuggestions: []string{"rack firmware-state get rack-a", "rack firmware-state get rack-b"},
+			listResponse:    `[{"id":"rack-a","name":"rack-b"},{"id":"rack-b","name":"Other rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-a/firmware", listCalls: 1,
+		},
+		{
+			// Completion must protect a dash-prefixed ID at the first TUI parse,
+			// retaining the supplied query flag before the positional delimiter.
+			name:            "completion inserts the positional delimiter",
+			completionInput: "rack firmware-state get --site-id site-1 Selected",
+			wantSuggestions: []string{"rack firmware-state get --site-id site-1 -- --help"},
+			listResponse:    `[{"id":"--help","name":"Selected rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/--help/firmware", listCalls: 1,
+		},
+		{
+			// Cached racks from the active Site must not supply an ID for another
+			// Site. Completion itself must leave the active scope and cache intact.
+			name:            "completion uses the explicit Site instead of cached inventory",
+			completionInput: "rack firmware-state get --site-id site-1 Selected",
+			wantSuggestions: []string{"rack firmware-state get --site-id site-1 rack-from-b"},
+			listResponse:    `[{"id":"rack-from-b","name":"Selected rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/firmware", listCalls: 1,
+			initialScope: &Scope{SiteID: "site-a", SiteName: "Site A", VpcID: "vpc-a", VpcName: "VPC A"},
+			cachedRacks:  []NamedItem{{ID: "rack-from-a", Name: "Selected rack"}},
+		},
+		{
+			// A complete explicit Site flag also supports completion before the
+			// session has selected any Site; it must not issue an unscoped list.
+			name:            "completion uses an explicit Site without active scope",
+			completionInput: "rack firmware-state get --site-id=site-1 Selected",
+			wantSuggestions: []string{"rack firmware-state get --site-id=site-1 rack-from-b"},
+			listResponse:    `[{"id":"rack-from-b","name":"Selected rack"}]`,
+			escapedPath:     "/v2/org/acme/nico/rack/rack-from-b/firmware", listCalls: 1,
+			initialScope: &Scope{},
+		},
+		{
+			// Dropping the explicit delimiter could print help successfully without a GET.
+			name: "explicit dash-prefixed ID", args: []string{"--", "--help"},
+			escapedPath: "/v2/org/acme/nico/rack/--help/firmware",
+		},
+		{
+			// Picker IDs need the delimiter even though the user supplied no arguments.
+			name:         "inventory picker",
+			listResponse: `[{"id":"--help","name":"Selected rack"}]`,
+			escapedPath:  "/v2/org/acme/nico/rack/--help/firmware", listCalls: 1,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var listCalls, stateCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodGet, r.Method)
+				assert.Equal(t, "site-1", r.URL.Query().Get("siteId"))
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/v2/org/acme/nico/rack" {
+					listCalls.Add(1)
+					_, err := io.WriteString(w, test.listResponse)
+					assert.NoError(t, err)
+					return
+				}
+				stateCalls.Add(1)
+				assert.Equal(t, test.escapedPath, r.URL.EscapedPath())
+				_, err := io.WriteString(w, `{"id":"rack-result","components":[]}`)
+				assert.NoError(t, err)
+			}))
+			t.Cleanup(server.Close)
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope = Scope{SiteID: "site-1", SiteName: "Site One"}
+			if test.initialScope != nil {
+				session.Scope = *test.initialScope
+			}
+			if test.cachedRacks != nil {
+				session.Cache.Set("rack", test.cachedRacks)
+			}
+			command := requireTUICommand(t, "rack firmware-state get")
+			require.NotNil(t, command.Run)
+
+			args := test.args
+			if test.completionInput != "" {
+				// Execute the first offered completion through the same argument
+				// parser and registered command used when the user accepts it.
+				suggestions := getAllSuggestions(session, test.completionInput, []string{command.Name})
+				require.Equal(t, test.wantSuggestions, suggestions)
+				if test.initialScope != nil {
+					// Only executing the completed command may persist the new Site.
+					assert.Equal(t, *test.initialScope, session.Scope)
+					assert.Equal(t, test.cachedRacks, session.Cache.Get("rack"))
+				}
+				var parseErr error
+				args, parseErr = splitCommandArguments(strings.TrimPrefix(suggestions[0], command.Name+" "))
+				require.NoError(t, parseErr)
+			}
+
+			var runErr error
+			output := captureStdout(func() {
+				runErr = command.Run(session, args)
+			})
+
+			require.NoError(t, runErr)
+			assert.Equal(t, test.listCalls, listCalls.Load())
+			assert.Equal(t, int32(1), stateCalls.Load())
+			assert.Contains(t, output, `"components"`)
 		})
 	}
 }

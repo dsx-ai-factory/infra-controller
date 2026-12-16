@@ -19,13 +19,14 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bmc_explorer::test_support::generate_managed_host_reports;
 use bmc_mock::HardwareType;
 use bmc_platform::{PowerState as BmcPowerState, ResetType};
 use carbide_instrument::testing::capture_logs_on_current_thread;
+use carbide_secrets::credentials::Credentials;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_test_harness::network::segment::TestNetworkSegment;
 use carbide_test_harness::prelude::*;
@@ -39,6 +40,7 @@ use db::work_lock_manager::{self, AcquireLockError, WorkerId};
 use db::{ConditionalWrite, ObjectFilter, TransactionVending as _};
 use itertools::Itertools;
 use mac_address::MacAddress;
+use model::allocation_type::AllocationType;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
 use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::hardware_info::{DmiData, HardwareInfo};
@@ -58,6 +60,7 @@ use model::site_explorer::{
 use model::test_support::{DpuConfig, ManagedHostConfig};
 use rpc::forge::GetSiteExplorationRequest;
 use rpc::site_explorer::ExploredDpu as RpcExploredDpu;
+use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tonic::Request;
@@ -65,6 +68,144 @@ use tonic::Request;
 use crate::env::{self, Env};
 
 const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
+
+#[sqlx_test]
+async fn periodic_plan_loads_selected_bmc_credentials_once_with_bounded_concurrency(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut bmcs = vec![
+        env.new_machine("02:00:00:00:10:01", "Vendor"),
+        env.new_machine("02:00:00:00:10:02", "Vendor"),
+        env.new_machine("02:00:00:00:10:03", "Vendor"),
+        env.new_machine("02:00:00:00:10:04", "Vendor"),
+    ];
+    bmcs.discover_dhcp(env.api()).await?;
+    let alias = "2001:db8::10".parse()?;
+    let selected = [
+        bmcs[0].ip.parse()?,
+        alias,
+        bmcs[1].ip.parse()?,
+        bmcs[2].ip.parse()?,
+    ];
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+    let mut txn = env.pool.txn_begin().await?;
+    let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), bmcs[0].mac).await?;
+    db::machine_interface_address::insert(
+        txn.as_mut(),
+        interfaces[0].id,
+        alias,
+        AllocationType::Dhcp,
+    )
+    .await?;
+    for address in selected {
+        db::explored_endpoints::insert(address, &report, false, &mut txn).await?;
+    }
+    db::explored_endpoints::request_exploration_for_addresses(&selected, txn.as_mut()).await?;
+    txn.commit().await?;
+
+    let explorer = env.test_site_explorer(SiteExplorerConfig {
+        explorations_per_run: 0,
+        concurrent_explorations: 2,
+        ..Default::default()
+    });
+    explorer.insert_endpoints(selected.map(|address| (address, report.clone())).to_vec());
+
+    let [stored_mac, missing_mac, failing_mac] = [bmcs[0].mac, bmcs[1].mac, bmcs[2].mac];
+    let missing = EndpointExplorationError::MissingCredentials {
+        key: "missing BMC credential".to_string(),
+        cause: "no credentials exist".to_string(),
+    };
+    let vault_failure = EndpointExplorationError::SecretsEngineError {
+        cause: "injected Vault failure".to_string(),
+    };
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (started, mut loads) = mpsc::unbounded_channel();
+    explorer
+        .endpoint_explorer()
+        .set_bmc_root_credential_loader({
+            let (active, peak, release) = (active.clone(), peak.clone(), release.clone());
+            let (missing, vault_failure) = (missing.clone(), vault_failure.clone());
+            move |mac| {
+                let (active, peak, release) = (active.clone(), peak.clone(), release.clone());
+                let started = started.clone();
+                let result = match mac {
+                    mac if mac == stored_mac => Ok(Credentials::new("root", "test-password")),
+                    mac if mac == missing_mac => Err(missing.clone()),
+                    mac if mac == failing_mac => Err(vault_failure.clone()),
+                    _ => panic!("loaded credentials for an endpoint outside the plan"),
+                };
+                Box::pin(async move {
+                    peak.fetch_max(
+                        active.fetch_add(1, Ordering::Relaxed) + 1,
+                        Ordering::Relaxed,
+                    );
+                    started.send(mac).unwrap();
+                    release.acquire().await.unwrap().forget();
+                    active.fetch_sub(1, Ordering::Relaxed);
+                    result
+                })
+            }
+        });
+
+    let release_loads = async {
+        let first = loads.recv().await.unwrap();
+        let second = loads.recv().await.unwrap();
+        assert_eq!(
+            explorer.endpoint_explorer().explore_endpoint_call_count(),
+            0
+        );
+        release.add_permits(1);
+        let third = loads.recv().await.unwrap();
+        release.add_permits(2);
+        [first, second, third]
+    };
+    let (iteration, observed) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(explorer.run_single_iteration(), release_loads)
+    })
+    .await?;
+    iteration?;
+    assert_eq!(peak.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        observed.into_iter().sorted().collect::<Vec<_>>(),
+        [stored_mac, missing_mac, failing_mac],
+    );
+    assert!(
+        loads.try_recv().is_err(),
+        "an alias must not reload credentials"
+    );
+    let calls = explorer
+        .endpoint_explorer()
+        .explore_endpoint_calls
+        .lock()
+        .unwrap();
+    assert_eq!(calls.len(), selected.len());
+    for (address, expected) in
+        selected
+            .into_iter()
+            .zip([Ok(()), Ok(()), Err(missing), Err(vault_failure)])
+    {
+        let call = calls
+            .iter()
+            .find(|call| call.ip_address == address)
+            .unwrap();
+        assert_eq!(call.planned_root.as_ref(), Some(&expected));
+        assert_eq!(call.sitewide_bmc_password_version, Some(0));
+    }
+    assert_eq!(
+        explorer
+            .endpoint_explorer()
+            .sitewide_bmc_password_loads
+            .load(Ordering::Relaxed),
+        1,
+    );
+    Ok(())
+}
 
 #[sqlx_test]
 async fn background_explorer_keeps_work_lock_between_iterations(

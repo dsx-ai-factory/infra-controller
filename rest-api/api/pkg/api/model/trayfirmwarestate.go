@@ -7,6 +7,8 @@ import (
 	"slices"
 	"time"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
@@ -44,7 +46,8 @@ func (d *APITrayFirmwareState) FromProto(p *flowv1.TrayFirmwareDetails) {
 	d.Operations.FromProto(p.GetOperations())
 }
 
-// APIFirmwareSource retains the reader or expectation source internally, outside the REST response.
+// APIFirmwareSource identifies the hardware reader selected for installed firmware.
+// Selection does not establish that a hardware call was made.
 type APIFirmwareSource string
 
 // APIFirmwareReadError categorizes unavailable evidence without dependency diagnostics.
@@ -56,9 +59,8 @@ type APIFirmwareReadError string
 type APIFirmwareComparisonStatus string
 
 var firmwareSourceNames = map[corev1.ComponentFirmwareSource]APIFirmwareSource{
-	corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_REDFISH:                      "Redfish",
-	corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS:                          "RMS",
-	corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_EFFECTIVE_HOST_CONFIGURATION: "EffectiveHostConfiguration",
+	corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_REDFISH: "Redfish",
+	corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS:     "RMS",
 }
 
 var firmwareReadErrorNames = map[flowv1.FirmwareDetailsReadError]APIFirmwareReadError{
@@ -101,9 +103,9 @@ var firmwareComparisonStatusNames = map[corev1.ComponentFirmwareComparisonStatus
 // APIFirmwareObservation reports one live inventory collection. A member failure
 // stays with that member so it cannot hide firmware returned for healthy peers.
 type APIFirmwareObservation struct {
-	// Source retains the selected reader internally, including after a read failure;
+	// Source identifies the selected reader, including after a read failure;
 	// nil before selection or when the source is unavailable or unrecognized.
-	Source *APIFirmwareSource `json:"-"`
+	Source *APIFirmwareSource `json:"source"`
 	// Observed is NICo's receipt time, or nil without a usable collection time.
 	Observed *time.Time `json:"observed"`
 	// Entries preserves backend order and duplicates; empty when Error is set.
@@ -142,9 +144,6 @@ type APIFirmwareInstalledComponent struct {
 // APIExpectedFirmware reports effective host defaults or RMS comparisons.
 // These expectations are independent of firmware requested by an operation.
 type APIExpectedFirmware struct {
-	// Source retains the expectation origin internally, including
-	// after a read failure; nil before selection or for an unavailable or unknown source.
-	Source *APIFirmwareSource `json:"-"`
 	// Observed is NICo's comparison receipt time; host defaults have none.
 	Observed *time.Time `json:"observed"`
 	// Host is the matched effective host configuration, or nil for comparisons
@@ -259,8 +258,8 @@ func (d *APIFirmwareInstalledComponent) FromProto(p *corev1.ComponentFirmwareIns
 	}
 }
 
-// FromProto preserves which expectation source answered, including source selection
-// before a failure.
+// FromProto preserves effective host defaults or comparison results, keeping
+// unavailable expectations distinct from a successful empty result.
 func (d *APIExpectedFirmware) FromProto(p *flowv1.FirmwareDesiredDetails) {
 	*d = APIExpectedFirmware{Error: cutil.GetPtr[APIFirmwareReadError]("Unsupported")}
 	if p == nil {
@@ -274,11 +273,6 @@ func (d *APIExpectedFirmware) FromProto(p *flowv1.FirmwareDesiredDetails) {
 	value := p.GetValue()
 	if value == nil {
 		return
-	}
-	var source APIFirmwareSource
-	source.FromProto(value.Source)
-	if source != "" {
-		d.Source = &source
 	}
 	switch result := value.Result.(type) {
 	case *corev1.ComponentFirmwareExpected_Host:
@@ -415,7 +409,7 @@ type APIFirmwareAction struct {
 	Unresolved *APIFirmwareUnresolvedReference `json:"unresolved"`
 }
 
-// APIFirmwareCurrentWork describes the controller's saved target and job handles.
+// APIFirmwareCurrentWork describes the controller's saved target, job handle, and start time.
 // A saved job handle does not establish that the backend is executing it.
 type APIFirmwareCurrentWork struct {
 	// Target is the recorded target, or nil when the target kind is unavailable.
@@ -424,8 +418,6 @@ type APIFirmwareCurrentWork struct {
 	JobID *string `json:"jobId"`
 	// Started is the recorded start, or nil without a usable timestamp.
 	Started *time.Time `json:"started"`
-	// PasswordRecoveryJobID retains a separate recovery handle internally; it is not part of the REST response.
-	PasswordRecoveryJobID *string `json:"-"`
 }
 
 // APIFirmwareRequestSource names the saved record supplying request evidence.
@@ -494,8 +486,6 @@ type APIFirmwareJob struct {
 	JobID string `json:"jobId"`
 	// State is `Queued`, `InProgress`, `Verifying`, or `Unknown` for an unrecognized value.
 	State APIFirmwareJobState `json:"state"`
-	// Source retains the reader internally, or nil when absent or unrecognized.
-	Source *APIFirmwareSource `json:"-"`
 	// Observed is NICo's batch reply receipt, not a remote job timestamp.
 	Observed *time.Time `json:"observed"`
 }
@@ -509,8 +499,6 @@ type APIFirmwareUnresolvedReference struct {
 	JobID string `json:"jobId"`
 	// Error explains why the job's state could not be established.
 	Error APIFirmwareReadError `json:"error"`
-	// Source retains the reader internally, or nil when absent or unrecognized.
-	Source *APIFirmwareSource `json:"-"`
 	// Observed is NICo's batch reply receipt, or nil without a usable timestamp.
 	Observed *time.Time `json:"observed"`
 }
@@ -588,21 +576,15 @@ func (d *APIFirmwareOperations) actionsFromProto(p *flowv1.FirmwareActionDetails
 			d.ActionsError.Backend = new(APIFirmwareReadError)
 			d.ActionsError.Backend.FromCoreProto(backend.Error.Code)
 		}
-		var source APIFirmwareSource
-		source.FromProto(backend.Source)
-		var sourcePtr *APIFirmwareSource
-		if source != "" {
-			sourcePtr = &source
-		}
 		observed := detailsTimestamp(backend.ObservedAt)
 		for _, job := range backend.ActiveJobs {
-			entry := &APIFirmwareJob{JobID: job.GetJobId(), Source: sourcePtr, Observed: observed}
+			entry := &APIFirmwareJob{JobID: job.GetJobId(), Observed: observed}
 			entry.Kind.FromProto(job.GetKind())
 			entry.State.FromProto(job.GetState())
 			d.Actions = append(d.Actions, APIFirmwareAction{Kind: "Job", Job: entry})
 		}
 		for _, reference := range backend.UnresolvedReferences {
-			entry := &APIFirmwareUnresolvedReference{JobID: reference.GetJobId(), Source: sourcePtr, Observed: observed}
+			entry := &APIFirmwareUnresolvedReference{JobID: reference.GetJobId(), Observed: observed}
 			entry.Kind.FromProto(reference.GetKind())
 			entry.Error.FromCoreProto(reference.GetError().GetCode())
 			d.Actions = append(d.Actions, APIFirmwareAction{Kind: "Unresolved", Unresolved: entry})
@@ -613,13 +595,13 @@ func (d *APIFirmwareOperations) actionsFromProto(p *flowv1.FirmwareActionDetails
 	}
 }
 
-// FromProto retains recorded handles and times without inferring backend activity.
+// FromProto retains the recorded handle and start time without inferring backend activity.
 func (d *APIFirmwareCurrentWork) FromProto(p *corev1.ComponentCurrentFirmwareWork) {
 	*d = APIFirmwareCurrentWork{}
 	if p == nil {
 		return
 	}
-	d.JobID, d.Started, d.PasswordRecoveryJobID = p.JobId, detailsTimestamp(p.StartedAt), p.PasswordRecoveryJobId
+	d.JobID, d.Started = p.JobId, detailsTimestamp(p.StartedAt)
 	if p.GetTarget().GetTarget() != nil {
 		d.Target = &APIFirmwareActionTarget{}
 		d.Target.FromProto(p.Target)
@@ -766,11 +748,15 @@ type APIFirmwareTask struct {
 	OverrideReadinessCheck bool `json:"overrideReadinessCheck"`
 	// OverrideVersionCheck records a requested version-check bypass; backend support determines its effect.
 	OverrideVersionCheck bool `json:"overrideVersionCheck"`
-	// RequestedWindowStart is the recorded requested window start in Unix seconds; omitted or stored-zero bounds are nil.
-	RequestedWindowStart *int64 `json:"requestedWindowStart"`
-	// RequestedWindowEnd is the recorded requested window end in Unix seconds; omitted or stored-zero bounds are nil.
+	// RequestedWindowStart is the requested window start in UTC, independent of Started.
+	// Nil means no requested bound, recorded seconds of zero, or a time outside
+	// years 0001 through 9999.
+	RequestedWindowStart *time.Time `json:"requestedWindowStart"`
+	// RequestedWindowEnd is the requested window end in UTC, independent of Started.
+	// Nil means no requested bound, recorded seconds of zero, or a time outside
+	// years 0001 through 9999.
 	// The requested window does not establish whether the selected backend enforces it.
-	RequestedWindowEnd *int64 `json:"requestedWindowEnd"`
+	RequestedWindowEnd *time.Time `json:"requestedWindowEnd"`
 	// WaitingContext describes scheduling for `Waiting` tasks; nil for other statuses.
 	WaitingContext *APIFirmwareTaskWaitingContext `json:"waitingContext"`
 }
@@ -828,8 +814,13 @@ func (d *APIFirmwareTask) FromProto(p *flowv1.FirmwareTaskDetails) {
 	}
 	d.Status.FromProto(p.GetStatus())
 	d.Operation.FromProto(p.GetOperation())
-	if p != nil {
-		d.RequestedWindowStart, d.RequestedWindowEnd = p.StartTime, p.EndTime
+	// Stored zero means no requested bound, not the Unix epoch. Keep converted
+	// dates within the supported range of years 0001 through 9999.
+	if p.GetStartTime() != 0 {
+		d.RequestedWindowStart = detailsTimestamp(&timestamppb.Timestamp{Seconds: p.GetStartTime()})
+	}
+	if p.GetEndTime() != 0 {
+		d.RequestedWindowEnd = detailsTimestamp(&timestamppb.Timestamp{Seconds: p.GetEndTime()})
 	}
 	if p.GetRequestedTargets().GetSelection() != nil {
 		d.RequestedTargets = &APIFirmwareRequestedTargets{}

@@ -17,6 +17,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/secret"
+	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
@@ -226,4 +227,8 @@ func TestFlowServerImpl_UpgradeFirmwareDeviceCredentials(t *testing.T) {
 
 		})
 	}
+}
+
+func (*firmwareTaskManager) PreviewTask(context.Context, *operation.Request) ([]taskmanager.TaskPreview, error) {
+	return nil, nil
 }

@@ -25,6 +25,8 @@ var _ MappedNullable = &FirmwareObservation{}
 
 // FirmwareObservation Live firmware inventory. Individual member failures remain alongside healthy members. Reported versions do not establish active or staged image choice, or update completion.
 type FirmwareObservation struct {
+	// Selected hardware reader, including when preparation or collection fails. Null before reader selection or when the source is unavailable or unrecognized.
+	Source NullableFirmwareSource `json:"source"`
 	// NICo receipt time, not device time. Null without a collection or a valid receipt timestamp.
 	Observed NullableTime `json:"observed"`
 	// Members in backend order, including duplicates and failed members. An empty list with a null error is an available empty inventory. Always empty when the collection error is set.
@@ -39,8 +41,9 @@ type _FirmwareObservation FirmwareObservation
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewFirmwareObservation(observed NullableTime, entries []FirmwareInventoryEntry, error_ NullableFirmwareReadError) *FirmwareObservation {
+func NewFirmwareObservation(source NullableFirmwareSource, observed NullableTime, entries []FirmwareInventoryEntry, error_ NullableFirmwareReadError) *FirmwareObservation {
 	this := FirmwareObservation{}
+	this.Source = source
 	this.Observed = observed
 	this.Entries = entries
 	this.Error = error_
@@ -53,6 +56,32 @@ func NewFirmwareObservation(observed NullableTime, entries []FirmwareInventoryEn
 func NewFirmwareObservationWithDefaults() *FirmwareObservation {
 	this := FirmwareObservation{}
 	return &this
+}
+
+// GetSource returns the Source field value
+// If the value is explicit nil, the zero value for FirmwareSource will be returned
+func (o *FirmwareObservation) GetSource() FirmwareSource {
+	if o == nil || o.Source.Get() == nil {
+		var ret FirmwareSource
+		return ret
+	}
+
+	return *o.Source.Get()
+}
+
+// GetSourceOk returns a tuple with the Source field value
+// and a boolean to check if the value has been set.
+// NOTE: If the value is an explicit nil, `nil, true` will be returned
+func (o *FirmwareObservation) GetSourceOk() (*FirmwareSource, bool) {
+	if o == nil {
+		return nil, false
+	}
+	return o.Source.Get(), o.Source.IsSet()
+}
+
+// SetSource sets field value
+func (o *FirmwareObservation) SetSource(v FirmwareSource) {
+	o.Source.Set(&v)
 }
 
 // GetObserved returns the Observed field value
@@ -141,6 +170,7 @@ func (o FirmwareObservation) MarshalJSON() ([]byte, error) {
 
 func (o FirmwareObservation) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
+	toSerialize["source"] = o.Source.Get()
 	toSerialize["observed"] = o.Observed.Get()
 	toSerialize["entries"] = o.Entries
 	toSerialize["error"] = o.Error.Get()
@@ -180,6 +210,9 @@ func (o *FirmwareObservation) decodeOneOfVariant(data []byte, strict bool) error
 		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
 			return fmt.Errorf("no value given for required property %v", requiredProperty)
 		}
+	}
+	if _, exists := allProperties["source"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "source")
 	}
 	if _, exists := allProperties["observed"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "observed")

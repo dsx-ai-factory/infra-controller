@@ -29,7 +29,7 @@ use model::rack_type::RackCapabilityType;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Row};
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 /// A stored firmware baseline.
@@ -358,14 +358,31 @@ fn devices_in_racks(racks: &str) -> String {
 ///   report the scope covers, and assignments for the same model on a vendor
 ///   whose BMC reports match this one (`LenovoAMI` for `Lenovo`);
 /// - device: none.
-pub async fn overriding_assignments<DB>(
+///
+/// Each query borrows the caller's reader. Only vendor/model scopes consult
+/// BMC data. This function does not start a transaction; whether successive
+/// queries share a snapshot depends on the handle and its transaction isolation.
+///
+/// A helper that selects compute overrides can forward its [`AsDbReader`] directly:
+///
+/// ```rust,no_run
+/// use db::db_read::AsDbReader;
+/// use db::firmware_baseline::{FirmwareBaselineAssignment, overriding_assignments};
+/// use model::firmware_baseline::FirmwareBaselineScope;
+/// use model::rack_type::RackCapabilityType;
+///
+/// async fn compute_overrides(
+///     db: &mut impl AsDbReader,
+///     scope: &FirmwareBaselineScope,
+/// ) -> db::DatabaseResult<Vec<FirmwareBaselineAssignment>> {
+///     overriding_assignments(db, scope, &[RackCapabilityType::Compute]).await
+/// }
+/// ```
+pub async fn overriding_assignments<DB: AsDbReader>(
     db: &mut DB,
     scope: &FirmwareBaselineScope,
     device_types: &[RackCapabilityType],
-) -> DatabaseResult<Vec<FirmwareBaselineAssignment>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<FirmwareBaselineAssignment>> {
     const PROFILE_RACKS: &str =
         "SELECT id FROM racks WHERE rack_profile_id = $2 AND deleted IS NULL";
     let condition = match scope {
@@ -397,7 +414,7 @@ where
         .bind(columns.rack_id)
         .bind(columns.vendor)
         .bind(columns.model)
-        .fetch_all(&mut *db)
+        .fetch_all(db.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(&query, e))?;
     match scope {
@@ -411,14 +428,11 @@ where
 /// The `assignments` the vendor-model `scope` covers the BMC reports of: the
 /// vendor-model assignments whose vendor and model it covers, and the machine
 /// assignments whose machine's BMC report it covers.
-async fn covered_by_bmc_report<DB>(
+async fn covered_by_bmc_report<DB: AsDbReader>(
     db: &mut DB,
     scope: &FirmwareBaselineScope,
     assignments: Vec<FirmwareBaselineAssignment>,
-) -> DatabaseResult<Vec<FirmwareBaselineAssignment>>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<Vec<FirmwareBaselineAssignment>> {
     let machine_id = |assignment: &FirmwareBaselineAssignment| match assignment.scope {
         FirmwareBaselineScope::Device(DeviceId::Machine(id)) => Some(id),
         _ => None,
@@ -428,15 +442,18 @@ where
     let bmc_ips: HashMap<MachineId, IpAddr> = if machine_ids.is_empty() {
         HashMap::new()
     } else {
-        crate::machine_topology::find_machine_bmc_pairs_by_machine_id(&mut *db, machine_ids)
-            .await?
-            .into_iter()
-            .filter_map(|(id, ip)| Some((id, ip?.parse().ok()?)))
-            .collect()
+        crate::machine_topology::find_machine_bmc_pairs_by_machine_id(
+            db.as_db_reader(),
+            machine_ids,
+        )
+        .await?
+        .into_iter()
+        .filter_map(|(id, ip)| Some((id, ip?.parse().ok()?)))
+        .collect()
     };
     let ips: Vec<IpAddr> = bmc_ips.values().copied().collect();
     let covered_ips: HashSet<IpAddr> =
-        crate::explored_endpoints::lookup_vendor_and_model_by_ips(db, &ips)
+        crate::explored_endpoints::lookup_vendor_and_model_by_ips(db.as_db_reader(), &ips)
             .await?
             .into_iter()
             .filter(|endpoint| {
@@ -511,6 +528,57 @@ mod tests {
             changed.unwrap_err().to_string(),
             "firmware baseline already exists: DGXGB200_DGX-2.0.00-build52"
         );
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn vendor_overrides_read_uncommitted_assignment_and_bmc(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut txn = pool.txn_begin().await?;
+        let host: super::MachineId =
+            "fm100hseddco33hvlofuqvg543p6p9aj60g76q5cq491g9m9tgtf2dk0530".parse()?;
+        sqlx::query("INSERT INTO machines (id, dpf) VALUES ($1, '{}')")
+            .bind(host)
+            .execute(txn.as_mut())
+            .await?;
+        let segment: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO network_segments (name, version) VALUES ('bmc', 'V1-T0') RETURNING id",
+        )
+        .fetch_one(txn.as_mut())
+        .await?;
+        let interface: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO machine_interfaces
+                 (machine_id, segment_id, mac_address, primary_interface, hostname, association_type, interface_type)
+             VALUES ($1, $2, '02:00:00:00:00:54', false, 'host-bmc', 'Machine', 'Bmc') RETURNING id",
+        ).bind(host).bind(segment).fetch_one(txn.as_mut()).await?;
+        sqlx::query("INSERT INTO machine_interface_addresses (interface_id, address) VALUES ($1, '192.0.2.54')")
+            .bind(interface).execute(txn.as_mut()).await?;
+        sqlx::query(
+            r#"INSERT INTO explored_endpoints (address, exploration_report, version)
+               VALUES ('192.0.2.54', '{"Vendor":"Nvidia","Model":"DGX"}', 'V1-T0')"#,
+        )
+        .execute(txn.as_mut())
+        .await?;
+        let baseline = super::insert(&mut txn, baseline("DGX-2.0.00-build52", "a", "{}")).await?;
+        let compute = RackCapabilityType::Compute;
+        let assigned = super::assign(
+            &mut txn,
+            &FirmwareBaselineScope::Device(DeviceId::Machine(host)),
+            &compute,
+            &baseline.id,
+        )
+        .await?;
+        let vendor_model = FirmwareBaselineScope::VendorModel {
+            vendor: "Nvidia".into(),
+            model: "DGX".into(),
+        };
+        // A separate connection cannot see the assignment, its BMC address, or its report.
+        assert_eq!(
+            super::overriding_assignments(&mut txn, &vendor_model, &[compute]).await?,
+            [assigned]
+        );
+        txn.rollback().await?;
         Ok(())
     }
 
