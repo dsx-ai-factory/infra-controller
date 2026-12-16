@@ -28,7 +28,7 @@ use model::rack_type::{
     RackCapabilitiesSet, RackCapabilitySwitch, RackHardwareTopology, RackProductFamily,
     RackProfile, RackProfileConfig,
 };
-use model::site_explorer::{NvosPasswordRotationState, PreingestionState};
+use model::site_explorer::{NvosPasswordRotationState, PreingestionState, UpgradeFirmwareWait};
 use model::switch::{NewSwitch, SwitchConfig};
 use rpc::forge::DhcpDiscovery;
 
@@ -527,12 +527,12 @@ async fn rotates_factory_password_before_firmware_and_resumes_job(pool: PgPool) 
     assert!(
         matches!(
             &state,
-            PreingestionState::UpgradeFirmwareWait {
+            PreingestionState::UpgradeFirmwareWait(UpgradeFirmwareWait {
                 task_id,
                 final_version,
                 upgrade_type: FirmwareComponentType::Bmc,
                 ..
-            } if task_id == "0" && final_version == "6.00.30.00"
+            }) if task_id == "0" && final_version == "6.00.30.00"
         ),
         "expected the BMC firmware job after NVOS rotation, got {state:?}"
     );
