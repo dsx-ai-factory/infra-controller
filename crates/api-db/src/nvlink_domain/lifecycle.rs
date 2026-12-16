@@ -5,14 +5,17 @@
 
 //! Persistence shared by Domain ingestion and maintenance handlers.
 
+use std::collections::BTreeMap;
+
 use carbide_uuid::nvlink::NvLinkDomainId;
-use carbide_uuid::rack::RackGroupId;
+use carbide_uuid::rack::{RackGroupId, RackId};
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::nvlink_domain::{
     NvLinkDomain, NvLinkDomainConfig, NvLinkDomainMember, NvLinkDomainSnapshot, NvLinkDomainState,
 };
+use model::rack::{FirmwareUpgradeJob, NvosUpdateJob};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 
@@ -31,6 +34,8 @@ struct ControllerRow {
     controller_state_version: ConfigVersion,
     controller_state_outcome: Option<Json<PersistentStateHandlerOutcome>>,
     deleted: Option<DateTime<Utc>>,
+    firmware_upgrade_jobs: Option<Json<BTreeMap<RackId, FirmwareUpgradeJob>>>,
+    nvos_update_jobs: Option<Json<BTreeMap<RackId, NvosUpdateJob>>>,
 }
 
 /// Create a controller-owned Domain and initial history in the caller's transaction.
@@ -159,6 +164,7 @@ pub async fn find_snapshot(
 ) -> DatabaseResult<Option<NvLinkDomainSnapshot>> {
     let query = "SELECT d.id, d.rack_group_id, d.name, d.config, d.version,
         d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted,
+        d.firmware_upgrade_jobs, d.nvos_update_jobs,
         COALESCE((SELECT jsonb_agg(jsonb_build_object('rack_index', m.rack_index,
         'slot_index', m.slot_index, 'component_type', m.component_type)
         ORDER BY m.rack_index, m.slot_index, m.component_type)
@@ -181,6 +187,11 @@ pub async fn find_snapshot(
         controller_state: Versioned::new(row.controller_state.0, row.controller_state_version),
         controller_state_outcome: row.controller_state_outcome.map(|outcome| outcome.0),
         deleted: row.deleted,
+        firmware_upgrade_jobs: row
+            .firmware_upgrade_jobs
+            .map(|jobs| jobs.0)
+            .unwrap_or_default(),
+        nvos_update_jobs: row.nvos_update_jobs.map(|jobs| jobs.0).unwrap_or_default(),
     }))
 }
 
@@ -244,6 +255,49 @@ pub async fn update_controller_state_outcome(
     let result = sqlx::query(query)
         .bind(id)
         .bind(Json(outcome))
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if result.rows_affected() != 1 {
+        return Err(DatabaseError::NotFoundError {
+            kind: "nvlink_domain",
+            id: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Replace the Domain's per-rack firmware jobs in the caller's transaction.
+/// An empty map clears them.
+pub async fn update_firmware_upgrade_jobs(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    jobs: &BTreeMap<RackId, FirmwareUpgradeJob>,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET firmware_upgrade_jobs=$2 WHERE id=$1";
+    update_jobs(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
+}
+
+/// Replace the Domain's per-rack NVOS jobs in the caller's transaction.
+/// An empty map clears them.
+pub async fn update_nvos_update_jobs(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    jobs: &BTreeMap<RackId, NvosUpdateJob>,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET nvos_update_jobs=$2 WHERE id=$1";
+    update_jobs(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
+}
+
+async fn update_jobs<T: serde::Serialize + Send + Sync>(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    query: &'static str,
+    jobs: Option<Json<T>>,
+) -> DatabaseResult<()> {
+    let result = sqlx::query(query)
+        .bind(id)
+        .bind(jobs)
         .execute(txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;

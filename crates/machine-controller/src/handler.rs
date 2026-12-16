@@ -100,6 +100,7 @@ use model::machine::{
 };
 use model::machine_boot_interface::MachineBootInterfaceTarget;
 use model::machine_update_module::AutomaticFirmwareUpdateReference;
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_manager::PowerHandlingOutcome;
 use model::predicted_machine_interface::PredictedMachineInterface;
 use model::resource_pool::common::CommonPools;
@@ -5332,7 +5333,7 @@ fn is_rack_level_reprovisioning(state: &ManagedHostStateSnapshot) -> bool {
         .host_snapshot
         .host_reprovision_requested
         .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
+        .is_some_and(|req| is_rack_firmware_initiator(&req.initiator))
 }
 
 /// This function waits for DPU to finish discovery and reboots it.

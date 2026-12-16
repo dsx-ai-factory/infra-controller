@@ -147,7 +147,16 @@ async fn expected_domain_api_lifecycle(pool: sqlx::PgPool) {
             &env.api.instrumentation,
         )
         .processor_id("domain-api-test".into())
-        .services(Arc::new(NvLinkDomainStateHandlerServices { db_pool: pool }))
+        .services(Arc::new(NvLinkDomainStateHandlerServices {
+            db_pool: pool,
+            rack_profiles: Default::default(),
+            firmware_object_fetcher: Arc::new(reqwest::Client::new()),
+            credential_manager: env.test_credential_manager.clone(),
+            rack_firmware_update_manager: None,
+            nvos_update_manager: None,
+            component_manager: None,
+            switch_mtls_services: Vec::new(),
+        }))
         .state_handler(Arc::new(NvLinkDomainStateHandler))
         .build_for_manual_iterations(CancellationToken::new())
         .unwrap();

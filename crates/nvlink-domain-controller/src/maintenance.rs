@@ -7,10 +7,14 @@ use carbide_uuid::machine::HostMachineId;
 use db::db_read::DbReader;
 use db::nvlink_domain::members::{self, NvLinkDomainTray};
 use model::machine::MachineMaintenanceOperation;
-use model::nvlink_domain::{NvLinkDomainMemberType, NvLinkDomainSnapshot, NvLinkDomainState};
+use model::nvlink_domain::{
+    NvLinkDomainMemberType, NvLinkDomainSnapshot, NvLinkDomainState,
+    nvlink_domain_maintenance_initiator,
+};
 use model::power_manager::PowerState;
 use model::rack::{
-    ConfigureNmxClusterState, MaintenanceActivity, RackMaintenanceState, RackPowerState,
+    ConfigureNmxClusterState, MaintenanceActivity, MaintenanceScope, NvosUpdateState,
+    RackMaintenanceState, RackPowerState,
 };
 use sqlx::PgConnection;
 use state_controller::state_handler::{
@@ -102,7 +106,7 @@ async fn request_compute_host_restarts(
     // A failed claim must roll back earlier claims while the outer transaction
     // still persists the wait outcome. Successful claims commit with the saved batch.
     let mut claims = db::Transaction::begin_inner(txn).await?;
-    let initiator = format!("nvlink-domain-{}", domain.id);
+    let initiator = nvlink_domain_maintenance_initiator(&domain.id);
     for machine_id in &machine_ids {
         if !db::machine::try_set_machine_maintenance_requested(
             claims.as_mut(),
@@ -145,7 +149,7 @@ async fn wait_for_compute_host_restarts(
         ));
     }
 
-    let initiator = format!("nvlink-domain-{}", state.domain.id);
+    let initiator = nvlink_domain_maintenance_initiator(&state.domain.id);
     for machine in &machines {
         if let Some(request) = &machine.machine_maintenance_requested
             && (request.initiator != initiator
@@ -176,21 +180,56 @@ async fn wait_for_compute_host_restarts(
         )));
     }
 
-    let scope = state
-        .config
-        .maintenance_requested
-        .clone()
-        .unwrap_or_default();
-    let next = if scope.should_run(&MaintenanceActivity::ConfigureNmxCluster) {
-        RackMaintenanceState::ConfigureNmxCluster {
-            configure_nmx_cluster: ConfigureNmxClusterState::Start,
-        }
-    } else {
-        RackMaintenanceState::Completed
-    };
+    let next = next_state_after_power(&domain_scope(state));
     Ok(StateHandlerOutcome::transition(
         NvLinkDomainState::Maintenance {
             maintenance_state: next,
         },
     ))
+}
+
+/// The requested maintenance scope; bringup without a request selects every
+/// non-power activity.
+pub(crate) fn domain_scope(state: &NvLinkDomainSnapshot) -> MaintenanceScope {
+    state
+        .config
+        .maintenance_requested
+        .clone()
+        .unwrap_or_default()
+}
+
+/// Next selected activity after firmware upgrade.
+pub(crate) fn next_state_after_firmware(scope: &MaintenanceScope) -> RackMaintenanceState {
+    if scope.should_run(&MaintenanceActivity::NvosUpdate {
+        config_json: String::new(),
+    }) {
+        RackMaintenanceState::NVOSUpdate {
+            nvos_update: NvosUpdateState::Start,
+        }
+    } else {
+        next_state_after_nvos(scope)
+    }
+}
+
+/// Next selected activity after NVOS update.
+pub(crate) fn next_state_after_nvos(scope: &MaintenanceScope) -> RackMaintenanceState {
+    if scope.should_run(&MaintenanceActivity::PowerSequence) {
+        RackMaintenanceState::PowerSequence {
+            rack_power: RackPowerState::PowerReset,
+            restart_machine_ids: None,
+        }
+    } else {
+        next_state_after_power(scope)
+    }
+}
+
+/// Next selected activity after the compute power reset.
+pub(crate) fn next_state_after_power(scope: &MaintenanceScope) -> RackMaintenanceState {
+    if scope.should_run(&MaintenanceActivity::ConfigureNmxCluster) {
+        RackMaintenanceState::ConfigureNmxCluster {
+            configure_nmx_cluster: ConfigureNmxClusterState::Start,
+        }
+    } else {
+        RackMaintenanceState::Completed
+    }
 }

@@ -20,7 +20,36 @@ use crate::{
     NvLinkDomainStateControllerIO, NvLinkDomainStateHandler, NvLinkDomainStateHandlerServices,
 };
 
+mod firmware;
+mod nmx;
 mod power_sequence;
+
+/// Fetcher for tests whose rack profiles select no firmware object.
+#[derive(Debug)]
+pub(crate) struct NoFirmwareObject;
+
+#[async_trait::async_trait]
+impl carbide_rack_controller::firmware_object::FirmwareObjectFetcher for NoFirmwareObject {
+    async fn fetch(&self, url: &str, _timeout: std::time::Duration) -> Result<String, String> {
+        Err(format!("no firmware object is served at {url}"))
+    }
+}
+
+/// Services with no firmware source or backend configured.
+pub(crate) fn test_services(db_pool: sqlx::PgPool) -> NvLinkDomainStateHandlerServices {
+    NvLinkDomainStateHandlerServices {
+        db_pool,
+        rack_profiles: Default::default(),
+        firmware_object_fetcher: Arc::new(NoFirmwareObject),
+        credential_manager: Arc::new(
+            carbide_secrets::test_support::credentials::TestCredentialManager::default(),
+        ),
+        rack_firmware_update_manager: None,
+        nvos_update_manager: None,
+        component_manager: None,
+        switch_mtls_services: Vec::new(),
+    }
+}
 
 #[carbide_macros::sqlx_test]
 async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
@@ -112,6 +141,14 @@ async fn controller(
     pool: &sqlx::PgPool,
     tasks: &mut JoinSet<()>,
 ) -> StateController<NvLinkDomainStateControllerIO> {
+    controller_with_services(pool, tasks, test_services(pool.clone())).await
+}
+
+pub(crate) async fn controller_with_services(
+    pool: &sqlx::PgPool,
+    tasks: &mut JoinSet<()>,
+    services: NvLinkDomainStateHandlerServices,
+) -> StateController<NvLinkDomainStateControllerIO> {
     let lock_manager = db::work_lock_manager::start(
         tasks,
         pool.clone(),
@@ -127,9 +164,7 @@ async fn controller(
             &carbide_instrument::Instrumentation::noop(),
         )
         .processor_id("domain-controller-test".to_string())
-        .services(Arc::new(NvLinkDomainStateHandlerServices {
-            db_pool: pool.clone(),
-        }))
+        .services(Arc::new(services))
         .state_handler(Arc::new(NvLinkDomainStateHandler))
         .build_for_manual_iterations(CancellationToken::new())
         .unwrap()
@@ -256,21 +291,21 @@ async fn discovery_resumes_and_gates_only_declared_members(pool: sqlx::PgPool) {
     assert_eq!(configured.domain.members, domain.members);
     assert_eq!(configured.config.value, discovering.config.value);
     assert_eq!(configured.config.version, discovering.config.version);
+    // The member rack has no profile, so it has no firmware source to apply.
     controller.run_single_iteration().await;
-    let repeated = lifecycle::find_snapshot(&pool, &domain.id)
+    let skipped = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        repeated.controller_state.value,
-        configured.controller_state.value
+        skipped.controller_state.value,
+        NvLinkDomainState::Maintenance {
+            maintenance_state: model::rack::RackMaintenanceState::NVOSUpdate {
+                nvos_update: model::rack::NvosUpdateState::Start,
+            },
+        }
     );
-    assert_eq!(
-        repeated.controller_state.version,
-        configured.controller_state.version
-    );
-    assert!(matches!(repeated.controller_state_outcome,
-        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason == "waiting for domain maintenance"));
+    assert!(skipped.firmware_upgrade_jobs.is_empty());
 
     let mut txn = pool.txn_begin().await.unwrap();
     nvlink_domain::delete(&mut txn, &domain.id).await.unwrap();

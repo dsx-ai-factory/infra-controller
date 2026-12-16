@@ -21,6 +21,7 @@ use carbide_uuid::power_shelf::PowerShelfId;
 use db::{
     ObjectColumnFilter, TransactionVending as _, power_shelf as db_power_shelf, rack as db_rack,
 };
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_shelf::{
     PowerShelf, PowerShelfControllerState, PowerShelfReprovisionRequest, ReProvisioningState,
 };
@@ -35,7 +36,7 @@ fn is_rack_level_reprovisioning(state: &PowerShelf) -> bool {
     state
         .power_shelf_reprovisioning_requested
         .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
+        .is_some_and(|req| is_rack_firmware_initiator(&req.initiator))
 }
 
 fn should_run(activities: &[MaintenanceActivity], activity: &MaintenanceActivity) -> bool {

@@ -5,12 +5,12 @@
 
 //! Administrator-owned declarations, independent of NMX-C observed domain identities.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
 use carbide_uuid::nvlink::NvLinkDomainId;
-use carbide_uuid::rack::RackGroupId;
+use carbide_uuid::rack::{RackGroupId, RackId};
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,9 @@ use sqlx::FromRow;
 use crate::controller_outcome::PersistentStateHandlerOutcome;
 use crate::expected_rack_group::ExpectedRackGroup;
 // These Rack subtypes also define persisted Domain JSON; preserve its decoding compatibility.
-use crate::rack::{MaintenanceScope, RackMaintenanceState, RackValidationState};
+use crate::rack::{
+    FirmwareUpgradeJob, MaintenanceScope, NvosUpdateJob, RackMaintenanceState, RackValidationState,
+};
 use crate::rack_type::RackCapabilityType;
 
 /// An immutable declaration of compute and NVSwitch tray membership.
@@ -244,6 +246,25 @@ pub struct NvLinkDomainSnapshot {
     pub controller_state_outcome: Option<PersistentStateHandlerOutcome>,
     /// Deletion intent; positions remain reserved until teardown completes.
     pub deleted: Option<DateTime<Utc>>,
+    /// Backend firmware jobs of the current maintenance, keyed by member rack.
+    pub firmware_upgrade_jobs: BTreeMap<RackId, FirmwareUpgradeJob>,
+    /// Backend NVOS jobs of the current maintenance, keyed by member rack.
+    pub nvos_update_jobs: BTreeMap<RackId, NvosUpdateJob>,
+}
+
+/// Initiator recorded on device requests submitted by Domain maintenance.
+pub fn nvlink_domain_maintenance_initiator(domain_id: &NvLinkDomainId) -> String {
+    format!("{NVLINK_DOMAIN_MAINTENANCE_INITIATOR_PREFIX}{domain_id}")
+}
+
+const RACK_MAINTENANCE_INITIATOR_PREFIX: &str = "rack-";
+const NVLINK_DOMAIN_MAINTENANCE_INITIATOR_PREFIX: &str = "nvlink-domain-";
+
+/// Returns true when a device request belongs to Rack or Domain maintenance,
+/// whose firmware runs through the rack firmware backend.
+pub fn is_rack_firmware_initiator(initiator: &str) -> bool {
+    initiator.starts_with(RACK_MAINTENANCE_INITIATOR_PREFIX)
+        || initiator.starts_with(NVLINK_DOMAIN_MAINTENANCE_INITIATOR_PREFIX)
 }
 
 #[cfg(test)]

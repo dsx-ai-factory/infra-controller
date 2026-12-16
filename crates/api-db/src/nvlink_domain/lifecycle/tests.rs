@@ -217,3 +217,83 @@ async fn rejected_creation_rolls_back_state_and_history(pool: sqlx::PgPool) {
         .unwrap();
     assert_eq!(history_count, 0);
 }
+
+#[crate::sqlx_test]
+async fn maintenance_jobs_round_trip_without_invalidating_the_iteration(pool: sqlx::PgPool) {
+    use model::rack::{FirmwareUpgradeJob, NvosUpdateJob};
+
+    let domain = declaration(&pool).await;
+    let mut txn = pool.txn_begin().await.unwrap();
+    create(&mut txn, &domain).await.unwrap();
+    txn.commit().await.unwrap();
+    let snapshot = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
+    assert!(snapshot.firmware_upgrade_jobs.is_empty());
+    assert!(snapshot.nvos_update_jobs.is_empty());
+
+    let firmware = BTreeMap::from([
+        (
+            RackId::new("r1"),
+            FirmwareUpgradeJob {
+                job_id: Some("fw-1".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            RackId::new("r2"),
+            FirmwareUpgradeJob {
+                job_id: Some("fw-2".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let nvos = BTreeMap::from([(
+        RackId::new("r1"),
+        NvosUpdateJob {
+            job_id: Some("nvos-1".into()),
+            ..Default::default()
+        },
+    )]);
+    let mut txn = pool.txn_begin().await.unwrap();
+    update_firmware_upgrade_jobs(&mut txn, &domain.id, &firmware)
+        .await
+        .unwrap();
+    update_nvos_update_jobs(&mut txn, &domain.id, &nvos)
+        .await
+        .unwrap();
+    // Job writes happen inside a handler iteration and must not invalidate its snapshot lock.
+    assert_eq!(
+        lock_snapshot(&mut txn, &snapshot).await.unwrap(),
+        ConditionalWrite::Applied(())
+    );
+    txn.commit().await.unwrap();
+
+    let reloaded = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
+    let job_ids = |jobs: &BTreeMap<RackId, FirmwareUpgradeJob>| {
+        jobs.iter()
+            .map(|(rack, job)| (rack.clone(), job.job_id.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(job_ids(&reloaded.firmware_upgrade_jobs), job_ids(&firmware));
+    assert_eq!(
+        reloaded.nvos_update_jobs[&RackId::new("r1")]
+            .job_id
+            .as_deref(),
+        Some("nvos-1")
+    );
+
+    let mut txn = pool.txn_begin().await.unwrap();
+    update_firmware_upgrade_jobs(&mut txn, &domain.id, &BTreeMap::new())
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let stored: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT firmware_upgrade_jobs FROM nvlink_domains WHERE id=$1")
+            .bind(&domain.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    let cleared = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
+    assert!(cleared.firmware_upgrade_jobs.is_empty());
+    assert_eq!(cleared.nvos_update_jobs.len(), 1);
+}

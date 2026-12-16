@@ -6,6 +6,7 @@
 use carbide_uuid::nvlink::NvLinkDomainId;
 use db::TransactionVending as _;
 use model::nvlink_domain::{NvLinkDomainSnapshot, NvLinkDomainState};
+use model::rack::RackMaintenanceState;
 use sqlx::PgConnection;
 use state_controller::CheckApplied;
 use state_controller::state_handler::{
@@ -17,7 +18,10 @@ use crate::created::handle_created;
 use crate::deleting::handle_deleting;
 use crate::discovering::handle_discovering;
 use crate::error_state::handle_error;
+use crate::firmware::handle_firmware_upgrade;
 use crate::maintenance::handle_maintenance;
+use crate::nmx::handle_configure_nmx_cluster;
+use crate::nvos::handle_nvos_update;
 use crate::ready::handle_ready;
 use crate::validating::handle_validating;
 
@@ -68,6 +72,24 @@ impl StateHandler for NvLinkDomainStateHandler {
         controller_state: &NvLinkDomainState,
         ctx: &mut StateHandlerContext<Self::ContextObjects>,
     ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
+        // Firmware, NVOS and NMX-C steps call the backend, which must not run
+        // while the Domain row is locked; they lock the row before persisting.
+        if state.deleted.is_none()
+            && let NvLinkDomainState::Maintenance { maintenance_state } = controller_state
+        {
+            match maintenance_state {
+                RackMaintenanceState::FirmwareUpgrade {
+                    rack_firmware_upgrade,
+                } => return handle_firmware_upgrade(state, rack_firmware_upgrade, ctx).await,
+                RackMaintenanceState::NVOSUpdate { nvos_update } => {
+                    return handle_nvos_update(state, nvos_update, ctx).await;
+                }
+                RackMaintenanceState::ConfigureNmxCluster {
+                    configure_nmx_cluster,
+                } => return handle_configure_nmx_cluster(state, configure_nmx_cluster, ctx).await,
+                _ => {}
+            }
+        }
         let mut txn = ctx.services.db_pool.txn_begin().await?;
         db::nvlink_domain::lifecycle::lock_snapshot(&mut txn, state)
             .await?

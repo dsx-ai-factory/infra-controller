@@ -19,6 +19,7 @@
 
 use carbide_uuid::switch::SwitchId;
 use db::{ObjectColumnFilter, TransactionVending as _, rack as db_rack, switch as db_switch};
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::rack::{MaintenanceActivity, RackState};
 use model::switch::{ReProvisioningState, Switch, SwitchControllerState, SwitchReprovisionRequest};
 use state_controller::state_handler::{
@@ -33,7 +34,7 @@ fn is_rack_level_reprovisioning(state: &Switch) -> bool {
     state
         .switch_reprovisioning_requested
         .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
+        .is_some_and(|req| is_rack_firmware_initiator(&req.initiator))
 }
 
 fn should_run(activities: &[MaintenanceActivity], activity: &MaintenanceActivity) -> bool {
