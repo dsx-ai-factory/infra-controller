@@ -18,7 +18,8 @@ import (
 	"fmt"
 )
 
-// NetworkSegmentType Type of a Network Segment
+// NetworkSegmentType Type of a Network Segment. `Unknown` is a type this API version does not
+// recognize.
 type NetworkSegmentType string
 
 // List of NetworkSegmentType
@@ -27,6 +28,7 @@ const (
 	NETWORKSEGMENTTYPE_ADMIN       NetworkSegmentType = "Admin"
 	NETWORKSEGMENTTYPE_UNDERLAY    NetworkSegmentType = "Underlay"
 	NETWORKSEGMENTTYPE_HOST_INBAND NetworkSegmentType = "HostInband"
+	NETWORKSEGMENTTYPE_UNKNOWN     NetworkSegmentType = "Unknown"
 )
 
 // All allowed values of NetworkSegmentType enum
@@ -35,6 +37,7 @@ var AllowedNetworkSegmentTypeEnumValues = []NetworkSegmentType{
 	"Admin",
 	"Underlay",
 	"HostInband",
+	"Unknown",
 }
 
 func (v *NetworkSegmentType) UnmarshalJSON(src []byte) error {

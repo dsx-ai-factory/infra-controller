@@ -211,7 +211,7 @@ type ApiGetAllNetworkSegmentRequest struct {
 	ApiService *NetworkSegmentAPIService
 	siteId     *string
 	org        string
-	type_      *NetworkSegmentType
+	type_      *string
 	pageNumber *int32
 	pageSize   *int32
 	orderBy    *string
@@ -224,7 +224,7 @@ func (r ApiGetAllNetworkSegmentRequest) SiteId(siteId string) ApiGetAllNetworkSe
 }
 
 // Only return segments of this type. Omit to return all segments in the Site.
-func (r ApiGetAllNetworkSegmentRequest) Type_(type_ NetworkSegmentType) ApiGetAllNetworkSegmentRequest {
+func (r ApiGetAllNetworkSegmentRequest) Type_(type_ string) ApiGetAllNetworkSegmentRequest {
 	r.type_ = &type_
 	return r
 }

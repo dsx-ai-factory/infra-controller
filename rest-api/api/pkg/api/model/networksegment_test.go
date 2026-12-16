@@ -27,6 +27,7 @@ func TestAPINetworkSegmentGetAllRequest_Validate(t *testing.T) {
 		{"invalid site", APINetworkSegmentGetAllRequest{SiteID: "not-a-uuid"}, true},
 		{"empty type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentType(""))}, true},
 		{"unknown type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentType("Bogus"))}, true},
+		{"response-only Unknown type", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentTypeUnknown)}, true},
 		{"wrong type case", APINetworkSegmentGetAllRequest{SiteID: siteID, Type: cutil.GetPtr(APINetworkSegmentType("hostinband"))}, true},
 	}
 	for _, tt := range tests {
@@ -67,7 +68,7 @@ func TestAPINetworkSegmentType_FromProto(t *testing.T) {
 		{"admin", corev1.NetworkSegmentType_ADMIN, APINetworkSegmentTypeAdmin},
 		{"underlay", corev1.NetworkSegmentType_UNDERLAY, APINetworkSegmentTypeUnderlay},
 		{"host inband", corev1.NetworkSegmentType_HOST_INBAND, APINetworkSegmentTypeHostInband},
-		{"unknown", corev1.NetworkSegmentType(99), ""},
+		{"unknown", corev1.NetworkSegmentType(99), APINetworkSegmentTypeUnknown},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -107,7 +108,7 @@ func TestAPINetworkSegmentStatus_FromProto(t *testing.T) {
 	t.Run("unknown", func(t *testing.T) {
 		got := APINetworkSegmentStatusReady
 		got.FromProto(corev1.TenantState(99))
-		assert.Equal(t, APINetworkSegmentStatus(""), got)
+		assert.Equal(t, APINetworkSegmentStatusUnknown, got)
 	})
 }
 
