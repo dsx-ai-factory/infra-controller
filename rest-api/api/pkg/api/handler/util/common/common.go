@@ -306,8 +306,8 @@ func AcquireInstanceTypeQuotaLock(ctx context.Context, tx *cdb.Tx, tenantID uuid
 }
 
 // GetUnallocatedMachineForInstanceType reserves an available machine for the instance type
-// and applies HostInband placement checks when autoNetwork is supplied.
-func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, dbSession *cdb.Session, instanceType *cdbm.InstanceType, apiRequest *cam.APIInstanceCreateRequest, autoNetwork *AutoNetworkPlacement) (*cdbm.Machine, error) {
+// and applies HostInband placement checks when an autoNetwork VPC is supplied.
+func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, dbSession *cdb.Session, instanceType *cdbm.InstanceType, apiRequest *cam.APIInstanceCreateRequest, autoNetworkVpc *cdbm.Vpc) (*cdbm.Machine, error) {
 	if instanceType == nil {
 		return nil, ErrInvalidFunctionParams
 	}
@@ -391,12 +391,8 @@ func GetUnallocatedMachineForInstanceType(ctx context.Context, logger zerolog.Lo
 	}
 	machines = compatible
 
-	if autoNetwork != nil && len(machines) > 0 {
-		var apiErr *cutil.APIError
-		machines, apiErr = autoNetwork.FilterMachines(ctx, machines)
-		if apiErr != nil {
-			return nil, apiErr
-		}
+	if autoNetworkVpc != nil && len(machines) > 0 {
+		machines = FilterMachinesForAutoNetwork(autoNetworkVpc, machines)
 		if len(machines) == 0 {
 			return nil, cutil.NewAPIError(http.StatusBadRequest, "No available Machines for the specified Instance Type have usable HostInband interfaces for autoNetwork", nil)
 		}

@@ -1333,95 +1333,45 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 		})
 	}
 
-	t.Run("autoNetwork skips a host outside the segment prefixes", func(t *testing.T) {
+	t.Run("autoNetwork picks the host bound to the requested VPC", func(t *testing.T) {
 		instanceType := testCommonBuildInstanceType(t, dbSession, "auto-network", site1, ip, tnuser)
 		good := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, &instanceType.ID, uuid.New(), nil, nil, nil, cdbm.MachineStatusReady)
 		bad := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, &instanceType.ID, uuid.New(), nil, nil, nil, cdbm.MachineStatusReady)
 		testCommonBuildMachineInstanceType(t, dbSession, good.ID, instanceType.ID)
 		testCommonBuildMachineInstanceType(t, dbSession, bad.ID, instanceType.ID)
 
-		segmentID := &corev1.NetworkSegmentId{Value: uuid.NewString()}
-		coreMachine := func(id, address string) *corev1.Machine {
-			return &corev1.Machine{
-				Id: &corev1.MachineId{Id: id},
+		vpcID := uuid.New()
+		vpc := &cdbm.Vpc{SiteID: site1.ID, ControllerVpcID: &vpcID}
+		machineDAO := cdbm.NewMachineDAO(dbSession)
+		for _, candidate := range []struct {
+			id    string
+			vpcID uuid.UUID
+		}{{bad.ID, uuid.New()}, {good.ID, vpcID}} {
+			metadata := &cdbm.SiteControllerMachine{Machine: &corev1.Machine{
 				Status: &corev1.MachineStatus{
-					Interfaces: []*corev1.MachineInterface{{SegmentId: segmentID, Address: []string{address}}},
 					InstanceNetworkRestrictions: &corev1.InstanceNetworkRestrictions{
 						NetworkSegmentMembershipType: corev1.InstanceNetworkSegmentMembershipType_STATIC,
-						NetworkSegmentIds:            []*corev1.NetworkSegmentId{segmentID},
+						VpcBinding:                   corev1.HostVpcBindingType_VPC_BINDING_BOUND,
+						BoundVpcIds:                  []*corev1.VpcId{{Value: candidate.vpcID.String()}},
 					},
 				},
-			}
+			}}
+			_, err := machineDAO.Update(ctx, nil, cdbm.MachineUpdateInput{MachineID: candidate.id, Metadata: metadata})
+			require.NoError(t, err)
 		}
-		segments := &corev1.NetworkSegmentList{NetworkSegments: []*corev1.NetworkSegment{{
-			Id: segmentID,
-			Config: &corev1.NetworkSegmentConfig{
-				SegmentType: corev1.NetworkSegmentType_HOST_INBAND,
-				Prefixes:    []*corev1.NetworkPrefix{{Prefix: "172.20.0.0/25"}, {Prefix: "2001:db8::/64"}},
-			},
-			Status: &corev1.NetworkSegmentStatus{TenantState: corev1.TenantState_READY},
-		}}}
 
 		request := &cam.APIInstanceCreateRequest{AutoNetwork: true}
-		vpcID := uuid.New()
-		for _, attempt := range []struct {
-			machines []*corev1.Machine
-			wantID   string
-		}{
-			{[]*corev1.Machine{coreMachine(bad.ID, "192.168.64.3"), coreMachine(good.ID, "172.20.0.3")}, good.ID},
-			{[]*corev1.Machine{coreMachine(bad.ID, "192.168.64.3")}, ""},
-		} {
-			client := &tmocks.Client{}
-			for _, call := range []struct {
-				method string
-				reply  proto.Message
-			}{
-				{corev1.Forge_FindMachinesByIds_FullMethodName, &corev1.MachineList{Machines: attempt.machines}},
-				{corev1.Forge_FindNetworkSegmentsByIds_FullMethodName, segments},
-			} {
-				encoded, err := protojson.Marshal(call.reply)
-				require.NoError(t, err)
-				run := &tmocks.WorkflowRun{}
-				run.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-					args.Get(1).(*grpcproxy.Response).ResponseJSON = encoded
-				}).Return(nil).Once()
-				client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "InvokeCoreGRPC",
-					mock.MatchedBy(func(req grpcproxy.Request) bool { return req.FullMethod == call.method })).
-					Run(func(args mock.Arguments) {
-						req := args.Get(3).(grpcproxy.Request)
-						if call.method == corev1.Forge_FindMachinesByIds_FullMethodName {
-							var read corev1.MachinesByIdsRequest
-							require.NoError(t, protojson.Unmarshal(req.RequestJSON, &read))
-							var actual, expected []string
-							for _, machine := range read.GetMachineIds() {
-								actual = append(actual, machine.GetId())
-							}
-							for _, machine := range attempt.machines {
-								expected = append(expected, machine.GetId().GetId())
-							}
-							assert.ElementsMatch(t, expected, actual)
-						} else {
-							var read corev1.NetworkSegmentsByIdsRequest
-							require.NoError(t, protojson.Unmarshal(req.RequestJSON, &read))
-							require.Len(t, read.GetNetworkSegmentsIds(), 1)
-							assert.Equal(t, segmentID.GetValue(), read.GetNetworkSegmentsIds()[0].GetValue())
-						}
-					}).Return(run, nil).Once()
-			}
-			placement := &AutoNetworkPlacement{Client: client, SiteID: site1.ID, VpcID: vpcID}
-			selected, err := GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, instanceType, request, placement)
-			if attempt.wantID == "" {
-				var apiErr *cutil.APIError
-				require.ErrorAs(t, err, &apiErr)
-				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-				assert.Nil(t, selected)
-			} else {
-				require.NoError(t, err)
-				require.NotNil(t, selected)
-				assert.Equal(t, attempt.wantID, selected.ID)
-			}
-			client.AssertExpectations(t)
-		}
+		selected, err := GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, instanceType, request, vpc)
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Equal(t, good.ID, selected.ID)
+
+		selected, err = GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, instanceType, request, vpc)
+		var apiErr *cutil.APIError
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+		assert.Nil(t, selected)
+
 		persisted, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, tx, bad.ID, nil, false)
 		require.NoError(t, err)
 		assert.False(t, persisted.IsAssigned)

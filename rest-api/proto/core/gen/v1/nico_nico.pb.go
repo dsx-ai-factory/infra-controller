@@ -1800,6 +1800,59 @@ func (MachineType) EnumDescriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{29}
 }
 
+type HostVpcBindingType int32
+
+const (
+	// This host is not bound to any VPC, and cannot have Host
+	HostVpcBindingType_VPC_BINDING_NONE HostVpcBindingType = 0
+	// This host is a member of a HostInband network segment without a VPC ID, and can thus allow instances assigned to
+	// any flat VPC
+	HostVpcBindingType_VPC_BINDING_ANY HostVpcBindingType = 1
+	// This host is a member of a HostInband network segment with a VPC ID
+	HostVpcBindingType_VPC_BINDING_BOUND HostVpcBindingType = 2
+)
+
+// Enum value maps for HostVpcBindingType.
+var (
+	HostVpcBindingType_name = map[int32]string{
+		0: "VPC_BINDING_NONE",
+		1: "VPC_BINDING_ANY",
+		2: "VPC_BINDING_BOUND",
+	}
+	HostVpcBindingType_value = map[string]int32{
+		"VPC_BINDING_NONE":  0,
+		"VPC_BINDING_ANY":   1,
+		"VPC_BINDING_BOUND": 2,
+	}
+)
+
+func (x HostVpcBindingType) Enum() *HostVpcBindingType {
+	p := new(HostVpcBindingType)
+	*p = x
+	return p
+}
+
+func (x HostVpcBindingType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (HostVpcBindingType) Descriptor() protoreflect.EnumDescriptor {
+	return file_nico_nico_proto_enumTypes[30].Descriptor()
+}
+
+func (HostVpcBindingType) Type() protoreflect.EnumType {
+	return &file_nico_nico_proto_enumTypes[30]
+}
+
+func (x HostVpcBindingType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use HostVpcBindingType.Descriptor instead.
+func (HostVpcBindingType) EnumDescriptor() ([]byte, []int) {
+	return file_nico_nico_proto_rawDescGZIP(), []int{30}
+}
+
 // Describes how a machine can connect to network segments.
 //
 // - `TENANT_CONFIGURABLE` means tenants can specify what network segments they want to make available to instances on this host.
@@ -1835,11 +1888,11 @@ func (x InstanceNetworkSegmentMembershipType) String() string {
 }
 
 func (InstanceNetworkSegmentMembershipType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[30].Descriptor()
+	return file_nico_nico_proto_enumTypes[31].Descriptor()
 }
 
 func (InstanceNetworkSegmentMembershipType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[30]
+	return &file_nico_nico_proto_enumTypes[31]
 }
 
 func (x InstanceNetworkSegmentMembershipType) Number() protoreflect.EnumNumber {
@@ -1848,7 +1901,7 @@ func (x InstanceNetworkSegmentMembershipType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InstanceNetworkSegmentMembershipType.Descriptor instead.
 func (InstanceNetworkSegmentMembershipType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{30}
+	return file_nico_nico_proto_rawDescGZIP(), []int{31}
 }
 
 // Why a machine's LLDP snapshot is being reported. Lets nico-api tell a fresh
@@ -1898,11 +1951,11 @@ func (x LldpReportResult) String() string {
 }
 
 func (LldpReportResult) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[31].Descriptor()
+	return file_nico_nico_proto_enumTypes[32].Descriptor()
 }
 
 func (LldpReportResult) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[31]
+	return &file_nico_nico_proto_enumTypes[32]
 }
 
 func (x LldpReportResult) Number() protoreflect.EnumNumber {
@@ -1911,7 +1964,7 @@ func (x LldpReportResult) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use LldpReportResult.Descriptor instead.
 func (LldpReportResult) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{31}
+	return file_nico_nico_proto_rawDescGZIP(), []int{32}
 }
 
 type ControllerStateOutcome int32
@@ -1953,11 +2006,11 @@ func (x ControllerStateOutcome) String() string {
 }
 
 func (ControllerStateOutcome) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[32].Descriptor()
+	return file_nico_nico_proto_enumTypes[33].Descriptor()
 }
 
 func (ControllerStateOutcome) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[32]
+	return &file_nico_nico_proto_enumTypes[33]
 }
 
 func (x ControllerStateOutcome) Number() protoreflect.EnumNumber {
@@ -1966,7 +2019,7 @@ func (x ControllerStateOutcome) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ControllerStateOutcome.Descriptor instead.
 func (ControllerStateOutcome) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{32}
+	return file_nico_nico_proto_rawDescGZIP(), []int{33}
 }
 
 type SyncState int32
@@ -2001,11 +2054,11 @@ func (x SyncState) String() string {
 }
 
 func (SyncState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[33].Descriptor()
+	return file_nico_nico_proto_enumTypes[34].Descriptor()
 }
 
 func (SyncState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[33]
+	return &file_nico_nico_proto_enumTypes[34]
 }
 
 func (x SyncState) Number() protoreflect.EnumNumber {
@@ -2014,7 +2067,7 @@ func (x SyncState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SyncState.Descriptor instead.
 func (SyncState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{33}
+	return file_nico_nico_proto_rawDescGZIP(), []int{34}
 }
 
 type MachineArchitecture int32
@@ -2047,11 +2100,11 @@ func (x MachineArchitecture) String() string {
 }
 
 func (MachineArchitecture) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[34].Descriptor()
+	return file_nico_nico_proto_enumTypes[35].Descriptor()
 }
 
 func (MachineArchitecture) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[34]
+	return &file_nico_nico_proto_enumTypes[35]
 }
 
 func (x MachineArchitecture) Number() protoreflect.EnumNumber {
@@ -2060,7 +2113,7 @@ func (x MachineArchitecture) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineArchitecture.Descriptor instead.
 func (MachineArchitecture) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{34}
+	return file_nico_nico_proto_rawDescGZIP(), []int{35}
 }
 
 type InterfaceAssociationType int32
@@ -2099,11 +2152,11 @@ func (x InterfaceAssociationType) String() string {
 }
 
 func (InterfaceAssociationType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[35].Descriptor()
+	return file_nico_nico_proto_enumTypes[36].Descriptor()
 }
 
 func (InterfaceAssociationType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[35]
+	return &file_nico_nico_proto_enumTypes[36]
 }
 
 func (x InterfaceAssociationType) Number() protoreflect.EnumNumber {
@@ -2112,7 +2165,7 @@ func (x InterfaceAssociationType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InterfaceAssociationType.Descriptor instead.
 func (InterfaceAssociationType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{35}
+	return file_nico_nico_proto_rawDescGZIP(), []int{36}
 }
 
 type InterfaceType int32
@@ -2145,11 +2198,11 @@ func (x InterfaceType) String() string {
 }
 
 func (InterfaceType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[36].Descriptor()
+	return file_nico_nico_proto_enumTypes[37].Descriptor()
 }
 
 func (InterfaceType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[36]
+	return &file_nico_nico_proto_enumTypes[37]
 }
 
 func (x InterfaceType) Number() protoreflect.EnumNumber {
@@ -2158,7 +2211,7 @@ func (x InterfaceType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InterfaceType.Descriptor instead.
 func (InterfaceType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{36}
+	return file_nico_nico_proto_rawDescGZIP(), []int{37}
 }
 
 // IP address family.
@@ -2198,11 +2251,11 @@ func (x AddressFamily) String() string {
 }
 
 func (AddressFamily) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[37].Descriptor()
+	return file_nico_nico_proto_enumTypes[38].Descriptor()
 }
 
 func (AddressFamily) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[37]
+	return &file_nico_nico_proto_enumTypes[38]
 }
 
 func (x AddressFamily) Number() protoreflect.EnumNumber {
@@ -2211,7 +2264,7 @@ func (x AddressFamily) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AddressFamily.Descriptor instead.
 func (AddressFamily) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{37}
+	return file_nico_nico_proto_rawDescGZIP(), []int{38}
 }
 
 // DHCP message type used to validate DhcpDiscovery.address_family and duid.
@@ -2262,11 +2315,11 @@ func (x MessageKind) String() string {
 }
 
 func (MessageKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[38].Descriptor()
+	return file_nico_nico_proto_enumTypes[39].Descriptor()
 }
 
 func (MessageKind) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[38]
+	return &file_nico_nico_proto_enumTypes[39]
 }
 
 func (x MessageKind) Number() protoreflect.EnumNumber {
@@ -2275,7 +2328,7 @@ func (x MessageKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MessageKind.Descriptor instead.
 func (MessageKind) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{38}
+	return file_nico_nico_proto_rawDescGZIP(), []int{39}
 }
 
 type ExpireDhcpLeaseStatus int32
@@ -2311,11 +2364,11 @@ func (x ExpireDhcpLeaseStatus) String() string {
 }
 
 func (ExpireDhcpLeaseStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[39].Descriptor()
+	return file_nico_nico_proto_enumTypes[40].Descriptor()
 }
 
 func (ExpireDhcpLeaseStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[39]
+	return &file_nico_nico_proto_enumTypes[40]
 }
 
 func (x ExpireDhcpLeaseStatus) Number() protoreflect.EnumNumber {
@@ -2324,7 +2377,7 @@ func (x ExpireDhcpLeaseStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ExpireDhcpLeaseStatus.Descriptor instead.
 func (ExpireDhcpLeaseStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{39}
+	return file_nico_nico_proto_rawDescGZIP(), []int{40}
 }
 
 type UserRoles int32
@@ -2363,11 +2416,11 @@ func (x UserRoles) String() string {
 }
 
 func (UserRoles) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[40].Descriptor()
+	return file_nico_nico_proto_enumTypes[41].Descriptor()
 }
 
 func (UserRoles) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[40]
+	return &file_nico_nico_proto_enumTypes[41]
 }
 
 func (x UserRoles) Number() protoreflect.EnumNumber {
@@ -2376,7 +2429,7 @@ func (x UserRoles) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UserRoles.Descriptor instead.
 func (UserRoles) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{40}
+	return file_nico_nico_proto_rawDescGZIP(), []int{41}
 }
 
 type MachineHardwareInfoUpdateType int32
@@ -2406,11 +2459,11 @@ func (x MachineHardwareInfoUpdateType) String() string {
 }
 
 func (MachineHardwareInfoUpdateType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[41].Descriptor()
+	return file_nico_nico_proto_enumTypes[42].Descriptor()
 }
 
 func (MachineHardwareInfoUpdateType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[41]
+	return &file_nico_nico_proto_enumTypes[42]
 }
 
 func (x MachineHardwareInfoUpdateType) Number() protoreflect.EnumNumber {
@@ -2419,7 +2472,7 @@ func (x MachineHardwareInfoUpdateType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineHardwareInfoUpdateType.Descriptor instead.
 func (MachineHardwareInfoUpdateType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{41}
+	return file_nico_nico_proto_rawDescGZIP(), []int{42}
 }
 
 type ManagedHostQuarantineMode int32
@@ -2449,11 +2502,11 @@ func (x ManagedHostQuarantineMode) String() string {
 }
 
 func (ManagedHostQuarantineMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[42].Descriptor()
+	return file_nico_nico_proto_enumTypes[43].Descriptor()
 }
 
 func (ManagedHostQuarantineMode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[42]
+	return &file_nico_nico_proto_enumTypes[43]
 }
 
 func (x ManagedHostQuarantineMode) Number() protoreflect.EnumNumber {
@@ -2462,7 +2515,7 @@ func (x ManagedHostQuarantineMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ManagedHostQuarantineMode.Descriptor instead.
 func (ManagedHostQuarantineMode) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{42}
+	return file_nico_nico_proto_rawDescGZIP(), []int{43}
 }
 
 type VpcIsolationBehaviorType int32
@@ -2498,11 +2551,11 @@ func (x VpcIsolationBehaviorType) String() string {
 }
 
 func (VpcIsolationBehaviorType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[43].Descriptor()
+	return file_nico_nico_proto_enumTypes[44].Descriptor()
 }
 
 func (VpcIsolationBehaviorType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[43]
+	return &file_nico_nico_proto_enumTypes[44]
 }
 
 func (x VpcIsolationBehaviorType) Number() protoreflect.EnumNumber {
@@ -2511,7 +2564,7 @@ func (x VpcIsolationBehaviorType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use VpcIsolationBehaviorType.Descriptor instead.
 func (VpcIsolationBehaviorType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{43}
+	return file_nico_nico_proto_rawDescGZIP(), []int{44}
 }
 
 type AgentUpgradePolicy int32
@@ -2547,11 +2600,11 @@ func (x AgentUpgradePolicy) String() string {
 }
 
 func (AgentUpgradePolicy) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[44].Descriptor()
+	return file_nico_nico_proto_enumTypes[45].Descriptor()
 }
 
 func (AgentUpgradePolicy) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[44]
+	return &file_nico_nico_proto_enumTypes[45]
 }
 
 func (x AgentUpgradePolicy) Number() protoreflect.EnumNumber {
@@ -2560,7 +2613,7 @@ func (x AgentUpgradePolicy) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AgentUpgradePolicy.Descriptor instead.
 func (AgentUpgradePolicy) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{44}
+	return file_nico_nico_proto_rawDescGZIP(), []int{45}
 }
 
 type LockdownAction int32
@@ -2593,11 +2646,11 @@ func (x LockdownAction) String() string {
 }
 
 func (LockdownAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[45].Descriptor()
+	return file_nico_nico_proto_enumTypes[46].Descriptor()
 }
 
 func (LockdownAction) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[45]
+	return &file_nico_nico_proto_enumTypes[46]
 }
 
 func (x LockdownAction) Number() protoreflect.EnumNumber {
@@ -2606,7 +2659,7 @@ func (x LockdownAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use LockdownAction.Descriptor instead.
 func (LockdownAction) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{45}
+	return file_nico_nico_proto_rawDescGZIP(), []int{46}
 }
 
 type BMCRequestType int32
@@ -2639,11 +2692,11 @@ func (x BMCRequestType) String() string {
 }
 
 func (BMCRequestType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[46].Descriptor()
+	return file_nico_nico_proto_enumTypes[47].Descriptor()
 }
 
 func (BMCRequestType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[46]
+	return &file_nico_nico_proto_enumTypes[47]
 }
 
 func (x BMCRequestType) Number() protoreflect.EnumNumber {
@@ -2652,7 +2705,7 @@ func (x BMCRequestType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BMCRequestType.Descriptor instead.
 func (BMCRequestType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{46}
+	return file_nico_nico_proto_rawDescGZIP(), []int{47}
 }
 
 type MachineDiscoveryReporter int32
@@ -2688,11 +2741,11 @@ func (x MachineDiscoveryReporter) String() string {
 }
 
 func (MachineDiscoveryReporter) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[47].Descriptor()
+	return file_nico_nico_proto_enumTypes[48].Descriptor()
 }
 
 func (MachineDiscoveryReporter) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[47]
+	return &file_nico_nico_proto_enumTypes[48]
 }
 
 func (x MachineDiscoveryReporter) Number() protoreflect.EnumNumber {
@@ -2701,7 +2754,7 @@ func (x MachineDiscoveryReporter) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineDiscoveryReporter.Descriptor instead.
 func (MachineDiscoveryReporter) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{47}
+	return file_nico_nico_proto_rawDescGZIP(), []int{48}
 }
 
 // Selects how a booting DPU obtains the CA used to authenticate NICo.
@@ -2740,11 +2793,11 @@ func (x BootstrapCaSource) String() string {
 }
 
 func (BootstrapCaSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[48].Descriptor()
+	return file_nico_nico_proto_enumTypes[49].Descriptor()
 }
 
 func (BootstrapCaSource) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[48]
+	return &file_nico_nico_proto_enumTypes[49]
 }
 
 func (x BootstrapCaSource) Number() protoreflect.EnumNumber {
@@ -2753,7 +2806,7 @@ func (x BootstrapCaSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BootstrapCaSource.Descriptor instead.
 func (BootstrapCaSource) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{48}
+	return file_nico_nico_proto_rawDescGZIP(), []int{49}
 }
 
 // Specifies whether a network interface is physical network function (PF)
@@ -2789,11 +2842,11 @@ func (x InterfaceFunctionType) String() string {
 }
 
 func (InterfaceFunctionType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[49].Descriptor()
+	return file_nico_nico_proto_enumTypes[50].Descriptor()
 }
 
 func (InterfaceFunctionType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[49]
+	return &file_nico_nico_proto_enumTypes[50]
 }
 
 func (x InterfaceFunctionType) Number() protoreflect.EnumNumber {
@@ -2802,7 +2855,7 @@ func (x InterfaceFunctionType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InterfaceFunctionType.Descriptor instead.
 func (InterfaceFunctionType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{49}
+	return file_nico_nico_proto_rawDescGZIP(), []int{50}
 }
 
 type HealthReportApplyMode int32
@@ -2841,11 +2894,11 @@ func (x HealthReportApplyMode) String() string {
 }
 
 func (HealthReportApplyMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[50].Descriptor()
+	return file_nico_nico_proto_enumTypes[51].Descriptor()
 }
 
 func (HealthReportApplyMode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[50]
+	return &file_nico_nico_proto_enumTypes[51]
 }
 
 func (x HealthReportApplyMode) Number() protoreflect.EnumNumber {
@@ -2854,7 +2907,7 @@ func (x HealthReportApplyMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HealthReportApplyMode.Descriptor instead.
 func (HealthReportApplyMode) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{50}
+	return file_nico_nico_proto_rawDescGZIP(), []int{51}
 }
 
 type ResourcePoolType int32
@@ -2893,11 +2946,11 @@ func (x ResourcePoolType) String() string {
 }
 
 func (ResourcePoolType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[51].Descriptor()
+	return file_nico_nico_proto_enumTypes[52].Descriptor()
 }
 
 func (ResourcePoolType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[51]
+	return &file_nico_nico_proto_enumTypes[52]
 }
 
 func (x ResourcePoolType) Number() protoreflect.EnumNumber {
@@ -2906,7 +2959,7 @@ func (x ResourcePoolType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResourcePoolType.Descriptor instead.
 func (ResourcePoolType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{51}
+	return file_nico_nico_proto_rawDescGZIP(), []int{52}
 }
 
 type MaintenanceOperation int32
@@ -2939,11 +2992,11 @@ func (x MaintenanceOperation) String() string {
 }
 
 func (MaintenanceOperation) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[52].Descriptor()
+	return file_nico_nico_proto_enumTypes[53].Descriptor()
 }
 
 func (MaintenanceOperation) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[52]
+	return &file_nico_nico_proto_enumTypes[53]
 }
 
 func (x MaintenanceOperation) Number() protoreflect.EnumNumber {
@@ -2952,7 +3005,7 @@ func (x MaintenanceOperation) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MaintenanceOperation.Descriptor instead.
 func (MaintenanceOperation) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{52}
+	return file_nico_nico_proto_rawDescGZIP(), []int{53}
 }
 
 type ConfigSetting int32
@@ -2994,11 +3047,11 @@ func (x ConfigSetting) String() string {
 }
 
 func (ConfigSetting) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[53].Descriptor()
+	return file_nico_nico_proto_enumTypes[54].Descriptor()
 }
 
 func (ConfigSetting) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[53]
+	return &file_nico_nico_proto_enumTypes[54]
 }
 
 func (x ConfigSetting) Number() protoreflect.EnumNumber {
@@ -3007,7 +3060,7 @@ func (x ConfigSetting) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ConfigSetting.Descriptor instead.
 func (ConfigSetting) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{53}
+	return file_nico_nico_proto_rawDescGZIP(), []int{54}
 }
 
 // See IpType for protobuf's C++ scoping rule explanation
@@ -3056,11 +3109,11 @@ func (x UuidType) String() string {
 }
 
 func (UuidType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[54].Descriptor()
+	return file_nico_nico_proto_enumTypes[55].Descriptor()
 }
 
 func (UuidType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[54]
+	return &file_nico_nico_proto_enumTypes[55]
 }
 
 func (x UuidType) Number() protoreflect.EnumNumber {
@@ -3069,7 +3122,7 @@ func (x UuidType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UuidType.Descriptor instead.
 func (UuidType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{54}
+	return file_nico_nico_proto_rawDescGZIP(), []int{55}
 }
 
 type MacOwner int32
@@ -3108,11 +3161,11 @@ func (x MacOwner) String() string {
 }
 
 func (MacOwner) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[55].Descriptor()
+	return file_nico_nico_proto_enumTypes[56].Descriptor()
 }
 
 func (MacOwner) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[55]
+	return &file_nico_nico_proto_enumTypes[56]
 }
 
 func (x MacOwner) Number() protoreflect.EnumNumber {
@@ -3121,7 +3174,7 @@ func (x MacOwner) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MacOwner.Descriptor instead.
 func (MacOwner) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{55}
+	return file_nico_nico_proto_rawDescGZIP(), []int{56}
 }
 
 type UpdateInitiator int32
@@ -3154,11 +3207,11 @@ func (x UpdateInitiator) String() string {
 }
 
 func (UpdateInitiator) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[56].Descriptor()
+	return file_nico_nico_proto_enumTypes[57].Descriptor()
 }
 
 func (UpdateInitiator) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[56]
+	return &file_nico_nico_proto_enumTypes[57]
 }
 
 func (x UpdateInitiator) Number() protoreflect.EnumNumber {
@@ -3167,7 +3220,7 @@ func (x UpdateInitiator) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use UpdateInitiator.Descriptor instead.
 func (UpdateInitiator) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{56}
+	return file_nico_nico_proto_rawDescGZIP(), []int{57}
 }
 
 // The things `nico-admin-cli ip find` searches.
@@ -3253,11 +3306,11 @@ func (x IpType) String() string {
 }
 
 func (IpType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[57].Descriptor()
+	return file_nico_nico_proto_enumTypes[58].Descriptor()
 }
 
 func (IpType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[57]
+	return &file_nico_nico_proto_enumTypes[58]
 }
 
 func (x IpType) Number() protoreflect.EnumNumber {
@@ -3266,7 +3319,7 @@ func (x IpType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use IpType.Descriptor instead.
 func (IpType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{57}
+	return file_nico_nico_proto_rawDescGZIP(), []int{58}
 }
 
 // RouteServerSourceType maps to the RouteServerSourceType
@@ -3302,11 +3355,11 @@ func (x RouteServerSourceType) String() string {
 }
 
 func (RouteServerSourceType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[58].Descriptor()
+	return file_nico_nico_proto_enumTypes[59].Descriptor()
 }
 
 func (RouteServerSourceType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[58]
+	return &file_nico_nico_proto_enumTypes[59]
 }
 
 func (x RouteServerSourceType) Number() protoreflect.EnumNumber {
@@ -3315,7 +3368,7 @@ func (x RouteServerSourceType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RouteServerSourceType.Descriptor instead.
 func (RouteServerSourceType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{58}
+	return file_nico_nico_proto_rawDescGZIP(), []int{59}
 }
 
 type OsImageStatus int32
@@ -3362,11 +3415,11 @@ func (x OsImageStatus) String() string {
 }
 
 func (OsImageStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[59].Descriptor()
+	return file_nico_nico_proto_enumTypes[60].Descriptor()
 }
 
 func (OsImageStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[59]
+	return &file_nico_nico_proto_enumTypes[60]
 }
 
 func (x OsImageStatus) Number() protoreflect.EnumNumber {
@@ -3375,7 +3428,7 @@ func (x OsImageStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OsImageStatus.Descriptor instead.
 func (OsImageStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{59}
+	return file_nico_nico_proto_rawDescGZIP(), []int{60}
 }
 
 // NICo RPC representation of the per-host policy for how NICo treats DPU
@@ -3429,11 +3482,11 @@ func (x DpuMode) String() string {
 }
 
 func (DpuMode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[60].Descriptor()
+	return file_nico_nico_proto_enumTypes[61].Descriptor()
 }
 
 func (DpuMode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[60]
+	return &file_nico_nico_proto_enumTypes[61]
 }
 
 func (x DpuMode) Number() protoreflect.EnumNumber {
@@ -3442,7 +3495,7 @@ func (x DpuMode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuMode.Descriptor instead.
 func (DpuMode) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{60}
+	return file_nico_nico_proto_rawDescGZIP(), []int{61}
 }
 
 // Per-host control over how a BMC's IP address is assigned and whether it is
@@ -3507,11 +3560,11 @@ func (x BmcIpAllocationType) String() string {
 }
 
 func (BmcIpAllocationType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[61].Descriptor()
+	return file_nico_nico_proto_enumTypes[62].Descriptor()
 }
 
 func (BmcIpAllocationType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[61]
+	return &file_nico_nico_proto_enumTypes[62]
 }
 
 func (x BmcIpAllocationType) Number() protoreflect.EnumNumber {
@@ -3520,7 +3573,7 @@ func (x BmcIpAllocationType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BmcIpAllocationType.Descriptor instead.
 func (BmcIpAllocationType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{61}
+	return file_nico_nico_proto_rawDescGZIP(), []int{62}
 }
 
 // WARNING: Core proto declares these enums inside `MachineValidationStatus`. This is not compilable to protobuf so we move the enums to the top level
@@ -3551,11 +3604,11 @@ func (x MachineValidationStarted) String() string {
 }
 
 func (MachineValidationStarted) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[62].Descriptor()
+	return file_nico_nico_proto_enumTypes[63].Descriptor()
 }
 
 func (MachineValidationStarted) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[62]
+	return &file_nico_nico_proto_enumTypes[63]
 }
 
 func (x MachineValidationStarted) Number() protoreflect.EnumNumber {
@@ -3564,7 +3617,7 @@ func (x MachineValidationStarted) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineValidationStarted.Descriptor instead.
 func (MachineValidationStarted) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{62}
+	return file_nico_nico_proto_rawDescGZIP(), []int{63}
 }
 
 // WARNING: Core proto declares these enums inside `MachineValidationStatus`. This is not compilable to protobuf so we move the enums to the top level
@@ -3595,11 +3648,11 @@ func (x MachineValidationInProgress) String() string {
 }
 
 func (MachineValidationInProgress) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[63].Descriptor()
+	return file_nico_nico_proto_enumTypes[64].Descriptor()
 }
 
 func (MachineValidationInProgress) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[63]
+	return &file_nico_nico_proto_enumTypes[64]
 }
 
 func (x MachineValidationInProgress) Number() protoreflect.EnumNumber {
@@ -3608,7 +3661,7 @@ func (x MachineValidationInProgress) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineValidationInProgress.Descriptor instead.
 func (MachineValidationInProgress) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{63}
+	return file_nico_nico_proto_rawDescGZIP(), []int{64}
 }
 
 // WARNING: Core proto declares these enums inside `MachineValidationStatus`. This is not compilable to protobuf so we move the enums to the top level
@@ -3645,11 +3698,11 @@ func (x MachineValidationCompleted) String() string {
 }
 
 func (MachineValidationCompleted) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[64].Descriptor()
+	return file_nico_nico_proto_enumTypes[65].Descriptor()
 }
 
 func (MachineValidationCompleted) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[64]
+	return &file_nico_nico_proto_enumTypes[65]
 }
 
 func (x MachineValidationCompleted) Number() protoreflect.EnumNumber {
@@ -3658,7 +3711,7 @@ func (x MachineValidationCompleted) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineValidationCompleted.Descriptor instead.
 func (MachineValidationCompleted) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{64}
+	return file_nico_nico_proto_rawDescGZIP(), []int{65}
 }
 
 // Machine capability device categories. SPECTRUM_X identifies DPA-interface
@@ -3700,11 +3753,11 @@ func (x MachineCapabilityDeviceType) String() string {
 }
 
 func (MachineCapabilityDeviceType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[65].Descriptor()
+	return file_nico_nico_proto_enumTypes[66].Descriptor()
 }
 
 func (MachineCapabilityDeviceType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[65]
+	return &file_nico_nico_proto_enumTypes[66]
 }
 
 func (x MachineCapabilityDeviceType) Number() protoreflect.EnumNumber {
@@ -3713,7 +3766,7 @@ func (x MachineCapabilityDeviceType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineCapabilityDeviceType.Descriptor instead.
 func (MachineCapabilityDeviceType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{65}
+	return file_nico_nico_proto_rawDescGZIP(), []int{66}
 }
 
 // These match the current set of distinct
@@ -3766,11 +3819,11 @@ func (x MachineCapabilityType) String() string {
 }
 
 func (MachineCapabilityType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[66].Descriptor()
+	return file_nico_nico_proto_enumTypes[67].Descriptor()
 }
 
 func (MachineCapabilityType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[66]
+	return &file_nico_nico_proto_enumTypes[67]
 }
 
 func (x MachineCapabilityType) Number() protoreflect.EnumNumber {
@@ -3779,7 +3832,7 @@ func (x MachineCapabilityType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineCapabilityType.Descriptor instead.
 func (MachineCapabilityType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{66}
+	return file_nico_nico_proto_rawDescGZIP(), []int{67}
 }
 
 type NetworkSecurityGroupSource int32
@@ -3818,11 +3871,11 @@ func (x NetworkSecurityGroupSource) String() string {
 }
 
 func (NetworkSecurityGroupSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[67].Descriptor()
+	return file_nico_nico_proto_enumTypes[68].Descriptor()
 }
 
 func (NetworkSecurityGroupSource) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[67]
+	return &file_nico_nico_proto_enumTypes[68]
 }
 
 func (x NetworkSecurityGroupSource) Number() protoreflect.EnumNumber {
@@ -3831,7 +3884,7 @@ func (x NetworkSecurityGroupSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NetworkSecurityGroupSource.Descriptor instead.
 func (NetworkSecurityGroupSource) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{67}
+	return file_nico_nico_proto_rawDescGZIP(), []int{68}
 }
 
 type NetworkSecurityGroupPropagationStatus int32
@@ -3873,11 +3926,11 @@ func (x NetworkSecurityGroupPropagationStatus) String() string {
 }
 
 func (NetworkSecurityGroupPropagationStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[68].Descriptor()
+	return file_nico_nico_proto_enumTypes[69].Descriptor()
 }
 
 func (NetworkSecurityGroupPropagationStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[68]
+	return &file_nico_nico_proto_enumTypes[69]
 }
 
 func (x NetworkSecurityGroupPropagationStatus) Number() protoreflect.EnumNumber {
@@ -3886,7 +3939,7 @@ func (x NetworkSecurityGroupPropagationStatus) Number() protoreflect.EnumNumber 
 
 // Deprecated: Use NetworkSecurityGroupPropagationStatus.Descriptor instead.
 func (NetworkSecurityGroupPropagationStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{68}
+	return file_nico_nico_proto_rawDescGZIP(), []int{69}
 }
 
 type NetworkSecurityGroupRuleDirection int32
@@ -3922,11 +3975,11 @@ func (x NetworkSecurityGroupRuleDirection) String() string {
 }
 
 func (NetworkSecurityGroupRuleDirection) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[69].Descriptor()
+	return file_nico_nico_proto_enumTypes[70].Descriptor()
 }
 
 func (NetworkSecurityGroupRuleDirection) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[69]
+	return &file_nico_nico_proto_enumTypes[70]
 }
 
 func (x NetworkSecurityGroupRuleDirection) Number() protoreflect.EnumNumber {
@@ -3935,7 +3988,7 @@ func (x NetworkSecurityGroupRuleDirection) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NetworkSecurityGroupRuleDirection.Descriptor instead.
 func (NetworkSecurityGroupRuleDirection) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{69}
+	return file_nico_nico_proto_rawDescGZIP(), []int{70}
 }
 
 type NetworkSecurityGroupRuleProtocol int32
@@ -3980,11 +4033,11 @@ func (x NetworkSecurityGroupRuleProtocol) String() string {
 }
 
 func (NetworkSecurityGroupRuleProtocol) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[70].Descriptor()
+	return file_nico_nico_proto_enumTypes[71].Descriptor()
 }
 
 func (NetworkSecurityGroupRuleProtocol) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[70]
+	return &file_nico_nico_proto_enumTypes[71]
 }
 
 func (x NetworkSecurityGroupRuleProtocol) Number() protoreflect.EnumNumber {
@@ -3993,7 +4046,7 @@ func (x NetworkSecurityGroupRuleProtocol) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NetworkSecurityGroupRuleProtocol.Descriptor instead.
 func (NetworkSecurityGroupRuleProtocol) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{70}
+	return file_nico_nico_proto_rawDescGZIP(), []int{71}
 }
 
 type NetworkSecurityGroupRuleAction int32
@@ -4029,11 +4082,11 @@ func (x NetworkSecurityGroupRuleAction) String() string {
 }
 
 func (NetworkSecurityGroupRuleAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[71].Descriptor()
+	return file_nico_nico_proto_enumTypes[72].Descriptor()
 }
 
 func (NetworkSecurityGroupRuleAction) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[71]
+	return &file_nico_nico_proto_enumTypes[72]
 }
 
 func (x NetworkSecurityGroupRuleAction) Number() protoreflect.EnumNumber {
@@ -4042,7 +4095,7 @@ func (x NetworkSecurityGroupRuleAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NetworkSecurityGroupRuleAction.Descriptor instead.
 func (NetworkSecurityGroupRuleAction) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{71}
+	return file_nico_nico_proto_rawDescGZIP(), []int{72}
 }
 
 type DpaInterfaceType int32
@@ -4075,11 +4128,11 @@ func (x DpaInterfaceType) String() string {
 }
 
 func (DpaInterfaceType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[72].Descriptor()
+	return file_nico_nico_proto_enumTypes[73].Descriptor()
 }
 
 func (DpaInterfaceType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[72]
+	return &file_nico_nico_proto_enumTypes[73]
 }
 
 func (x DpaInterfaceType) Number() protoreflect.EnumNumber {
@@ -4088,7 +4141,7 @@ func (x DpaInterfaceType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpaInterfaceType.Descriptor instead.
 func (DpaInterfaceType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{72}
+	return file_nico_nico_proto_rawDescGZIP(), []int{73}
 }
 
 type PowerState int32
@@ -4124,11 +4177,11 @@ func (x PowerState) String() string {
 }
 
 func (PowerState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[73].Descriptor()
+	return file_nico_nico_proto_enumTypes[74].Descriptor()
 }
 
 func (PowerState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[73]
+	return &file_nico_nico_proto_enumTypes[74]
 }
 
 func (x PowerState) Number() protoreflect.EnumNumber {
@@ -4137,7 +4190,7 @@ func (x PowerState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PowerState.Descriptor instead.
 func (PowerState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{73}
+	return file_nico_nico_proto_rawDescGZIP(), []int{74}
 }
 
 type RackHardwareTopology int32
@@ -4185,11 +4238,11 @@ func (x RackHardwareTopology) String() string {
 }
 
 func (RackHardwareTopology) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[74].Descriptor()
+	return file_nico_nico_proto_enumTypes[75].Descriptor()
 }
 
 func (RackHardwareTopology) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[74]
+	return &file_nico_nico_proto_enumTypes[75]
 }
 
 func (x RackHardwareTopology) Number() protoreflect.EnumNumber {
@@ -4198,7 +4251,7 @@ func (x RackHardwareTopology) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RackHardwareTopology.Descriptor instead.
 func (RackHardwareTopology) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{74}
+	return file_nico_nico_proto_rawDescGZIP(), []int{75}
 }
 
 type RackProductFamily int32
@@ -4234,11 +4287,11 @@ func (x RackProductFamily) String() string {
 }
 
 func (RackProductFamily) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[75].Descriptor()
+	return file_nico_nico_proto_enumTypes[76].Descriptor()
 }
 
 func (RackProductFamily) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[75]
+	return &file_nico_nico_proto_enumTypes[76]
 }
 
 func (x RackProductFamily) Number() protoreflect.EnumNumber {
@@ -4247,7 +4300,7 @@ func (x RackProductFamily) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RackProductFamily.Descriptor instead.
 func (RackProductFamily) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{75}
+	return file_nico_nico_proto_rawDescGZIP(), []int{76}
 }
 
 type RackHardwareClass int32
@@ -4283,11 +4336,11 @@ func (x RackHardwareClass) String() string {
 }
 
 func (RackHardwareClass) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[76].Descriptor()
+	return file_nico_nico_proto_enumTypes[77].Descriptor()
 }
 
 func (RackHardwareClass) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[76]
+	return &file_nico_nico_proto_enumTypes[77]
 }
 
 func (x RackHardwareClass) Number() protoreflect.EnumNumber {
@@ -4296,7 +4349,7 @@ func (x RackHardwareClass) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RackHardwareClass.Descriptor instead.
 func (RackHardwareClass) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{76}
+	return file_nico_nico_proto_rawDescGZIP(), []int{77}
 }
 
 // put some sample rack manager commands in for now
@@ -4348,11 +4401,11 @@ func (x RackManagerForgeCmd) String() string {
 }
 
 func (RackManagerForgeCmd) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[77].Descriptor()
+	return file_nico_nico_proto_enumTypes[78].Descriptor()
 }
 
 func (RackManagerForgeCmd) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[77]
+	return &file_nico_nico_proto_enumTypes[78]
 }
 
 func (x RackManagerForgeCmd) Number() protoreflect.EnumNumber {
@@ -4361,7 +4414,7 @@ func (x RackManagerForgeCmd) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RackManagerForgeCmd.Descriptor instead.
 func (RackManagerForgeCmd) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{77}
+	return file_nico_nico_proto_rawDescGZIP(), []int{78}
 }
 
 type AstraPhase int32
@@ -4409,11 +4462,11 @@ func (x AstraPhase) String() string {
 }
 
 func (AstraPhase) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[78].Descriptor()
+	return file_nico_nico_proto_enumTypes[79].Descriptor()
 }
 
 func (AstraPhase) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[78]
+	return &file_nico_nico_proto_enumTypes[79]
 }
 
 func (x AstraPhase) Number() protoreflect.EnumNumber {
@@ -4422,7 +4475,7 @@ func (x AstraPhase) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use AstraPhase.Descriptor instead.
 func (AstraPhase) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{78}
+	return file_nico_nico_proto_rawDescGZIP(), []int{79}
 }
 
 type NmxcBrowseOperation int32
@@ -4471,11 +4524,11 @@ func (x NmxcBrowseOperation) String() string {
 }
 
 func (NmxcBrowseOperation) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[79].Descriptor()
+	return file_nico_nico_proto_enumTypes[80].Descriptor()
 }
 
 func (NmxcBrowseOperation) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[79]
+	return &file_nico_nico_proto_enumTypes[80]
 }
 
 func (x NmxcBrowseOperation) Number() protoreflect.EnumNumber {
@@ -4484,7 +4537,7 @@ func (x NmxcBrowseOperation) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NmxcBrowseOperation.Descriptor instead.
 func (NmxcBrowseOperation) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{79}
+	return file_nico_nico_proto_rawDescGZIP(), []int{80}
 }
 
 type HostFirmwareComponentType int32
@@ -4552,11 +4605,11 @@ func (x HostFirmwareComponentType) String() string {
 }
 
 func (HostFirmwareComponentType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[80].Descriptor()
+	return file_nico_nico_proto_enumTypes[81].Descriptor()
 }
 
 func (HostFirmwareComponentType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[80]
+	return &file_nico_nico_proto_enumTypes[81]
 }
 
 func (x HostFirmwareComponentType) Number() protoreflect.EnumNumber {
@@ -4565,7 +4618,7 @@ func (x HostFirmwareComponentType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HostFirmwareComponentType.Descriptor instead.
 func (HostFirmwareComponentType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{80}
+	return file_nico_nico_proto_rawDescGZIP(), []int{81}
 }
 
 type TrimTableTarget int32
@@ -4595,11 +4648,11 @@ func (x TrimTableTarget) String() string {
 }
 
 func (TrimTableTarget) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[81].Descriptor()
+	return file_nico_nico_proto_enumTypes[82].Descriptor()
 }
 
 func (TrimTableTarget) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[81]
+	return &file_nico_nico_proto_enumTypes[82]
 }
 
 func (x TrimTableTarget) Number() protoreflect.EnumNumber {
@@ -4608,7 +4661,7 @@ func (x TrimTableTarget) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use TrimTableTarget.Descriptor instead.
 func (TrimTableTarget) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{81}
+	return file_nico_nico_proto_rawDescGZIP(), []int{82}
 }
 
 // DPU Extension Service Types and Messages
@@ -4649,11 +4702,11 @@ func (x DpuExtensionServiceDpuTarget) String() string {
 }
 
 func (DpuExtensionServiceDpuTarget) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[82].Descriptor()
+	return file_nico_nico_proto_enumTypes[83].Descriptor()
 }
 
 func (DpuExtensionServiceDpuTarget) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[82]
+	return &file_nico_nico_proto_enumTypes[83]
 }
 
 func (x DpuExtensionServiceDpuTarget) Number() protoreflect.EnumNumber {
@@ -4662,7 +4715,7 @@ func (x DpuExtensionServiceDpuTarget) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuExtensionServiceDpuTarget.Descriptor instead.
 func (DpuExtensionServiceDpuTarget) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{82}
+	return file_nico_nico_proto_rawDescGZIP(), []int{83}
 }
 
 type DpuExtensionServiceType int32
@@ -4695,11 +4748,11 @@ func (x DpuExtensionServiceType) String() string {
 }
 
 func (DpuExtensionServiceType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[83].Descriptor()
+	return file_nico_nico_proto_enumTypes[84].Descriptor()
 }
 
 func (DpuExtensionServiceType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[83]
+	return &file_nico_nico_proto_enumTypes[84]
 }
 
 func (x DpuExtensionServiceType) Number() protoreflect.EnumNumber {
@@ -4708,7 +4761,7 @@ func (x DpuExtensionServiceType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuExtensionServiceType.Descriptor instead.
 func (DpuExtensionServiceType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{83}
+	return file_nico_nico_proto_rawDescGZIP(), []int{84}
 }
 
 // Immutable policy controlling when and where an extension service is deployed.
@@ -4744,11 +4797,11 @@ func (x DpuExtensionServiceDeploymentType) String() string {
 }
 
 func (DpuExtensionServiceDeploymentType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[84].Descriptor()
+	return file_nico_nico_proto_enumTypes[85].Descriptor()
 }
 
 func (DpuExtensionServiceDeploymentType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[84]
+	return &file_nico_nico_proto_enumTypes[85]
 }
 
 func (x DpuExtensionServiceDeploymentType) Number() protoreflect.EnumNumber {
@@ -4757,7 +4810,7 @@ func (x DpuExtensionServiceDeploymentType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuExtensionServiceDeploymentType.Descriptor instead.
 func (DpuExtensionServiceDeploymentType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{84}
+	return file_nico_nico_proto_rawDescGZIP(), []int{85}
 }
 
 // Enumerates the lifecycle states of an extension service registration.
@@ -4806,11 +4859,11 @@ func (x DpuExtensionServiceLifecycleState) String() string {
 }
 
 func (DpuExtensionServiceLifecycleState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[85].Descriptor()
+	return file_nico_nico_proto_enumTypes[86].Descriptor()
 }
 
 func (DpuExtensionServiceLifecycleState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[85]
+	return &file_nico_nico_proto_enumTypes[86]
 }
 
 func (x DpuExtensionServiceLifecycleState) Number() protoreflect.EnumNumber {
@@ -4819,7 +4872,7 @@ func (x DpuExtensionServiceLifecycleState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuExtensionServiceLifecycleState.Descriptor instead.
 func (DpuExtensionServiceLifecycleState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{85}
+	return file_nico_nico_proto_rawDescGZIP(), []int{86}
 }
 
 // Address family required by a service-facing interface.
@@ -4859,11 +4912,11 @@ func (x ServiceVpcAddressFamily) String() string {
 }
 
 func (ServiceVpcAddressFamily) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[86].Descriptor()
+	return file_nico_nico_proto_enumTypes[87].Descriptor()
 }
 
 func (ServiceVpcAddressFamily) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[86]
+	return &file_nico_nico_proto_enumTypes[87]
 }
 
 func (x ServiceVpcAddressFamily) Number() protoreflect.EnumNumber {
@@ -4872,7 +4925,7 @@ func (x ServiceVpcAddressFamily) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ServiceVpcAddressFamily.Descriptor instead.
 func (ServiceVpcAddressFamily) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{86}
+	return file_nico_nico_proto_rawDescGZIP(), []int{87}
 }
 
 type DpuExtensionServiceDeploymentStatus int32
@@ -4920,11 +4973,11 @@ func (x DpuExtensionServiceDeploymentStatus) String() string {
 }
 
 func (DpuExtensionServiceDeploymentStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[87].Descriptor()
+	return file_nico_nico_proto_enumTypes[88].Descriptor()
 }
 
 func (DpuExtensionServiceDeploymentStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[87]
+	return &file_nico_nico_proto_enumTypes[88]
 }
 
 func (x DpuExtensionServiceDeploymentStatus) Number() protoreflect.EnumNumber {
@@ -4933,7 +4986,7 @@ func (x DpuExtensionServiceDeploymentStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuExtensionServiceDeploymentStatus.Descriptor instead.
 func (DpuExtensionServiceDeploymentStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{87}
+	return file_nico_nico_proto_rawDescGZIP(), []int{88}
 }
 
 // ScoutStreamErrorStatus is an internal code to set to help
@@ -4965,11 +5018,11 @@ func (x ScoutStreamErrorStatus) String() string {
 }
 
 func (ScoutStreamErrorStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[88].Descriptor()
+	return file_nico_nico_proto_enumTypes[89].Descriptor()
 }
 
 func (ScoutStreamErrorStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[88]
+	return &file_nico_nico_proto_enumTypes[89]
 }
 
 func (x ScoutStreamErrorStatus) Number() protoreflect.EnumNumber {
@@ -4978,7 +5031,7 @@ func (x ScoutStreamErrorStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ScoutStreamErrorStatus.Descriptor instead.
 func (ScoutStreamErrorStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{88}
+	return file_nico_nico_proto_rawDescGZIP(), []int{89}
 }
 
 type DPUServiceSyncReleaseStatus int32
@@ -5038,11 +5091,11 @@ func (x DPUServiceSyncReleaseStatus) String() string {
 }
 
 func (DPUServiceSyncReleaseStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[89].Descriptor()
+	return file_nico_nico_proto_enumTypes[90].Descriptor()
 }
 
 func (DPUServiceSyncReleaseStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[89]
+	return &file_nico_nico_proto_enumTypes[90]
 }
 
 func (x DPUServiceSyncReleaseStatus) Number() protoreflect.EnumNumber {
@@ -5051,7 +5104,7 @@ func (x DPUServiceSyncReleaseStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DPUServiceSyncReleaseStatus.Descriptor instead.
 func (DPUServiceSyncReleaseStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{89}
+	return file_nico_nico_proto_rawDescGZIP(), []int{90}
 }
 
 type ComponentManagerStatusCode int32
@@ -5101,11 +5154,11 @@ func (x ComponentManagerStatusCode) String() string {
 }
 
 func (ComponentManagerStatusCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[90].Descriptor()
+	return file_nico_nico_proto_enumTypes[91].Descriptor()
 }
 
 func (ComponentManagerStatusCode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[90]
+	return &file_nico_nico_proto_enumTypes[91]
 }
 
 func (x ComponentManagerStatusCode) Number() protoreflect.EnumNumber {
@@ -5114,7 +5167,7 @@ func (x ComponentManagerStatusCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentManagerStatusCode.Descriptor instead.
 func (ComponentManagerStatusCode) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{90}
+	return file_nico_nico_proto_rawDescGZIP(), []int{91}
 }
 
 // A hardware observation, including explicit Unknown, rather than policy.
@@ -5170,11 +5223,11 @@ func (x ComponentPowerState) String() string {
 }
 
 func (ComponentPowerState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[91].Descriptor()
+	return file_nico_nico_proto_enumTypes[92].Descriptor()
 }
 
 func (ComponentPowerState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[91]
+	return &file_nico_nico_proto_enumTypes[92]
 }
 
 func (x ComponentPowerState) Number() protoreflect.EnumNumber {
@@ -5183,7 +5236,7 @@ func (x ComponentPowerState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentPowerState.Descriptor instead.
 func (ComponentPowerState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{91}
+	return file_nico_nico_proto_rawDescGZIP(), []int{92}
 }
 
 // Source of hardware evidence or persisted desired policy.
@@ -5227,11 +5280,11 @@ func (x ComponentPowerSource) String() string {
 }
 
 func (ComponentPowerSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[92].Descriptor()
+	return file_nico_nico_proto_enumTypes[93].Descriptor()
 }
 
 func (ComponentPowerSource) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[92]
+	return &file_nico_nico_proto_enumTypes[93]
 }
 
 func (x ComponentPowerSource) Number() protoreflect.EnumNumber {
@@ -5240,7 +5293,7 @@ func (x ComponentPowerSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentPowerSource.Descriptor instead.
 func (ComponentPowerSource) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{92}
+	return file_nico_nico_proto_rawDescGZIP(), []int{93}
 }
 
 // Bounded failure categories; no backend payloads or credentials are exposed.
@@ -5305,11 +5358,11 @@ func (x ComponentPowerErrorCode) String() string {
 }
 
 func (ComponentPowerErrorCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[93].Descriptor()
+	return file_nico_nico_proto_enumTypes[94].Descriptor()
 }
 
 func (ComponentPowerErrorCode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[93]
+	return &file_nico_nico_proto_enumTypes[94]
 }
 
 func (x ComponentPowerErrorCode) Number() protoreflect.EnumNumber {
@@ -5318,7 +5371,7 @@ func (x ComponentPowerErrorCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentPowerErrorCode.Descriptor instead.
 func (ComponentPowerErrorCode) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{93}
+	return file_nico_nico_proto_rawDescGZIP(), []int{94}
 }
 
 // Whether a persisted desired policy exists and applies to the requested ID.
@@ -5358,11 +5411,11 @@ func (x ComponentPowerPolicyStatus) String() string {
 }
 
 func (ComponentPowerPolicyStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[94].Descriptor()
+	return file_nico_nico_proto_enumTypes[95].Descriptor()
 }
 
 func (ComponentPowerPolicyStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[94]
+	return &file_nico_nico_proto_enumTypes[95]
 }
 
 func (x ComponentPowerPolicyStatus) Number() protoreflect.EnumNumber {
@@ -5371,7 +5424,7 @@ func (x ComponentPowerPolicyStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentPowerPolicyStatus.Descriptor instead.
 func (ComponentPowerPolicyStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{94}
+	return file_nico_nico_proto_rawDescGZIP(), []int{95}
 }
 
 // Whether an explicit saved maintenance operation has been admitted.
@@ -5413,11 +5466,11 @@ func (x ComponentPowerActionStatus) String() string {
 }
 
 func (ComponentPowerActionStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[95].Descriptor()
+	return file_nico_nico_proto_enumTypes[96].Descriptor()
 }
 
 func (ComponentPowerActionStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[95]
+	return &file_nico_nico_proto_enumTypes[96]
 }
 
 func (x ComponentPowerActionStatus) Number() protoreflect.EnumNumber {
@@ -5426,7 +5479,7 @@ func (x ComponentPowerActionStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentPowerActionStatus.Descriptor instead.
 func (ComponentPowerActionStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{95}
+	return file_nico_nico_proto_rawDescGZIP(), []int{96}
 }
 
 // The operation preserved by Core maintenance, not the original Flow task.
@@ -5479,11 +5532,11 @@ func (x ComponentPowerActionOperation) String() string {
 }
 
 func (ComponentPowerActionOperation) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[96].Descriptor()
+	return file_nico_nico_proto_enumTypes[97].Descriptor()
 }
 
 func (ComponentPowerActionOperation) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[96]
+	return &file_nico_nico_proto_enumTypes[97]
 }
 
 func (x ComponentPowerActionOperation) Number() protoreflect.EnumNumber {
@@ -5492,7 +5545,7 @@ func (x ComponentPowerActionOperation) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentPowerActionOperation.Descriptor instead.
 func (ComponentPowerActionOperation) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{96}
+	return file_nico_nico_proto_rawDescGZIP(), []int{97}
 }
 
 // Reset operations supported by the component manager.
@@ -5542,11 +5595,11 @@ func (x ComponentResetAction) String() string {
 }
 
 func (ComponentResetAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[97].Descriptor()
+	return file_nico_nico_proto_enumTypes[98].Descriptor()
 }
 
 func (ComponentResetAction) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[97]
+	return &file_nico_nico_proto_enumTypes[98]
 }
 
 func (x ComponentResetAction) Number() protoreflect.EnumNumber {
@@ -5555,7 +5608,7 @@ func (x ComponentResetAction) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentResetAction.Descriptor instead.
 func (ComponentResetAction) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{97}
+	return file_nico_nico_proto_rawDescGZIP(), []int{98}
 }
 
 type ComponentResetState int32
@@ -5597,11 +5650,11 @@ func (x ComponentResetState) String() string {
 }
 
 func (ComponentResetState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[98].Descriptor()
+	return file_nico_nico_proto_enumTypes[99].Descriptor()
 }
 
 func (ComponentResetState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[98]
+	return &file_nico_nico_proto_enumTypes[99]
 }
 
 func (x ComponentResetState) Number() protoreflect.EnumNumber {
@@ -5610,7 +5663,7 @@ func (x ComponentResetState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentResetState.Descriptor instead.
 func (ComponentResetState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{98}
+	return file_nico_nico_proto_rawDescGZIP(), []int{99}
 }
 
 type FirmwareUpdateState int32
@@ -5658,11 +5711,11 @@ func (x FirmwareUpdateState) String() string {
 }
 
 func (FirmwareUpdateState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[99].Descriptor()
+	return file_nico_nico_proto_enumTypes[100].Descriptor()
 }
 
 func (FirmwareUpdateState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[99]
+	return &file_nico_nico_proto_enumTypes[100]
 }
 
 func (x FirmwareUpdateState) Number() protoreflect.EnumNumber {
@@ -5671,7 +5724,7 @@ func (x FirmwareUpdateState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FirmwareUpdateState.Descriptor instead.
 func (FirmwareUpdateState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{99}
+	return file_nico_nico_proto_rawDescGZIP(), []int{100}
 }
 
 type NvSwitchComponent int32
@@ -5713,11 +5766,11 @@ func (x NvSwitchComponent) String() string {
 }
 
 func (NvSwitchComponent) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[100].Descriptor()
+	return file_nico_nico_proto_enumTypes[101].Descriptor()
 }
 
 func (NvSwitchComponent) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[100]
+	return &file_nico_nico_proto_enumTypes[101]
 }
 
 func (x NvSwitchComponent) Number() protoreflect.EnumNumber {
@@ -5726,7 +5779,7 @@ func (x NvSwitchComponent) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NvSwitchComponent.Descriptor instead.
 func (NvSwitchComponent) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{100}
+	return file_nico_nico_proto_rawDescGZIP(), []int{101}
 }
 
 type PowerShelfComponent int32
@@ -5762,11 +5815,11 @@ func (x PowerShelfComponent) String() string {
 }
 
 func (PowerShelfComponent) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[101].Descriptor()
+	return file_nico_nico_proto_enumTypes[102].Descriptor()
 }
 
 func (PowerShelfComponent) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[101]
+	return &file_nico_nico_proto_enumTypes[102]
 }
 
 func (x PowerShelfComponent) Number() protoreflect.EnumNumber {
@@ -5775,7 +5828,7 @@ func (x PowerShelfComponent) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use PowerShelfComponent.Descriptor instead.
 func (PowerShelfComponent) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{101}
+	return file_nico_nico_proto_rawDescGZIP(), []int{102}
 }
 
 type ComputeTrayComponent int32
@@ -5835,11 +5888,11 @@ func (x ComputeTrayComponent) String() string {
 }
 
 func (ComputeTrayComponent) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[102].Descriptor()
+	return file_nico_nico_proto_enumTypes[103].Descriptor()
 }
 
 func (ComputeTrayComponent) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[102]
+	return &file_nico_nico_proto_enumTypes[103]
 }
 
 func (x ComputeTrayComponent) Number() protoreflect.EnumNumber {
@@ -5848,7 +5901,7 @@ func (x ComputeTrayComponent) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComputeTrayComponent.Descriptor instead.
 func (ComputeTrayComponent) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{102}
+	return file_nico_nico_proto_rawDescGZIP(), []int{103}
 }
 
 // Operating system definition (CRUD resource, table operating_systems).
@@ -5886,11 +5939,11 @@ func (x OperatingSystemType) String() string {
 }
 
 func (OperatingSystemType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[103].Descriptor()
+	return file_nico_nico_proto_enumTypes[104].Descriptor()
 }
 
 func (OperatingSystemType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[103]
+	return &file_nico_nico_proto_enumTypes[104]
 }
 
 func (x OperatingSystemType) Number() protoreflect.EnumNumber {
@@ -5899,7 +5952,7 @@ func (x OperatingSystemType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OperatingSystemType.Descriptor instead.
 func (OperatingSystemType) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{103}
+	return file_nico_nico_proto_rawDescGZIP(), []int{104}
 }
 
 // Identifies which machine endpoint owns an entry in `ExpectedMachine.host_nics`.
@@ -5965,11 +6018,11 @@ func (x ExpectedInterfaceRole) String() string {
 }
 
 func (ExpectedInterfaceRole) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[104].Descriptor()
+	return file_nico_nico_proto_enumTypes[105].Descriptor()
 }
 
 func (ExpectedInterfaceRole) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[104]
+	return &file_nico_nico_proto_enumTypes[105]
 }
 
 func (x ExpectedInterfaceRole) Number() protoreflect.EnumNumber {
@@ -5978,7 +6031,7 @@ func (x ExpectedInterfaceRole) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ExpectedInterfaceRole.Descriptor instead.
 func (ExpectedInterfaceRole) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{104}
+	return file_nico_nico_proto_rawDescGZIP(), []int{105}
 }
 
 // Controls how an expected interface receives and retains its IP address.
@@ -6068,11 +6121,11 @@ func (x ExpectedInterfaceIpAllocation) String() string {
 }
 
 func (ExpectedInterfaceIpAllocation) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[105].Descriptor()
+	return file_nico_nico_proto_enumTypes[106].Descriptor()
 }
 
 func (ExpectedInterfaceIpAllocation) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[105]
+	return &file_nico_nico_proto_enumTypes[106]
 }
 
 func (x ExpectedInterfaceIpAllocation) Number() protoreflect.EnumNumber {
@@ -6081,7 +6134,7 @@ func (x ExpectedInterfaceIpAllocation) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ExpectedInterfaceIpAllocation.Descriptor instead.
 func (ExpectedInterfaceIpAllocation) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{105}
+	return file_nico_nico_proto_rawDescGZIP(), []int{106}
 }
 
 // Why the current desired boot interface target was selected. The target
@@ -6146,11 +6199,11 @@ func (x BootInterfaceSelectionSource) String() string {
 }
 
 func (BootInterfaceSelectionSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[106].Descriptor()
+	return file_nico_nico_proto_enumTypes[107].Descriptor()
 }
 
 func (BootInterfaceSelectionSource) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[106]
+	return &file_nico_nico_proto_enumTypes[107]
 }
 
 func (x BootInterfaceSelectionSource) Number() protoreflect.EnumNumber {
@@ -6159,7 +6212,7 @@ func (x BootInterfaceSelectionSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use BootInterfaceSelectionSource.Descriptor instead.
 func (BootInterfaceSelectionSource) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{106}
+	return file_nico_nico_proto_rawDescGZIP(), []int{107}
 }
 
 // Identifies the lifecycle authority responsible for a site prefix.
@@ -6200,11 +6253,11 @@ func (x SitePrefixAuthority) String() string {
 }
 
 func (SitePrefixAuthority) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[107].Descriptor()
+	return file_nico_nico_proto_enumTypes[108].Descriptor()
 }
 
 func (SitePrefixAuthority) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[107]
+	return &file_nico_nico_proto_enumTypes[108]
 }
 
 func (x SitePrefixAuthority) Number() protoreflect.EnumNumber {
@@ -6213,7 +6266,7 @@ func (x SitePrefixAuthority) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SitePrefixAuthority.Descriptor instead.
 func (SitePrefixAuthority) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{107}
+	return file_nico_nico_proto_rawDescGZIP(), []int{108}
 }
 
 // Describes where a site prefix may be routed.
@@ -6247,11 +6300,11 @@ func (x SitePrefixRoutingScope) String() string {
 }
 
 func (SitePrefixRoutingScope) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[108].Descriptor()
+	return file_nico_nico_proto_enumTypes[109].Descriptor()
 }
 
 func (SitePrefixRoutingScope) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[108]
+	return &file_nico_nico_proto_enumTypes[109]
 }
 
 func (x SitePrefixRoutingScope) Number() protoreflect.EnumNumber {
@@ -6260,7 +6313,7 @@ func (x SitePrefixRoutingScope) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SitePrefixRoutingScope.Descriptor instead.
 func (SitePrefixRoutingScope) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{108}
+	return file_nico_nico_proto_rawDescGZIP(), []int{109}
 }
 
 // Describes the current lifecycle state of a site prefix.
@@ -6308,11 +6361,11 @@ func (x SitePrefixLifecycleState) String() string {
 }
 
 func (SitePrefixLifecycleState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[109].Descriptor()
+	return file_nico_nico_proto_enumTypes[110].Descriptor()
 }
 
 func (SitePrefixLifecycleState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[109]
+	return &file_nico_nico_proto_enumTypes[110]
 }
 
 func (x SitePrefixLifecycleState) Number() protoreflect.EnumNumber {
@@ -6321,7 +6374,7 @@ func (x SitePrefixLifecycleState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SitePrefixLifecycleState.Descriptor instead.
 func (SitePrefixLifecycleState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{109}
+	return file_nico_nico_proto_rawDescGZIP(), []int{110}
 }
 
 // Selects a fixed, versioned mlxconfig profile for DPU provisioning.
@@ -6357,11 +6410,11 @@ func (x DpuNvConfigProfile) String() string {
 }
 
 func (DpuNvConfigProfile) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[110].Descriptor()
+	return file_nico_nico_proto_enumTypes[111].Descriptor()
 }
 
 func (DpuNvConfigProfile) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[110]
+	return &file_nico_nico_proto_enumTypes[111]
 }
 
 func (x DpuNvConfigProfile) Number() protoreflect.EnumNumber {
@@ -6370,7 +6423,7 @@ func (x DpuNvConfigProfile) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DpuNvConfigProfile.Descriptor instead.
 func (DpuNvConfigProfile) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{110}
+	return file_nico_nico_proto_rawDescGZIP(), []int{111}
 }
 
 // The source stream for a Machine Validation attempt-log chunk.
@@ -6407,11 +6460,11 @@ func (x MachineValidationAttemptLogStream) String() string {
 }
 
 func (MachineValidationAttemptLogStream) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[111].Descriptor()
+	return file_nico_nico_proto_enumTypes[112].Descriptor()
 }
 
 func (MachineValidationAttemptLogStream) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[111]
+	return &file_nico_nico_proto_enumTypes[112]
 }
 
 func (x MachineValidationAttemptLogStream) Number() protoreflect.EnumNumber {
@@ -6420,7 +6473,7 @@ func (x MachineValidationAttemptLogStream) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use MachineValidationAttemptLogStream.Descriptor instead.
 func (MachineValidationAttemptLogStream) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{111}
+	return file_nico_nico_proto_rawDescGZIP(), []int{112}
 }
 
 type NicFirmwareApproach int32
@@ -6450,11 +6503,11 @@ func (x NicFirmwareApproach) String() string {
 }
 
 func (NicFirmwareApproach) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[112].Descriptor()
+	return file_nico_nico_proto_enumTypes[113].Descriptor()
 }
 
 func (NicFirmwareApproach) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[112]
+	return &file_nico_nico_proto_enumTypes[113]
 }
 
 func (x NicFirmwareApproach) Number() protoreflect.EnumNumber {
@@ -6463,7 +6516,7 @@ func (x NicFirmwareApproach) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NicFirmwareApproach.Descriptor instead.
 func (NicFirmwareApproach) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{112}
+	return file_nico_nico_proto_rawDescGZIP(), []int{113}
 }
 
 // Resolver precedence is card > machine > allocation > site. `GetDesiredNicFirmware`
@@ -6508,11 +6561,11 @@ func (x NicFirmwareSelectionScope) String() string {
 }
 
 func (NicFirmwareSelectionScope) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[113].Descriptor()
+	return file_nico_nico_proto_enumTypes[114].Descriptor()
 }
 
 func (NicFirmwareSelectionScope) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[113]
+	return &file_nico_nico_proto_enumTypes[114]
 }
 
 func (x NicFirmwareSelectionScope) Number() protoreflect.EnumNumber {
@@ -6521,7 +6574,7 @@ func (x NicFirmwareSelectionScope) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use NicFirmwareSelectionScope.Descriptor instead.
 func (NicFirmwareSelectionScope) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{113}
+	return file_nico_nico_proto_rawDescGZIP(), []int{114}
 }
 
 // Why current policy and inventory selected this set of attesters. This is a read-only
@@ -6577,11 +6630,11 @@ func (x SpdmAttesterSelectionStatus) String() string {
 }
 
 func (SpdmAttesterSelectionStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[114].Descriptor()
+	return file_nico_nico_proto_enumTypes[115].Descriptor()
 }
 
 func (SpdmAttesterSelectionStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[114]
+	return &file_nico_nico_proto_enumTypes[115]
 }
 
 func (x SpdmAttesterSelectionStatus) Number() protoreflect.EnumNumber {
@@ -6590,7 +6643,7 @@ func (x SpdmAttesterSelectionStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SpdmAttesterSelectionStatus.Descriptor instead.
 func (SpdmAttesterSelectionStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{114}
+	return file_nico_nico_proto_rawDescGZIP(), []int{115}
 }
 
 // `ResourcePoolBackendKind` names the allocator implementation used by a pool.
@@ -6630,11 +6683,11 @@ func (x ResourcePoolBackendKind) String() string {
 }
 
 func (ResourcePoolBackendKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[115].Descriptor()
+	return file_nico_nico_proto_enumTypes[116].Descriptor()
 }
 
 func (ResourcePoolBackendKind) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[115]
+	return &file_nico_nico_proto_enumTypes[116]
 }
 
 func (x ResourcePoolBackendKind) Number() protoreflect.EnumNumber {
@@ -6643,7 +6696,7 @@ func (x ResourcePoolBackendKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResourcePoolBackendKind.Descriptor instead.
 func (ResourcePoolBackendKind) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{115}
+	return file_nico_nico_proto_rawDescGZIP(), []int{116}
 }
 
 // `ResourcePoolStatsStatus` distinguishes unavailable information from zero capacity.
@@ -6689,11 +6742,11 @@ func (x ResourcePoolStatsStatus) String() string {
 }
 
 func (ResourcePoolStatsStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[116].Descriptor()
+	return file_nico_nico_proto_enumTypes[117].Descriptor()
 }
 
 func (ResourcePoolStatsStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[116]
+	return &file_nico_nico_proto_enumTypes[117]
 }
 
 func (x ResourcePoolStatsStatus) Number() protoreflect.EnumNumber {
@@ -6702,7 +6755,7 @@ func (x ResourcePoolStatsStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ResourcePoolStatsStatus.Descriptor instead.
 func (ResourcePoolStatsStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{116}
+	return file_nico_nico_proto_rawDescGZIP(), []int{117}
 }
 
 type RmsJobExecutionState int32
@@ -6744,11 +6797,11 @@ func (x RmsJobExecutionState) String() string {
 }
 
 func (RmsJobExecutionState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[117].Descriptor()
+	return file_nico_nico_proto_enumTypes[118].Descriptor()
 }
 
 func (RmsJobExecutionState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[117]
+	return &file_nico_nico_proto_enumTypes[118]
 }
 
 func (x RmsJobExecutionState) Number() protoreflect.EnumNumber {
@@ -6757,7 +6810,7 @@ func (x RmsJobExecutionState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RmsJobExecutionState.Descriptor instead.
 func (RmsJobExecutionState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{117}
+	return file_nico_nico_proto_rawDescGZIP(), []int{118}
 }
 
 type RmsJobError int32
@@ -6820,11 +6873,11 @@ func (x RmsJobError) String() string {
 }
 
 func (RmsJobError) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[118].Descriptor()
+	return file_nico_nico_proto_enumTypes[119].Descriptor()
 }
 
 func (RmsJobError) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[118]
+	return &file_nico_nico_proto_enumTypes[119]
 }
 
 func (x RmsJobError) Number() protoreflect.EnumNumber {
@@ -6833,7 +6886,7 @@ func (x RmsJobError) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RmsJobError.Descriptor instead.
 func (RmsJobError) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{118}
+	return file_nico_nico_proto_rawDescGZIP(), []int{119}
 }
 
 // Bounded evidence sources; component names and versions remain open strings.
@@ -6877,11 +6930,11 @@ func (x ComponentFirmwareSource) String() string {
 }
 
 func (ComponentFirmwareSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[119].Descriptor()
+	return file_nico_nico_proto_enumTypes[120].Descriptor()
 }
 
 func (ComponentFirmwareSource) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[119]
+	return &file_nico_nico_proto_enumTypes[120]
 }
 
 func (x ComponentFirmwareSource) Number() protoreflect.EnumNumber {
@@ -6890,7 +6943,7 @@ func (x ComponentFirmwareSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareSource.Descriptor instead.
 func (ComponentFirmwareSource) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{119}
+	return file_nico_nico_proto_rawDescGZIP(), []int{120}
 }
 
 // Safe failure categories; errors do not establish firmware-update failure.
@@ -6982,11 +7035,11 @@ func (x ComponentFirmwareErrorCode) String() string {
 }
 
 func (ComponentFirmwareErrorCode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[120].Descriptor()
+	return file_nico_nico_proto_enumTypes[121].Descriptor()
 }
 
 func (ComponentFirmwareErrorCode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[120]
+	return &file_nico_nico_proto_enumTypes[121]
 }
 
 func (x ComponentFirmwareErrorCode) Number() protoreflect.EnumNumber {
@@ -6995,7 +7048,7 @@ func (x ComponentFirmwareErrorCode) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareErrorCode.Descriptor instead.
 func (ComponentFirmwareErrorCode) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{120}
+	return file_nico_nico_proto_rawDescGZIP(), []int{121}
 }
 
 // RMS's classification of a logical manifest component/SKU comparison.
@@ -7047,11 +7100,11 @@ func (x ComponentFirmwareComparisonStatus) String() string {
 }
 
 func (ComponentFirmwareComparisonStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[121].Descriptor()
+	return file_nico_nico_proto_enumTypes[122].Descriptor()
 }
 
 func (ComponentFirmwareComparisonStatus) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[121]
+	return &file_nico_nico_proto_enumTypes[122]
 }
 
 func (x ComponentFirmwareComparisonStatus) Number() protoreflect.EnumNumber {
@@ -7060,7 +7113,7 @@ func (x ComponentFirmwareComparisonStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareComparisonStatus.Descriptor instead.
 func (ComponentFirmwareComparisonStatus) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{121}
+	return file_nico_nico_proto_rawDescGZIP(), []int{122}
 }
 
 // Saved record that supplies request evidence; not a stable operation identity.
@@ -7108,11 +7161,11 @@ func (x ComponentFirmwareRequestSource) String() string {
 }
 
 func (ComponentFirmwareRequestSource) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[122].Descriptor()
+	return file_nico_nico_proto_enumTypes[123].Descriptor()
 }
 
 func (ComponentFirmwareRequestSource) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[122]
+	return &file_nico_nico_proto_enumTypes[123]
 }
 
 func (x ComponentFirmwareRequestSource) Number() protoreflect.EnumNumber {
@@ -7121,7 +7174,7 @@ func (x ComponentFirmwareRequestSource) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareRequestSource.Descriptor instead.
 func (ComponentFirmwareRequestSource) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{122}
+	return file_nico_nico_proto_rawDescGZIP(), []int{123}
 }
 
 // Protocol that owns a retained backend job ID.
@@ -7161,11 +7214,11 @@ func (x ComponentFirmwareJobKind) String() string {
 }
 
 func (ComponentFirmwareJobKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[123].Descriptor()
+	return file_nico_nico_proto_enumTypes[124].Descriptor()
 }
 
 func (ComponentFirmwareJobKind) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[123]
+	return &file_nico_nico_proto_enumTypes[124]
 }
 
 func (x ComponentFirmwareJobKind) Number() protoreflect.EnumNumber {
@@ -7174,7 +7227,7 @@ func (x ComponentFirmwareJobKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareJobKind.Descriptor instead.
 func (ComponentFirmwareJobKind) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{123}
+	return file_nico_nico_proto_rawDescGZIP(), []int{124}
 }
 
 // Only nonterminal job states are published by this read.
@@ -7218,11 +7271,11 @@ func (x ComponentFirmwareActiveJobState) String() string {
 }
 
 func (ComponentFirmwareActiveJobState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[124].Descriptor()
+	return file_nico_nico_proto_enumTypes[125].Descriptor()
 }
 
 func (ComponentFirmwareActiveJobState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[124]
+	return &file_nico_nico_proto_enumTypes[125]
 }
 
 func (x ComponentFirmwareActiveJobState) Number() protoreflect.EnumNumber {
@@ -7231,7 +7284,7 @@ func (x ComponentFirmwareActiveJobState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareActiveJobState.Descriptor instead.
 func (ComponentFirmwareActiveJobState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{124}
+	return file_nico_nico_proto_rawDescGZIP(), []int{125}
 }
 
 // Process-local staged firmware-object evidence; no durable admission is implied.
@@ -7272,11 +7325,11 @@ func (x ComponentFirmwareLocalStageState) String() string {
 }
 
 func (ComponentFirmwareLocalStageState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[125].Descriptor()
+	return file_nico_nico_proto_enumTypes[126].Descriptor()
 }
 
 func (ComponentFirmwareLocalStageState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[125]
+	return &file_nico_nico_proto_enumTypes[126]
 }
 
 func (x ComponentFirmwareLocalStageState) Number() protoreflect.EnumNumber {
@@ -7285,7 +7338,7 @@ func (x ComponentFirmwareLocalStageState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ComponentFirmwareLocalStageState.Descriptor instead.
 func (ComponentFirmwareLocalStageState) EnumDescriptor() ([]byte, []int) {
-	return file_nico_nico_proto_rawDescGZIP(), []int{125}
+	return file_nico_nico_proto_rawDescGZIP(), []int{126}
 }
 
 type InstancePowerRequest_Operation int32
@@ -7315,11 +7368,11 @@ func (x InstancePowerRequest_Operation) String() string {
 }
 
 func (InstancePowerRequest_Operation) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[126].Descriptor()
+	return file_nico_nico_proto_enumTypes[127].Descriptor()
 }
 
 func (InstancePowerRequest_Operation) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[126]
+	return &file_nico_nico_proto_enumTypes[127]
 }
 
 func (x InstancePowerRequest_Operation) Number() protoreflect.EnumNumber {
@@ -7358,11 +7411,11 @@ func (x InstanceUpdateStatus_Module) String() string {
 }
 
 func (InstanceUpdateStatus_Module) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[127].Descriptor()
+	return file_nico_nico_proto_enumTypes[128].Descriptor()
 }
 
 func (InstanceUpdateStatus_Module) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[127]
+	return &file_nico_nico_proto_enumTypes[128]
 }
 
 func (x InstanceUpdateStatus_Module) Number() protoreflect.EnumNumber {
@@ -7409,11 +7462,11 @@ func (x AdminBmcResetRequest_ResetType) String() string {
 }
 
 func (AdminBmcResetRequest_ResetType) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[128].Descriptor()
+	return file_nico_nico_proto_enumTypes[129].Descriptor()
 }
 
 func (AdminBmcResetRequest_ResetType) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[128]
+	return &file_nico_nico_proto_enumTypes[129]
 }
 
 func (x AdminBmcResetRequest_ResetType) Number() protoreflect.EnumNumber {
@@ -7455,11 +7508,11 @@ func (x MachineCredentialsUpdateRequest_CredentialPurpose) String() string {
 }
 
 func (MachineCredentialsUpdateRequest_CredentialPurpose) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[129].Descriptor()
+	return file_nico_nico_proto_enumTypes[130].Descriptor()
 }
 
 func (MachineCredentialsUpdateRequest_CredentialPurpose) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[129]
+	return &file_nico_nico_proto_enumTypes[130]
 }
 
 func (x MachineCredentialsUpdateRequest_CredentialPurpose) Number() protoreflect.EnumNumber {
@@ -7526,11 +7579,11 @@ func (x ForgeAgentControlResponse_LegacyAction) String() string {
 }
 
 func (ForgeAgentControlResponse_LegacyAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[130].Descriptor()
+	return file_nico_nico_proto_enumTypes[131].Descriptor()
 }
 
 func (ForgeAgentControlResponse_LegacyAction) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[130]
+	return &file_nico_nico_proto_enumTypes[131]
 }
 
 func (x ForgeAgentControlResponse_LegacyAction) Number() protoreflect.EnumNumber {
@@ -7572,11 +7625,11 @@ func (x MachineCleanupInfo_CleanupResult) String() string {
 }
 
 func (MachineCleanupInfo_CleanupResult) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[131].Descriptor()
+	return file_nico_nico_proto_enumTypes[132].Descriptor()
 }
 
 func (MachineCleanupInfo_CleanupResult) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[131]
+	return &file_nico_nico_proto_enumTypes[132]
 }
 
 func (x MachineCleanupInfo_CleanupResult) Number() protoreflect.EnumNumber {
@@ -7621,11 +7674,11 @@ func (x DpuReprovisioningRequest_Mode) String() string {
 }
 
 func (DpuReprovisioningRequest_Mode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[132].Descriptor()
+	return file_nico_nico_proto_enumTypes[133].Descriptor()
 }
 
 func (DpuReprovisioningRequest_Mode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[132]
+	return &file_nico_nico_proto_enumTypes[133]
 }
 
 func (x DpuReprovisioningRequest_Mode) Number() protoreflect.EnumNumber {
@@ -7667,11 +7720,11 @@ func (x HostReprovisioningRequest_Mode) String() string {
 }
 
 func (HostReprovisioningRequest_Mode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[133].Descriptor()
+	return file_nico_nico_proto_enumTypes[134].Descriptor()
 }
 
 func (HostReprovisioningRequest_Mode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[133]
+	return &file_nico_nico_proto_enumTypes[134]
 }
 
 func (x HostReprovisioningRequest_Mode) Number() protoreflect.EnumNumber {
@@ -7718,11 +7771,11 @@ func (x BmcCredentialRotationRequest_Mode) String() string {
 }
 
 func (BmcCredentialRotationRequest_Mode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[134].Descriptor()
+	return file_nico_nico_proto_enumTypes[135].Descriptor()
 }
 
 func (BmcCredentialRotationRequest_Mode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[134]
+	return &file_nico_nico_proto_enumTypes[135]
 }
 
 func (x BmcCredentialRotationRequest_Mode) Number() protoreflect.EnumNumber {
@@ -7769,11 +7822,11 @@ func (x UefiCredentialRotationRequest_Mode) String() string {
 }
 
 func (UefiCredentialRotationRequest_Mode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[135].Descriptor()
+	return file_nico_nico_proto_enumTypes[136].Descriptor()
 }
 
 func (UefiCredentialRotationRequest_Mode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[135]
+	return &file_nico_nico_proto_enumTypes[136]
 }
 
 func (x UefiCredentialRotationRequest_Mode) Number() protoreflect.EnumNumber {
@@ -7820,11 +7873,11 @@ func (x NicLockdownCredentialRotationRequest_Mode) String() string {
 }
 
 func (NicLockdownCredentialRotationRequest_Mode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[136].Descriptor()
+	return file_nico_nico_proto_enumTypes[137].Descriptor()
 }
 
 func (NicLockdownCredentialRotationRequest_Mode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[136]
+	return &file_nico_nico_proto_enumTypes[137]
 }
 
 func (x NicLockdownCredentialRotationRequest_Mode) Number() protoreflect.EnumNumber {
@@ -7869,11 +7922,11 @@ func (x MachineSetAutoUpdateRequest_SetAutoupdateAction) String() string {
 }
 
 func (MachineSetAutoUpdateRequest_SetAutoupdateAction) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[137].Descriptor()
+	return file_nico_nico_proto_enumTypes[138].Descriptor()
 }
 
 func (MachineSetAutoUpdateRequest_SetAutoupdateAction) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[137]
+	return &file_nico_nico_proto_enumTypes[138]
 }
 
 func (x MachineSetAutoUpdateRequest_SetAutoupdateAction) Number() protoreflect.EnumNumber {
@@ -7915,11 +7968,11 @@ func (x MachineValidationOnDemandRequest_Action) String() string {
 }
 
 func (MachineValidationOnDemandRequest_Action) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[138].Descriptor()
+	return file_nico_nico_proto_enumTypes[139].Descriptor()
 }
 
 func (MachineValidationOnDemandRequest_Action) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[138]
+	return &file_nico_nico_proto_enumTypes[139]
 }
 
 func (x MachineValidationOnDemandRequest_Action) Number() protoreflect.EnumNumber {
@@ -7979,11 +8032,11 @@ func (x AdminPowerControlRequest_SystemPowerControl) String() string {
 }
 
 func (AdminPowerControlRequest_SystemPowerControl) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[139].Descriptor()
+	return file_nico_nico_proto_enumTypes[140].Descriptor()
 }
 
 func (AdminPowerControlRequest_SystemPowerControl) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[139]
+	return &file_nico_nico_proto_enumTypes[140]
 }
 
 func (x AdminPowerControlRequest_SystemPowerControl) Number() protoreflect.EnumNumber {
@@ -8034,11 +8087,11 @@ func (x GetRedfishJobStateResponse_RedfishJobState) String() string {
 }
 
 func (GetRedfishJobStateResponse_RedfishJobState) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[140].Descriptor()
+	return file_nico_nico_proto_enumTypes[141].Descriptor()
 }
 
 func (GetRedfishJobStateResponse_RedfishJobState) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[140]
+	return &file_nico_nico_proto_enumTypes[141]
 }
 
 func (x GetRedfishJobStateResponse_RedfishJobState) Number() protoreflect.EnumNumber {
@@ -8098,11 +8151,11 @@ func (x GetMachineBootInterfacesResponse_Reconciliation_State) String() string {
 }
 
 func (GetMachineBootInterfacesResponse_Reconciliation_State) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[141].Descriptor()
+	return file_nico_nico_proto_enumTypes[142].Descriptor()
 }
 
 func (GetMachineBootInterfacesResponse_Reconciliation_State) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[141]
+	return &file_nico_nico_proto_enumTypes[142]
 }
 
 func (x GetMachineBootInterfacesResponse_Reconciliation_State) Number() protoreflect.EnumNumber {
@@ -8148,11 +8201,11 @@ func (x ManagedHostResetRequest_Mode) String() string {
 }
 
 func (ManagedHostResetRequest_Mode) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[142].Descriptor()
+	return file_nico_nico_proto_enumTypes[143].Descriptor()
 }
 
 func (ManagedHostResetRequest_Mode) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[142]
+	return &file_nico_nico_proto_enumTypes[143]
 }
 
 func (x ManagedHostResetRequest_Mode) Number() protoreflect.EnumNumber {
@@ -8206,11 +8259,11 @@ func (x NicFirmwareDispatchStatus_MlxAdmin_Command) String() string {
 }
 
 func (NicFirmwareDispatchStatus_MlxAdmin_Command) Descriptor() protoreflect.EnumDescriptor {
-	return file_nico_nico_proto_enumTypes[143].Descriptor()
+	return file_nico_nico_proto_enumTypes[144].Descriptor()
 }
 
 func (NicFirmwareDispatchStatus_MlxAdmin_Command) Type() protoreflect.EnumType {
-	return &file_nico_nico_proto_enumTypes[143]
+	return &file_nico_nico_proto_enumTypes[144]
 }
 
 func (x NicFirmwareDispatchStatus_MlxAdmin_Command) Number() protoreflect.EnumNumber {
@@ -27883,8 +27936,14 @@ type InstanceNetworkRestrictions struct {
 	// instance is allocated (empty for no limitations.) Currently this will always be empty if
 	// network_segment_membership_type is TENANT_CONFIGURABLE
 	NetworkSegmentIds []*NetworkSegmentId `protobuf:"bytes,2,rep,name=network_segment_ids,json=networkSegmentIds,proto3" json:"network_segment_ids,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// The way in which this host is tied to a given VPC or not.
+	VpcBinding HostVpcBindingType `protobuf:"varint,3,opt,name=vpc_binding,json=vpcBinding,proto3,enum=forge.HostVpcBindingType" json:"vpc_binding,omitempty"`
+	// The VPC this host is bound to, if vpc_binding is VPC_BINDING_BOUND. This means that the network segments the host
+	// interfaces are tied to, each have a vpc_id assigned, and this host is a member of that VPC through the given
+	// network segment.
+	BoundVpcIds   []*VpcId `protobuf:"bytes,4,rep,name=bound_vpc_ids,json=boundVpcIds,proto3" json:"bound_vpc_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *InstanceNetworkRestrictions) Reset() {
@@ -27927,6 +27986,20 @@ func (x *InstanceNetworkRestrictions) GetNetworkSegmentMembershipType() Instance
 func (x *InstanceNetworkRestrictions) GetNetworkSegmentIds() []*NetworkSegmentId {
 	if x != nil {
 		return x.NetworkSegmentIds
+	}
+	return nil
+}
+
+func (x *InstanceNetworkRestrictions) GetVpcBinding() HostVpcBindingType {
+	if x != nil {
+		return x.VpcBinding
+	}
+	return HostVpcBindingType_VPC_BINDING_NONE
+}
+
+func (x *InstanceNetworkRestrictions) GetBoundVpcIds() []*VpcId {
+	if x != nil {
+		return x.BoundVpcIds
 	}
 	return nil
 }
@@ -86582,10 +86655,13 @@ const file_nico_nico_proto_rawDesc = "" +
 	"interfacesR\x0ediscovery_infoR\x10last_reboot_timeR\x15last_observation_timeR\x15maintenance_referenceR\x16maintenance_start_timeR\x1aassociated_host_machine_idR\x1alast_reboot_requested_timeR\x1alast_reboot_requested_modeR\x11dpu_agent_versionR\x1aassociated_dpu_machine_idsR\x06healthR\x13firmware_autoupdateR\x0ehealth_sourcesR\x0ffailure_detailsR\tib_statusR\x1dinstance_network_restrictionsR\x10instance_type_idR\fcapabilitiesR\x06hw_skuR\rhw_sku_statusR\x10quarantine_stateR\x12hw_sku_device_typeR\x0fupdate_completeR\vnvlink_infoR\x19nvlink_status_observationR\x16spx_status_observationR\x1blast_scout_observed_versionR\x03dpf\"Y\n" +
 	"\x0fDpfMachineState\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12,\n" +
-	"\x12used_for_ingestion\x18\x02 \x01(\bR\x10usedForIngestion\"\xdb\x01\n" +
+	"\x12used_for_ingestion\x18\x02 \x01(\bR\x10usedForIngestion\"\xca\x02\n" +
 	"\x1bInstanceNetworkRestrictions\x12r\n" +
 	"\x1fnetwork_segment_membership_type\x18\x01 \x01(\x0e2+.forge.InstanceNetworkSegmentMembershipTypeR\x1cnetworkSegmentMembershipType\x12H\n" +
-	"\x13network_segment_ids\x18\x02 \x03(\v2\x18.common.NetworkSegmentIdR\x11networkSegmentIds\"\xc1\x01\n" +
+	"\x13network_segment_ids\x18\x02 \x03(\v2\x18.common.NetworkSegmentIdR\x11networkSegmentIds\x12:\n" +
+	"\vvpc_binding\x18\x03 \x01(\x0e2\x19.forge.HostVpcBindingTypeR\n" +
+	"vpcBinding\x121\n" +
+	"\rbound_vpc_ids\x18\x04 \x03(\v2\r.common.VpcIdR\vboundVpcIds\"\xc1\x01\n" +
 	"\x1cMachineMetadataUpdateRequest\x120\n" +
 	"\n" +
 	"machine_id\x18\x01 \x01(\v2\x11.common.MachineIdR\tmachineId\x12-\n" +
@@ -91655,7 +91731,11 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\aUNKNOWN\x10\x00\x12\a\n" +
 	"\x03DPU\x10\x01\x12\b\n" +
 	"\x04HOST\x10\x02\x12\x0f\n" +
-	"\vPOWER_SHELF\x10\x03*K\n" +
+	"\vPOWER_SHELF\x10\x03*V\n" +
+	"\x12HostVpcBindingType\x12\x14\n" +
+	"\x10VPC_BINDING_NONE\x10\x00\x12\x13\n" +
+	"\x0fVPC_BINDING_ANY\x10\x01\x12\x15\n" +
+	"\x11VPC_BINDING_BOUND\x10\x02*K\n" +
 	"$InstanceNetworkSegmentMembershipType\x12\x17\n" +
 	"\x13TENANT_CONFIGURABLE\x10\x00\x12\n" +
 	"\n" +
@@ -92795,7 +92875,7 @@ func file_nico_nico_proto_rawDescGZIP() []byte {
 	return file_nico_nico_proto_rawDescData
 }
 
-var file_nico_nico_proto_enumTypes = make([]protoimpl.EnumInfo, 144)
+var file_nico_nico_proto_enumTypes = make([]protoimpl.EnumInfo, 145)
 var file_nico_nico_proto_msgTypes = make([]protoimpl.MessageInfo, 1181)
 var file_nico_nico_proto_goTypes = []any{
 	(SpdmAttestationStatus)(0),                                                // 0: forge.SpdmAttestationStatus
@@ -92828,4353 +92908,4356 @@ var file_nico_nico_proto_goTypes = []any{
 	(AssignStaticAddressStatus)(0),                                            // 27: forge.AssignStaticAddressStatus
 	(RemoveStaticAddressStatus)(0),                                            // 28: forge.RemoveStaticAddressStatus
 	(MachineType)(0),                                                          // 29: forge.MachineType
-	(InstanceNetworkSegmentMembershipType)(0),                                 // 30: forge.InstanceNetworkSegmentMembershipType
-	(LldpReportResult)(0),                                                     // 31: forge.LldpReportResult
-	(ControllerStateOutcome)(0),                                               // 32: forge.ControllerStateOutcome
-	(SyncState)(0),                                                            // 33: forge.SyncState
-	(MachineArchitecture)(0),                                                  // 34: forge.MachineArchitecture
-	(InterfaceAssociationType)(0),                                             // 35: forge.InterfaceAssociationType
-	(InterfaceType)(0),                                                        // 36: forge.InterfaceType
-	(AddressFamily)(0),                                                        // 37: forge.AddressFamily
-	(MessageKind)(0),                                                          // 38: forge.MessageKind
-	(ExpireDhcpLeaseStatus)(0),                                                // 39: forge.ExpireDhcpLeaseStatus
-	(UserRoles)(0),                                                            // 40: forge.UserRoles
-	(MachineHardwareInfoUpdateType)(0),                                        // 41: forge.MachineHardwareInfoUpdateType
-	(ManagedHostQuarantineMode)(0),                                            // 42: forge.ManagedHostQuarantineMode
-	(VpcIsolationBehaviorType)(0),                                             // 43: forge.VpcIsolationBehaviorType
-	(AgentUpgradePolicy)(0),                                                   // 44: forge.AgentUpgradePolicy
-	(LockdownAction)(0),                                                       // 45: forge.LockdownAction
-	(BMCRequestType)(0),                                                       // 46: forge.BMCRequestType
-	(MachineDiscoveryReporter)(0),                                             // 47: forge.MachineDiscoveryReporter
-	(BootstrapCaSource)(0),                                                    // 48: forge.BootstrapCaSource
-	(InterfaceFunctionType)(0),                                                // 49: forge.InterfaceFunctionType
-	(HealthReportApplyMode)(0),                                                // 50: forge.HealthReportApplyMode
-	(ResourcePoolType)(0),                                                     // 51: forge.ResourcePoolType
-	(MaintenanceOperation)(0),                                                 // 52: forge.MaintenanceOperation
-	(ConfigSetting)(0),                                                        // 53: forge.ConfigSetting
-	(UuidType)(0),                                                             // 54: forge.UuidType
-	(MacOwner)(0),                                                             // 55: forge.MacOwner
-	(UpdateInitiator)(0),                                                      // 56: forge.UpdateInitiator
-	(IpType)(0),                                                               // 57: forge.IpType
-	(RouteServerSourceType)(0),                                                // 58: forge.RouteServerSourceType
-	(OsImageStatus)(0),                                                        // 59: forge.OsImageStatus
-	(DpuMode)(0),                                                              // 60: forge.DpuMode
-	(BmcIpAllocationType)(0),                                                  // 61: forge.BmcIpAllocationType
-	(MachineValidationStarted)(0),                                             // 62: forge.MachineValidationStarted
-	(MachineValidationInProgress)(0),                                          // 63: forge.MachineValidationInProgress
-	(MachineValidationCompleted)(0),                                           // 64: forge.MachineValidationCompleted
-	(MachineCapabilityDeviceType)(0),                                          // 65: forge.MachineCapabilityDeviceType
-	(MachineCapabilityType)(0),                                                // 66: forge.MachineCapabilityType
-	(NetworkSecurityGroupSource)(0),                                           // 67: forge.NetworkSecurityGroupSource
-	(NetworkSecurityGroupPropagationStatus)(0),                                // 68: forge.NetworkSecurityGroupPropagationStatus
-	(NetworkSecurityGroupRuleDirection)(0),                                    // 69: forge.NetworkSecurityGroupRuleDirection
-	(NetworkSecurityGroupRuleProtocol)(0),                                     // 70: forge.NetworkSecurityGroupRuleProtocol
-	(NetworkSecurityGroupRuleAction)(0),                                       // 71: forge.NetworkSecurityGroupRuleAction
-	(DpaInterfaceType)(0),                                                     // 72: forge.DpaInterfaceType
-	(PowerState)(0),                                                           // 73: forge.PowerState
-	(RackHardwareTopology)(0),                                                 // 74: forge.RackHardwareTopology
-	(RackProductFamily)(0),                                                    // 75: forge.RackProductFamily
-	(RackHardwareClass)(0),                                                    // 76: forge.RackHardwareClass
-	(RackManagerForgeCmd)(0),                                                  // 77: forge.RackManagerForgeCmd
-	(AstraPhase)(0),                                                           // 78: forge.AstraPhase
-	(NmxcBrowseOperation)(0),                                                  // 79: forge.NmxcBrowseOperation
-	(HostFirmwareComponentType)(0),                                            // 80: forge.HostFirmwareComponentType
-	(TrimTableTarget)(0),                                                      // 81: forge.TrimTableTarget
-	(DpuExtensionServiceDpuTarget)(0),                                         // 82: forge.DpuExtensionServiceDpuTarget
-	(DpuExtensionServiceType)(0),                                              // 83: forge.DpuExtensionServiceType
-	(DpuExtensionServiceDeploymentType)(0),                                    // 84: forge.DpuExtensionServiceDeploymentType
-	(DpuExtensionServiceLifecycleState)(0),                                    // 85: forge.DpuExtensionServiceLifecycleState
-	(ServiceVpcAddressFamily)(0),                                              // 86: forge.ServiceVpcAddressFamily
-	(DpuExtensionServiceDeploymentStatus)(0),                                  // 87: forge.DpuExtensionServiceDeploymentStatus
-	(ScoutStreamErrorStatus)(0),                                               // 88: forge.ScoutStreamErrorStatus
-	(DPUServiceSyncReleaseStatus)(0),                                          // 89: forge.DPUServiceSyncReleaseStatus
-	(ComponentManagerStatusCode)(0),                                           // 90: forge.ComponentManagerStatusCode
-	(ComponentPowerState)(0),                                                  // 91: forge.ComponentPowerState
-	(ComponentPowerSource)(0),                                                 // 92: forge.ComponentPowerSource
-	(ComponentPowerErrorCode)(0),                                              // 93: forge.ComponentPowerErrorCode
-	(ComponentPowerPolicyStatus)(0),                                           // 94: forge.ComponentPowerPolicyStatus
-	(ComponentPowerActionStatus)(0),                                           // 95: forge.ComponentPowerActionStatus
-	(ComponentPowerActionOperation)(0),                                        // 96: forge.ComponentPowerActionOperation
-	(ComponentResetAction)(0),                                                 // 97: forge.ComponentResetAction
-	(ComponentResetState)(0),                                                  // 98: forge.ComponentResetState
-	(FirmwareUpdateState)(0),                                                  // 99: forge.FirmwareUpdateState
-	(NvSwitchComponent)(0),                                                    // 100: forge.NvSwitchComponent
-	(PowerShelfComponent)(0),                                                  // 101: forge.PowerShelfComponent
-	(ComputeTrayComponent)(0),                                                 // 102: forge.ComputeTrayComponent
-	(OperatingSystemType)(0),                                                  // 103: forge.OperatingSystemType
-	(ExpectedInterfaceRole)(0),                                                // 104: forge.ExpectedInterfaceRole
-	(ExpectedInterfaceIpAllocation)(0),                                        // 105: forge.ExpectedInterfaceIpAllocation
-	(BootInterfaceSelectionSource)(0),                                         // 106: forge.BootInterfaceSelectionSource
-	(SitePrefixAuthority)(0),                                                  // 107: forge.SitePrefixAuthority
-	(SitePrefixRoutingScope)(0),                                               // 108: forge.SitePrefixRoutingScope
-	(SitePrefixLifecycleState)(0),                                             // 109: forge.SitePrefixLifecycleState
-	(DpuNvConfigProfile)(0),                                                   // 110: forge.DpuNvConfigProfile
-	(MachineValidationAttemptLogStream)(0),                                    // 111: forge.MachineValidationAttemptLogStream
-	(NicFirmwareApproach)(0),                                                  // 112: forge.NicFirmwareApproach
-	(NicFirmwareSelectionScope)(0),                                            // 113: forge.NicFirmwareSelectionScope
-	(SpdmAttesterSelectionStatus)(0),                                          // 114: forge.SpdmAttesterSelectionStatus
-	(ResourcePoolBackendKind)(0),                                              // 115: forge.ResourcePoolBackendKind
-	(ResourcePoolStatsStatus)(0),                                              // 116: forge.ResourcePoolStatsStatus
-	(RmsJobExecutionState)(0),                                                 // 117: forge.RmsJobExecutionState
-	(RmsJobError)(0),                                                          // 118: forge.RmsJobError
-	(ComponentFirmwareSource)(0),                                              // 119: forge.ComponentFirmwareSource
-	(ComponentFirmwareErrorCode)(0),                                           // 120: forge.ComponentFirmwareErrorCode
-	(ComponentFirmwareComparisonStatus)(0),                                    // 121: forge.ComponentFirmwareComparisonStatus
-	(ComponentFirmwareRequestSource)(0),                                       // 122: forge.ComponentFirmwareRequestSource
-	(ComponentFirmwareJobKind)(0),                                             // 123: forge.ComponentFirmwareJobKind
-	(ComponentFirmwareActiveJobState)(0),                                      // 124: forge.ComponentFirmwareActiveJobState
-	(ComponentFirmwareLocalStageState)(0),                                     // 125: forge.ComponentFirmwareLocalStageState
-	(InstancePowerRequest_Operation)(0),                                       // 126: forge.InstancePowerRequest.Operation
-	(InstanceUpdateStatus_Module)(0),                                          // 127: forge.InstanceUpdateStatus.Module
-	(AdminBmcResetRequest_ResetType)(0),                                       // 128: forge.AdminBmcResetRequest.ResetType
-	(MachineCredentialsUpdateRequest_CredentialPurpose)(0),                    // 129: forge.MachineCredentialsUpdateRequest.CredentialPurpose
-	(ForgeAgentControlResponse_LegacyAction)(0),                               // 130: forge.ForgeAgentControlResponse.LegacyAction
-	(MachineCleanupInfo_CleanupResult)(0),                                     // 131: forge.MachineCleanupInfo.CleanupResult
-	(DpuReprovisioningRequest_Mode)(0),                                        // 132: forge.DpuReprovisioningRequest.Mode
-	(HostReprovisioningRequest_Mode)(0),                                       // 133: forge.HostReprovisioningRequest.Mode
-	(BmcCredentialRotationRequest_Mode)(0),                                    // 134: forge.BmcCredentialRotationRequest.Mode
-	(UefiCredentialRotationRequest_Mode)(0),                                   // 135: forge.UefiCredentialRotationRequest.Mode
-	(NicLockdownCredentialRotationRequest_Mode)(0),                            // 136: forge.NicLockdownCredentialRotationRequest.Mode
-	(MachineSetAutoUpdateRequest_SetAutoupdateAction)(0),                      // 137: forge.MachineSetAutoUpdateRequest.SetAutoupdateAction
-	(MachineValidationOnDemandRequest_Action)(0),                              // 138: forge.MachineValidationOnDemandRequest.Action
-	(AdminPowerControlRequest_SystemPowerControl)(0),                          // 139: forge.AdminPowerControlRequest.SystemPowerControl
-	(GetRedfishJobStateResponse_RedfishJobState)(0),                           // 140: forge.GetRedfishJobStateResponse.RedfishJobState
-	(GetMachineBootInterfacesResponse_Reconciliation_State)(0),                // 141: forge.GetMachineBootInterfacesResponse.Reconciliation.State
-	(ManagedHostResetRequest_Mode)(0),                                         // 142: forge.ManagedHostResetRequest.Mode
-	(NicFirmwareDispatchStatus_MlxAdmin_Command)(0),                           // 143: forge.NicFirmwareDispatchStatus.MlxAdmin.Command
-	(*LifecycleStatus)(nil),                                                   // 144: forge.LifecycleStatus
-	(*SpdmAttestationJobStatus)(nil),                                          // 145: forge.SpdmAttestationJobStatus
-	(*SpdmMachineAttestationTriggerResponse)(nil),                             // 146: forge.SpdmMachineAttestationTriggerResponse
-	(*SpdmAttestationDetails)(nil),                                            // 147: forge.SpdmAttestationDetails
-	(*SpdmGetAttestationResponse)(nil),                                        // 148: forge.SpdmGetAttestationResponse
-	(*SpdmMachineAttestationTriggerRequest)(nil),                              // 149: forge.SpdmMachineAttestationTriggerRequest
-	(*SpdmListAttestationRequest)(nil),                                        // 150: forge.SpdmListAttestationRequest
-	(*SpdmListAttestationResponse)(nil),                                       // 151: forge.SpdmListAttestationResponse
-	(*ComponentIdMatch)(nil),                                                  // 152: forge.ComponentIdMatch
-	(*AttesterSelection)(nil),                                                 // 153: forge.AttesterSelection
-	(*AttestationProfile)(nil),                                                // 154: forge.AttestationProfile
-	(*CreateAttestationProfileRequest)(nil),                                   // 155: forge.CreateAttestationProfileRequest
-	(*UpdateAttestationProfileRequest)(nil),                                   // 156: forge.UpdateAttestationProfileRequest
-	(*DeleteAttestationProfileRequest)(nil),                                   // 157: forge.DeleteAttestationProfileRequest
-	(*DeleteAttestationProfileResponse)(nil),                                  // 158: forge.DeleteAttestationProfileResponse
-	(*GetAttestationProfileRequest)(nil),                                      // 159: forge.GetAttestationProfileRequest
-	(*ListAttestationProfilesResponse)(nil),                                   // 160: forge.ListAttestationProfilesResponse
-	(*AttestationCoverageEntry)(nil),                                          // 161: forge.AttestationCoverageEntry
-	(*AttesterSet)(nil),                                                       // 162: forge.AttesterSet
-	(*GetAttestationCoverageResponse)(nil),                                    // 163: forge.GetAttestationCoverageResponse
-	(*MachineIdentityRequest)(nil),                                            // 164: forge.MachineIdentityRequest
-	(*MachineIdentityResponse)(nil),                                           // 165: forge.MachineIdentityResponse
-	(*GetTenantIdentityConfigRequest)(nil),                                    // 166: forge.GetTenantIdentityConfigRequest
-	(*TenantIdentitySigningKey)(nil),                                          // 167: forge.TenantIdentitySigningKey
-	(*TenantIdentityConfig)(nil),                                              // 168: forge.TenantIdentityConfig
-	(*SetTenantIdentityConfigRequest)(nil),                                    // 169: forge.SetTenantIdentityConfigRequest
-	(*TenantIdentityConfigResponse)(nil),                                      // 170: forge.TenantIdentityConfigResponse
-	(*ClientSecretBasic)(nil),                                                 // 171: forge.ClientSecretBasic
-	(*ClientSecretBasicResponse)(nil),                                         // 172: forge.ClientSecretBasicResponse
-	(*TokenDelegationResponse)(nil),                                           // 173: forge.TokenDelegationResponse
-	(*GetTokenDelegationRequest)(nil),                                         // 174: forge.GetTokenDelegationRequest
-	(*TokenDelegation)(nil),                                                   // 175: forge.TokenDelegation
-	(*TokenDelegationRequest)(nil),                                            // 176: forge.TokenDelegationRequest
-	(*ReencryptTenantIdentitySecretsRequest)(nil),                             // 177: forge.ReencryptTenantIdentitySecretsRequest
-	(*ReencryptTenantIdentityFailure)(nil),                                    // 178: forge.ReencryptTenantIdentityFailure
-	(*ReencryptTenantIdentitySecretsResponse)(nil),                            // 179: forge.ReencryptTenantIdentitySecretsResponse
-	(*Jwks)(nil),                                                              // 180: forge.Jwks
-	(*OpenIdConfiguration)(nil),                                               // 181: forge.OpenIdConfiguration
-	(*JwksRequest)(nil),                                                       // 182: forge.JwksRequest
-	(*OpenIdConfigRequest)(nil),                                               // 183: forge.OpenIdConfigRequest
-	(*MachineIngestionStateResponse)(nil),                                     // 184: forge.MachineIngestionStateResponse
-	(*TpmCaAddedCaStatus)(nil),                                                // 185: forge.TpmCaAddedCaStatus
-	(*TpmCaCertId)(nil),                                                       // 186: forge.TpmCaCertId
-	(*TpmEkCertStatus)(nil),                                                   // 187: forge.TpmEkCertStatus
-	(*TpmEkCertStatusCollection)(nil),                                         // 188: forge.TpmEkCertStatusCollection
-	(*TpmCaCert)(nil),                                                         // 189: forge.TpmCaCert
-	(*TpmCaCertDetail)(nil),                                                   // 190: forge.TpmCaCertDetail
-	(*TpmCaCertDetailCollection)(nil),                                         // 191: forge.TpmCaCertDetailCollection
-	(*AttestKeyBindChallenge)(nil),                                            // 192: forge.AttestKeyBindChallenge
-	(*AttestQuoteRequest)(nil),                                                // 193: forge.AttestQuoteRequest
-	(*AttestQuoteResponse)(nil),                                               // 194: forge.AttestQuoteResponse
-	(*CredentialCreationRequest)(nil),                                         // 195: forge.CredentialCreationRequest
-	(*CredentialDeletionRequest)(nil),                                         // 196: forge.CredentialDeletionRequest
-	(*CredentialCreationResult)(nil),                                          // 197: forge.CredentialCreationResult
-	(*CredentialDeletionResult)(nil),                                          // 198: forge.CredentialDeletionResult
-	(*RotateCredentialRequest)(nil),                                           // 199: forge.RotateCredentialRequest
-	(*RotateCredentialResult)(nil),                                            // 200: forge.RotateCredentialResult
-	(*CredentialRotationStatusRequest)(nil),                                   // 201: forge.CredentialRotationStatusRequest
-	(*DeviceCredentialRotationStatus)(nil),                                    // 202: forge.DeviceCredentialRotationStatus
-	(*CredentialRotationStatusResult)(nil),                                    // 203: forge.CredentialRotationStatusResult
-	(*VersionRequest)(nil),                                                    // 204: forge.VersionRequest
-	(*BuildInfo)(nil),                                                         // 205: forge.BuildInfo
-	(*GetRmsVersionRequest)(nil),                                              // 206: forge.GetRmsVersionRequest
-	(*GetRmsVersionResponse)(nil),                                             // 207: forge.GetRmsVersionResponse
-	(*RuntimeConfig)(nil),                                                     // 208: forge.RuntimeConfig
-	(*EchoRequest)(nil),                                                       // 209: forge.EchoRequest
-	(*EchoResponse)(nil),                                                      // 210: forge.EchoResponse
-	(*DNSMessage)(nil),                                                        // 211: forge.DNSMessage
-	(*DnsRequest)(nil),                                                        // 212: forge.DnsRequest
-	(*DnsReply)(nil),                                                          // 213: forge.DnsReply
-	(*ConsoleInput)(nil),                                                      // 214: forge.ConsoleInput
-	(*ConsoleOutput)(nil),                                                     // 215: forge.ConsoleOutput
-	(*InstanceEvent)(nil),                                                     // 216: forge.InstanceEvent
-	(*VpcSearchQuery)(nil),                                                    // 217: forge.VpcSearchQuery
-	(*VpcSearchFilter)(nil),                                                   // 218: forge.VpcSearchFilter
-	(*VpcIdList)(nil),                                                         // 219: forge.VpcIdList
-	(*VpcsByIdsRequest)(nil),                                                  // 220: forge.VpcsByIdsRequest
-	(*TenantSearchQuery)(nil),                                                 // 221: forge.TenantSearchQuery
-	(*PrefixFilterPolicyEntries)(nil),                                         // 222: forge.PrefixFilterPolicyEntries
-	(*PrefixRouteTarget)(nil),                                                 // 223: forge.PrefixRouteTarget
-	(*PrefixRouteTargets)(nil),                                                // 224: forge.PrefixRouteTargets
-	(*VpcRoutingProfileOverrides)(nil),                                        // 225: forge.VpcRoutingProfileOverrides
-	(*VpcEffectiveRoutingProfile)(nil),                                        // 226: forge.VpcEffectiveRoutingProfile
-	(*VpcConfig)(nil),                                                         // 227: forge.VpcConfig
-	(*VpcStatus)(nil),                                                         // 228: forge.VpcStatus
-	(*Vpc)(nil),                                                               // 229: forge.Vpc
-	(*VpcCreationRequest)(nil),                                                // 230: forge.VpcCreationRequest
-	(*VpcUpdateRequest)(nil),                                                  // 231: forge.VpcUpdateRequest
-	(*VpcUpdateResult)(nil),                                                   // 232: forge.VpcUpdateResult
-	(*VpcUpdateVirtualizationRequest)(nil),                                    // 233: forge.VpcUpdateVirtualizationRequest
-	(*VpcUpdateVirtualizationResult)(nil),                                     // 234: forge.VpcUpdateVirtualizationResult
-	(*VpcDeletionRequest)(nil),                                                // 235: forge.VpcDeletionRequest
-	(*VpcDeletionResult)(nil),                                                 // 236: forge.VpcDeletionResult
-	(*VpcList)(nil),                                                           // 237: forge.VpcList
-	(*VpcPrefix)(nil),                                                         // 238: forge.VpcPrefix
-	(*VpcPrefixConfig)(nil),                                                   // 239: forge.VpcPrefixConfig
-	(*VpcPrefixStatus)(nil),                                                   // 240: forge.VpcPrefixStatus
-	(*VpcPrefixCreationRequest)(nil),                                          // 241: forge.VpcPrefixCreationRequest
-	(*VpcPrefixSearchQuery)(nil),                                              // 242: forge.VpcPrefixSearchQuery
-	(*VpcPrefixGetRequest)(nil),                                               // 243: forge.VpcPrefixGetRequest
-	(*VpcPrefixIdList)(nil),                                                   // 244: forge.VpcPrefixIdList
-	(*VpcPrefixList)(nil),                                                     // 245: forge.VpcPrefixList
-	(*VpcPrefixUpdateRequest)(nil),                                            // 246: forge.VpcPrefixUpdateRequest
-	(*VpcPrefixDeletionRequest)(nil),                                          // 247: forge.VpcPrefixDeletionRequest
-	(*VpcPrefixDeletionResult)(nil),                                           // 248: forge.VpcPrefixDeletionResult
-	(*VpcPrefixStateHistoriesRequest)(nil),                                    // 249: forge.VpcPrefixStateHistoriesRequest
-	(*VpcPeering)(nil),                                                        // 250: forge.VpcPeering
-	(*VpcPeeringIdList)(nil),                                                  // 251: forge.VpcPeeringIdList
-	(*VpcPeeringList)(nil),                                                    // 252: forge.VpcPeeringList
-	(*VpcPeeringCreationRequest)(nil),                                         // 253: forge.VpcPeeringCreationRequest
-	(*VpcPeeringSearchFilter)(nil),                                            // 254: forge.VpcPeeringSearchFilter
-	(*VpcPeeringsByIdsRequest)(nil),                                           // 255: forge.VpcPeeringsByIdsRequest
-	(*VpcPeeringDeletionRequest)(nil),                                         // 256: forge.VpcPeeringDeletionRequest
-	(*VpcPeeringDeletionResult)(nil),                                          // 257: forge.VpcPeeringDeletionResult
-	(*IBPartitionConfig)(nil),                                                 // 258: forge.IBPartitionConfig
-	(*IBPartitionStatus)(nil),                                                 // 259: forge.IBPartitionStatus
-	(*IBPartition)(nil),                                                       // 260: forge.IBPartition
-	(*IBPartitionList)(nil),                                                   // 261: forge.IBPartitionList
-	(*IBPartitionCreationRequest)(nil),                                        // 262: forge.IBPartitionCreationRequest
-	(*IBPartitionUpdateRequest)(nil),                                          // 263: forge.IBPartitionUpdateRequest
-	(*IBPartitionDeletionRequest)(nil),                                        // 264: forge.IBPartitionDeletionRequest
-	(*IBPartitionDeletionResult)(nil),                                         // 265: forge.IBPartitionDeletionResult
-	(*IBPartitionSearchFilter)(nil),                                           // 266: forge.IBPartitionSearchFilter
-	(*IBPartitionsByIdsRequest)(nil),                                          // 267: forge.IBPartitionsByIdsRequest
-	(*IBPartitionIdList)(nil),                                                 // 268: forge.IBPartitionIdList
-	(*PowerShelfConfig)(nil),                                                  // 269: forge.PowerShelfConfig
-	(*PowerShelfStatus)(nil),                                                  // 270: forge.PowerShelfStatus
-	(*PowerShelf)(nil),                                                        // 271: forge.PowerShelf
-	(*PowerShelfList)(nil),                                                    // 272: forge.PowerShelfList
-	(*PowerShelfCreationRequest)(nil),                                         // 273: forge.PowerShelfCreationRequest
-	(*DecommissionPowerShelfRequest)(nil),                                     // 274: forge.DecommissionPowerShelfRequest
-	(*DecommissionPowerShelfResponse)(nil),                                    // 275: forge.DecommissionPowerShelfResponse
-	(*PowerShelfDeletionRequest)(nil),                                         // 276: forge.PowerShelfDeletionRequest
-	(*PowerShelfDeletionResult)(nil),                                          // 277: forge.PowerShelfDeletionResult
-	(*PowerShelfMaintenanceRequest)(nil),                                      // 278: forge.PowerShelfMaintenanceRequest
-	(*PowerShelfStateHistoriesRequest)(nil),                                   // 279: forge.PowerShelfStateHistoriesRequest
-	(*PowerShelfHealthHistoriesRequest)(nil),                                  // 280: forge.PowerShelfHealthHistoriesRequest
-	(*PowerShelfQuery)(nil),                                                   // 281: forge.PowerShelfQuery
-	(*PowerShelfSearchFilter)(nil),                                            // 282: forge.PowerShelfSearchFilter
-	(*PowerShelvesByIdsRequest)(nil),                                          // 283: forge.PowerShelvesByIdsRequest
-	(*ExpectedPowerShelf)(nil),                                                // 284: forge.ExpectedPowerShelf
-	(*ExpectedPowerShelfRequest)(nil),                                         // 285: forge.ExpectedPowerShelfRequest
-	(*ExpectedPowerShelfList)(nil),                                            // 286: forge.ExpectedPowerShelfList
-	(*LinkedExpectedPowerShelfList)(nil),                                      // 287: forge.LinkedExpectedPowerShelfList
-	(*LinkedExpectedPowerShelf)(nil),                                          // 288: forge.LinkedExpectedPowerShelf
-	(*SwitchConfig)(nil),                                                      // 289: forge.SwitchConfig
-	(*FabricManagerConfig)(nil),                                               // 290: forge.FabricManagerConfig
-	(*FabricManagerStatus)(nil),                                               // 291: forge.FabricManagerStatus
-	(*SwitchStatus)(nil),                                                      // 292: forge.SwitchStatus
-	(*PlacementInRack)(nil),                                                   // 293: forge.PlacementInRack
-	(*Switch)(nil),                                                            // 294: forge.Switch
-	(*SwitchList)(nil),                                                        // 295: forge.SwitchList
-	(*SwitchCreationRequest)(nil),                                             // 296: forge.SwitchCreationRequest
-	(*SwitchDeletionRequest)(nil),                                             // 297: forge.SwitchDeletionRequest
-	(*SwitchDeletionResult)(nil),                                              // 298: forge.SwitchDeletionResult
-	(*DecommissionSwitchRequest)(nil),                                         // 299: forge.DecommissionSwitchRequest
-	(*DecommissionSwitchResponse)(nil),                                        // 300: forge.DecommissionSwitchResponse
-	(*StateHistoryRecord)(nil),                                                // 301: forge.StateHistoryRecord
-	(*StateHistoryRecords)(nil),                                               // 302: forge.StateHistoryRecords
-	(*SwitchStateHistoriesRequest)(nil),                                       // 303: forge.SwitchStateHistoriesRequest
-	(*SwitchHealthHistoriesRequest)(nil),                                      // 304: forge.SwitchHealthHistoriesRequest
-	(*StateHistories)(nil),                                                    // 305: forge.StateHistories
-	(*SwitchQuery)(nil),                                                       // 306: forge.SwitchQuery
-	(*SwitchSearchFilter)(nil),                                                // 307: forge.SwitchSearchFilter
-	(*SwitchesByIdsRequest)(nil),                                              // 308: forge.SwitchesByIdsRequest
-	(*ExpectedNvosInterface)(nil),                                             // 309: forge.ExpectedNvosInterface
-	(*ExpectedSwitch)(nil),                                                    // 310: forge.ExpectedSwitch
-	(*ExpectedSwitchRequest)(nil),                                             // 311: forge.ExpectedSwitchRequest
-	(*ExpectedSwitchList)(nil),                                                // 312: forge.ExpectedSwitchList
-	(*LinkedExpectedSwitchList)(nil),                                          // 313: forge.LinkedExpectedSwitchList
-	(*LinkedExpectedSwitch)(nil),                                              // 314: forge.LinkedExpectedSwitch
-	(*ExpectedRackGroup)(nil),                                                 // 315: forge.ExpectedRackGroup
-	(*ExpectedRackGroupRack)(nil),                                             // 316: forge.ExpectedRackGroupRack
-	(*ExpectedRackGroupMember)(nil),                                           // 317: forge.ExpectedRackGroupMember
-	(*ExpectedRackGroupRequest)(nil),                                          // 318: forge.ExpectedRackGroupRequest
-	(*ExpectedRackGroupList)(nil),                                             // 319: forge.ExpectedRackGroupList
-	(*ExpectedRackGroupSearchFilter)(nil),                                     // 320: forge.ExpectedRackGroupSearchFilter
-	(*ExpectedRackGroupIdList)(nil),                                           // 321: forge.ExpectedRackGroupIdList
-	(*ExpectedRackGroupsByIdsRequest)(nil),                                    // 322: forge.ExpectedRackGroupsByIdsRequest
-	(*ExpectedRack)(nil),                                                      // 323: forge.ExpectedRack
-	(*ExpectedRackRequest)(nil),                                               // 324: forge.ExpectedRackRequest
-	(*ExpectedRackList)(nil),                                                  // 325: forge.ExpectedRackList
-	(*IBFabricSearchFilter)(nil),                                              // 326: forge.IBFabricSearchFilter
-	(*IBFabricIdList)(nil),                                                    // 327: forge.IBFabricIdList
-	(*NetworkSegmentConfig)(nil),                                              // 328: forge.NetworkSegmentConfig
-	(*NetworkSegmentStatus)(nil),                                              // 329: forge.NetworkSegmentStatus
-	(*NetworkSegment)(nil),                                                    // 330: forge.NetworkSegment
-	(*NetworkSegmentCreationRequest)(nil),                                     // 331: forge.NetworkSegmentCreationRequest
-	(*NetworkSegmentDeletionRequest)(nil),                                     // 332: forge.NetworkSegmentDeletionRequest
-	(*AttachNetworkSegmentToVpcRequest)(nil),                                  // 333: forge.AttachNetworkSegmentToVpcRequest
-	(*NetworkSegmentDeletionResult)(nil),                                      // 334: forge.NetworkSegmentDeletionResult
-	(*NetworkSegmentStateHistoriesRequest)(nil),                               // 335: forge.NetworkSegmentStateHistoriesRequest
-	(*NetworkSegmentSearchConfig)(nil),                                        // 336: forge.NetworkSegmentSearchConfig
-	(*NetworkSegmentSearchFilter)(nil),                                        // 337: forge.NetworkSegmentSearchFilter
-	(*NetworkSegmentIdList)(nil),                                              // 338: forge.NetworkSegmentIdList
-	(*NetworkSegmentsByIdsRequest)(nil),                                       // 339: forge.NetworkSegmentsByIdsRequest
-	(*NetworkPrefix)(nil),                                                     // 340: forge.NetworkPrefix
-	(*MachineState)(nil),                                                      // 341: forge.MachineState
-	(*InstancePowerRequest)(nil),                                              // 342: forge.InstancePowerRequest
-	(*InstancePowerResult)(nil),                                               // 343: forge.InstancePowerResult
-	(*InstanceList)(nil),                                                      // 344: forge.InstanceList
-	(*Label)(nil),                                                             // 345: forge.Label
-	(*Metadata)(nil),                                                          // 346: forge.Metadata
-	(*InstanceSearchFilter)(nil),                                              // 347: forge.InstanceSearchFilter
-	(*InstanceIdList)(nil),                                                    // 348: forge.InstanceIdList
-	(*InstancesByIdsRequest)(nil),                                             // 349: forge.InstancesByIdsRequest
-	(*InstanceAllocationRequest)(nil),                                         // 350: forge.InstanceAllocationRequest
-	(*BatchInstanceAllocationRequest)(nil),                                    // 351: forge.BatchInstanceAllocationRequest
-	(*BatchInstanceAllocationResponse)(nil),                                   // 352: forge.BatchInstanceAllocationResponse
-	(*IpxeTemplateParameter)(nil),                                             // 353: forge.IpxeTemplateParameter
-	(*IpxeTemplateArtifact)(nil),                                              // 354: forge.IpxeTemplateArtifact
-	(*IpxeTemplate)(nil),                                                      // 355: forge.IpxeTemplate
-	(*TenantConfig)(nil),                                                      // 356: forge.TenantConfig
-	(*InstanceOperatingSystemConfig)(nil),                                     // 357: forge.InstanceOperatingSystemConfig
-	(*ExternalBoot)(nil),                                                      // 358: forge.ExternalBoot
-	(*InlineIpxe)(nil),                                                        // 359: forge.InlineIpxe
-	(*InstanceConfig)(nil),                                                    // 360: forge.InstanceConfig
-	(*InstanceNetworkConfig)(nil),                                             // 361: forge.InstanceNetworkConfig
-	(*InstanceNetworkAutoConfig)(nil),                                         // 362: forge.InstanceNetworkAutoConfig
-	(*InstanceInfinibandConfig)(nil),                                          // 363: forge.InstanceInfinibandConfig
-	(*InstanceDpuExtensionServiceConfig)(nil),                                 // 364: forge.InstanceDpuExtensionServiceConfig
-	(*InstanceDpuExtensionServicesConfig)(nil),                                // 365: forge.InstanceDpuExtensionServicesConfig
-	(*InstanceNVLinkConfig)(nil),                                              // 366: forge.InstanceNVLinkConfig
-	(*InstanceSpxConfig)(nil),                                                 // 367: forge.InstanceSpxConfig
-	(*SpxAttachmentVf)(nil),                                                   // 368: forge.SpxAttachmentVf
-	(*SpxAttachmentOvs)(nil),                                                  // 369: forge.SpxAttachmentOvs
-	(*InstanceSpxAttachment)(nil),                                             // 370: forge.InstanceSpxAttachment
-	(*InstanceOperatingSystemUpdateRequest)(nil),                              // 371: forge.InstanceOperatingSystemUpdateRequest
-	(*InstanceConfigUpdateRequest)(nil),                                       // 372: forge.InstanceConfigUpdateRequest
-	(*InstanceStatus)(nil),                                                    // 373: forge.InstanceStatus
-	(*InstanceSpxStatus)(nil),                                                 // 374: forge.InstanceSpxStatus
-	(*InstanceSpxAttachmentStatus)(nil),                                       // 375: forge.InstanceSpxAttachmentStatus
-	(*InstanceNetworkStatus)(nil),                                             // 376: forge.InstanceNetworkStatus
-	(*InstanceInfinibandStatus)(nil),                                          // 377: forge.InstanceInfinibandStatus
-	(*DpuExtensionServiceStatus)(nil),                                         // 378: forge.DpuExtensionServiceStatus
-	(*InstanceDpuExtensionServiceStatus)(nil),                                 // 379: forge.InstanceDpuExtensionServiceStatus
-	(*InstanceDpuExtensionServicesStatus)(nil),                                // 380: forge.InstanceDpuExtensionServicesStatus
-	(*InstanceNVLinkStatus)(nil),                                              // 381: forge.InstanceNVLinkStatus
-	(*Instance)(nil),                                                          // 382: forge.Instance
-	(*InstanceUpdateStatus)(nil),                                              // 383: forge.InstanceUpdateStatus
-	(*InstanceInterfaceConfig)(nil),                                           // 384: forge.InstanceInterfaceConfig
-	(*InstanceInterfaceVpcSelection)(nil),                                     // 385: forge.InstanceInterfaceVpcSelection
-	(*InstanceInterfaceIpv6Config)(nil),                                       // 386: forge.InstanceInterfaceIpv6Config
-	(*InstanceInterfaceRoutingProfile)(nil),                                   // 387: forge.InstanceInterfaceRoutingProfile
-	(*InstanceIBInterfaceConfig)(nil),                                         // 388: forge.InstanceIBInterfaceConfig
-	(*InstanceInterfaceResolvedVpcPrefixes)(nil),                              // 389: forge.InstanceInterfaceResolvedVpcPrefixes
-	(*InstanceInterfaceStatus)(nil),                                           // 390: forge.InstanceInterfaceStatus
-	(*InstanceIBInterfaceStatus)(nil),                                         // 391: forge.InstanceIBInterfaceStatus
-	(*InstanceNVLinkGpuStatus)(nil),                                           // 392: forge.InstanceNVLinkGpuStatus
-	(*InstanceNVLinkGpuConfig)(nil),                                           // 393: forge.InstanceNVLinkGpuConfig
-	(*InstancePhoneHomeLastContactRequest)(nil),                               // 394: forge.InstancePhoneHomeLastContactRequest
-	(*InstancePhoneHomeLastContactResponse)(nil),                              // 395: forge.InstancePhoneHomeLastContactResponse
-	(*Issue)(nil),                                                             // 396: forge.Issue
-	(*DeleteInitiatedBy)(nil),                                                 // 397: forge.DeleteInitiatedBy
-	(*DeleteAttribution)(nil),                                                 // 398: forge.DeleteAttribution
-	(*InstanceReleaseRequest)(nil),                                            // 399: forge.InstanceReleaseRequest
-	(*InstanceReleaseResult)(nil),                                             // 400: forge.InstanceReleaseResult
-	(*BatchInstanceReleaseRequest)(nil),                                       // 401: forge.BatchInstanceReleaseRequest
-	(*InstanceReleaseOutcome)(nil),                                            // 402: forge.InstanceReleaseOutcome
-	(*BatchInstanceReleaseResponse)(nil),                                      // 403: forge.BatchInstanceReleaseResponse
-	(*MachinesByIdsRequest)(nil),                                              // 404: forge.MachinesByIdsRequest
-	(*MachineSearchConfig)(nil),                                               // 405: forge.MachineSearchConfig
-	(*MachineStateHistoriesRequest)(nil),                                      // 406: forge.MachineStateHistoriesRequest
-	(*MachineStateHistories)(nil),                                             // 407: forge.MachineStateHistories
-	(*MachineStateHistoryRecords)(nil),                                        // 408: forge.MachineStateHistoryRecords
-	(*MachineHealthHistoriesRequest)(nil),                                     // 409: forge.MachineHealthHistoriesRequest
-	(*HealthHistories)(nil),                                                   // 410: forge.HealthHistories
-	(*HealthHistoryRecords)(nil),                                              // 411: forge.HealthHistoryRecords
-	(*HealthHistoryRecord)(nil),                                               // 412: forge.HealthHistoryRecord
-	(*TenantByOrganizationIdsRequest)(nil),                                    // 413: forge.TenantByOrganizationIdsRequest
-	(*TenantSearchFilter)(nil),                                                // 414: forge.TenantSearchFilter
-	(*TenantList)(nil),                                                        // 415: forge.TenantList
-	(*TenantOrganizationIdList)(nil),                                          // 416: forge.TenantOrganizationIdList
-	(*InterfaceList)(nil),                                                     // 417: forge.InterfaceList
-	(*MachineList)(nil),                                                       // 418: forge.MachineList
-	(*InterfaceDeleteQuery)(nil),                                              // 419: forge.InterfaceDeleteQuery
-	(*InterfaceSearchQuery)(nil),                                              // 420: forge.InterfaceSearchQuery
-	(*AssignStaticAddressRequest)(nil),                                        // 421: forge.AssignStaticAddressRequest
-	(*AssignStaticAddressResponse)(nil),                                       // 422: forge.AssignStaticAddressResponse
-	(*RemoveStaticAddressRequest)(nil),                                        // 423: forge.RemoveStaticAddressRequest
-	(*RemoveStaticAddressResponse)(nil),                                       // 424: forge.RemoveStaticAddressResponse
-	(*FindInterfaceAddressesRequest)(nil),                                     // 425: forge.FindInterfaceAddressesRequest
-	(*InterfaceAddress)(nil),                                                  // 426: forge.InterfaceAddress
-	(*FindInterfaceAddressesResponse)(nil),                                    // 427: forge.FindInterfaceAddressesResponse
-	(*BmcInfo)(nil),                                                           // 428: forge.BmcInfo
-	(*BmcEndpoint)(nil),                                                       // 429: forge.BmcEndpoint
-	(*BmcStatus)(nil),                                                         // 430: forge.BmcStatus
-	(*SwitchNvosInfo)(nil),                                                    // 431: forge.SwitchNvosInfo
-	(*MachineConfig)(nil),                                                     // 432: forge.MachineConfig
-	(*MachineStatus)(nil),                                                     // 433: forge.MachineStatus
-	(*Machine)(nil),                                                           // 434: forge.Machine
-	(*DpfMachineState)(nil),                                                   // 435: forge.DpfMachineState
-	(*InstanceNetworkRestrictions)(nil),                                       // 436: forge.InstanceNetworkRestrictions
-	(*MachineMetadataUpdateRequest)(nil),                                      // 437: forge.MachineMetadataUpdateRequest
-	(*RackMetadataUpdateRequest)(nil),                                         // 438: forge.RackMetadataUpdateRequest
-	(*SwitchMetadataUpdateRequest)(nil),                                       // 439: forge.SwitchMetadataUpdateRequest
-	(*PowerShelfMetadataUpdateRequest)(nil),                                   // 440: forge.PowerShelfMetadataUpdateRequest
-	(*DpuAgentInventoryReport)(nil),                                           // 441: forge.DpuAgentInventoryReport
-	(*MachineComponentInventory)(nil),                                         // 442: forge.MachineComponentInventory
-	(*MachineInventorySoftwareComponent)(nil),                                 // 443: forge.MachineInventorySoftwareComponent
-	(*LldpReport)(nil),                                                        // 444: forge.LldpReport
-	(*LldpNeighborReport)(nil),                                                // 445: forge.LldpNeighborReport
-	(*InterfaceLldp)(nil),                                                     // 446: forge.InterfaceLldp
-	(*HealthSourceOrigin)(nil),                                                // 447: forge.HealthSourceOrigin
-	(*ControllerStateReason)(nil),                                             // 448: forge.ControllerStateReason
-	(*ControllerStateSourceReference)(nil),                                    // 449: forge.ControllerStateSourceReference
-	(*StateSla)(nil),                                                          // 450: forge.StateSla
-	(*InstanceTenantStatus)(nil),                                              // 451: forge.InstanceTenantStatus
-	(*MachineEvent)(nil),                                                      // 452: forge.MachineEvent
-	(*MachineInterface)(nil),                                                  // 453: forge.MachineInterface
-	(*InfinibandStatusObservation)(nil),                                       // 454: forge.InfinibandStatusObservation
-	(*MachineIbInterface)(nil),                                                // 455: forge.MachineIbInterface
-	(*DhcpDiscovery)(nil),                                                     // 456: forge.DhcpDiscovery
-	(*ExpireDhcpLeaseRequest)(nil),                                            // 457: forge.ExpireDhcpLeaseRequest
-	(*ExpireDhcpLeaseResponse)(nil),                                           // 458: forge.ExpireDhcpLeaseResponse
-	(*DhcpRecord)(nil),                                                        // 459: forge.DhcpRecord
-	(*NetworkSegmentList)(nil),                                                // 460: forge.NetworkSegmentList
-	(*SSHKeyValidationRequest)(nil),                                           // 461: forge.SSHKeyValidationRequest
-	(*SSHKeyValidationResponse)(nil),                                          // 462: forge.SSHKeyValidationResponse
-	(*GetBmcCredentialsRequest)(nil),                                          // 463: forge.GetBmcCredentialsRequest
-	(*GetSwitchNvosCredentialsRequest)(nil),                                   // 464: forge.GetSwitchNvosCredentialsRequest
-	(*GetBmcCredentialsResponse)(nil),                                         // 465: forge.GetBmcCredentialsResponse
-	(*BmcCredentials)(nil),                                                    // 466: forge.BmcCredentials
-	(*GetSiteExplorationRequest)(nil),                                         // 467: forge.GetSiteExplorationRequest
-	(*ClearSiteExplorationErrorRequest)(nil),                                  // 468: forge.ClearSiteExplorationErrorRequest
-	(*ReExploreEndpointRequest)(nil),                                          // 469: forge.ReExploreEndpointRequest
-	(*RefreshEndpointReportRequest)(nil),                                      // 470: forge.RefreshEndpointReportRequest
-	(*DeleteExploredEndpointRequest)(nil),                                     // 471: forge.DeleteExploredEndpointRequest
-	(*PauseExploredEndpointRemediationRequest)(nil),                           // 472: forge.PauseExploredEndpointRemediationRequest
-	(*DeleteExploredEndpointResponse)(nil),                                    // 473: forge.DeleteExploredEndpointResponse
-	(*BmcEndpointRequest)(nil),                                                // 474: forge.BmcEndpointRequest
-	(*SshTimeoutConfig)(nil),                                                  // 475: forge.SshTimeoutConfig
-	(*SshRequest)(nil),                                                        // 476: forge.SshRequest
-	(*CopyBfbToDpuRshimRequest)(nil),                                          // 477: forge.CopyBfbToDpuRshimRequest
-	(*UpdateMachineHardwareInfoRequest)(nil),                                  // 478: forge.UpdateMachineHardwareInfoRequest
-	(*MachineHardwareInfo)(nil),                                               // 479: forge.MachineHardwareInfo
-	(*ManagedHostNetworkConfigRequest)(nil),                                   // 480: forge.ManagedHostNetworkConfigRequest
-	(*ManagedHostNetworkConfigResponse)(nil),                                  // 481: forge.ManagedHostNetworkConfigResponse
-	(*ManagedHostServiceInterfaceConfig)(nil),                                 // 482: forge.ManagedHostServiceInterfaceConfig
-	(*ServiceVpcSlotInventory)(nil),                                           // 483: forge.ServiceVpcSlotInventory
-	(*ServiceVpcSlot)(nil),                                                    // 484: forge.ServiceVpcSlot
-	(*ManagedHostDpuExtensionServiceConfig)(nil),                              // 485: forge.ManagedHostDpuExtensionServiceConfig
-	(*ManagedHostQuarantineState)(nil),                                        // 486: forge.ManagedHostQuarantineState
-	(*GetManagedHostQuarantineStateRequest)(nil),                              // 487: forge.GetManagedHostQuarantineStateRequest
-	(*GetManagedHostQuarantineStateResponse)(nil),                             // 488: forge.GetManagedHostQuarantineStateResponse
-	(*SetManagedHostQuarantineStateRequest)(nil),                              // 489: forge.SetManagedHostQuarantineStateRequest
-	(*SetManagedHostQuarantineStateResponse)(nil),                             // 490: forge.SetManagedHostQuarantineStateResponse
-	(*ClearManagedHostQuarantineStateRequest)(nil),                            // 491: forge.ClearManagedHostQuarantineStateRequest
-	(*ClearManagedHostQuarantineStateResponse)(nil),                           // 492: forge.ClearManagedHostQuarantineStateResponse
-	(*ManagedHostNetworkConfig)(nil),                                          // 493: forge.ManagedHostNetworkConfig
-	(*FlatInterfaceConfig)(nil),                                               // 494: forge.FlatInterfaceConfig
-	(*FlatInterfaceRoutingProfile)(nil),                                       // 495: forge.FlatInterfaceRoutingProfile
-	(*FlatInterfaceIpv6Config)(nil),                                           // 496: forge.FlatInterfaceIpv6Config
-	(*FlatInterfaceNetworkSecurityGroupConfig)(nil),                           // 497: forge.FlatInterfaceNetworkSecurityGroupConfig
-	(*ManagedHostNetworkStatusRequest)(nil),                                   // 498: forge.ManagedHostNetworkStatusRequest
-	(*ManagedHostNetworkStatusResponse)(nil),                                  // 499: forge.ManagedHostNetworkStatusResponse
-	(*DpuAgentUpgradeCheckRequest)(nil),                                       // 500: forge.DpuAgentUpgradeCheckRequest
-	(*DpuAgentUpgradeCheckResponse)(nil),                                      // 501: forge.DpuAgentUpgradeCheckResponse
-	(*DpuAgentUpgradePolicyRequest)(nil),                                      // 502: forge.DpuAgentUpgradePolicyRequest
-	(*DpuAgentUpgradePolicyResponse)(nil),                                     // 503: forge.DpuAgentUpgradePolicyResponse
-	(*AdminForceDeleteMachineRequest)(nil),                                    // 504: forge.AdminForceDeleteMachineRequest
-	(*ReservedAddress)(nil),                                                   // 505: forge.ReservedAddress
-	(*AdminFindReservedAddressesRequest)(nil),                                 // 506: forge.AdminFindReservedAddressesRequest
-	(*AdminReservedAddressIdList)(nil),                                        // 507: forge.AdminReservedAddressIdList
-	(*AdminReservedAddressesByIdsRequest)(nil),                                // 508: forge.AdminReservedAddressesByIdsRequest
-	(*AdminFindReservedAddressesResponse)(nil),                                // 509: forge.AdminFindReservedAddressesResponse
-	(*AdminReleaseReservedAddressesRequest)(nil),                              // 510: forge.AdminReleaseReservedAddressesRequest
-	(*AdminReleaseReservedAddressesResponse)(nil),                             // 511: forge.AdminReleaseReservedAddressesResponse
-	(*DecommissionManagedHostRequest)(nil),                                    // 512: forge.DecommissionManagedHostRequest
-	(*DecommissionManagedHostResponse)(nil),                                   // 513: forge.DecommissionManagedHostResponse
-	(*AdminForceDeleteMachineResponse)(nil),                                   // 514: forge.AdminForceDeleteMachineResponse
-	(*DisableSecureBootResponse)(nil),                                         // 515: forge.DisableSecureBootResponse
-	(*LockdownRequest)(nil),                                                   // 516: forge.LockdownRequest
-	(*LockdownResponse)(nil),                                                  // 517: forge.LockdownResponse
-	(*LockdownStatusRequest)(nil),                                             // 518: forge.LockdownStatusRequest
-	(*MachineSetupStatusRequest)(nil),                                         // 519: forge.MachineSetupStatusRequest
-	(*MachineSetupRequest)(nil),                                               // 520: forge.MachineSetupRequest
-	(*MachineSetupResponse)(nil),                                              // 521: forge.MachineSetupResponse
-	(*SetDpuFirstBootOrderRequest)(nil),                                       // 522: forge.SetDpuFirstBootOrderRequest
-	(*SetDpuFirstBootOrderResponse)(nil),                                      // 523: forge.SetDpuFirstBootOrderResponse
-	(*AdminRebootRequest)(nil),                                                // 524: forge.AdminRebootRequest
-	(*AdminRebootResponse)(nil),                                               // 525: forge.AdminRebootResponse
-	(*AdminBmcResetRequest)(nil),                                              // 526: forge.AdminBmcResetRequest
-	(*AdminBmcResetResponse)(nil),                                             // 527: forge.AdminBmcResetResponse
-	(*EnableInfiniteBootRequest)(nil),                                         // 528: forge.EnableInfiniteBootRequest
-	(*EnableInfiniteBootResponse)(nil),                                        // 529: forge.EnableInfiniteBootResponse
-	(*IsInfiniteBootEnabledRequest)(nil),                                      // 530: forge.IsInfiniteBootEnabledRequest
-	(*IsInfiniteBootEnabledResponse)(nil),                                     // 531: forge.IsInfiniteBootEnabledResponse
-	(*BMCMetaDataGetRequest)(nil),                                             // 532: forge.BMCMetaDataGetRequest
-	(*ConsoleEscapeSequence)(nil),                                             // 533: forge.ConsoleEscapeSequence
-	(*ConsoleEscapePair)(nil),                                                 // 534: forge.ConsoleEscapePair
-	(*ConsoleFallback)(nil),                                                   // 535: forge.ConsoleFallback
-	(*SshShellConsoleSpec)(nil),                                               // 536: forge.SshShellConsoleSpec
-	(*SshDirectConsoleSpec)(nil),                                              // 537: forge.SshDirectConsoleSpec
-	(*IpmiSolConsoleSpec)(nil),                                                // 538: forge.IpmiSolConsoleSpec
-	(*NoConsoleSpec)(nil),                                                     // 539: forge.NoConsoleSpec
-	(*ConsoleSpec)(nil),                                                       // 540: forge.ConsoleSpec
-	(*BMCMetaDataGetResponse)(nil),                                            // 541: forge.BMCMetaDataGetResponse
-	(*MachineCredentialsUpdateRequest)(nil),                                   // 542: forge.MachineCredentialsUpdateRequest
-	(*MachineCredentialsUpdateResponse)(nil),                                  // 543: forge.MachineCredentialsUpdateResponse
-	(*ForgeAgentControlRequest)(nil),                                          // 544: forge.ForgeAgentControlRequest
-	(*ForgeAgentControlResponse)(nil),                                         // 545: forge.ForgeAgentControlResponse
-	(*MachineDiscoveryInfo)(nil),                                              // 546: forge.MachineDiscoveryInfo
-	(*MachineDiscoveryCompletedRequest)(nil),                                  // 547: forge.MachineDiscoveryCompletedRequest
-	(*MachineCleanupInfo)(nil),                                                // 548: forge.MachineCleanupInfo
-	(*MachineCertificate)(nil),                                                // 549: forge.MachineCertificate
-	(*MachineCertificateRenewRequest)(nil),                                    // 550: forge.MachineCertificateRenewRequest
-	(*MachineCertificateResult)(nil),                                          // 551: forge.MachineCertificateResult
-	(*MachineDiscoveryResult)(nil),                                            // 552: forge.MachineDiscoveryResult
-	(*MachineDiscoveryCompletedResponse)(nil),                                 // 553: forge.MachineDiscoveryCompletedResponse
-	(*MachineCleanupResult)(nil),                                              // 554: forge.MachineCleanupResult
-	(*ForgeScoutErrorReport)(nil),                                             // 555: forge.ForgeScoutErrorReport
-	(*ForgeScoutErrorReportResult)(nil),                                       // 556: forge.ForgeScoutErrorReportResult
-	(*PxeInstructionRequest)(nil),                                             // 557: forge.PxeInstructionRequest
-	(*PxeInstructions)(nil),                                                   // 558: forge.PxeInstructions
-	(*CloudInitDiscoveryInstructions)(nil),                                    // 559: forge.CloudInitDiscoveryInstructions
-	(*CloudInitMetaData)(nil),                                                 // 560: forge.CloudInitMetaData
-	(*CloudInitInstructionsRequest)(nil),                                      // 561: forge.CloudInitInstructionsRequest
-	(*CloudInitInstructions)(nil),                                             // 562: forge.CloudInitInstructions
-	(*DpuNetworkStatus)(nil),                                                  // 563: forge.DpuNetworkStatus
-	(*ServiceVpcNetworkStatusObservation)(nil),                                // 564: forge.ServiceVpcNetworkStatusObservation
-	(*ServiceVpcInterfaceStatusObservation)(nil),                              // 565: forge.ServiceVpcInterfaceStatusObservation
-	(*LastDhcpRequest)(nil),                                                   // 566: forge.LastDhcpRequest
-	(*DpuExtensionServiceStatusObservation)(nil),                              // 567: forge.DpuExtensionServiceStatusObservation
-	(*DpuExtensionServiceComponent)(nil),                                      // 568: forge.DpuExtensionServiceComponent
-	(*OptionalHealthReport)(nil),                                              // 569: forge.OptionalHealthReport
-	(*HealthReportEntry)(nil),                                                 // 570: forge.HealthReportEntry
-	(*InsertMachineHealthReportRequest)(nil),                                  // 571: forge.InsertMachineHealthReportRequest
-	(*InsertRackHealthReportRequest)(nil),                                     // 572: forge.InsertRackHealthReportRequest
-	(*RemoveRackHealthReportRequest)(nil),                                     // 573: forge.RemoveRackHealthReportRequest
-	(*ListRackHealthReportsRequest)(nil),                                      // 574: forge.ListRackHealthReportsRequest
-	(*InsertSwitchHealthReportRequest)(nil),                                   // 575: forge.InsertSwitchHealthReportRequest
-	(*RemoveSwitchHealthReportRequest)(nil),                                   // 576: forge.RemoveSwitchHealthReportRequest
-	(*ListSwitchHealthReportsRequest)(nil),                                    // 577: forge.ListSwitchHealthReportsRequest
-	(*InsertPowerShelfHealthReportRequest)(nil),                               // 578: forge.InsertPowerShelfHealthReportRequest
-	(*RemovePowerShelfHealthReportRequest)(nil),                               // 579: forge.RemovePowerShelfHealthReportRequest
-	(*ListPowerShelfHealthReportsRequest)(nil),                                // 580: forge.ListPowerShelfHealthReportsRequest
-	(*ListHealthReportResponse)(nil),                                          // 581: forge.ListHealthReportResponse
-	(*RemoveMachineHealthReportRequest)(nil),                                  // 582: forge.RemoveMachineHealthReportRequest
-	(*ListNVLinkDomainHealthReportsRequest)(nil),                              // 583: forge.ListNVLinkDomainHealthReportsRequest
-	(*InsertNVLinkDomainHealthReportRequest)(nil),                             // 584: forge.InsertNVLinkDomainHealthReportRequest
-	(*RemoveNVLinkDomainHealthReportRequest)(nil),                             // 585: forge.RemoveNVLinkDomainHealthReportRequest
-	(*InstanceInterfaceStatusObservation)(nil),                                // 586: forge.InstanceInterfaceStatusObservation
-	(*FabricInterfaceData)(nil),                                               // 587: forge.FabricInterfaceData
-	(*LinkData)(nil),                                                          // 588: forge.LinkData
-	(*Tenant)(nil),                                                            // 589: forge.Tenant
-	(*CreateTenantRequest)(nil),                                               // 590: forge.CreateTenantRequest
-	(*CreateTenantResponse)(nil),                                              // 591: forge.CreateTenantResponse
-	(*UpdateTenantRequest)(nil),                                               // 592: forge.UpdateTenantRequest
-	(*UpdateTenantResponse)(nil),                                              // 593: forge.UpdateTenantResponse
-	(*FindTenantRequest)(nil),                                                 // 594: forge.FindTenantRequest
-	(*FindTenantResponse)(nil),                                                // 595: forge.FindTenantResponse
-	(*TenantKeysetIdentifier)(nil),                                            // 596: forge.TenantKeysetIdentifier
-	(*TenantPublicKey)(nil),                                                   // 597: forge.TenantPublicKey
-	(*TenantKeysetContent)(nil),                                               // 598: forge.TenantKeysetContent
-	(*TenantKeyset)(nil),                                                      // 599: forge.TenantKeyset
-	(*CreateTenantKeysetRequest)(nil),                                         // 600: forge.CreateTenantKeysetRequest
-	(*CreateTenantKeysetResponse)(nil),                                        // 601: forge.CreateTenantKeysetResponse
-	(*TenantKeySetList)(nil),                                                  // 602: forge.TenantKeySetList
-	(*UpdateTenantKeysetRequest)(nil),                                         // 603: forge.UpdateTenantKeysetRequest
-	(*UpdateTenantKeysetResponse)(nil),                                        // 604: forge.UpdateTenantKeysetResponse
-	(*DeleteTenantKeysetRequest)(nil),                                         // 605: forge.DeleteTenantKeysetRequest
-	(*DeleteTenantKeysetResponse)(nil),                                        // 606: forge.DeleteTenantKeysetResponse
-	(*TenantKeysetSearchFilter)(nil),                                          // 607: forge.TenantKeysetSearchFilter
-	(*TenantKeysetIdList)(nil),                                                // 608: forge.TenantKeysetIdList
-	(*TenantKeysetsByIdsRequest)(nil),                                         // 609: forge.TenantKeysetsByIdsRequest
-	(*ValidateTenantPublicKeyRequest)(nil),                                    // 610: forge.ValidateTenantPublicKeyRequest
-	(*ValidateTenantPublicKeyResponse)(nil),                                   // 611: forge.ValidateTenantPublicKeyResponse
-	(*ListResourcePoolsRequest)(nil),                                          // 612: forge.ListResourcePoolsRequest
-	(*ResourcePools)(nil),                                                     // 613: forge.ResourcePools
-	(*ResourcePool)(nil),                                                      // 614: forge.ResourcePool
-	(*GrowResourcePoolRequest)(nil),                                           // 615: forge.GrowResourcePoolRequest
-	(*GrowResourcePoolResponse)(nil),                                          // 616: forge.GrowResourcePoolResponse
-	(*Range)(nil),                                                             // 617: forge.Range
-	(*MigrateVpcVniResponse)(nil),                                             // 618: forge.MigrateVpcVniResponse
-	(*MaintenanceRequest)(nil),                                                // 619: forge.MaintenanceRequest
-	(*SetDynamicConfigRequest)(nil),                                           // 620: forge.SetDynamicConfigRequest
-	(*FindIpAddressRequest)(nil),                                              // 621: forge.FindIpAddressRequest
-	(*FindIpAddressResponse)(nil),                                             // 622: forge.FindIpAddressResponse
-	(*IdentifyUuidRequest)(nil),                                               // 623: forge.IdentifyUuidRequest
-	(*IdentifyUuidResponse)(nil),                                              // 624: forge.IdentifyUuidResponse
-	(*FindBmcIpsRequest)(nil),                                                 // 625: forge.FindBmcIpsRequest
-	(*IdentifyMacRequest)(nil),                                                // 626: forge.IdentifyMacRequest
-	(*IdentifyMacResponse)(nil),                                               // 627: forge.IdentifyMacResponse
-	(*IdentifySerialRequest)(nil),                                             // 628: forge.IdentifySerialRequest
-	(*IdentifySerialResponse)(nil),                                            // 629: forge.IdentifySerialResponse
-	(*DpuReprovisioningRequest)(nil),                                          // 630: forge.DpuReprovisioningRequest
-	(*DpuReprovisioningListRequest)(nil),                                      // 631: forge.DpuReprovisioningListRequest
-	(*DpuReprovisioningListResponse)(nil),                                     // 632: forge.DpuReprovisioningListResponse
-	(*HostReprovisioningRequest)(nil),                                         // 633: forge.HostReprovisioningRequest
-	(*BmcCredentialRotationRequest)(nil),                                      // 634: forge.BmcCredentialRotationRequest
-	(*UefiCredentialRotationRequest)(nil),                                     // 635: forge.UefiCredentialRotationRequest
-	(*NicLockdownCredentialRotationRequest)(nil),                              // 636: forge.NicLockdownCredentialRotationRequest
-	(*HostReprovisioningListRequest)(nil),                                     // 637: forge.HostReprovisioningListRequest
-	(*HostReprovisioningListResponse)(nil),                                    // 638: forge.HostReprovisioningListResponse
-	(*DpuOsOperationalState)(nil),                                             // 639: forge.DpuOsOperationalState
-	(*DpuRepresentorStatus)(nil),                                              // 640: forge.DpuRepresentorStatus
-	(*DpuInfoStatusObservation)(nil),                                          // 641: forge.DpuInfoStatusObservation
-	(*DpuInfo)(nil),                                                           // 642: forge.DpuInfo
-	(*GetDpuInfoListRequest)(nil),                                             // 643: forge.GetDpuInfoListRequest
-	(*GetDpuInfoListResponse)(nil),                                            // 644: forge.GetDpuInfoListResponse
-	(*IpAddressMatch)(nil),                                                    // 645: forge.IpAddressMatch
-	(*MachineBootOverride)(nil),                                               // 646: forge.MachineBootOverride
-	(*ConnectedDevice)(nil),                                                   // 647: forge.ConnectedDevice
-	(*ConnectedDeviceList)(nil),                                               // 648: forge.ConnectedDeviceList
-	(*BmcIpList)(nil),                                                         // 649: forge.BmcIpList
-	(*BmcIp)(nil),                                                             // 650: forge.BmcIp
-	(*MacAddressBmcIp)(nil),                                                   // 651: forge.MacAddressBmcIp
-	(*MachineIdBmcIpPairs)(nil),                                               // 652: forge.MachineIdBmcIpPairs
-	(*MachineIdBmcIp)(nil),                                                    // 653: forge.MachineIdBmcIp
-	(*NetworkDevice)(nil),                                                     // 654: forge.NetworkDevice
-	(*NetworkTopologyRequest)(nil),                                            // 655: forge.NetworkTopologyRequest
-	(*NetworkDeviceIdList)(nil),                                               // 656: forge.NetworkDeviceIdList
-	(*NetworkTopologyData)(nil),                                               // 657: forge.NetworkTopologyData
-	(*RouteServers)(nil),                                                      // 658: forge.RouteServers
-	(*RouteServerEntries)(nil),                                                // 659: forge.RouteServerEntries
-	(*RouteServer)(nil),                                                       // 660: forge.RouteServer
-	(*SetHostUefiPasswordRequest)(nil),                                        // 661: forge.SetHostUefiPasswordRequest
-	(*SetHostUefiPasswordResponse)(nil),                                       // 662: forge.SetHostUefiPasswordResponse
-	(*ClearHostUefiPasswordRequest)(nil),                                      // 663: forge.ClearHostUefiPasswordRequest
-	(*ClearHostUefiPasswordResponse)(nil),                                     // 664: forge.ClearHostUefiPasswordResponse
-	(*SetDpuUefiPasswordRequest)(nil),                                         // 665: forge.SetDpuUefiPasswordRequest
-	(*SetDpuUefiPasswordResponse)(nil),                                        // 666: forge.SetDpuUefiPasswordResponse
-	(*OsImageAttributes)(nil),                                                 // 667: forge.OsImageAttributes
-	(*OsImage)(nil),                                                           // 668: forge.OsImage
-	(*ListOsImageRequest)(nil),                                                // 669: forge.ListOsImageRequest
-	(*ListOsImageResponse)(nil),                                               // 670: forge.ListOsImageResponse
-	(*DeleteOsImageRequest)(nil),                                              // 671: forge.DeleteOsImageRequest
-	(*DeleteOsImageResponse)(nil),                                             // 672: forge.DeleteOsImageResponse
-	(*GetIpxeTemplateRequest)(nil),                                            // 673: forge.GetIpxeTemplateRequest
-	(*ListIpxeTemplatesRequest)(nil),                                          // 674: forge.ListIpxeTemplatesRequest
-	(*IpxeTemplateList)(nil),                                                  // 675: forge.IpxeTemplateList
-	(*ExpectedHostNic)(nil),                                                   // 676: forge.ExpectedHostNic
-	(*HostLifecycleProfile)(nil),                                              // 677: forge.HostLifecycleProfile
-	(*ExpectedMachine)(nil),                                                   // 678: forge.ExpectedMachine
-	(*ExpectedMachineRequest)(nil),                                            // 679: forge.ExpectedMachineRequest
-	(*ExpectedMachineList)(nil),                                               // 680: forge.ExpectedMachineList
-	(*LinkedExpectedMachineList)(nil),                                         // 681: forge.LinkedExpectedMachineList
-	(*LinkedExpectedMachine)(nil),                                             // 682: forge.LinkedExpectedMachine
-	(*UnexpectedMachineList)(nil),                                             // 683: forge.UnexpectedMachineList
-	(*UnexpectedMachine)(nil),                                                 // 684: forge.UnexpectedMachine
-	(*BatchExpectedMachineOperationRequest)(nil),                              // 685: forge.BatchExpectedMachineOperationRequest
-	(*ExpectedMachineOperationResult)(nil),                                    // 686: forge.ExpectedMachineOperationResult
-	(*BatchExpectedMachineOperationResponse)(nil),                             // 687: forge.BatchExpectedMachineOperationResponse
-	(*MachineRebootCompletedResponse)(nil),                                    // 688: forge.MachineRebootCompletedResponse
-	(*MachineRebootCompletedRequest)(nil),                                     // 689: forge.MachineRebootCompletedRequest
-	(*ScoutFirmwareUpgradeStatusRequest)(nil),                                 // 690: forge.ScoutFirmwareUpgradeStatusRequest
-	(*MachineValidationCompletedRequest)(nil),                                 // 691: forge.MachineValidationCompletedRequest
-	(*MachineValidationCompletedResponse)(nil),                                // 692: forge.MachineValidationCompletedResponse
-	(*MachineValidationResult)(nil),                                           // 693: forge.MachineValidationResult
-	(*MachineValidationResultPostRequest)(nil),                                // 694: forge.MachineValidationResultPostRequest
-	(*MachineValidationResultList)(nil),                                       // 695: forge.MachineValidationResultList
-	(*MachineValidationGetRequest)(nil),                                       // 696: forge.MachineValidationGetRequest
-	(*MachineValidationStatus)(nil),                                           // 697: forge.MachineValidationStatus
-	(*MachineValidationRun)(nil),                                              // 698: forge.MachineValidationRun
-	(*MachineSetAutoUpdateRequest)(nil),                                       // 699: forge.MachineSetAutoUpdateRequest
-	(*MachineSetAutoUpdateResponse)(nil),                                      // 700: forge.MachineSetAutoUpdateResponse
-	(*GetMachineValidationExternalConfigRequest)(nil),                         // 701: forge.GetMachineValidationExternalConfigRequest
-	(*MachineValidationExternalConfig)(nil),                                   // 702: forge.MachineValidationExternalConfig
-	(*GetMachineValidationExternalConfigResponse)(nil),                        // 703: forge.GetMachineValidationExternalConfigResponse
-	(*GetMachineValidationExternalConfigsRequest)(nil),                        // 704: forge.GetMachineValidationExternalConfigsRequest
-	(*GetMachineValidationExternalConfigsResponse)(nil),                       // 705: forge.GetMachineValidationExternalConfigsResponse
-	(*AddUpdateMachineValidationExternalConfigRequest)(nil),                   // 706: forge.AddUpdateMachineValidationExternalConfigRequest
-	(*RemoveMachineValidationExternalConfigRequest)(nil),                      // 707: forge.RemoveMachineValidationExternalConfigRequest
-	(*MachineValidationOnDemandRequest)(nil),                                  // 708: forge.MachineValidationOnDemandRequest
-	(*MachineValidationOnDemandResponse)(nil),                                 // 709: forge.MachineValidationOnDemandResponse
-	(*FirmwareUpgradeActivity)(nil),                                           // 710: forge.FirmwareUpgradeActivity
-	(*NvosUpdateActivity)(nil),                                                // 711: forge.NvosUpdateActivity
-	(*ConfigureNmxClusterActivity)(nil),                                       // 712: forge.ConfigureNmxClusterActivity
-	(*PowerSequenceActivity)(nil),                                             // 713: forge.PowerSequenceActivity
-	(*MaintenanceActivityConfig)(nil),                                         // 714: forge.MaintenanceActivityConfig
-	(*RackMaintenanceScope)(nil),                                              // 715: forge.RackMaintenanceScope
-	(*RackMaintenanceOnDemandRequest)(nil),                                    // 716: forge.RackMaintenanceOnDemandRequest
-	(*RackMaintenanceOnDemandResponse)(nil),                                   // 717: forge.RackMaintenanceOnDemandResponse
-	(*RackMaintenanceTerminateRequest)(nil),                                   // 718: forge.RackMaintenanceTerminateRequest
-	(*RackMaintenanceTerminateResponse)(nil),                                  // 719: forge.RackMaintenanceTerminateResponse
-	(*AdminPowerControlRequest)(nil),                                          // 720: forge.AdminPowerControlRequest
-	(*AdminPowerControlResponse)(nil),                                         // 721: forge.AdminPowerControlResponse
-	(*AdminChassisResetRequest)(nil),                                          // 722: forge.AdminChassisResetRequest
-	(*AdminChassisResetResponse)(nil),                                         // 723: forge.AdminChassisResetResponse
-	(*GetRedfishJobStateRequest)(nil),                                         // 724: forge.GetRedfishJobStateRequest
-	(*GetRedfishJobStateResponse)(nil),                                        // 725: forge.GetRedfishJobStateResponse
-	(*MachineValidationRunList)(nil),                                          // 726: forge.MachineValidationRunList
-	(*MachineValidationRunListGetRequest)(nil),                                // 727: forge.MachineValidationRunListGetRequest
-	(*MachineValidationRunItemSearchFilter)(nil),                              // 728: forge.MachineValidationRunItemSearchFilter
-	(*MachineValidationRunItemIdList)(nil),                                    // 729: forge.MachineValidationRunItemIdList
-	(*MachineValidationRunItemsByIdsRequest)(nil),                             // 730: forge.MachineValidationRunItemsByIdsRequest
-	(*MachineValidationRunItemList)(nil),                                      // 731: forge.MachineValidationRunItemList
-	(*MachineValidationRunItem)(nil),                                          // 732: forge.MachineValidationRunItem
-	(*MachineValidationAttemptGetRequest)(nil),                                // 733: forge.MachineValidationAttemptGetRequest
-	(*MachineValidationAttemptSearchFilter)(nil),                              // 734: forge.MachineValidationAttemptSearchFilter
-	(*MachineValidationAttemptList)(nil),                                      // 735: forge.MachineValidationAttemptList
-	(*MachineValidationAttempt)(nil),                                          // 736: forge.MachineValidationAttempt
-	(*MachineValidationHeartbeatRequest)(nil),                                 // 737: forge.MachineValidationHeartbeatRequest
-	(*MachineValidationHeartbeatResponse)(nil),                                // 738: forge.MachineValidationHeartbeatResponse
-	(*IsBmcInManagedHostResponse)(nil),                                        // 739: forge.IsBmcInManagedHostResponse
-	(*BmcDriverSelection)(nil),                                                // 740: forge.BmcDriverSelection
-	(*BmcCredentialStatusResponse)(nil),                                       // 741: forge.BmcCredentialStatusResponse
-	(*MachineValidationTestsGetRequest)(nil),                                  // 742: forge.MachineValidationTestsGetRequest
-	(*MachineValidationTestUpdateRequest)(nil),                                // 743: forge.MachineValidationTestUpdateRequest
-	(*MachineValidationTestAddRequest)(nil),                                   // 744: forge.MachineValidationTestAddRequest
-	(*MachineValidationTestAddUpdateResponse)(nil),                            // 745: forge.MachineValidationTestAddUpdateResponse
-	(*MachineValidationTestsGetResponse)(nil),                                 // 746: forge.MachineValidationTestsGetResponse
-	(*MachineValidationTestVerfiedRequest)(nil),                               // 747: forge.MachineValidationTestVerfiedRequest
-	(*MachineValidationTestVerfiedResponse)(nil),                              // 748: forge.MachineValidationTestVerfiedResponse
-	(*MachineValidationTest)(nil),                                             // 749: forge.MachineValidationTest
-	(*MachineValidationPlugin)(nil),                                           // 750: forge.MachineValidationPlugin
-	(*MachineValidationTestFullHostApprovalRequest)(nil),                      // 751: forge.MachineValidationTestFullHostApprovalRequest
-	(*MachineValidationTestFullHostApprovalResponse)(nil),                     // 752: forge.MachineValidationTestFullHostApprovalResponse
-	(*MachineValidationTestNextVersionResponse)(nil),                          // 753: forge.MachineValidationTestNextVersionResponse
-	(*MachineValidationTestNextVersionRequest)(nil),                           // 754: forge.MachineValidationTestNextVersionRequest
-	(*MachineValidationTestEnableDisableTestRequest)(nil),                     // 755: forge.MachineValidationTestEnableDisableTestRequest
-	(*MachineValidationTestEnableDisableTestResponse)(nil),                    // 756: forge.MachineValidationTestEnableDisableTestResponse
-	(*MachineValidationRunRequest)(nil),                                       // 757: forge.MachineValidationRunRequest
-	(*MachineValidationRunResponse)(nil),                                      // 758: forge.MachineValidationRunResponse
-	(*MachineCapabilityAttributesCpu)(nil),                                    // 759: forge.MachineCapabilityAttributesCpu
-	(*MachineCapabilityAttributesGpu)(nil),                                    // 760: forge.MachineCapabilityAttributesGpu
-	(*MachineCapabilityAttributesMemory)(nil),                                 // 761: forge.MachineCapabilityAttributesMemory
-	(*MachineCapabilityAttributesStorage)(nil),                                // 762: forge.MachineCapabilityAttributesStorage
-	(*MachineCapabilityAttributesNetwork)(nil),                                // 763: forge.MachineCapabilityAttributesNetwork
-	(*MachineCapabilityAttributesInfiniband)(nil),                             // 764: forge.MachineCapabilityAttributesInfiniband
-	(*MachineCapabilityAttributesDpu)(nil),                                    // 765: forge.MachineCapabilityAttributesDpu
-	(*MachineCapabilitiesSet)(nil),                                            // 766: forge.MachineCapabilitiesSet
-	(*InstanceTypeAttributes)(nil),                                            // 767: forge.InstanceTypeAttributes
-	(*InstanceType)(nil),                                                      // 768: forge.InstanceType
-	(*InstanceTypeMachineCapabilityFilterAttributes)(nil),                     // 769: forge.InstanceTypeMachineCapabilityFilterAttributes
-	(*CreateInstanceTypeRequest)(nil),                                         // 770: forge.CreateInstanceTypeRequest
-	(*CreateInstanceTypeResponse)(nil),                                        // 771: forge.CreateInstanceTypeResponse
-	(*FindInstanceTypeIdsRequest)(nil),                                        // 772: forge.FindInstanceTypeIdsRequest
-	(*FindInstanceTypeIdsResponse)(nil),                                       // 773: forge.FindInstanceTypeIdsResponse
-	(*FindInstanceTypesByIdsRequest)(nil),                                     // 774: forge.FindInstanceTypesByIdsRequest
-	(*FindInstanceTypesByIdsResponse)(nil),                                    // 775: forge.FindInstanceTypesByIdsResponse
-	(*DeleteInstanceTypeRequest)(nil),                                         // 776: forge.DeleteInstanceTypeRequest
-	(*DeleteInstanceTypeResponse)(nil),                                        // 777: forge.DeleteInstanceTypeResponse
-	(*UpdateInstanceTypeResponse)(nil),                                        // 778: forge.UpdateInstanceTypeResponse
-	(*UpdateInstanceTypeRequest)(nil),                                         // 779: forge.UpdateInstanceTypeRequest
-	(*AssociateMachinesWithInstanceTypeRequest)(nil),                          // 780: forge.AssociateMachinesWithInstanceTypeRequest
-	(*AssociateMachinesWithInstanceTypeResponse)(nil),                         // 781: forge.AssociateMachinesWithInstanceTypeResponse
-	(*RemoveMachineInstanceTypeAssociationRequest)(nil),                       // 782: forge.RemoveMachineInstanceTypeAssociationRequest
-	(*RemoveMachineInstanceTypeAssociationResponse)(nil),                      // 783: forge.RemoveMachineInstanceTypeAssociationResponse
-	(*RedfishBrowseRequest)(nil),                                              // 784: forge.RedfishBrowseRequest
-	(*RedfishBrowseResponse)(nil),                                             // 785: forge.RedfishBrowseResponse
-	(*RedfishListActionsRequest)(nil),                                         // 786: forge.RedfishListActionsRequest
-	(*RedfishListActionsResponse)(nil),                                        // 787: forge.RedfishListActionsResponse
-	(*RedfishAction)(nil),                                                     // 788: forge.RedfishAction
-	(*OptionalRedfishActionResult)(nil),                                       // 789: forge.OptionalRedfishActionResult
-	(*RedfishActionResult)(nil),                                               // 790: forge.RedfishActionResult
-	(*RedfishCreateActionRequest)(nil),                                        // 791: forge.RedfishCreateActionRequest
-	(*RedfishCreateActionResponse)(nil),                                       // 792: forge.RedfishCreateActionResponse
-	(*RedfishActionID)(nil),                                                   // 793: forge.RedfishActionID
-	(*RedfishApproveActionResponse)(nil),                                      // 794: forge.RedfishApproveActionResponse
-	(*RedfishApplyActionResponse)(nil),                                        // 795: forge.RedfishApplyActionResponse
-	(*RedfishCancelActionResponse)(nil),                                       // 796: forge.RedfishCancelActionResponse
-	(*UfmBrowseRequest)(nil),                                                  // 797: forge.UfmBrowseRequest
-	(*UfmBrowseResponse)(nil),                                                 // 798: forge.UfmBrowseResponse
-	(*NetworkSecurityGroupAttributes)(nil),                                    // 799: forge.NetworkSecurityGroupAttributes
-	(*NetworkSecurityGroup)(nil),                                              // 800: forge.NetworkSecurityGroup
-	(*CreateNetworkSecurityGroupRequest)(nil),                                 // 801: forge.CreateNetworkSecurityGroupRequest
-	(*CreateNetworkSecurityGroupResponse)(nil),                                // 802: forge.CreateNetworkSecurityGroupResponse
-	(*FindNetworkSecurityGroupIdsRequest)(nil),                                // 803: forge.FindNetworkSecurityGroupIdsRequest
-	(*FindNetworkSecurityGroupIdsResponse)(nil),                               // 804: forge.FindNetworkSecurityGroupIdsResponse
-	(*FindNetworkSecurityGroupsByIdsRequest)(nil),                             // 805: forge.FindNetworkSecurityGroupsByIdsRequest
-	(*FindNetworkSecurityGroupsByIdsResponse)(nil),                            // 806: forge.FindNetworkSecurityGroupsByIdsResponse
-	(*UpdateNetworkSecurityGroupResponse)(nil),                                // 807: forge.UpdateNetworkSecurityGroupResponse
-	(*UpdateNetworkSecurityGroupRequest)(nil),                                 // 808: forge.UpdateNetworkSecurityGroupRequest
-	(*DeleteNetworkSecurityGroupRequest)(nil),                                 // 809: forge.DeleteNetworkSecurityGroupRequest
-	(*DeleteNetworkSecurityGroupResponse)(nil),                                // 810: forge.DeleteNetworkSecurityGroupResponse
-	(*NetworkSecurityGroupStatus)(nil),                                        // 811: forge.NetworkSecurityGroupStatus
-	(*NetworkSecurityGroupPropagationObjectStatus)(nil),                       // 812: forge.NetworkSecurityGroupPropagationObjectStatus
-	(*GetNetworkSecurityGroupPropagationStatusResponse)(nil),                  // 813: forge.GetNetworkSecurityGroupPropagationStatusResponse
-	(*NetworkSecurityGroupIdList)(nil),                                        // 814: forge.NetworkSecurityGroupIdList
-	(*GetNetworkSecurityGroupPropagationStatusRequest)(nil),                   // 815: forge.GetNetworkSecurityGroupPropagationStatusRequest
-	(*NetworkSecurityGroupRuleAttributes)(nil),                                // 816: forge.NetworkSecurityGroupRuleAttributes
-	(*ResolvedNetworkSecurityGroupRule)(nil),                                  // 817: forge.ResolvedNetworkSecurityGroupRule
-	(*GetNetworkSecurityGroupAttachmentsRequest)(nil),                         // 818: forge.GetNetworkSecurityGroupAttachmentsRequest
-	(*NetworkSecurityGroupAttachments)(nil),                                   // 819: forge.NetworkSecurityGroupAttachments
-	(*GetNetworkSecurityGroupAttachmentsResponse)(nil),                        // 820: forge.GetNetworkSecurityGroupAttachmentsResponse
-	(*GetDesiredFirmwareVersionsRequest)(nil),                                 // 821: forge.GetDesiredFirmwareVersionsRequest
-	(*GetDesiredFirmwareVersionsResponse)(nil),                                // 822: forge.GetDesiredFirmwareVersionsResponse
-	(*DesiredFirmwareVersionEntry)(nil),                                       // 823: forge.DesiredFirmwareVersionEntry
-	(*SkuComponentChassis)(nil),                                               // 824: forge.SkuComponentChassis
-	(*SkuComponentCpu)(nil),                                                   // 825: forge.SkuComponentCpu
-	(*SkuComponentGpu)(nil),                                                   // 826: forge.SkuComponentGpu
-	(*SkuComponentEthernetDevices)(nil),                                       // 827: forge.SkuComponentEthernetDevices
-	(*SkuComponentInfinibandDevices)(nil),                                     // 828: forge.SkuComponentInfinibandDevices
-	(*SkuComponentStorage)(nil),                                               // 829: forge.SkuComponentStorage
-	(*SkuComponentStorageController)(nil),                                     // 830: forge.SkuComponentStorageController
-	(*SkuComponentMemory)(nil),                                                // 831: forge.SkuComponentMemory
-	(*SkuComponentTpm)(nil),                                                   // 832: forge.SkuComponentTpm
-	(*SkuComponents)(nil),                                                     // 833: forge.SkuComponents
-	(*Sku)(nil),                                                               // 834: forge.Sku
-	(*SkuMachinePair)(nil),                                                    // 835: forge.SkuMachinePair
-	(*RemoveSkuRequest)(nil),                                                  // 836: forge.RemoveSkuRequest
-	(*SkuList)(nil),                                                           // 837: forge.SkuList
-	(*SkuIdList)(nil),                                                         // 838: forge.SkuIdList
-	(*SkuStatus)(nil),                                                         // 839: forge.SkuStatus
-	(*SkusByIdsRequest)(nil),                                                  // 840: forge.SkusByIdsRequest
-	(*SkuSearchFilter)(nil),                                                   // 841: forge.SkuSearchFilter
-	(*DpaInterface)(nil),                                                      // 842: forge.DpaInterface
-	(*DpaInterfaceCreationRequest)(nil),                                       // 843: forge.DpaInterfaceCreationRequest
-	(*DpaInterfaceIdList)(nil),                                                // 844: forge.DpaInterfaceIdList
-	(*DpaInterfacesByIdsRequest)(nil),                                         // 845: forge.DpaInterfacesByIdsRequest
-	(*DpaInterfaceList)(nil),                                                  // 846: forge.DpaInterfaceList
-	(*DpaNetworkObservationSetRequest)(nil),                                   // 847: forge.DpaNetworkObservationSetRequest
-	(*DpaInterfaceDeletionRequest)(nil),                                       // 848: forge.DpaInterfaceDeletionRequest
-	(*DpaInterfaceDeletionResult)(nil),                                        // 849: forge.DpaInterfaceDeletionResult
-	(*SkuUpdateMetadataRequest)(nil),                                          // 850: forge.SkuUpdateMetadataRequest
-	(*PowerOptionRequest)(nil),                                                // 851: forge.PowerOptionRequest
-	(*PowerOptionUpdateRequest)(nil),                                          // 852: forge.PowerOptionUpdateRequest
-	(*PowerOptions)(nil),                                                      // 853: forge.PowerOptions
-	(*PowerOptionResponse)(nil),                                               // 854: forge.PowerOptionResponse
-	(*ComputeAllocationAttributes)(nil),                                       // 855: forge.ComputeAllocationAttributes
-	(*ComputeAllocation)(nil),                                                 // 856: forge.ComputeAllocation
-	(*CreateComputeAllocationRequest)(nil),                                    // 857: forge.CreateComputeAllocationRequest
-	(*CreateComputeAllocationResponse)(nil),                                   // 858: forge.CreateComputeAllocationResponse
-	(*FindComputeAllocationIdsRequest)(nil),                                   // 859: forge.FindComputeAllocationIdsRequest
-	(*FindComputeAllocationIdsResponse)(nil),                                  // 860: forge.FindComputeAllocationIdsResponse
-	(*FindComputeAllocationsByIdsRequest)(nil),                                // 861: forge.FindComputeAllocationsByIdsRequest
-	(*FindComputeAllocationsByIdsResponse)(nil),                               // 862: forge.FindComputeAllocationsByIdsResponse
-	(*UpdateComputeAllocationResponse)(nil),                                   // 863: forge.UpdateComputeAllocationResponse
-	(*UpdateComputeAllocationRequest)(nil),                                    // 864: forge.UpdateComputeAllocationRequest
-	(*DeleteComputeAllocationRequest)(nil),                                    // 865: forge.DeleteComputeAllocationRequest
-	(*DeleteComputeAllocationResponse)(nil),                                   // 866: forge.DeleteComputeAllocationResponse
-	(*InstanceTypeAllocationStats)(nil),                                       // 867: forge.InstanceTypeAllocationStats
-	(*GetRackRequest)(nil),                                                    // 868: forge.GetRackRequest
-	(*GetRackResponse)(nil),                                                   // 869: forge.GetRackResponse
-	(*RackList)(nil),                                                          // 870: forge.RackList
-	(*RackSearchFilter)(nil),                                                  // 871: forge.RackSearchFilter
-	(*RackIdList)(nil),                                                        // 872: forge.RackIdList
-	(*RacksByIdsRequest)(nil),                                                 // 873: forge.RacksByIdsRequest
-	(*Rack)(nil),                                                              // 874: forge.Rack
-	(*RackConfig)(nil),                                                        // 875: forge.RackConfig
-	(*RackStatus)(nil),                                                        // 876: forge.RackStatus
-	(*RackStateHistoriesRequest)(nil),                                         // 877: forge.RackStateHistoriesRequest
-	(*RackHealthHistoriesRequest)(nil),                                        // 878: forge.RackHealthHistoriesRequest
-	(*DeleteRackRequest)(nil),                                                 // 879: forge.DeleteRackRequest
-	(*AdminForceDeleteRackRequest)(nil),                                       // 880: forge.AdminForceDeleteRackRequest
-	(*AdminForceDeleteRackResponse)(nil),                                      // 881: forge.AdminForceDeleteRackResponse
-	(*RackCapabilityCompute)(nil),                                             // 882: forge.RackCapabilityCompute
-	(*RackCapabilitySwitch)(nil),                                              // 883: forge.RackCapabilitySwitch
-	(*RackCapabilityPowerShelf)(nil),                                          // 884: forge.RackCapabilityPowerShelf
-	(*RackCapabilitiesSet)(nil),                                               // 885: forge.RackCapabilitiesSet
-	(*RackProfile)(nil),                                                       // 886: forge.RackProfile
-	(*GetRackProfileRequest)(nil),                                             // 887: forge.GetRackProfileRequest
-	(*GetRackProfileResponse)(nil),                                            // 888: forge.GetRackProfileResponse
-	(*ConfiguredRackProfile)(nil),                                             // 889: forge.ConfiguredRackProfile
-	(*ListRackProfilesResponse)(nil),                                          // 890: forge.ListRackProfilesResponse
-	(*RackManagerForgeRequest)(nil),                                           // 891: forge.RackManagerForgeRequest
-	(*RackManagerForgeResponse)(nil),                                          // 892: forge.RackManagerForgeResponse
-	(*MachineNVLinkInfo)(nil),                                                 // 893: forge.MachineNVLinkInfo
-	(*UpdateMachineNvLinkInfoRequest)(nil),                                    // 894: forge.UpdateMachineNvLinkInfoRequest
-	(*MachineSpxStatusObservation)(nil),                                       // 895: forge.MachineSpxStatusObservation
-	(*MachineSpxAttachmentStatusObservation)(nil),                             // 896: forge.MachineSpxAttachmentStatusObservation
-	(*AstraConfig)(nil),                                                       // 897: forge.AstraConfig
-	(*AstraMultiplaneInterface)(nil),                                          // 898: forge.AstraMultiplaneInterface
-	(*AstraAttachmentVf)(nil),                                                 // 899: forge.AstraAttachmentVf
-	(*AstraAttachmentOvs)(nil),                                                // 900: forge.AstraAttachmentOvs
-	(*AstraAttachment)(nil),                                                   // 901: forge.AstraAttachment
-	(*AstraConfigStatus)(nil),                                                 // 902: forge.AstraConfigStatus
-	(*AstraMultiplaneInterfaceStatus)(nil),                                    // 903: forge.AstraMultiplaneInterfaceStatus
-	(*AstraAttachmentStatus)(nil),                                             // 904: forge.AstraAttachmentStatus
-	(*AstraStatus)(nil),                                                       // 905: forge.AstraStatus
-	(*NVLinkGpu)(nil),                                                         // 906: forge.NVLinkGpu
-	(*MachineNVLinkStatusObservation)(nil),                                    // 907: forge.MachineNVLinkStatusObservation
-	(*MachineNVLinkGpuStatusObservation)(nil),                                 // 908: forge.MachineNVLinkGpuStatusObservation
-	(*NmxcBrowseRequest)(nil),                                                 // 909: forge.NmxcBrowseRequest
-	(*NmxcBrowseResponse)(nil),                                                // 910: forge.NmxcBrowseResponse
-	(*NVLinkPartition)(nil),                                                   // 911: forge.NVLinkPartition
-	(*NVLinkPartitionList)(nil),                                               // 912: forge.NVLinkPartitionList
-	(*NVLinkPartitionSearchConfig)(nil),                                       // 913: forge.NVLinkPartitionSearchConfig
-	(*NVLinkPartitionQuery)(nil),                                              // 914: forge.NVLinkPartitionQuery
-	(*NVLinkPartitionSearchFilter)(nil),                                       // 915: forge.NVLinkPartitionSearchFilter
-	(*NVLinkPartitionsByIdsRequest)(nil),                                      // 916: forge.NVLinkPartitionsByIdsRequest
-	(*NVLinkPartitionIdList)(nil),                                             // 917: forge.NVLinkPartitionIdList
-	(*NVLinkFabricSearchFilter)(nil),                                          // 918: forge.NVLinkFabricSearchFilter
-	(*NVLinkLogicalPartitionConfig)(nil),                                      // 919: forge.NVLinkLogicalPartitionConfig
-	(*NVLinkLogicalPartitionStatus)(nil),                                      // 920: forge.NVLinkLogicalPartitionStatus
-	(*NVLinkLogicalPartition)(nil),                                            // 921: forge.NVLinkLogicalPartition
-	(*NVLinkLogicalPartitionList)(nil),                                        // 922: forge.NVLinkLogicalPartitionList
-	(*NVLinkLogicalPartitionCreationRequest)(nil),                             // 923: forge.NVLinkLogicalPartitionCreationRequest
-	(*NVLinkLogicalPartitionDeletionRequest)(nil),                             // 924: forge.NVLinkLogicalPartitionDeletionRequest
-	(*NVLinkLogicalPartitionDeletionResult)(nil),                              // 925: forge.NVLinkLogicalPartitionDeletionResult
-	(*NVLinkLogicalPartitionSearchFilter)(nil),                                // 926: forge.NVLinkLogicalPartitionSearchFilter
-	(*NVLinkLogicalPartitionsByIdsRequest)(nil),                               // 927: forge.NVLinkLogicalPartitionsByIdsRequest
-	(*NVLinkLogicalPartitionIdList)(nil),                                      // 928: forge.NVLinkLogicalPartitionIdList
-	(*NVLinkLogicalPartitionUpdateRequest)(nil),                               // 929: forge.NVLinkLogicalPartitionUpdateRequest
-	(*NVLinkLogicalPartitionUpdateResult)(nil),                                // 930: forge.NVLinkLogicalPartitionUpdateResult
-	(*CreateBmcUserRequest)(nil),                                              // 931: forge.CreateBmcUserRequest
-	(*CreateBmcUserResponse)(nil),                                             // 932: forge.CreateBmcUserResponse
-	(*DeleteBmcUserRequest)(nil),                                              // 933: forge.DeleteBmcUserRequest
-	(*DeleteBmcUserResponse)(nil),                                             // 934: forge.DeleteBmcUserResponse
-	(*SetBmcRootPasswordRequest)(nil),                                         // 935: forge.SetBmcRootPasswordRequest
-	(*SetBmcRootPasswordResponse)(nil),                                        // 936: forge.SetBmcRootPasswordResponse
-	(*ProbeBmcVendorRequest)(nil),                                             // 937: forge.ProbeBmcVendorRequest
-	(*ProbeBmcVendorResponse)(nil),                                            // 938: forge.ProbeBmcVendorResponse
-	(*SetFirmwareUpdateTimeWindowRequest)(nil),                                // 939: forge.SetFirmwareUpdateTimeWindowRequest
-	(*SetFirmwareUpdateTimeWindowResponse)(nil),                               // 940: forge.SetFirmwareUpdateTimeWindowResponse
-	(*UpsertHostFirmwareConfigRequest)(nil),                                   // 941: forge.UpsertHostFirmwareConfigRequest
-	(*DeleteHostFirmwareConfigRequest)(nil),                                   // 942: forge.DeleteHostFirmwareConfigRequest
-	(*HostFirmwareComponentRef)(nil),                                          // 943: forge.HostFirmwareComponentRef
-	(*UpsertHostFirmwareComponentConfig)(nil),                                 // 944: forge.UpsertHostFirmwareComponentConfig
-	(*HostFirmwareComponentConfigResponse)(nil),                               // 945: forge.HostFirmwareComponentConfigResponse
-	(*HostFirmwareVersionConfig)(nil),                                         // 946: forge.HostFirmwareVersionConfig
-	(*HostFirmwareUpgradeScript)(nil),                                         // 947: forge.HostFirmwareUpgradeScript
-	(*HostFirmwareArtifact)(nil),                                              // 948: forge.HostFirmwareArtifact
-	(*HostFirmwareConfigResponse)(nil),                                        // 949: forge.HostFirmwareConfigResponse
-	(*ListHostFirmwareRequest)(nil),                                           // 950: forge.ListHostFirmwareRequest
-	(*ListHostFirmwareResponse)(nil),                                          // 951: forge.ListHostFirmwareResponse
-	(*AvailableHostFirmware)(nil),                                             // 952: forge.AvailableHostFirmware
-	(*TrimTableRequest)(nil),                                                  // 953: forge.TrimTableRequest
-	(*TrimTableResponse)(nil),                                                 // 954: forge.TrimTableResponse
-	(*NvlinkNmxcEndpoint)(nil),                                                // 955: forge.NvlinkNmxcEndpoint
-	(*NvlinkNmxcEndpointList)(nil),                                            // 956: forge.NvlinkNmxcEndpointList
-	(*DeleteNvlinkNmxcEndpointRequest)(nil),                                   // 957: forge.DeleteNvlinkNmxcEndpointRequest
-	(*CreateRemediationRequest)(nil),                                          // 958: forge.CreateRemediationRequest
-	(*CreateRemediationResponse)(nil),                                         // 959: forge.CreateRemediationResponse
-	(*RemediationIdList)(nil),                                                 // 960: forge.RemediationIdList
-	(*RemediationList)(nil),                                                   // 961: forge.RemediationList
-	(*Remediation)(nil),                                                       // 962: forge.Remediation
-	(*ApproveRemediationRequest)(nil),                                         // 963: forge.ApproveRemediationRequest
-	(*RevokeRemediationRequest)(nil),                                          // 964: forge.RevokeRemediationRequest
-	(*EnableRemediationRequest)(nil),                                          // 965: forge.EnableRemediationRequest
-	(*DisableRemediationRequest)(nil),                                         // 966: forge.DisableRemediationRequest
-	(*FindAppliedRemediationIdsRequest)(nil),                                  // 967: forge.FindAppliedRemediationIdsRequest
-	(*AppliedRemediationIdList)(nil),                                          // 968: forge.AppliedRemediationIdList
-	(*FindAppliedRemediationsRequest)(nil),                                    // 969: forge.FindAppliedRemediationsRequest
-	(*AppliedRemediation)(nil),                                                // 970: forge.AppliedRemediation
-	(*AppliedRemediationList)(nil),                                            // 971: forge.AppliedRemediationList
-	(*GetNextRemediationForMachineRequest)(nil),                               // 972: forge.GetNextRemediationForMachineRequest
-	(*GetNextRemediationForMachineResponse)(nil),                              // 973: forge.GetNextRemediationForMachineResponse
-	(*RemediationAppliedRequest)(nil),                                         // 974: forge.RemediationAppliedRequest
-	(*RemediationApplicationStatus)(nil),                                      // 975: forge.RemediationApplicationStatus
-	(*SetPrimaryDpuRequest)(nil),                                              // 976: forge.SetPrimaryDpuRequest
-	(*SetPrimaryInterfaceRequest)(nil),                                        // 977: forge.SetPrimaryInterfaceRequest
-	(*UsernamePassword)(nil),                                                  // 978: forge.UsernamePassword
-	(*SessionToken)(nil),                                                      // 979: forge.SessionToken
-	(*DpuExtensionServiceCredential)(nil),                                     // 980: forge.DpuExtensionServiceCredential
-	(*DpuExtensionServiceVersionInfo)(nil),                                    // 981: forge.DpuExtensionServiceVersionInfo
-	(*DpuExtensionService)(nil),                                               // 982: forge.DpuExtensionService
-	(*ServiceVpcInterfaceRequirement)(nil),                                    // 983: forge.ServiceVpcInterfaceRequirement
-	(*CreateDpuExtensionServiceRequest)(nil),                                  // 984: forge.CreateDpuExtensionServiceRequest
-	(*ServiceVpcInterfaceRequirements)(nil),                                   // 985: forge.ServiceVpcInterfaceRequirements
-	(*UpdateDpuExtensionServiceRequest)(nil),                                  // 986: forge.UpdateDpuExtensionServiceRequest
-	(*DeleteDpuExtensionServiceRequest)(nil),                                  // 987: forge.DeleteDpuExtensionServiceRequest
-	(*DeleteDpuExtensionServiceResponse)(nil),                                 // 988: forge.DeleteDpuExtensionServiceResponse
-	(*DpuExtensionServiceSearchFilter)(nil),                                   // 989: forge.DpuExtensionServiceSearchFilter
-	(*DpuExtensionServiceIdList)(nil),                                         // 990: forge.DpuExtensionServiceIdList
-	(*DpuExtensionServicesByIdsRequest)(nil),                                  // 991: forge.DpuExtensionServicesByIdsRequest
-	(*DpuExtensionServiceList)(nil),                                           // 992: forge.DpuExtensionServiceList
-	(*GetDpuExtensionServiceVersionsInfoRequest)(nil),                         // 993: forge.GetDpuExtensionServiceVersionsInfoRequest
-	(*DpuExtensionServiceVersionInfoList)(nil),                                // 994: forge.DpuExtensionServiceVersionInfoList
-	(*FindInstancesByDpuExtensionServiceRequest)(nil),                         // 995: forge.FindInstancesByDpuExtensionServiceRequest
-	(*FindInstancesByDpuExtensionServiceResponse)(nil),                        // 996: forge.FindInstancesByDpuExtensionServiceResponse
-	(*InstanceDpuExtensionServiceInfo)(nil),                                   // 997: forge.InstanceDpuExtensionServiceInfo
-	(*DpuExtensionServiceObservabilityConfigPrometheus)(nil),                  // 998: forge.DpuExtensionServiceObservabilityConfigPrometheus
-	(*DpuExtensionServiceObservabilityConfigLogging)(nil),                     // 999: forge.DpuExtensionServiceObservabilityConfigLogging
-	(*DpuExtensionServiceObservabilityConfig)(nil),                            // 1000: forge.DpuExtensionServiceObservabilityConfig
-	(*DpuExtensionServiceObservability)(nil),                                  // 1001: forge.DpuExtensionServiceObservability
-	(*ScoutStreamApiBoundMessage)(nil),                                        // 1002: forge.ScoutStreamApiBoundMessage
-	(*ScoutStreamScoutBoundMessage)(nil),                                      // 1003: forge.ScoutStreamScoutBoundMessage
-	(*ScoutStreamInitRequest)(nil),                                            // 1004: forge.ScoutStreamInitRequest
-	(*ScoutStreamShowConnectionsRequest)(nil),                                 // 1005: forge.ScoutStreamShowConnectionsRequest
-	(*ScoutStreamShowConnectionsResponse)(nil),                                // 1006: forge.ScoutStreamShowConnectionsResponse
-	(*ScoutStreamDisconnectRequest)(nil),                                      // 1007: forge.ScoutStreamDisconnectRequest
-	(*ScoutStreamDisconnectResponse)(nil),                                     // 1008: forge.ScoutStreamDisconnectResponse
-	(*ScoutStreamAdminPingRequest)(nil),                                       // 1009: forge.ScoutStreamAdminPingRequest
-	(*ScoutStreamAdminPingResponse)(nil),                                      // 1010: forge.ScoutStreamAdminPingResponse
-	(*ScoutStreamAgentPingRequest)(nil),                                       // 1011: forge.ScoutStreamAgentPingRequest
-	(*ScoutStreamAgentPingResponse)(nil),                                      // 1012: forge.ScoutStreamAgentPingResponse
-	(*ScoutStreamConnectionInfo)(nil),                                         // 1013: forge.ScoutStreamConnectionInfo
-	(*ScoutStreamError)(nil),                                                  // 1014: forge.ScoutStreamError
-	(*PrefixFilterPolicyEntry)(nil),                                           // 1015: forge.PrefixFilterPolicyEntry
-	(*RoutingProfile)(nil),                                                    // 1016: forge.RoutingProfile
-	(*DomainLegacy)(nil),                                                      // 1017: forge.DomainLegacy
-	(*DomainListLegacy)(nil),                                                  // 1018: forge.DomainListLegacy
-	(*DomainDeletionLegacy)(nil),                                              // 1019: forge.DomainDeletionLegacy
-	(*DomainDeletionResultLegacy)(nil),                                        // 1020: forge.DomainDeletionResultLegacy
-	(*DomainSearchQueryLegacy)(nil),                                           // 1021: forge.DomainSearchQueryLegacy
-	(*PxeDomain)(nil),                                                         // 1022: forge.PxeDomain
-	(*MachinePositionQuery)(nil),                                              // 1023: forge.MachinePositionQuery
-	(*MachinePositionInfoList)(nil),                                           // 1024: forge.MachinePositionInfoList
-	(*MachinePositionInfo)(nil),                                               // 1025: forge.MachinePositionInfo
-	(*ModifyDPFStateRequest)(nil),                                             // 1026: forge.ModifyDPFStateRequest
-	(*DPFStateResponse)(nil),                                                  // 1027: forge.DPFStateResponse
-	(*GetDPFStateRequest)(nil),                                                // 1028: forge.GetDPFStateRequest
-	(*GetDPFHostSnapshotRequest)(nil),                                         // 1029: forge.GetDPFHostSnapshotRequest
-	(*DPFHostSnapshotResponse)(nil),                                           // 1030: forge.DPFHostSnapshotResponse
-	(*GetDPFServiceVersionsRequest)(nil),                                      // 1031: forge.GetDPFServiceVersionsRequest
-	(*DPFServiceVersion)(nil),                                                 // 1032: forge.DPFServiceVersion
-	(*DPFServiceVersionsResponse)(nil),                                        // 1033: forge.DPFServiceVersionsResponse
-	(*ReleaseDPUServiceSyncHoldRequest)(nil),                                  // 1034: forge.ReleaseDPUServiceSyncHoldRequest
-	(*DPUServiceSyncReleaseResult)(nil),                                       // 1035: forge.DPUServiceSyncReleaseResult
-	(*ReleaseDPUServiceSyncHoldResponse)(nil),                                 // 1036: forge.ReleaseDPUServiceSyncHoldResponse
-	(*FindPendingDPUServiceSyncIdsRequest)(nil),                               // 1037: forge.FindPendingDPUServiceSyncIdsRequest
-	(*FindPendingDPUServiceSyncsByIdsRequest)(nil),                            // 1038: forge.FindPendingDPUServiceSyncsByIdsRequest
-	(*ListDPUServiceSyncHistoryRequest)(nil),                                  // 1039: forge.ListDPUServiceSyncHistoryRequest
-	(*PendingDPUServiceSync)(nil),                                             // 1040: forge.PendingDPUServiceSync
-	(*ListPendingDPUServiceSyncsResponse)(nil),                                // 1041: forge.ListPendingDPUServiceSyncsResponse
-	(*ComponentResult)(nil),                                                   // 1042: forge.ComponentResult
-	(*SwitchIdList)(nil),                                                      // 1043: forge.SwitchIdList
-	(*PowerShelfIdList)(nil),                                                  // 1044: forge.PowerShelfIdList
-	(*MacAddressList)(nil),                                                    // 1045: forge.MacAddressList
-	(*GetComponentInventoryRequest)(nil),                                      // 1046: forge.GetComponentInventoryRequest
-	(*ComponentInventoryEntry)(nil),                                           // 1047: forge.ComponentInventoryEntry
-	(*GetComponentInventoryResponse)(nil),                                     // 1048: forge.GetComponentInventoryResponse
-	(*GetComponentPowerDetailsRequest)(nil),                                   // 1049: forge.GetComponentPowerDetailsRequest
-	(*ComponentPowerError)(nil),                                               // 1050: forge.ComponentPowerError
-	(*ComponentPowerObservation)(nil),                                         // 1051: forge.ComponentPowerObservation
-	(*ComponentPowerPolicy)(nil),                                              // 1052: forge.ComponentPowerPolicy
-	(*ComponentPowerAction)(nil),                                              // 1053: forge.ComponentPowerAction
-	(*ComponentPowerActionDetails)(nil),                                       // 1054: forge.ComponentPowerActionDetails
-	(*ComponentPowerDetails)(nil),                                             // 1055: forge.ComponentPowerDetails
-	(*GetComponentPowerDetailsResponse)(nil),                                  // 1056: forge.GetComponentPowerDetailsResponse
-	(*ComponentPowerControlRequest)(nil),                                      // 1057: forge.ComponentPowerControlRequest
-	(*ComponentPowerControlResponse)(nil),                                     // 1058: forge.ComponentPowerControlResponse
-	(*ComponentConfigureSwitchCertificateRequest)(nil),                        // 1059: forge.ComponentConfigureSwitchCertificateRequest
-	(*ComponentConfigureSwitchCertificateResponse)(nil),                       // 1060: forge.ComponentConfigureSwitchCertificateResponse
-	(*ComponentResetRequest)(nil),                                             // 1061: forge.ComponentResetRequest
-	(*ComponentResetResponse)(nil),                                            // 1062: forge.ComponentResetResponse
-	(*GetComponentResetStatusRequest)(nil),                                    // 1063: forge.GetComponentResetStatusRequest
-	(*ComponentResetStatus)(nil),                                              // 1064: forge.ComponentResetStatus
-	(*GetComponentResetStatusResponse)(nil),                                   // 1065: forge.GetComponentResetStatusResponse
-	(*FirmwareUpdateStatus)(nil),                                              // 1066: forge.FirmwareUpdateStatus
-	(*UpdateComputeTrayFirmwareTarget)(nil),                                   // 1067: forge.UpdateComputeTrayFirmwareTarget
-	(*UpdateSwitchFirmwareTarget)(nil),                                        // 1068: forge.UpdateSwitchFirmwareTarget
-	(*UpdatePowerShelfFirmwareTarget)(nil),                                    // 1069: forge.UpdatePowerShelfFirmwareTarget
-	(*UpdateFirmwareObjectTarget)(nil),                                        // 1070: forge.UpdateFirmwareObjectTarget
-	(*UpdateComponentFirmwareRequest)(nil),                                    // 1071: forge.UpdateComponentFirmwareRequest
-	(*UpdateComponentFirmwareResponse)(nil),                                   // 1072: forge.UpdateComponentFirmwareResponse
-	(*GetComponentFirmwareStatusRequest)(nil),                                 // 1073: forge.GetComponentFirmwareStatusRequest
-	(*GetComponentFirmwareStatusResponse)(nil),                                // 1074: forge.GetComponentFirmwareStatusResponse
-	(*ListComponentFirmwareVersionsRequest)(nil),                              // 1075: forge.ListComponentFirmwareVersionsRequest
-	(*ComputeTrayFirmwareVersions)(nil),                                       // 1076: forge.ComputeTrayFirmwareVersions
-	(*DeviceFirmwareVersions)(nil),                                            // 1077: forge.DeviceFirmwareVersions
-	(*ListComponentFirmwareVersionsResponse)(nil),                             // 1078: forge.ListComponentFirmwareVersionsResponse
-	(*SpxPartitionCreationRequest)(nil),                                       // 1079: forge.SpxPartitionCreationRequest
-	(*SpxPartition)(nil),                                                      // 1080: forge.SpxPartition
-	(*SpxPartitionIdList)(nil),                                                // 1081: forge.SpxPartitionIdList
-	(*SpxPartitionDeletionRequest)(nil),                                       // 1082: forge.SpxPartitionDeletionRequest
-	(*SpxPartitionDeletionResult)(nil),                                        // 1083: forge.SpxPartitionDeletionResult
-	(*SpxPartitionSearchFilter)(nil),                                          // 1084: forge.SpxPartitionSearchFilter
-	(*SpxPartitionList)(nil),                                                  // 1085: forge.SpxPartitionList
-	(*SpxPartitionsByIdsRequest)(nil),                                         // 1086: forge.SpxPartitionsByIdsRequest
-	(*AdminForceDeleteSwitchRequest)(nil),                                     // 1087: forge.AdminForceDeleteSwitchRequest
-	(*AdminForceDeleteSwitchResponse)(nil),                                    // 1088: forge.AdminForceDeleteSwitchResponse
-	(*AdminForceDeletePowerShelfRequest)(nil),                                 // 1089: forge.AdminForceDeletePowerShelfRequest
-	(*AdminForceDeletePowerShelfResponse)(nil),                                // 1090: forge.AdminForceDeletePowerShelfResponse
-	(*OperatingSystem)(nil),                                                   // 1091: forge.OperatingSystem
-	(*CreateOperatingSystemRequest)(nil),                                      // 1092: forge.CreateOperatingSystemRequest
-	(*IpxeTemplateParameters)(nil),                                            // 1093: forge.IpxeTemplateParameters
-	(*IpxeTemplateArtifacts)(nil),                                             // 1094: forge.IpxeTemplateArtifacts
-	(*UpdateOperatingSystemRequest)(nil),                                      // 1095: forge.UpdateOperatingSystemRequest
-	(*DeleteOperatingSystemRequest)(nil),                                      // 1096: forge.DeleteOperatingSystemRequest
-	(*DeleteOperatingSystemResponse)(nil),                                     // 1097: forge.DeleteOperatingSystemResponse
-	(*OperatingSystemSearchFilter)(nil),                                       // 1098: forge.OperatingSystemSearchFilter
-	(*OperatingSystemIdList)(nil),                                             // 1099: forge.OperatingSystemIdList
-	(*OperatingSystemsByIdsRequest)(nil),                                      // 1100: forge.OperatingSystemsByIdsRequest
-	(*OperatingSystemList)(nil),                                               // 1101: forge.OperatingSystemList
-	(*GetOperatingSystemCachableIpxeTemplateArtifactsRequest)(nil),            // 1102: forge.GetOperatingSystemCachableIpxeTemplateArtifactsRequest
-	(*IpxeTemplateArtifactList)(nil),                                          // 1103: forge.IpxeTemplateArtifactList
-	(*IpxeTemplateArtifactUpdateRequest)(nil),                                 // 1104: forge.IpxeTemplateArtifactUpdateRequest
-	(*UpdateOperatingSystemIpxeTemplateArtifactRequest)(nil),                  // 1105: forge.UpdateOperatingSystemIpxeTemplateArtifactRequest
-	(*ReWrapSecretsRequest)(nil),                                              // 1106: forge.ReWrapSecretsRequest
-	(*ReWrapSecretsResponse)(nil),                                             // 1107: forge.ReWrapSecretsResponse
-	(*GetMachineBootInterfacesRequest)(nil),                                   // 1108: forge.GetMachineBootInterfacesRequest
-	(*MachineBootInterface)(nil),                                              // 1109: forge.MachineBootInterface
-	(*MachineInterfaceBootInterface)(nil),                                     // 1110: forge.MachineInterfaceBootInterface
-	(*PredictedBootInterface)(nil),                                            // 1111: forge.PredictedBootInterface
-	(*ExploredBootInterface)(nil),                                             // 1112: forge.ExploredBootInterface
-	(*RetainedBootInterface)(nil),                                             // 1113: forge.RetainedBootInterface
-	(*GetMachineBootInterfacesResponse)(nil),                                  // 1114: forge.GetMachineBootInterfacesResponse
-	(*GetContainerRegistryCredentialRequest)(nil),                             // 1115: forge.GetContainerRegistryCredentialRequest
-	(*GetContainerRegistryCredentialResponse)(nil),                            // 1116: forge.GetContainerRegistryCredentialResponse
-	(*SetContainerRegistryCredentialRequest)(nil),                             // 1117: forge.SetContainerRegistryCredentialRequest
-	(*SitePrefix)(nil),                                                        // 1118: forge.SitePrefix
-	(*SitePrefixConfig)(nil),                                                  // 1119: forge.SitePrefixConfig
-	(*SitePrefixStatus)(nil),                                                  // 1120: forge.SitePrefixStatus
-	(*SitePrefixQuotaUsage)(nil),                                              // 1121: forge.SitePrefixQuotaUsage
-	(*SitePrefixCreationRequest)(nil),                                         // 1122: forge.SitePrefixCreationRequest
-	(*SitePrefixUpdateRequest)(nil),                                           // 1123: forge.SitePrefixUpdateRequest
-	(*SitePrefixDeletionRequest)(nil),                                         // 1124: forge.SitePrefixDeletionRequest
-	(*SitePrefixDeletionResult)(nil),                                          // 1125: forge.SitePrefixDeletionResult
-	(*SitePrefixStateHistoriesRequest)(nil),                                   // 1126: forge.SitePrefixStateHistoriesRequest
-	(*SitePrefixSearchFilter)(nil),                                            // 1127: forge.SitePrefixSearchFilter
-	(*SitePrefixesByIdsRequest)(nil),                                          // 1128: forge.SitePrefixesByIdsRequest
-	(*SitePrefixIdList)(nil),                                                  // 1129: forge.SitePrefixIdList
-	(*SitePrefixList)(nil),                                                    // 1130: forge.SitePrefixList
-	(*InterfaceAddressConfig)(nil),                                            // 1131: forge.InterfaceAddressConfig
-	(*ManagedHostResetRequest)(nil),                                           // 1132: forge.ManagedHostResetRequest
-	(*ManagedHostResetListRequest)(nil),                                       // 1133: forge.ManagedHostResetListRequest
-	(*ManagedHostResetListResponse)(nil),                                      // 1134: forge.ManagedHostResetListResponse
-	(*VpcReleaseInactiveVniRequest)(nil),                                      // 1135: forge.VpcReleaseInactiveVniRequest
-	(*VpcReleaseInactiveVniResult)(nil),                                       // 1136: forge.VpcReleaseInactiveVniResult
-	(*VpcRoutingStateRequest)(nil),                                            // 1137: forge.VpcRoutingStateRequest
-	(*VpcRoutingState)(nil),                                                   // 1138: forge.VpcRoutingState
-	(*VpcRetainedVniAllocation)(nil),                                          // 1139: forge.VpcRetainedVniAllocation
-	(*VpcChangeRoutingProfileRequest)(nil),                                    // 1140: forge.VpcChangeRoutingProfileRequest
-	(*PatchExpectedPowerShelfRequest)(nil),                                    // 1141: forge.PatchExpectedPowerShelfRequest
-	(*PatchExpectedSwitchRequest)(nil),                                        // 1142: forge.PatchExpectedSwitchRequest
-	(*PatchExpectedMachineRequest)(nil),                                       // 1143: forge.PatchExpectedMachineRequest
-	(*PatchExpectedMachinesRequest)(nil),                                      // 1144: forge.PatchExpectedMachinesRequest
-	(*MachineValidationAttemptLogChunk)(nil),                                  // 1145: forge.MachineValidationAttemptLogChunk
-	(*MachineValidationAttemptLogAppendRequest)(nil),                          // 1146: forge.MachineValidationAttemptLogAppendRequest
-	(*MachineValidationAttemptLogAppendResponse)(nil),                         // 1147: forge.MachineValidationAttemptLogAppendResponse
-	(*MachineValidationAttemptLogGetRequest)(nil),                             // 1148: forge.MachineValidationAttemptLogGetRequest
-	(*MachineValidationAttemptLogList)(nil),                                   // 1149: forge.MachineValidationAttemptLogList
-	(*IpAddress)(nil),                                                         // 1150: forge.IpAddress
-	(*SwitchNvosPortInfo)(nil),                                                // 1151: forge.SwitchNvosPortInfo
-	(*NicFirmwareProfile)(nil),                                                // 1152: forge.NicFirmwareProfile
-	(*NicFirmwareProfileConfig)(nil),                                          // 1153: forge.NicFirmwareProfileConfig
-	(*NicFirmwareProfileEntry)(nil),                                           // 1154: forge.NicFirmwareProfileEntry
-	(*NicFirmwareArtifact)(nil),                                               // 1155: forge.NicFirmwareArtifact
-	(*CreateNicFirmwareProfileRequest)(nil),                                   // 1156: forge.CreateNicFirmwareProfileRequest
-	(*NicFirmwareProfileResponse)(nil),                                        // 1157: forge.NicFirmwareProfileResponse
-	(*FindNicFirmwareProfileIdsRequest)(nil),                                  // 1158: forge.FindNicFirmwareProfileIdsRequest
-	(*FindNicFirmwareProfileIdsResponse)(nil),                                 // 1159: forge.FindNicFirmwareProfileIdsResponse
-	(*FindNicFirmwareProfilesByIdsRequest)(nil),                               // 1160: forge.FindNicFirmwareProfilesByIdsRequest
-	(*FindNicFirmwareProfilesByIdsResponse)(nil),                              // 1161: forge.FindNicFirmwareProfilesByIdsResponse
-	(*UpdateNicFirmwareProfileRequest)(nil),                                   // 1162: forge.UpdateNicFirmwareProfileRequest
-	(*DeleteNicFirmwareProfileRequest)(nil),                                   // 1163: forge.DeleteNicFirmwareProfileRequest
-	(*NicFirmwareHardware)(nil),                                               // 1164: forge.NicFirmwareHardware
-	(*NicFirmwareSiteSelection)(nil),                                          // 1165: forge.NicFirmwareSiteSelection
-	(*SetNicFirmwareSiteSelectionRequest)(nil),                                // 1166: forge.SetNicFirmwareSiteSelectionRequest
-	(*NicFirmwareSiteSelectionResponse)(nil),                                  // 1167: forge.NicFirmwareSiteSelectionResponse
-	(*NicFirmwareSiteSelectionSearchFilter)(nil),                              // 1168: forge.NicFirmwareSiteSelectionSearchFilter
-	(*FindNicFirmwareSiteSelectionIdsResponse)(nil),                           // 1169: forge.FindNicFirmwareSiteSelectionIdsResponse
-	(*FindNicFirmwareSiteSelectionsByIdsRequest)(nil),                         // 1170: forge.FindNicFirmwareSiteSelectionsByIdsRequest
-	(*FindNicFirmwareSiteSelectionsByIdsResponse)(nil),                        // 1171: forge.FindNicFirmwareSiteSelectionsByIdsResponse
-	(*NicFirmwareCardSelector)(nil),                                           // 1172: forge.NicFirmwareCardSelector
-	(*NicFirmwareCardSelection)(nil),                                          // 1173: forge.NicFirmwareCardSelection
-	(*NicFirmwareCardSelections)(nil),                                         // 1174: forge.NicFirmwareCardSelections
-	(*SetMachineNicFirmwareConfigRequest)(nil),                                // 1175: forge.SetMachineNicFirmwareConfigRequest
-	(*TenantNicFirmwareConfig)(nil),                                           // 1176: forge.TenantNicFirmwareConfig
-	(*GetTenantNicFirmwareConfigRequest)(nil),                                 // 1177: forge.GetTenantNicFirmwareConfigRequest
-	(*GetTenantNicFirmwareConfigResponse)(nil),                                // 1178: forge.GetTenantNicFirmwareConfigResponse
-	(*SetTenantNicFirmwareConfigRequest)(nil),                                 // 1179: forge.SetTenantNicFirmwareConfigRequest
-	(*SetTenantNicFirmwareConfigResponse)(nil),                                // 1180: forge.SetTenantNicFirmwareConfigResponse
-	(*GetDesiredNicFirmwareRequest)(nil),                                      // 1181: forge.GetDesiredNicFirmwareRequest
-	(*NicFirmwareResolution)(nil),                                             // 1182: forge.NicFirmwareResolution
-	(*NicFirmwareDeviceTarget)(nil),                                           // 1183: forge.NicFirmwareDeviceTarget
-	(*GetDesiredNicFirmwareResponse)(nil),                                     // 1184: forge.GetDesiredNicFirmwareResponse
-	(*ListMachineAttestationStatusesRequest)(nil),                             // 1185: forge.ListMachineAttestationStatusesRequest
-	(*SpdmMachineAttestationFleetRequest)(nil),                                // 1186: forge.SpdmMachineAttestationFleetRequest
-	(*SpdmMachineAttestationMachineRequest)(nil),                              // 1187: forge.SpdmMachineAttestationMachineRequest
-	(*SpdmMachineAttestationStatus)(nil),                                      // 1188: forge.SpdmMachineAttestationStatus
-	(*ListMachineAttestationStatusesResponse)(nil),                            // 1189: forge.ListMachineAttestationStatusesResponse
-	(*NvLinkDomain)(nil),                                                      // 1190: forge.NvLinkDomain
-	(*NvLinkDomainStatus)(nil),                                                // 1191: forge.NvLinkDomainStatus
-	(*NvLinkDomainMember)(nil),                                                // 1192: forge.NvLinkDomainMember
-	(*CreateNvLinkDomainRequest)(nil),                                         // 1193: forge.CreateNvLinkDomainRequest
-	(*NvLinkDomainRequest)(nil),                                               // 1194: forge.NvLinkDomainRequest
-	(*NvLinkDomainSearchFilter)(nil),                                          // 1195: forge.NvLinkDomainSearchFilter
-	(*NvLinkDomainIdList)(nil),                                                // 1196: forge.NvLinkDomainIdList
-	(*NvLinkDomainsByIdsRequest)(nil),                                         // 1197: forge.NvLinkDomainsByIdsRequest
-	(*NvLinkDomainList)(nil),                                                  // 1198: forge.NvLinkDomainList
-	(*DhcpOptions)(nil),                                                       // 1199: forge.DhcpOptions
-	(*DhcpOptionsV4)(nil),                                                     // 1200: forge.DhcpOptionsV4
-	(*DhcpOptionsV6)(nil),                                                     // 1201: forge.DhcpOptionsV6
-	(*DhcpOptionSet)(nil),                                                     // 1202: forge.DhcpOptionSet
-	(*CreateDhcpOptionSetRequest)(nil),                                        // 1203: forge.CreateDhcpOptionSetRequest
-	(*CreateDhcpOptionSetResponse)(nil),                                       // 1204: forge.CreateDhcpOptionSetResponse
-	(*FindDhcpOptionSetIdsRequest)(nil),                                       // 1205: forge.FindDhcpOptionSetIdsRequest
-	(*FindDhcpOptionSetIdsResponse)(nil),                                      // 1206: forge.FindDhcpOptionSetIdsResponse
-	(*FindDhcpOptionSetsByIdsRequest)(nil),                                    // 1207: forge.FindDhcpOptionSetsByIdsRequest
-	(*FindDhcpOptionSetsByIdsResponse)(nil),                                   // 1208: forge.FindDhcpOptionSetsByIdsResponse
-	(*UpdateDhcpOptionSetRequest)(nil),                                        // 1209: forge.UpdateDhcpOptionSetRequest
-	(*UpdateDhcpOptionSetResponse)(nil),                                       // 1210: forge.UpdateDhcpOptionSetResponse
-	(*DeleteDhcpOptionSetRequest)(nil),                                        // 1211: forge.DeleteDhcpOptionSetRequest
-	(*DeleteDhcpOptionSetResponse)(nil),                                       // 1212: forge.DeleteDhcpOptionSetResponse
-	(*InspectResourcePoolsRequest)(nil),                                       // 1213: forge.InspectResourcePoolsRequest
-	(*InspectResourcePoolsResponse)(nil),                                      // 1214: forge.InspectResourcePoolsResponse
-	(*ResourcePoolInspection)(nil),                                            // 1215: forge.ResourcePoolInspection
-	(*ResourcePoolStats)(nil),                                                 // 1216: forge.ResourcePoolStats
-	(*MachineSpxMultiplaneRequest)(nil),                                       // 1217: forge.MachineSpxMultiplaneRequest
-	(*MachineSpxMultiplaneMaintenanceUpdateRequest)(nil),                      // 1218: forge.MachineSpxMultiplaneMaintenanceUpdateRequest
-	(*SpxMultiplaneRange)(nil),                                                // 1219: forge.SpxMultiplaneRange
-	(*MachineSpxMultiplane)(nil),                                              // 1220: forge.MachineSpxMultiplane
-	(*MachineSpxMultiplaneInterface)(nil),                                     // 1221: forge.MachineSpxMultiplaneInterface
-	(*MachineSpxMultiplaneDpuStatus)(nil),                                     // 1222: forge.MachineSpxMultiplaneDpuStatus
-	(*ReplaceSkuComponentsRequest)(nil),                                       // 1223: forge.ReplaceSkuComponentsRequest
-	(*MachineUpdatePolicy)(nil),                                               // 1224: forge.MachineUpdatePolicy
-	(*HostStatesByIdsRequest)(nil),                                            // 1225: forge.HostStatesByIdsRequest
-	(*HostStateList)(nil),                                                     // 1226: forge.HostStateList
-	(*HostState)(nil),                                                         // 1227: forge.HostState
-	(*HostAllocation)(nil),                                                    // 1228: forge.HostAllocation
-	(*HostExploredFirmware)(nil),                                              // 1229: forge.HostExploredFirmware
-	(*HostUpdateEligibility)(nil),                                             // 1230: forge.HostUpdateEligibility
-	(*HostFirmwareInventory)(nil),                                             // 1231: forge.HostFirmwareInventory
-	(*HostFirmwareComponentInventory)(nil),                                    // 1232: forge.HostFirmwareComponentInventory
-	(*HostFirmwareInventoryEntry)(nil),                                        // 1233: forge.HostFirmwareInventoryEntry
-	(*RoutingProfileSearchFilter)(nil),                                        // 1234: forge.RoutingProfileSearchFilter
-	(*RoutingProfileNameList)(nil),                                            // 1235: forge.RoutingProfileNameList
-	(*RoutingProfilesByNamesRequest)(nil),                                     // 1236: forge.RoutingProfilesByNamesRequest
-	(*NamedRoutingProfile)(nil),                                               // 1237: forge.NamedRoutingProfile
-	(*NamedRoutingProfileConfig)(nil),                                         // 1238: forge.NamedRoutingProfileConfig
-	(*NamedRoutingProfileList)(nil),                                           // 1239: forge.NamedRoutingProfileList
-	(*ComponentCredentialOverrides)(nil),                                      // 1240: forge.ComponentCredentialOverrides
-	(*GetRmsJobStatusRequest)(nil),                                            // 1241: forge.GetRmsJobStatusRequest
-	(*GetRmsJobStatusResponse)(nil),                                           // 1242: forge.GetRmsJobStatusResponse
-	(*RmsJobStatus)(nil),                                                      // 1243: forge.RmsJobStatus
-	(*AddNetworkSegmentPrefixRequest)(nil),                                    // 1244: forge.AddNetworkSegmentPrefixRequest
-	(*MachineStatesByIdsRequest)(nil),                                         // 1245: forge.MachineStatesByIdsRequest
-	(*MachineStateSummary)(nil),                                               // 1246: forge.MachineStateSummary
-	(*MachineStateList)(nil),                                                  // 1247: forge.MachineStateList
-	(*PowerShelfRackReprovisioningSkip)(nil),                                  // 1248: forge.PowerShelfRackReprovisioningSkip
-	(*GetComponentFirmwareDetailsRequest)(nil),                                // 1249: forge.GetComponentFirmwareDetailsRequest
-	(*GetComponentFirmwareDetailsResponse)(nil),                               // 1250: forge.GetComponentFirmwareDetailsResponse
-	(*ComponentFirmwareDetails)(nil),                                          // 1251: forge.ComponentFirmwareDetails
-	(*ComponentFirmwareError)(nil),                                            // 1252: forge.ComponentFirmwareError
-	(*ComponentFirmwareInstalled)(nil),                                        // 1253: forge.ComponentFirmwareInstalled
-	(*ComponentFirmwareInventory)(nil),                                        // 1254: forge.ComponentFirmwareInventory
-	(*ComponentFirmwareInventoryEntry)(nil),                                   // 1255: forge.ComponentFirmwareInventoryEntry
-	(*ComponentFirmwareInstalledComponent)(nil),                               // 1256: forge.ComponentFirmwareInstalledComponent
-	(*ComponentFirmwareExpected)(nil),                                         // 1257: forge.ComponentFirmwareExpected
-	(*ComponentHostFirmwareExpectations)(nil),                                 // 1258: forge.ComponentHostFirmwareExpectations
-	(*ComponentHostFirmwareExpectation)(nil),                                  // 1259: forge.ComponentHostFirmwareExpectation
-	(*ComponentFirmwareComparisons)(nil),                                      // 1260: forge.ComponentFirmwareComparisons
-	(*ComponentFirmwareComparison)(nil),                                       // 1261: forge.ComponentFirmwareComparison
-	(*ComponentFirmwareActions)(nil),                                          // 1262: forge.ComponentFirmwareActions
-	(*ComponentStoredFirmwareActions)(nil),                                    // 1263: forge.ComponentStoredFirmwareActions
-	(*ComponentFirmwareWorkTarget)(nil),                                       // 1264: forge.ComponentFirmwareWorkTarget
-	(*ComponentHostFirmwareTarget)(nil),                                       // 1265: forge.ComponentHostFirmwareTarget
-	(*ComponentFirmwareObjectTarget)(nil),                                     // 1266: forge.ComponentFirmwareObjectTarget
-	(*ComponentNvosFirmwareTarget)(nil),                                       // 1267: forge.ComponentNvosFirmwareTarget
-	(*ComponentCurrentFirmwareWork)(nil),                                      // 1268: forge.ComponentCurrentFirmwareWork
-	(*ComponentFirmwareRequest)(nil),                                          // 1269: forge.ComponentFirmwareRequest
-	(*ComponentFirmwareBackendWork)(nil),                                      // 1270: forge.ComponentFirmwareBackendWork
-	(*ComponentFirmwareActiveJob)(nil),                                        // 1271: forge.ComponentFirmwareActiveJob
-	(*ComponentFirmwareUnresolvedReference)(nil),                              // 1272: forge.ComponentFirmwareUnresolvedReference
-	(*ComponentFirmwareLocalStage)(nil),                                       // 1273: forge.ComponentFirmwareLocalStage
-	(*CancelVpcCreationRequest)(nil),                                          // 1274: forge.CancelVpcCreationRequest
-	(*CancelVpcCreationResponse)(nil),                                         // 1275: forge.CancelVpcCreationResponse
-	(*NicFirmwareDispatchStatus)(nil),                                         // 1276: forge.NicFirmwareDispatchStatus
-	nil,                                                                       // 1277: forge.RuntimeConfig.DpuNicFirmwareUpdateVersionEntry
-	(*DNSMessage_DNSQuestion)(nil),                                            // 1278: forge.DNSMessage.DNSQuestion
-	(*DNSMessage_DNSResponse)(nil),                                            // 1279: forge.DNSMessage.DNSResponse
-	(*DNSMessage_DNSResponse_DNSRR)(nil),                                      // 1280: forge.DNSMessage.DNSResponse.DNSRR
-	nil,                                                                       // 1281: forge.FabricManagerConfig.ConfigMapEntry
-	nil,                                                                       // 1282: forge.StateHistories.HistoriesEntry
-	nil,                                                                       // 1283: forge.MachineStateHistories.HistoriesEntry
-	nil,                                                                       // 1284: forge.HealthHistories.HistoriesEntry
-	(*MachineCredentialsUpdateRequest_Credentials)(nil),                       // 1285: forge.MachineCredentialsUpdateRequest.Credentials
-	(*ForgeAgentControlResponse_ForgeAgentControlExtraInfo)(nil),              // 1286: forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo
-	(*ForgeAgentControlResponse_Noop)(nil),                                    // 1287: forge.ForgeAgentControlResponse.Noop
-	(*ForgeAgentControlResponse_Reset)(nil),                                   // 1288: forge.ForgeAgentControlResponse.Reset
-	(*ForgeAgentControlResponse_Discovery)(nil),                               // 1289: forge.ForgeAgentControlResponse.Discovery
-	(*ForgeAgentControlResponse_Rebuild)(nil),                                 // 1290: forge.ForgeAgentControlResponse.Rebuild
-	(*ForgeAgentControlResponse_Retry)(nil),                                   // 1291: forge.ForgeAgentControlResponse.Retry
-	(*ForgeAgentControlResponse_Measure)(nil),                                 // 1292: forge.ForgeAgentControlResponse.Measure
-	(*ForgeAgentControlResponse_LogError)(nil),                                // 1293: forge.ForgeAgentControlResponse.LogError
-	(*ForgeAgentControlResponse_MachineValidation)(nil),                       // 1294: forge.ForgeAgentControlResponse.MachineValidation
-	(*ForgeAgentControlResponse_MachineValidationFilter)(nil),                 // 1295: forge.ForgeAgentControlResponse.MachineValidationFilter
-	(*ForgeAgentControlResponse_MlxAction)(nil),                               // 1296: forge.ForgeAgentControlResponse.MlxAction
-	(*ForgeAgentControlResponse_MlxDeviceAction)(nil),                         // 1297: forge.ForgeAgentControlResponse.MlxDeviceAction
-	(*ForgeAgentControlResponse_MlxDeviceNoop)(nil),                           // 1298: forge.ForgeAgentControlResponse.MlxDeviceNoop
-	(*ForgeAgentControlResponse_MlxDeviceLock)(nil),                           // 1299: forge.ForgeAgentControlResponse.MlxDeviceLock
-	(*ForgeAgentControlResponse_MlxDeviceUnlock)(nil),                         // 1300: forge.ForgeAgentControlResponse.MlxDeviceUnlock
-	(*ForgeAgentControlResponse_MlxDeviceLockStatus)(nil),                     // 1301: forge.ForgeAgentControlResponse.MlxDeviceLockStatus
-	(*ForgeAgentControlResponse_MlxDeviceApplyProfile)(nil),                   // 1302: forge.ForgeAgentControlResponse.MlxDeviceApplyProfile
-	(*ForgeAgentControlResponse_MlxDeviceApplyFirmware)(nil),                  // 1303: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmware
-	(*ForgeAgentControlResponse_MlxDeviceApplyFirmwareOperation)(nil),         // 1304: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmwareOperation
-	(*ForgeAgentControlResponse_MlxDeviceUpdateFirmware)(nil),                 // 1305: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware
-	(*ForgeAgentControlResponse_MlxDeviceObserveFirmwareUpdate)(nil),          // 1306: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate
-	(*ForgeAgentControlResponse_MlxDeviceLockdown)(nil),                       // 1307: forge.ForgeAgentControlResponse.MlxDeviceLockdown
-	(*ForgeAgentControlResponse_MlxDeviceInfoReport)(nil),                     // 1308: forge.ForgeAgentControlResponse.MlxDeviceInfoReport
-	(*ForgeAgentControlResponse_FirmwareUpgrade)(nil),                         // 1309: forge.ForgeAgentControlResponse.FirmwareUpgrade
-	(*ForgeAgentControlResponse_ForgeAgentControlExtraInfo_KeyValuePair)(nil), // 1310: forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo.KeyValuePair
-	(*MachineCleanupInfo_CleanupStepResult)(nil),                              // 1311: forge.MachineCleanupInfo.CleanupStepResult
-	(*DpuReprovisioningListResponse_DpuReprovisioningListItem)(nil),           // 1312: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem
-	(*HostReprovisioningListResponse_HostReprovisioningListItem)(nil),         // 1313: forge.HostReprovisioningListResponse.HostReprovisioningListItem
-	(*MachineValidationTestUpdateRequest_Payload)(nil),                        // 1314: forge.MachineValidationTestUpdateRequest.Payload
-	nil,                               // 1315: forge.RedfishBrowseResponse.HeadersEntry
-	nil,                               // 1316: forge.RedfishActionResult.HeadersEntry
-	nil,                               // 1317: forge.UfmBrowseResponse.HeadersEntry
-	nil,                               // 1318: forge.DesiredFirmwareVersionEntry.ComponentVersionsEntry
-	nil,                               // 1319: forge.NmxcBrowseResponse.HeadersEntry
-	(*DPFStateResponse_DPFState)(nil), // 1320: forge.DPFStateResponse.DPFState
-	(*GetMachineBootInterfacesResponse_Reconciliation)(nil),       // 1321: forge.GetMachineBootInterfacesResponse.Reconciliation
-	(*ManagedHostResetListResponse_ManagedHostResetListItem)(nil), // 1322: forge.ManagedHostResetListResponse.ManagedHostResetListItem
-	(*NicFirmwareDispatchStatus_MlxAdmin)(nil),                    // 1323: forge.NicFirmwareDispatchStatus.MlxAdmin
-	(*NicFirmwareDispatchStatus_InstanceReboot)(nil),              // 1324: forge.NicFirmwareDispatchStatus.InstanceReboot
-	(*UUID)(nil),                                         // 1325: common.UUID
-	(*MachineId)(nil),                                    // 1326: common.MachineId
-	(*timestamppb.Timestamp)(nil),                        // 1327: google.protobuf.Timestamp
-	(*StringList)(nil),                                   // 1328: common.StringList
-	(*VpcId)(nil),                                        // 1329: common.VpcId
-	(*RouteTarget)(nil),                                  // 1330: common.RouteTarget
-	(*RouteTargets)(nil),                                 // 1331: common.RouteTargets
-	(*NVLinkLogicalPartitionId)(nil),                     // 1332: common.NVLinkLogicalPartitionId
-	(*VpcPrefixId)(nil),                                  // 1333: common.VpcPrefixId
-	(*SitePrefixId)(nil),                                 // 1334: common.SitePrefixId
-	(*VpcPeeringId)(nil),                                 // 1335: common.VpcPeeringId
-	(*IBPartitionId)(nil),                                // 1336: common.IBPartitionId
-	(*HealthReport)(nil),                                 // 1337: health.HealthReport
-	(*PowerShelfId)(nil),                                 // 1338: common.PowerShelfId
-	(*RackId)(nil),                                       // 1339: common.RackId
-	(*NVLinkDomainId)(nil),                               // 1340: common.NVLinkDomainId
-	(*SwitchId)(nil),                                     // 1341: common.SwitchId
-	(*RackGroupId)(nil),                                  // 1342: common.RackGroupId
-	(*RackProfileId)(nil),                                // 1343: common.RackProfileId
-	(*DomainId)(nil),                                     // 1344: common.DomainId
-	(*NetworkSegmentId)(nil),                             // 1345: common.NetworkSegmentId
-	(*NetworkPrefixId)(nil),                              // 1346: common.NetworkPrefixId
-	(*InstanceId)(nil),                                   // 1347: common.InstanceId
-	(*ExternalValidationRequestId)(nil),                  // 1348: common.ExternalValidationRequestId
-	(*IpxeTemplateId)(nil),                               // 1349: common.IpxeTemplateId
-	(*OperatingSystemId)(nil),                            // 1350: common.OperatingSystemId
-	(*DhcpOptionSetId)(nil),                              // 1351: common.DhcpOptionSetId
-	(*SpxPartitionId)(nil),                               // 1352: common.SpxPartitionId
-	(*MachineInterfaceId)(nil),                           // 1353: common.MachineInterfaceId
-	(*DiscoveryInfo)(nil),                                // 1354: machine_discovery.DiscoveryInfo
-	(*LldpSwitchData)(nil),                               // 1355: machine_discovery.LldpSwitchData
-	(*durationpb.Duration)(nil),                          // 1356: google.protobuf.Duration
-	(*Gpu)(nil),                                          // 1357: machine_discovery.Gpu
-	(*DeviceId)(nil),                                     // 1358: common.DeviceId
-	(*MachineValidationId)(nil),                          // 1359: common.MachineValidationId
-	(*Uint32List)(nil),                                   // 1360: common.Uint32List
-	(*DpaInterfaceId)(nil),                               // 1361: common.DpaInterfaceId
-	(*ComputeAllocationId)(nil),                          // 1362: common.ComputeAllocationId
-	(*RackHardwareType)(nil),                             // 1363: common.RackHardwareType
-	(*NVLinkPartitionId)(nil),                            // 1364: common.NVLinkPartitionId
-	(*RemediationId)(nil),                                // 1365: common.RemediationId
-	(*MlxDeviceLockdownResponse)(nil),                    // 1366: mlx_device.MlxDeviceLockdownResponse
-	(*MlxDeviceProfileSyncResponse)(nil),                 // 1367: mlx_device.MlxDeviceProfileSyncResponse
-	(*MlxDeviceProfileCompareResponse)(nil),              // 1368: mlx_device.MlxDeviceProfileCompareResponse
-	(*MlxDeviceInfoDeviceResponse)(nil),                  // 1369: mlx_device.MlxDeviceInfoDeviceResponse
-	(*MlxDeviceInfoReportResponse)(nil),                  // 1370: mlx_device.MlxDeviceInfoReportResponse
-	(*MlxDeviceRegistryListResponse)(nil),                // 1371: mlx_device.MlxDeviceRegistryListResponse
-	(*MlxDeviceRegistryShowResponse)(nil),                // 1372: mlx_device.MlxDeviceRegistryShowResponse
-	(*MlxDeviceConfigQueryResponse)(nil),                 // 1373: mlx_device.MlxDeviceConfigQueryResponse
-	(*MlxDeviceConfigSetResponse)(nil),                   // 1374: mlx_device.MlxDeviceConfigSetResponse
-	(*MlxDeviceConfigSyncResponse)(nil),                  // 1375: mlx_device.MlxDeviceConfigSyncResponse
-	(*MlxDeviceConfigCompareResponse)(nil),               // 1376: mlx_device.MlxDeviceConfigCompareResponse
-	(*MlxDeviceLockdownLockRequest)(nil),                 // 1377: mlx_device.MlxDeviceLockdownLockRequest
-	(*MlxDeviceLockdownUnlockRequest)(nil),               // 1378: mlx_device.MlxDeviceLockdownUnlockRequest
-	(*MlxDeviceLockdownStatusRequest)(nil),               // 1379: mlx_device.MlxDeviceLockdownStatusRequest
-	(*MlxDeviceProfileSyncRequest)(nil),                  // 1380: mlx_device.MlxDeviceProfileSyncRequest
-	(*MlxDeviceProfileCompareRequest)(nil),               // 1381: mlx_device.MlxDeviceProfileCompareRequest
-	(*MlxDeviceInfoDeviceRequest)(nil),                   // 1382: mlx_device.MlxDeviceInfoDeviceRequest
-	(*MlxDeviceInfoReportRequest)(nil),                   // 1383: mlx_device.MlxDeviceInfoReportRequest
-	(*MlxDeviceRegistryListRequest)(nil),                 // 1384: mlx_device.MlxDeviceRegistryListRequest
-	(*MlxDeviceRegistryShowRequest)(nil),                 // 1385: mlx_device.MlxDeviceRegistryShowRequest
-	(*MlxDeviceConfigQueryRequest)(nil),                  // 1386: mlx_device.MlxDeviceConfigQueryRequest
-	(*MlxDeviceConfigSetRequest)(nil),                    // 1387: mlx_device.MlxDeviceConfigSetRequest
-	(*MlxDeviceConfigSyncRequest)(nil),                   // 1388: mlx_device.MlxDeviceConfigSyncRequest
-	(*MlxDeviceConfigCompareRequest)(nil),                // 1389: mlx_device.MlxDeviceConfigCompareRequest
-	(*Domain)(nil),                                       // 1390: dns.Domain
-	(*MachineIdList)(nil),                                // 1391: common.MachineIdList
-	(*EndpointExplorationReport)(nil),                    // 1392: site_explorer.EndpointExplorationReport
-	(SystemPowerControl)(0),                              // 1393: common.SystemPowerControl
-	(*fieldmaskpb.FieldMask)(nil),                        // 1394: google.protobuf.FieldMask
-	(*FirmwareSpec)(nil),                                 // 1395: mlx_device.FirmwareSpec
-	(*emptypb.Empty)(nil),                                // 1396: google.protobuf.Empty
-	(*MlxDeviceIdentity)(nil),                            // 1397: mlx_device.MlxDeviceIdentity
-	(*HealthProbeAlert)(nil),                             // 1398: health.HealthProbeAlert
-	(*SerializableMlxConfigProfile)(nil),                 // 1399: mlx_device.SerializableMlxConfigProfile
-	(*FirmwareFlasherProfile)(nil),                       // 1400: mlx_device.FirmwareFlasherProfile
-	(*FirmwareArtifactDigests)(nil),                      // 1401: mlx_device.FirmwareArtifactDigests
-	(*MlxDeviceSelector)(nil),                            // 1402: mlx_device.MlxDeviceSelector
-	(FirmwareDeliveryMode)(0),                            // 1403: mlx_device.FirmwareDeliveryMode
-	(*ScoutFirmwareUpgradeTask)(nil),                     // 1404: scout_firmware_upgrade.ScoutFirmwareUpgradeTask
-	(*StreamConsoleLogsRequest)(nil),                     // 1405: console_log.StreamConsoleLogsRequest
-	(*CreateDomainRequest)(nil),                          // 1406: dns.CreateDomainRequest
-	(*UpdateDomainRequest)(nil),                          // 1407: dns.UpdateDomainRequest
-	(*DomainDeletionRequest)(nil),                        // 1408: dns.DomainDeletionRequest
-	(*DomainSearchQuery)(nil),                            // 1409: dns.DomainSearchQuery
-	(*DnsResourceRecordLookupRequest)(nil),               // 1410: dns.DnsResourceRecordLookupRequest
-	(*GetAllDomainsRequest)(nil),                         // 1411: dns.GetAllDomainsRequest
-	(*DomainMetadataRequest)(nil),                        // 1412: dns.DomainMetadataRequest
-	(*ExploredEndpointSearchFilter)(nil),                 // 1413: site_explorer.ExploredEndpointSearchFilter
-	(*ExploredEndpointsByIdsRequest)(nil),                // 1414: site_explorer.ExploredEndpointsByIdsRequest
-	(*ExploredManagedHostSearchFilter)(nil),              // 1415: site_explorer.ExploredManagedHostSearchFilter
-	(*ExploredManagedHostsByIdsRequest)(nil),             // 1416: site_explorer.ExploredManagedHostsByIdsRequest
-	(*ExploredMlxDeviceHostSearchFilter)(nil),            // 1417: site_explorer.ExploredMlxDeviceHostSearchFilter
-	(*ExploredMlxDevicesByIdsRequest)(nil),               // 1418: site_explorer.ExploredMlxDevicesByIdsRequest
-	(*CreateMeasurementBundleRequest)(nil),               // 1419: measured_boot.CreateMeasurementBundleRequest
-	(*DeleteMeasurementBundleRequest)(nil),               // 1420: measured_boot.DeleteMeasurementBundleRequest
-	(*RenameMeasurementBundleRequest)(nil),               // 1421: measured_boot.RenameMeasurementBundleRequest
-	(*UpdateMeasurementBundleRequest)(nil),               // 1422: measured_boot.UpdateMeasurementBundleRequest
-	(*ShowMeasurementBundleRequest)(nil),                 // 1423: measured_boot.ShowMeasurementBundleRequest
-	(*ShowMeasurementBundlesRequest)(nil),                // 1424: measured_boot.ShowMeasurementBundlesRequest
-	(*ListMeasurementBundlesRequest)(nil),                // 1425: measured_boot.ListMeasurementBundlesRequest
-	(*ListMeasurementBundleMachinesRequest)(nil),         // 1426: measured_boot.ListMeasurementBundleMachinesRequest
-	(*FindClosestBundleMatchRequest)(nil),                // 1427: measured_boot.FindClosestBundleMatchRequest
-	(*DeleteMeasurementJournalRequest)(nil),              // 1428: measured_boot.DeleteMeasurementJournalRequest
-	(*ShowMeasurementJournalRequest)(nil),                // 1429: measured_boot.ShowMeasurementJournalRequest
-	(*ShowMeasurementJournalsRequest)(nil),               // 1430: measured_boot.ShowMeasurementJournalsRequest
-	(*ListMeasurementJournalRequest)(nil),                // 1431: measured_boot.ListMeasurementJournalRequest
-	(*AttestCandidateMachineRequest)(nil),                // 1432: measured_boot.AttestCandidateMachineRequest
-	(*ShowCandidateMachineRequest)(nil),                  // 1433: measured_boot.ShowCandidateMachineRequest
-	(*ShowCandidateMachinesRequest)(nil),                 // 1434: measured_boot.ShowCandidateMachinesRequest
-	(*ListCandidateMachinesRequest)(nil),                 // 1435: measured_boot.ListCandidateMachinesRequest
-	(*CreateMeasurementSystemProfileRequest)(nil),        // 1436: measured_boot.CreateMeasurementSystemProfileRequest
-	(*DeleteMeasurementSystemProfileRequest)(nil),        // 1437: measured_boot.DeleteMeasurementSystemProfileRequest
-	(*RenameMeasurementSystemProfileRequest)(nil),        // 1438: measured_boot.RenameMeasurementSystemProfileRequest
-	(*ShowMeasurementSystemProfileRequest)(nil),          // 1439: measured_boot.ShowMeasurementSystemProfileRequest
-	(*ShowMeasurementSystemProfilesRequest)(nil),         // 1440: measured_boot.ShowMeasurementSystemProfilesRequest
-	(*ListMeasurementSystemProfilesRequest)(nil),         // 1441: measured_boot.ListMeasurementSystemProfilesRequest
-	(*ListMeasurementSystemProfileBundlesRequest)(nil),   // 1442: measured_boot.ListMeasurementSystemProfileBundlesRequest
-	(*ListMeasurementSystemProfileMachinesRequest)(nil),  // 1443: measured_boot.ListMeasurementSystemProfileMachinesRequest
-	(*CreateMeasurementReportRequest)(nil),               // 1444: measured_boot.CreateMeasurementReportRequest
-	(*DeleteMeasurementReportRequest)(nil),               // 1445: measured_boot.DeleteMeasurementReportRequest
-	(*PromoteMeasurementReportRequest)(nil),              // 1446: measured_boot.PromoteMeasurementReportRequest
-	(*RevokeMeasurementReportRequest)(nil),               // 1447: measured_boot.RevokeMeasurementReportRequest
-	(*ShowMeasurementReportForIdRequest)(nil),            // 1448: measured_boot.ShowMeasurementReportForIdRequest
-	(*ShowMeasurementReportsForMachineRequest)(nil),      // 1449: measured_boot.ShowMeasurementReportsForMachineRequest
-	(*ShowMeasurementReportsRequest)(nil),                // 1450: measured_boot.ShowMeasurementReportsRequest
-	(*ListMeasurementReportRequest)(nil),                 // 1451: measured_boot.ListMeasurementReportRequest
-	(*MatchMeasurementReportRequest)(nil),                // 1452: measured_boot.MatchMeasurementReportRequest
-	(*ImportSiteMeasurementsRequest)(nil),                // 1453: measured_boot.ImportSiteMeasurementsRequest
-	(*ExportSiteMeasurementsRequest)(nil),                // 1454: measured_boot.ExportSiteMeasurementsRequest
-	(*AddMeasurementTrustedMachineRequest)(nil),          // 1455: measured_boot.AddMeasurementTrustedMachineRequest
-	(*RemoveMeasurementTrustedMachineRequest)(nil),       // 1456: measured_boot.RemoveMeasurementTrustedMachineRequest
-	(*AddMeasurementTrustedProfileRequest)(nil),          // 1457: measured_boot.AddMeasurementTrustedProfileRequest
-	(*RemoveMeasurementTrustedProfileRequest)(nil),       // 1458: measured_boot.RemoveMeasurementTrustedProfileRequest
-	(*ListMeasurementTrustedMachinesRequest)(nil),        // 1459: measured_boot.ListMeasurementTrustedMachinesRequest
-	(*ListMeasurementTrustedProfilesRequest)(nil),        // 1460: measured_boot.ListMeasurementTrustedProfilesRequest
-	(*ListAttestationSummaryRequest)(nil),                // 1461: measured_boot.ListAttestationSummaryRequest
-	(*PublishMlxDeviceReportRequest)(nil),                // 1462: mlx_device.PublishMlxDeviceReportRequest
-	(*PublishMlxObservationReportRequest)(nil),           // 1463: mlx_device.PublishMlxObservationReportRequest
-	(*MlxAdminProfileSyncRequest)(nil),                   // 1464: mlx_device.MlxAdminProfileSyncRequest
-	(*MlxAdminProfileShowRequest)(nil),                   // 1465: mlx_device.MlxAdminProfileShowRequest
-	(*MlxAdminProfileCompareRequest)(nil),                // 1466: mlx_device.MlxAdminProfileCompareRequest
-	(*MlxAdminProfileListRequest)(nil),                   // 1467: mlx_device.MlxAdminProfileListRequest
-	(*MlxAdminLockdownLockRequest)(nil),                  // 1468: mlx_device.MlxAdminLockdownLockRequest
-	(*MlxAdminLockdownUnlockRequest)(nil),                // 1469: mlx_device.MlxAdminLockdownUnlockRequest
-	(*MlxAdminLockdownStatusRequest)(nil),                // 1470: mlx_device.MlxAdminLockdownStatusRequest
-	(*MlxAdminDeviceInfoRequest)(nil),                    // 1471: mlx_device.MlxAdminDeviceInfoRequest
-	(*MlxAdminDeviceReportRequest)(nil),                  // 1472: mlx_device.MlxAdminDeviceReportRequest
-	(*MlxAdminDeviceIdentitiesRequest)(nil),              // 1473: mlx_device.MlxAdminDeviceIdentitiesRequest
-	(*MlxAdminRegistryListRequest)(nil),                  // 1474: mlx_device.MlxAdminRegistryListRequest
-	(*MlxAdminRegistryShowRequest)(nil),                  // 1475: mlx_device.MlxAdminRegistryShowRequest
-	(*MlxAdminConfigQueryRequest)(nil),                   // 1476: mlx_device.MlxAdminConfigQueryRequest
-	(*MlxAdminConfigSetRequest)(nil),                     // 1477: mlx_device.MlxAdminConfigSetRequest
-	(*MlxAdminConfigSyncRequest)(nil),                    // 1478: mlx_device.MlxAdminConfigSyncRequest
-	(*MlxAdminConfigCompareRequest)(nil),                 // 1479: mlx_device.MlxAdminConfigCompareRequest
-	(*ExternalValidationHoldSearchFilter)(nil),           // 1480: forge.ExternalValidationHoldSearchFilter
-	(*ExternalValidationHoldsByIdsRequest)(nil),          // 1481: forge.ExternalValidationHoldsByIdsRequest
-	(*StartExternalValidationRequest)(nil),               // 1482: forge.StartExternalValidationRequest
-	(*CancelExternalValidationRequest)(nil),              // 1483: forge.CancelExternalValidationRequest
-	(*CompleteExternalValidationRequest)(nil),            // 1484: forge.CompleteExternalValidationRequest
-	(*RemoveExternalValidationHoldRequest)(nil),          // 1485: forge.RemoveExternalValidationHoldRequest
-	(*ConsoleLogLine)(nil),                               // 1486: console_log.ConsoleLogLine
-	(*DomainDeletionResult)(nil),                         // 1487: dns.DomainDeletionResult
-	(*DomainList)(nil),                                   // 1488: dns.DomainList
-	(*DnsResourceRecordLookupResponse)(nil),              // 1489: dns.DnsResourceRecordLookupResponse
-	(*GetAllDomainsResponse)(nil),                        // 1490: dns.GetAllDomainsResponse
-	(*DomainMetadataResponse)(nil),                       // 1491: dns.DomainMetadataResponse
-	(*SiteExplorationReport)(nil),                        // 1492: site_explorer.SiteExplorationReport
-	(*SiteExplorerLastRunResponse)(nil),                  // 1493: site_explorer.SiteExplorerLastRunResponse
-	(*ExploredEndpoint)(nil),                             // 1494: site_explorer.ExploredEndpoint
-	(*ExploredEndpointIdList)(nil),                       // 1495: site_explorer.ExploredEndpointIdList
-	(*ExploredEndpointList)(nil),                         // 1496: site_explorer.ExploredEndpointList
-	(*ExploredManagedHostIdList)(nil),                    // 1497: site_explorer.ExploredManagedHostIdList
-	(*ExploredManagedHostList)(nil),                      // 1498: site_explorer.ExploredManagedHostList
-	(*ExploredMlxDeviceHostIdList)(nil),                  // 1499: site_explorer.ExploredMlxDeviceHostIdList
-	(*ExploredMlxDeviceList)(nil),                        // 1500: site_explorer.ExploredMlxDeviceList
-	(*CreateMeasurementBundleResponse)(nil),              // 1501: measured_boot.CreateMeasurementBundleResponse
-	(*DeleteMeasurementBundleResponse)(nil),              // 1502: measured_boot.DeleteMeasurementBundleResponse
-	(*RenameMeasurementBundleResponse)(nil),              // 1503: measured_boot.RenameMeasurementBundleResponse
-	(*UpdateMeasurementBundleResponse)(nil),              // 1504: measured_boot.UpdateMeasurementBundleResponse
-	(*ShowMeasurementBundleResponse)(nil),                // 1505: measured_boot.ShowMeasurementBundleResponse
-	(*ShowMeasurementBundlesResponse)(nil),               // 1506: measured_boot.ShowMeasurementBundlesResponse
-	(*ListMeasurementBundlesResponse)(nil),               // 1507: measured_boot.ListMeasurementBundlesResponse
-	(*ListMeasurementBundleMachinesResponse)(nil),        // 1508: measured_boot.ListMeasurementBundleMachinesResponse
-	(*DeleteMeasurementJournalResponse)(nil),             // 1509: measured_boot.DeleteMeasurementJournalResponse
-	(*ShowMeasurementJournalResponse)(nil),               // 1510: measured_boot.ShowMeasurementJournalResponse
-	(*ShowMeasurementJournalsResponse)(nil),              // 1511: measured_boot.ShowMeasurementJournalsResponse
-	(*ListMeasurementJournalResponse)(nil),               // 1512: measured_boot.ListMeasurementJournalResponse
-	(*AttestCandidateMachineResponse)(nil),               // 1513: measured_boot.AttestCandidateMachineResponse
-	(*ShowCandidateMachineResponse)(nil),                 // 1514: measured_boot.ShowCandidateMachineResponse
-	(*ShowCandidateMachinesResponse)(nil),                // 1515: measured_boot.ShowCandidateMachinesResponse
-	(*ListCandidateMachinesResponse)(nil),                // 1516: measured_boot.ListCandidateMachinesResponse
-	(*CreateMeasurementSystemProfileResponse)(nil),       // 1517: measured_boot.CreateMeasurementSystemProfileResponse
-	(*DeleteMeasurementSystemProfileResponse)(nil),       // 1518: measured_boot.DeleteMeasurementSystemProfileResponse
-	(*RenameMeasurementSystemProfileResponse)(nil),       // 1519: measured_boot.RenameMeasurementSystemProfileResponse
-	(*ShowMeasurementSystemProfileResponse)(nil),         // 1520: measured_boot.ShowMeasurementSystemProfileResponse
-	(*ShowMeasurementSystemProfilesResponse)(nil),        // 1521: measured_boot.ShowMeasurementSystemProfilesResponse
-	(*ListMeasurementSystemProfilesResponse)(nil),        // 1522: measured_boot.ListMeasurementSystemProfilesResponse
-	(*ListMeasurementSystemProfileBundlesResponse)(nil),  // 1523: measured_boot.ListMeasurementSystemProfileBundlesResponse
-	(*ListMeasurementSystemProfileMachinesResponse)(nil), // 1524: measured_boot.ListMeasurementSystemProfileMachinesResponse
-	(*CreateMeasurementReportResponse)(nil),              // 1525: measured_boot.CreateMeasurementReportResponse
-	(*DeleteMeasurementReportResponse)(nil),              // 1526: measured_boot.DeleteMeasurementReportResponse
-	(*PromoteMeasurementReportResponse)(nil),             // 1527: measured_boot.PromoteMeasurementReportResponse
-	(*RevokeMeasurementReportResponse)(nil),              // 1528: measured_boot.RevokeMeasurementReportResponse
-	(*ShowMeasurementReportForIdResponse)(nil),           // 1529: measured_boot.ShowMeasurementReportForIdResponse
-	(*ShowMeasurementReportsForMachineResponse)(nil),     // 1530: measured_boot.ShowMeasurementReportsForMachineResponse
-	(*ShowMeasurementReportsResponse)(nil),               // 1531: measured_boot.ShowMeasurementReportsResponse
-	(*ListMeasurementReportResponse)(nil),                // 1532: measured_boot.ListMeasurementReportResponse
-	(*MatchMeasurementReportResponse)(nil),               // 1533: measured_boot.MatchMeasurementReportResponse
-	(*ImportSiteMeasurementsResponse)(nil),               // 1534: measured_boot.ImportSiteMeasurementsResponse
-	(*ExportSiteMeasurementsResponse)(nil),               // 1535: measured_boot.ExportSiteMeasurementsResponse
-	(*AddMeasurementTrustedMachineResponse)(nil),         // 1536: measured_boot.AddMeasurementTrustedMachineResponse
-	(*RemoveMeasurementTrustedMachineResponse)(nil),      // 1537: measured_boot.RemoveMeasurementTrustedMachineResponse
-	(*AddMeasurementTrustedProfileResponse)(nil),         // 1538: measured_boot.AddMeasurementTrustedProfileResponse
-	(*RemoveMeasurementTrustedProfileResponse)(nil),      // 1539: measured_boot.RemoveMeasurementTrustedProfileResponse
-	(*ListMeasurementTrustedMachinesResponse)(nil),       // 1540: measured_boot.ListMeasurementTrustedMachinesResponse
-	(*ListMeasurementTrustedProfilesResponse)(nil),       // 1541: measured_boot.ListMeasurementTrustedProfilesResponse
-	(*ListAttestationSummaryResponse)(nil),               // 1542: measured_boot.ListAttestationSummaryResponse
-	(*LockdownStatus)(nil),                               // 1543: site_explorer.LockdownStatus
-	(*PublishMlxDeviceReportResponse)(nil),               // 1544: mlx_device.PublishMlxDeviceReportResponse
-	(*PublishMlxObservationReportResponse)(nil),          // 1545: mlx_device.PublishMlxObservationReportResponse
-	(*MlxAdminProfileSyncResponse)(nil),                  // 1546: mlx_device.MlxAdminProfileSyncResponse
-	(*MlxAdminProfileShowResponse)(nil),                  // 1547: mlx_device.MlxAdminProfileShowResponse
-	(*MlxAdminProfileCompareResponse)(nil),               // 1548: mlx_device.MlxAdminProfileCompareResponse
-	(*MlxAdminProfileListResponse)(nil),                  // 1549: mlx_device.MlxAdminProfileListResponse
-	(*MlxAdminLockdownLockResponse)(nil),                 // 1550: mlx_device.MlxAdminLockdownLockResponse
-	(*MlxAdminLockdownUnlockResponse)(nil),               // 1551: mlx_device.MlxAdminLockdownUnlockResponse
-	(*MlxAdminLockdownStatusResponse)(nil),               // 1552: mlx_device.MlxAdminLockdownStatusResponse
-	(*MlxAdminDeviceInfoResponse)(nil),                   // 1553: mlx_device.MlxAdminDeviceInfoResponse
-	(*MlxAdminDeviceReportResponse)(nil),                 // 1554: mlx_device.MlxAdminDeviceReportResponse
-	(*MlxAdminDeviceIdentitiesResponse)(nil),             // 1555: mlx_device.MlxAdminDeviceIdentitiesResponse
-	(*MlxAdminRegistryListResponse)(nil),                 // 1556: mlx_device.MlxAdminRegistryListResponse
-	(*MlxAdminRegistryShowResponse)(nil),                 // 1557: mlx_device.MlxAdminRegistryShowResponse
-	(*MlxAdminConfigQueryResponse)(nil),                  // 1558: mlx_device.MlxAdminConfigQueryResponse
-	(*MlxAdminConfigSetResponse)(nil),                    // 1559: mlx_device.MlxAdminConfigSetResponse
-	(*MlxAdminConfigSyncResponse)(nil),                   // 1560: mlx_device.MlxAdminConfigSyncResponse
-	(*MlxAdminConfigCompareResponse)(nil),                // 1561: mlx_device.MlxAdminConfigCompareResponse
-	(*ExternalValidationHoldIdList)(nil),                 // 1562: forge.ExternalValidationHoldIdList
-	(*ExternalValidationHoldList)(nil),                   // 1563: forge.ExternalValidationHoldList
-	(*StartExternalValidationResponse)(nil),              // 1564: forge.StartExternalValidationResponse
-	(*ExternalValidationAttempt)(nil),                    // 1565: forge.ExternalValidationAttempt
+	(HostVpcBindingType)(0),                                                   // 30: forge.HostVpcBindingType
+	(InstanceNetworkSegmentMembershipType)(0),                                 // 31: forge.InstanceNetworkSegmentMembershipType
+	(LldpReportResult)(0),                                                     // 32: forge.LldpReportResult
+	(ControllerStateOutcome)(0),                                               // 33: forge.ControllerStateOutcome
+	(SyncState)(0),                                                            // 34: forge.SyncState
+	(MachineArchitecture)(0),                                                  // 35: forge.MachineArchitecture
+	(InterfaceAssociationType)(0),                                             // 36: forge.InterfaceAssociationType
+	(InterfaceType)(0),                                                        // 37: forge.InterfaceType
+	(AddressFamily)(0),                                                        // 38: forge.AddressFamily
+	(MessageKind)(0),                                                          // 39: forge.MessageKind
+	(ExpireDhcpLeaseStatus)(0),                                                // 40: forge.ExpireDhcpLeaseStatus
+	(UserRoles)(0),                                                            // 41: forge.UserRoles
+	(MachineHardwareInfoUpdateType)(0),                                        // 42: forge.MachineHardwareInfoUpdateType
+	(ManagedHostQuarantineMode)(0),                                            // 43: forge.ManagedHostQuarantineMode
+	(VpcIsolationBehaviorType)(0),                                             // 44: forge.VpcIsolationBehaviorType
+	(AgentUpgradePolicy)(0),                                                   // 45: forge.AgentUpgradePolicy
+	(LockdownAction)(0),                                                       // 46: forge.LockdownAction
+	(BMCRequestType)(0),                                                       // 47: forge.BMCRequestType
+	(MachineDiscoveryReporter)(0),                                             // 48: forge.MachineDiscoveryReporter
+	(BootstrapCaSource)(0),                                                    // 49: forge.BootstrapCaSource
+	(InterfaceFunctionType)(0),                                                // 50: forge.InterfaceFunctionType
+	(HealthReportApplyMode)(0),                                                // 51: forge.HealthReportApplyMode
+	(ResourcePoolType)(0),                                                     // 52: forge.ResourcePoolType
+	(MaintenanceOperation)(0),                                                 // 53: forge.MaintenanceOperation
+	(ConfigSetting)(0),                                                        // 54: forge.ConfigSetting
+	(UuidType)(0),                                                             // 55: forge.UuidType
+	(MacOwner)(0),                                                             // 56: forge.MacOwner
+	(UpdateInitiator)(0),                                                      // 57: forge.UpdateInitiator
+	(IpType)(0),                                                               // 58: forge.IpType
+	(RouteServerSourceType)(0),                                                // 59: forge.RouteServerSourceType
+	(OsImageStatus)(0),                                                        // 60: forge.OsImageStatus
+	(DpuMode)(0),                                                              // 61: forge.DpuMode
+	(BmcIpAllocationType)(0),                                                  // 62: forge.BmcIpAllocationType
+	(MachineValidationStarted)(0),                                             // 63: forge.MachineValidationStarted
+	(MachineValidationInProgress)(0),                                          // 64: forge.MachineValidationInProgress
+	(MachineValidationCompleted)(0),                                           // 65: forge.MachineValidationCompleted
+	(MachineCapabilityDeviceType)(0),                                          // 66: forge.MachineCapabilityDeviceType
+	(MachineCapabilityType)(0),                                                // 67: forge.MachineCapabilityType
+	(NetworkSecurityGroupSource)(0),                                           // 68: forge.NetworkSecurityGroupSource
+	(NetworkSecurityGroupPropagationStatus)(0),                                // 69: forge.NetworkSecurityGroupPropagationStatus
+	(NetworkSecurityGroupRuleDirection)(0),                                    // 70: forge.NetworkSecurityGroupRuleDirection
+	(NetworkSecurityGroupRuleProtocol)(0),                                     // 71: forge.NetworkSecurityGroupRuleProtocol
+	(NetworkSecurityGroupRuleAction)(0),                                       // 72: forge.NetworkSecurityGroupRuleAction
+	(DpaInterfaceType)(0),                                                     // 73: forge.DpaInterfaceType
+	(PowerState)(0),                                                           // 74: forge.PowerState
+	(RackHardwareTopology)(0),                                                 // 75: forge.RackHardwareTopology
+	(RackProductFamily)(0),                                                    // 76: forge.RackProductFamily
+	(RackHardwareClass)(0),                                                    // 77: forge.RackHardwareClass
+	(RackManagerForgeCmd)(0),                                                  // 78: forge.RackManagerForgeCmd
+	(AstraPhase)(0),                                                           // 79: forge.AstraPhase
+	(NmxcBrowseOperation)(0),                                                  // 80: forge.NmxcBrowseOperation
+	(HostFirmwareComponentType)(0),                                            // 81: forge.HostFirmwareComponentType
+	(TrimTableTarget)(0),                                                      // 82: forge.TrimTableTarget
+	(DpuExtensionServiceDpuTarget)(0),                                         // 83: forge.DpuExtensionServiceDpuTarget
+	(DpuExtensionServiceType)(0),                                              // 84: forge.DpuExtensionServiceType
+	(DpuExtensionServiceDeploymentType)(0),                                    // 85: forge.DpuExtensionServiceDeploymentType
+	(DpuExtensionServiceLifecycleState)(0),                                    // 86: forge.DpuExtensionServiceLifecycleState
+	(ServiceVpcAddressFamily)(0),                                              // 87: forge.ServiceVpcAddressFamily
+	(DpuExtensionServiceDeploymentStatus)(0),                                  // 88: forge.DpuExtensionServiceDeploymentStatus
+	(ScoutStreamErrorStatus)(0),                                               // 89: forge.ScoutStreamErrorStatus
+	(DPUServiceSyncReleaseStatus)(0),                                          // 90: forge.DPUServiceSyncReleaseStatus
+	(ComponentManagerStatusCode)(0),                                           // 91: forge.ComponentManagerStatusCode
+	(ComponentPowerState)(0),                                                  // 92: forge.ComponentPowerState
+	(ComponentPowerSource)(0),                                                 // 93: forge.ComponentPowerSource
+	(ComponentPowerErrorCode)(0),                                              // 94: forge.ComponentPowerErrorCode
+	(ComponentPowerPolicyStatus)(0),                                           // 95: forge.ComponentPowerPolicyStatus
+	(ComponentPowerActionStatus)(0),                                           // 96: forge.ComponentPowerActionStatus
+	(ComponentPowerActionOperation)(0),                                        // 97: forge.ComponentPowerActionOperation
+	(ComponentResetAction)(0),                                                 // 98: forge.ComponentResetAction
+	(ComponentResetState)(0),                                                  // 99: forge.ComponentResetState
+	(FirmwareUpdateState)(0),                                                  // 100: forge.FirmwareUpdateState
+	(NvSwitchComponent)(0),                                                    // 101: forge.NvSwitchComponent
+	(PowerShelfComponent)(0),                                                  // 102: forge.PowerShelfComponent
+	(ComputeTrayComponent)(0),                                                 // 103: forge.ComputeTrayComponent
+	(OperatingSystemType)(0),                                                  // 104: forge.OperatingSystemType
+	(ExpectedInterfaceRole)(0),                                                // 105: forge.ExpectedInterfaceRole
+	(ExpectedInterfaceIpAllocation)(0),                                        // 106: forge.ExpectedInterfaceIpAllocation
+	(BootInterfaceSelectionSource)(0),                                         // 107: forge.BootInterfaceSelectionSource
+	(SitePrefixAuthority)(0),                                                  // 108: forge.SitePrefixAuthority
+	(SitePrefixRoutingScope)(0),                                               // 109: forge.SitePrefixRoutingScope
+	(SitePrefixLifecycleState)(0),                                             // 110: forge.SitePrefixLifecycleState
+	(DpuNvConfigProfile)(0),                                                   // 111: forge.DpuNvConfigProfile
+	(MachineValidationAttemptLogStream)(0),                                    // 112: forge.MachineValidationAttemptLogStream
+	(NicFirmwareApproach)(0),                                                  // 113: forge.NicFirmwareApproach
+	(NicFirmwareSelectionScope)(0),                                            // 114: forge.NicFirmwareSelectionScope
+	(SpdmAttesterSelectionStatus)(0),                                          // 115: forge.SpdmAttesterSelectionStatus
+	(ResourcePoolBackendKind)(0),                                              // 116: forge.ResourcePoolBackendKind
+	(ResourcePoolStatsStatus)(0),                                              // 117: forge.ResourcePoolStatsStatus
+	(RmsJobExecutionState)(0),                                                 // 118: forge.RmsJobExecutionState
+	(RmsJobError)(0),                                                          // 119: forge.RmsJobError
+	(ComponentFirmwareSource)(0),                                              // 120: forge.ComponentFirmwareSource
+	(ComponentFirmwareErrorCode)(0),                                           // 121: forge.ComponentFirmwareErrorCode
+	(ComponentFirmwareComparisonStatus)(0),                                    // 122: forge.ComponentFirmwareComparisonStatus
+	(ComponentFirmwareRequestSource)(0),                                       // 123: forge.ComponentFirmwareRequestSource
+	(ComponentFirmwareJobKind)(0),                                             // 124: forge.ComponentFirmwareJobKind
+	(ComponentFirmwareActiveJobState)(0),                                      // 125: forge.ComponentFirmwareActiveJobState
+	(ComponentFirmwareLocalStageState)(0),                                     // 126: forge.ComponentFirmwareLocalStageState
+	(InstancePowerRequest_Operation)(0),                                       // 127: forge.InstancePowerRequest.Operation
+	(InstanceUpdateStatus_Module)(0),                                          // 128: forge.InstanceUpdateStatus.Module
+	(AdminBmcResetRequest_ResetType)(0),                                       // 129: forge.AdminBmcResetRequest.ResetType
+	(MachineCredentialsUpdateRequest_CredentialPurpose)(0),                    // 130: forge.MachineCredentialsUpdateRequest.CredentialPurpose
+	(ForgeAgentControlResponse_LegacyAction)(0),                               // 131: forge.ForgeAgentControlResponse.LegacyAction
+	(MachineCleanupInfo_CleanupResult)(0),                                     // 132: forge.MachineCleanupInfo.CleanupResult
+	(DpuReprovisioningRequest_Mode)(0),                                        // 133: forge.DpuReprovisioningRequest.Mode
+	(HostReprovisioningRequest_Mode)(0),                                       // 134: forge.HostReprovisioningRequest.Mode
+	(BmcCredentialRotationRequest_Mode)(0),                                    // 135: forge.BmcCredentialRotationRequest.Mode
+	(UefiCredentialRotationRequest_Mode)(0),                                   // 136: forge.UefiCredentialRotationRequest.Mode
+	(NicLockdownCredentialRotationRequest_Mode)(0),                            // 137: forge.NicLockdownCredentialRotationRequest.Mode
+	(MachineSetAutoUpdateRequest_SetAutoupdateAction)(0),                      // 138: forge.MachineSetAutoUpdateRequest.SetAutoupdateAction
+	(MachineValidationOnDemandRequest_Action)(0),                              // 139: forge.MachineValidationOnDemandRequest.Action
+	(AdminPowerControlRequest_SystemPowerControl)(0),                          // 140: forge.AdminPowerControlRequest.SystemPowerControl
+	(GetRedfishJobStateResponse_RedfishJobState)(0),                           // 141: forge.GetRedfishJobStateResponse.RedfishJobState
+	(GetMachineBootInterfacesResponse_Reconciliation_State)(0),                // 142: forge.GetMachineBootInterfacesResponse.Reconciliation.State
+	(ManagedHostResetRequest_Mode)(0),                                         // 143: forge.ManagedHostResetRequest.Mode
+	(NicFirmwareDispatchStatus_MlxAdmin_Command)(0),                           // 144: forge.NicFirmwareDispatchStatus.MlxAdmin.Command
+	(*LifecycleStatus)(nil),                                                   // 145: forge.LifecycleStatus
+	(*SpdmAttestationJobStatus)(nil),                                          // 146: forge.SpdmAttestationJobStatus
+	(*SpdmMachineAttestationTriggerResponse)(nil),                             // 147: forge.SpdmMachineAttestationTriggerResponse
+	(*SpdmAttestationDetails)(nil),                                            // 148: forge.SpdmAttestationDetails
+	(*SpdmGetAttestationResponse)(nil),                                        // 149: forge.SpdmGetAttestationResponse
+	(*SpdmMachineAttestationTriggerRequest)(nil),                              // 150: forge.SpdmMachineAttestationTriggerRequest
+	(*SpdmListAttestationRequest)(nil),                                        // 151: forge.SpdmListAttestationRequest
+	(*SpdmListAttestationResponse)(nil),                                       // 152: forge.SpdmListAttestationResponse
+	(*ComponentIdMatch)(nil),                                                  // 153: forge.ComponentIdMatch
+	(*AttesterSelection)(nil),                                                 // 154: forge.AttesterSelection
+	(*AttestationProfile)(nil),                                                // 155: forge.AttestationProfile
+	(*CreateAttestationProfileRequest)(nil),                                   // 156: forge.CreateAttestationProfileRequest
+	(*UpdateAttestationProfileRequest)(nil),                                   // 157: forge.UpdateAttestationProfileRequest
+	(*DeleteAttestationProfileRequest)(nil),                                   // 158: forge.DeleteAttestationProfileRequest
+	(*DeleteAttestationProfileResponse)(nil),                                  // 159: forge.DeleteAttestationProfileResponse
+	(*GetAttestationProfileRequest)(nil),                                      // 160: forge.GetAttestationProfileRequest
+	(*ListAttestationProfilesResponse)(nil),                                   // 161: forge.ListAttestationProfilesResponse
+	(*AttestationCoverageEntry)(nil),                                          // 162: forge.AttestationCoverageEntry
+	(*AttesterSet)(nil),                                                       // 163: forge.AttesterSet
+	(*GetAttestationCoverageResponse)(nil),                                    // 164: forge.GetAttestationCoverageResponse
+	(*MachineIdentityRequest)(nil),                                            // 165: forge.MachineIdentityRequest
+	(*MachineIdentityResponse)(nil),                                           // 166: forge.MachineIdentityResponse
+	(*GetTenantIdentityConfigRequest)(nil),                                    // 167: forge.GetTenantIdentityConfigRequest
+	(*TenantIdentitySigningKey)(nil),                                          // 168: forge.TenantIdentitySigningKey
+	(*TenantIdentityConfig)(nil),                                              // 169: forge.TenantIdentityConfig
+	(*SetTenantIdentityConfigRequest)(nil),                                    // 170: forge.SetTenantIdentityConfigRequest
+	(*TenantIdentityConfigResponse)(nil),                                      // 171: forge.TenantIdentityConfigResponse
+	(*ClientSecretBasic)(nil),                                                 // 172: forge.ClientSecretBasic
+	(*ClientSecretBasicResponse)(nil),                                         // 173: forge.ClientSecretBasicResponse
+	(*TokenDelegationResponse)(nil),                                           // 174: forge.TokenDelegationResponse
+	(*GetTokenDelegationRequest)(nil),                                         // 175: forge.GetTokenDelegationRequest
+	(*TokenDelegation)(nil),                                                   // 176: forge.TokenDelegation
+	(*TokenDelegationRequest)(nil),                                            // 177: forge.TokenDelegationRequest
+	(*ReencryptTenantIdentitySecretsRequest)(nil),                             // 178: forge.ReencryptTenantIdentitySecretsRequest
+	(*ReencryptTenantIdentityFailure)(nil),                                    // 179: forge.ReencryptTenantIdentityFailure
+	(*ReencryptTenantIdentitySecretsResponse)(nil),                            // 180: forge.ReencryptTenantIdentitySecretsResponse
+	(*Jwks)(nil),                                                              // 181: forge.Jwks
+	(*OpenIdConfiguration)(nil),                                               // 182: forge.OpenIdConfiguration
+	(*JwksRequest)(nil),                                                       // 183: forge.JwksRequest
+	(*OpenIdConfigRequest)(nil),                                               // 184: forge.OpenIdConfigRequest
+	(*MachineIngestionStateResponse)(nil),                                     // 185: forge.MachineIngestionStateResponse
+	(*TpmCaAddedCaStatus)(nil),                                                // 186: forge.TpmCaAddedCaStatus
+	(*TpmCaCertId)(nil),                                                       // 187: forge.TpmCaCertId
+	(*TpmEkCertStatus)(nil),                                                   // 188: forge.TpmEkCertStatus
+	(*TpmEkCertStatusCollection)(nil),                                         // 189: forge.TpmEkCertStatusCollection
+	(*TpmCaCert)(nil),                                                         // 190: forge.TpmCaCert
+	(*TpmCaCertDetail)(nil),                                                   // 191: forge.TpmCaCertDetail
+	(*TpmCaCertDetailCollection)(nil),                                         // 192: forge.TpmCaCertDetailCollection
+	(*AttestKeyBindChallenge)(nil),                                            // 193: forge.AttestKeyBindChallenge
+	(*AttestQuoteRequest)(nil),                                                // 194: forge.AttestQuoteRequest
+	(*AttestQuoteResponse)(nil),                                               // 195: forge.AttestQuoteResponse
+	(*CredentialCreationRequest)(nil),                                         // 196: forge.CredentialCreationRequest
+	(*CredentialDeletionRequest)(nil),                                         // 197: forge.CredentialDeletionRequest
+	(*CredentialCreationResult)(nil),                                          // 198: forge.CredentialCreationResult
+	(*CredentialDeletionResult)(nil),                                          // 199: forge.CredentialDeletionResult
+	(*RotateCredentialRequest)(nil),                                           // 200: forge.RotateCredentialRequest
+	(*RotateCredentialResult)(nil),                                            // 201: forge.RotateCredentialResult
+	(*CredentialRotationStatusRequest)(nil),                                   // 202: forge.CredentialRotationStatusRequest
+	(*DeviceCredentialRotationStatus)(nil),                                    // 203: forge.DeviceCredentialRotationStatus
+	(*CredentialRotationStatusResult)(nil),                                    // 204: forge.CredentialRotationStatusResult
+	(*VersionRequest)(nil),                                                    // 205: forge.VersionRequest
+	(*BuildInfo)(nil),                                                         // 206: forge.BuildInfo
+	(*GetRmsVersionRequest)(nil),                                              // 207: forge.GetRmsVersionRequest
+	(*GetRmsVersionResponse)(nil),                                             // 208: forge.GetRmsVersionResponse
+	(*RuntimeConfig)(nil),                                                     // 209: forge.RuntimeConfig
+	(*EchoRequest)(nil),                                                       // 210: forge.EchoRequest
+	(*EchoResponse)(nil),                                                      // 211: forge.EchoResponse
+	(*DNSMessage)(nil),                                                        // 212: forge.DNSMessage
+	(*DnsRequest)(nil),                                                        // 213: forge.DnsRequest
+	(*DnsReply)(nil),                                                          // 214: forge.DnsReply
+	(*ConsoleInput)(nil),                                                      // 215: forge.ConsoleInput
+	(*ConsoleOutput)(nil),                                                     // 216: forge.ConsoleOutput
+	(*InstanceEvent)(nil),                                                     // 217: forge.InstanceEvent
+	(*VpcSearchQuery)(nil),                                                    // 218: forge.VpcSearchQuery
+	(*VpcSearchFilter)(nil),                                                   // 219: forge.VpcSearchFilter
+	(*VpcIdList)(nil),                                                         // 220: forge.VpcIdList
+	(*VpcsByIdsRequest)(nil),                                                  // 221: forge.VpcsByIdsRequest
+	(*TenantSearchQuery)(nil),                                                 // 222: forge.TenantSearchQuery
+	(*PrefixFilterPolicyEntries)(nil),                                         // 223: forge.PrefixFilterPolicyEntries
+	(*PrefixRouteTarget)(nil),                                                 // 224: forge.PrefixRouteTarget
+	(*PrefixRouteTargets)(nil),                                                // 225: forge.PrefixRouteTargets
+	(*VpcRoutingProfileOverrides)(nil),                                        // 226: forge.VpcRoutingProfileOverrides
+	(*VpcEffectiveRoutingProfile)(nil),                                        // 227: forge.VpcEffectiveRoutingProfile
+	(*VpcConfig)(nil),                                                         // 228: forge.VpcConfig
+	(*VpcStatus)(nil),                                                         // 229: forge.VpcStatus
+	(*Vpc)(nil),                                                               // 230: forge.Vpc
+	(*VpcCreationRequest)(nil),                                                // 231: forge.VpcCreationRequest
+	(*VpcUpdateRequest)(nil),                                                  // 232: forge.VpcUpdateRequest
+	(*VpcUpdateResult)(nil),                                                   // 233: forge.VpcUpdateResult
+	(*VpcUpdateVirtualizationRequest)(nil),                                    // 234: forge.VpcUpdateVirtualizationRequest
+	(*VpcUpdateVirtualizationResult)(nil),                                     // 235: forge.VpcUpdateVirtualizationResult
+	(*VpcDeletionRequest)(nil),                                                // 236: forge.VpcDeletionRequest
+	(*VpcDeletionResult)(nil),                                                 // 237: forge.VpcDeletionResult
+	(*VpcList)(nil),                                                           // 238: forge.VpcList
+	(*VpcPrefix)(nil),                                                         // 239: forge.VpcPrefix
+	(*VpcPrefixConfig)(nil),                                                   // 240: forge.VpcPrefixConfig
+	(*VpcPrefixStatus)(nil),                                                   // 241: forge.VpcPrefixStatus
+	(*VpcPrefixCreationRequest)(nil),                                          // 242: forge.VpcPrefixCreationRequest
+	(*VpcPrefixSearchQuery)(nil),                                              // 243: forge.VpcPrefixSearchQuery
+	(*VpcPrefixGetRequest)(nil),                                               // 244: forge.VpcPrefixGetRequest
+	(*VpcPrefixIdList)(nil),                                                   // 245: forge.VpcPrefixIdList
+	(*VpcPrefixList)(nil),                                                     // 246: forge.VpcPrefixList
+	(*VpcPrefixUpdateRequest)(nil),                                            // 247: forge.VpcPrefixUpdateRequest
+	(*VpcPrefixDeletionRequest)(nil),                                          // 248: forge.VpcPrefixDeletionRequest
+	(*VpcPrefixDeletionResult)(nil),                                           // 249: forge.VpcPrefixDeletionResult
+	(*VpcPrefixStateHistoriesRequest)(nil),                                    // 250: forge.VpcPrefixStateHistoriesRequest
+	(*VpcPeering)(nil),                                                        // 251: forge.VpcPeering
+	(*VpcPeeringIdList)(nil),                                                  // 252: forge.VpcPeeringIdList
+	(*VpcPeeringList)(nil),                                                    // 253: forge.VpcPeeringList
+	(*VpcPeeringCreationRequest)(nil),                                         // 254: forge.VpcPeeringCreationRequest
+	(*VpcPeeringSearchFilter)(nil),                                            // 255: forge.VpcPeeringSearchFilter
+	(*VpcPeeringsByIdsRequest)(nil),                                           // 256: forge.VpcPeeringsByIdsRequest
+	(*VpcPeeringDeletionRequest)(nil),                                         // 257: forge.VpcPeeringDeletionRequest
+	(*VpcPeeringDeletionResult)(nil),                                          // 258: forge.VpcPeeringDeletionResult
+	(*IBPartitionConfig)(nil),                                                 // 259: forge.IBPartitionConfig
+	(*IBPartitionStatus)(nil),                                                 // 260: forge.IBPartitionStatus
+	(*IBPartition)(nil),                                                       // 261: forge.IBPartition
+	(*IBPartitionList)(nil),                                                   // 262: forge.IBPartitionList
+	(*IBPartitionCreationRequest)(nil),                                        // 263: forge.IBPartitionCreationRequest
+	(*IBPartitionUpdateRequest)(nil),                                          // 264: forge.IBPartitionUpdateRequest
+	(*IBPartitionDeletionRequest)(nil),                                        // 265: forge.IBPartitionDeletionRequest
+	(*IBPartitionDeletionResult)(nil),                                         // 266: forge.IBPartitionDeletionResult
+	(*IBPartitionSearchFilter)(nil),                                           // 267: forge.IBPartitionSearchFilter
+	(*IBPartitionsByIdsRequest)(nil),                                          // 268: forge.IBPartitionsByIdsRequest
+	(*IBPartitionIdList)(nil),                                                 // 269: forge.IBPartitionIdList
+	(*PowerShelfConfig)(nil),                                                  // 270: forge.PowerShelfConfig
+	(*PowerShelfStatus)(nil),                                                  // 271: forge.PowerShelfStatus
+	(*PowerShelf)(nil),                                                        // 272: forge.PowerShelf
+	(*PowerShelfList)(nil),                                                    // 273: forge.PowerShelfList
+	(*PowerShelfCreationRequest)(nil),                                         // 274: forge.PowerShelfCreationRequest
+	(*DecommissionPowerShelfRequest)(nil),                                     // 275: forge.DecommissionPowerShelfRequest
+	(*DecommissionPowerShelfResponse)(nil),                                    // 276: forge.DecommissionPowerShelfResponse
+	(*PowerShelfDeletionRequest)(nil),                                         // 277: forge.PowerShelfDeletionRequest
+	(*PowerShelfDeletionResult)(nil),                                          // 278: forge.PowerShelfDeletionResult
+	(*PowerShelfMaintenanceRequest)(nil),                                      // 279: forge.PowerShelfMaintenanceRequest
+	(*PowerShelfStateHistoriesRequest)(nil),                                   // 280: forge.PowerShelfStateHistoriesRequest
+	(*PowerShelfHealthHistoriesRequest)(nil),                                  // 281: forge.PowerShelfHealthHistoriesRequest
+	(*PowerShelfQuery)(nil),                                                   // 282: forge.PowerShelfQuery
+	(*PowerShelfSearchFilter)(nil),                                            // 283: forge.PowerShelfSearchFilter
+	(*PowerShelvesByIdsRequest)(nil),                                          // 284: forge.PowerShelvesByIdsRequest
+	(*ExpectedPowerShelf)(nil),                                                // 285: forge.ExpectedPowerShelf
+	(*ExpectedPowerShelfRequest)(nil),                                         // 286: forge.ExpectedPowerShelfRequest
+	(*ExpectedPowerShelfList)(nil),                                            // 287: forge.ExpectedPowerShelfList
+	(*LinkedExpectedPowerShelfList)(nil),                                      // 288: forge.LinkedExpectedPowerShelfList
+	(*LinkedExpectedPowerShelf)(nil),                                          // 289: forge.LinkedExpectedPowerShelf
+	(*SwitchConfig)(nil),                                                      // 290: forge.SwitchConfig
+	(*FabricManagerConfig)(nil),                                               // 291: forge.FabricManagerConfig
+	(*FabricManagerStatus)(nil),                                               // 292: forge.FabricManagerStatus
+	(*SwitchStatus)(nil),                                                      // 293: forge.SwitchStatus
+	(*PlacementInRack)(nil),                                                   // 294: forge.PlacementInRack
+	(*Switch)(nil),                                                            // 295: forge.Switch
+	(*SwitchList)(nil),                                                        // 296: forge.SwitchList
+	(*SwitchCreationRequest)(nil),                                             // 297: forge.SwitchCreationRequest
+	(*SwitchDeletionRequest)(nil),                                             // 298: forge.SwitchDeletionRequest
+	(*SwitchDeletionResult)(nil),                                              // 299: forge.SwitchDeletionResult
+	(*DecommissionSwitchRequest)(nil),                                         // 300: forge.DecommissionSwitchRequest
+	(*DecommissionSwitchResponse)(nil),                                        // 301: forge.DecommissionSwitchResponse
+	(*StateHistoryRecord)(nil),                                                // 302: forge.StateHistoryRecord
+	(*StateHistoryRecords)(nil),                                               // 303: forge.StateHistoryRecords
+	(*SwitchStateHistoriesRequest)(nil),                                       // 304: forge.SwitchStateHistoriesRequest
+	(*SwitchHealthHistoriesRequest)(nil),                                      // 305: forge.SwitchHealthHistoriesRequest
+	(*StateHistories)(nil),                                                    // 306: forge.StateHistories
+	(*SwitchQuery)(nil),                                                       // 307: forge.SwitchQuery
+	(*SwitchSearchFilter)(nil),                                                // 308: forge.SwitchSearchFilter
+	(*SwitchesByIdsRequest)(nil),                                              // 309: forge.SwitchesByIdsRequest
+	(*ExpectedNvosInterface)(nil),                                             // 310: forge.ExpectedNvosInterface
+	(*ExpectedSwitch)(nil),                                                    // 311: forge.ExpectedSwitch
+	(*ExpectedSwitchRequest)(nil),                                             // 312: forge.ExpectedSwitchRequest
+	(*ExpectedSwitchList)(nil),                                                // 313: forge.ExpectedSwitchList
+	(*LinkedExpectedSwitchList)(nil),                                          // 314: forge.LinkedExpectedSwitchList
+	(*LinkedExpectedSwitch)(nil),                                              // 315: forge.LinkedExpectedSwitch
+	(*ExpectedRackGroup)(nil),                                                 // 316: forge.ExpectedRackGroup
+	(*ExpectedRackGroupRack)(nil),                                             // 317: forge.ExpectedRackGroupRack
+	(*ExpectedRackGroupMember)(nil),                                           // 318: forge.ExpectedRackGroupMember
+	(*ExpectedRackGroupRequest)(nil),                                          // 319: forge.ExpectedRackGroupRequest
+	(*ExpectedRackGroupList)(nil),                                             // 320: forge.ExpectedRackGroupList
+	(*ExpectedRackGroupSearchFilter)(nil),                                     // 321: forge.ExpectedRackGroupSearchFilter
+	(*ExpectedRackGroupIdList)(nil),                                           // 322: forge.ExpectedRackGroupIdList
+	(*ExpectedRackGroupsByIdsRequest)(nil),                                    // 323: forge.ExpectedRackGroupsByIdsRequest
+	(*ExpectedRack)(nil),                                                      // 324: forge.ExpectedRack
+	(*ExpectedRackRequest)(nil),                                               // 325: forge.ExpectedRackRequest
+	(*ExpectedRackList)(nil),                                                  // 326: forge.ExpectedRackList
+	(*IBFabricSearchFilter)(nil),                                              // 327: forge.IBFabricSearchFilter
+	(*IBFabricIdList)(nil),                                                    // 328: forge.IBFabricIdList
+	(*NetworkSegmentConfig)(nil),                                              // 329: forge.NetworkSegmentConfig
+	(*NetworkSegmentStatus)(nil),                                              // 330: forge.NetworkSegmentStatus
+	(*NetworkSegment)(nil),                                                    // 331: forge.NetworkSegment
+	(*NetworkSegmentCreationRequest)(nil),                                     // 332: forge.NetworkSegmentCreationRequest
+	(*NetworkSegmentDeletionRequest)(nil),                                     // 333: forge.NetworkSegmentDeletionRequest
+	(*AttachNetworkSegmentToVpcRequest)(nil),                                  // 334: forge.AttachNetworkSegmentToVpcRequest
+	(*NetworkSegmentDeletionResult)(nil),                                      // 335: forge.NetworkSegmentDeletionResult
+	(*NetworkSegmentStateHistoriesRequest)(nil),                               // 336: forge.NetworkSegmentStateHistoriesRequest
+	(*NetworkSegmentSearchConfig)(nil),                                        // 337: forge.NetworkSegmentSearchConfig
+	(*NetworkSegmentSearchFilter)(nil),                                        // 338: forge.NetworkSegmentSearchFilter
+	(*NetworkSegmentIdList)(nil),                                              // 339: forge.NetworkSegmentIdList
+	(*NetworkSegmentsByIdsRequest)(nil),                                       // 340: forge.NetworkSegmentsByIdsRequest
+	(*NetworkPrefix)(nil),                                                     // 341: forge.NetworkPrefix
+	(*MachineState)(nil),                                                      // 342: forge.MachineState
+	(*InstancePowerRequest)(nil),                                              // 343: forge.InstancePowerRequest
+	(*InstancePowerResult)(nil),                                               // 344: forge.InstancePowerResult
+	(*InstanceList)(nil),                                                      // 345: forge.InstanceList
+	(*Label)(nil),                                                             // 346: forge.Label
+	(*Metadata)(nil),                                                          // 347: forge.Metadata
+	(*InstanceSearchFilter)(nil),                                              // 348: forge.InstanceSearchFilter
+	(*InstanceIdList)(nil),                                                    // 349: forge.InstanceIdList
+	(*InstancesByIdsRequest)(nil),                                             // 350: forge.InstancesByIdsRequest
+	(*InstanceAllocationRequest)(nil),                                         // 351: forge.InstanceAllocationRequest
+	(*BatchInstanceAllocationRequest)(nil),                                    // 352: forge.BatchInstanceAllocationRequest
+	(*BatchInstanceAllocationResponse)(nil),                                   // 353: forge.BatchInstanceAllocationResponse
+	(*IpxeTemplateParameter)(nil),                                             // 354: forge.IpxeTemplateParameter
+	(*IpxeTemplateArtifact)(nil),                                              // 355: forge.IpxeTemplateArtifact
+	(*IpxeTemplate)(nil),                                                      // 356: forge.IpxeTemplate
+	(*TenantConfig)(nil),                                                      // 357: forge.TenantConfig
+	(*InstanceOperatingSystemConfig)(nil),                                     // 358: forge.InstanceOperatingSystemConfig
+	(*ExternalBoot)(nil),                                                      // 359: forge.ExternalBoot
+	(*InlineIpxe)(nil),                                                        // 360: forge.InlineIpxe
+	(*InstanceConfig)(nil),                                                    // 361: forge.InstanceConfig
+	(*InstanceNetworkConfig)(nil),                                             // 362: forge.InstanceNetworkConfig
+	(*InstanceNetworkAutoConfig)(nil),                                         // 363: forge.InstanceNetworkAutoConfig
+	(*InstanceInfinibandConfig)(nil),                                          // 364: forge.InstanceInfinibandConfig
+	(*InstanceDpuExtensionServiceConfig)(nil),                                 // 365: forge.InstanceDpuExtensionServiceConfig
+	(*InstanceDpuExtensionServicesConfig)(nil),                                // 366: forge.InstanceDpuExtensionServicesConfig
+	(*InstanceNVLinkConfig)(nil),                                              // 367: forge.InstanceNVLinkConfig
+	(*InstanceSpxConfig)(nil),                                                 // 368: forge.InstanceSpxConfig
+	(*SpxAttachmentVf)(nil),                                                   // 369: forge.SpxAttachmentVf
+	(*SpxAttachmentOvs)(nil),                                                  // 370: forge.SpxAttachmentOvs
+	(*InstanceSpxAttachment)(nil),                                             // 371: forge.InstanceSpxAttachment
+	(*InstanceOperatingSystemUpdateRequest)(nil),                              // 372: forge.InstanceOperatingSystemUpdateRequest
+	(*InstanceConfigUpdateRequest)(nil),                                       // 373: forge.InstanceConfigUpdateRequest
+	(*InstanceStatus)(nil),                                                    // 374: forge.InstanceStatus
+	(*InstanceSpxStatus)(nil),                                                 // 375: forge.InstanceSpxStatus
+	(*InstanceSpxAttachmentStatus)(nil),                                       // 376: forge.InstanceSpxAttachmentStatus
+	(*InstanceNetworkStatus)(nil),                                             // 377: forge.InstanceNetworkStatus
+	(*InstanceInfinibandStatus)(nil),                                          // 378: forge.InstanceInfinibandStatus
+	(*DpuExtensionServiceStatus)(nil),                                         // 379: forge.DpuExtensionServiceStatus
+	(*InstanceDpuExtensionServiceStatus)(nil),                                 // 380: forge.InstanceDpuExtensionServiceStatus
+	(*InstanceDpuExtensionServicesStatus)(nil),                                // 381: forge.InstanceDpuExtensionServicesStatus
+	(*InstanceNVLinkStatus)(nil),                                              // 382: forge.InstanceNVLinkStatus
+	(*Instance)(nil),                                                          // 383: forge.Instance
+	(*InstanceUpdateStatus)(nil),                                              // 384: forge.InstanceUpdateStatus
+	(*InstanceInterfaceConfig)(nil),                                           // 385: forge.InstanceInterfaceConfig
+	(*InstanceInterfaceVpcSelection)(nil),                                     // 386: forge.InstanceInterfaceVpcSelection
+	(*InstanceInterfaceIpv6Config)(nil),                                       // 387: forge.InstanceInterfaceIpv6Config
+	(*InstanceInterfaceRoutingProfile)(nil),                                   // 388: forge.InstanceInterfaceRoutingProfile
+	(*InstanceIBInterfaceConfig)(nil),                                         // 389: forge.InstanceIBInterfaceConfig
+	(*InstanceInterfaceResolvedVpcPrefixes)(nil),                              // 390: forge.InstanceInterfaceResolvedVpcPrefixes
+	(*InstanceInterfaceStatus)(nil),                                           // 391: forge.InstanceInterfaceStatus
+	(*InstanceIBInterfaceStatus)(nil),                                         // 392: forge.InstanceIBInterfaceStatus
+	(*InstanceNVLinkGpuStatus)(nil),                                           // 393: forge.InstanceNVLinkGpuStatus
+	(*InstanceNVLinkGpuConfig)(nil),                                           // 394: forge.InstanceNVLinkGpuConfig
+	(*InstancePhoneHomeLastContactRequest)(nil),                               // 395: forge.InstancePhoneHomeLastContactRequest
+	(*InstancePhoneHomeLastContactResponse)(nil),                              // 396: forge.InstancePhoneHomeLastContactResponse
+	(*Issue)(nil),                                                             // 397: forge.Issue
+	(*DeleteInitiatedBy)(nil),                                                 // 398: forge.DeleteInitiatedBy
+	(*DeleteAttribution)(nil),                                                 // 399: forge.DeleteAttribution
+	(*InstanceReleaseRequest)(nil),                                            // 400: forge.InstanceReleaseRequest
+	(*InstanceReleaseResult)(nil),                                             // 401: forge.InstanceReleaseResult
+	(*BatchInstanceReleaseRequest)(nil),                                       // 402: forge.BatchInstanceReleaseRequest
+	(*InstanceReleaseOutcome)(nil),                                            // 403: forge.InstanceReleaseOutcome
+	(*BatchInstanceReleaseResponse)(nil),                                      // 404: forge.BatchInstanceReleaseResponse
+	(*MachinesByIdsRequest)(nil),                                              // 405: forge.MachinesByIdsRequest
+	(*MachineSearchConfig)(nil),                                               // 406: forge.MachineSearchConfig
+	(*MachineStateHistoriesRequest)(nil),                                      // 407: forge.MachineStateHistoriesRequest
+	(*MachineStateHistories)(nil),                                             // 408: forge.MachineStateHistories
+	(*MachineStateHistoryRecords)(nil),                                        // 409: forge.MachineStateHistoryRecords
+	(*MachineHealthHistoriesRequest)(nil),                                     // 410: forge.MachineHealthHistoriesRequest
+	(*HealthHistories)(nil),                                                   // 411: forge.HealthHistories
+	(*HealthHistoryRecords)(nil),                                              // 412: forge.HealthHistoryRecords
+	(*HealthHistoryRecord)(nil),                                               // 413: forge.HealthHistoryRecord
+	(*TenantByOrganizationIdsRequest)(nil),                                    // 414: forge.TenantByOrganizationIdsRequest
+	(*TenantSearchFilter)(nil),                                                // 415: forge.TenantSearchFilter
+	(*TenantList)(nil),                                                        // 416: forge.TenantList
+	(*TenantOrganizationIdList)(nil),                                          // 417: forge.TenantOrganizationIdList
+	(*InterfaceList)(nil),                                                     // 418: forge.InterfaceList
+	(*MachineList)(nil),                                                       // 419: forge.MachineList
+	(*InterfaceDeleteQuery)(nil),                                              // 420: forge.InterfaceDeleteQuery
+	(*InterfaceSearchQuery)(nil),                                              // 421: forge.InterfaceSearchQuery
+	(*AssignStaticAddressRequest)(nil),                                        // 422: forge.AssignStaticAddressRequest
+	(*AssignStaticAddressResponse)(nil),                                       // 423: forge.AssignStaticAddressResponse
+	(*RemoveStaticAddressRequest)(nil),                                        // 424: forge.RemoveStaticAddressRequest
+	(*RemoveStaticAddressResponse)(nil),                                       // 425: forge.RemoveStaticAddressResponse
+	(*FindInterfaceAddressesRequest)(nil),                                     // 426: forge.FindInterfaceAddressesRequest
+	(*InterfaceAddress)(nil),                                                  // 427: forge.InterfaceAddress
+	(*FindInterfaceAddressesResponse)(nil),                                    // 428: forge.FindInterfaceAddressesResponse
+	(*BmcInfo)(nil),                                                           // 429: forge.BmcInfo
+	(*BmcEndpoint)(nil),                                                       // 430: forge.BmcEndpoint
+	(*BmcStatus)(nil),                                                         // 431: forge.BmcStatus
+	(*SwitchNvosInfo)(nil),                                                    // 432: forge.SwitchNvosInfo
+	(*MachineConfig)(nil),                                                     // 433: forge.MachineConfig
+	(*MachineStatus)(nil),                                                     // 434: forge.MachineStatus
+	(*Machine)(nil),                                                           // 435: forge.Machine
+	(*DpfMachineState)(nil),                                                   // 436: forge.DpfMachineState
+	(*InstanceNetworkRestrictions)(nil),                                       // 437: forge.InstanceNetworkRestrictions
+	(*MachineMetadataUpdateRequest)(nil),                                      // 438: forge.MachineMetadataUpdateRequest
+	(*RackMetadataUpdateRequest)(nil),                                         // 439: forge.RackMetadataUpdateRequest
+	(*SwitchMetadataUpdateRequest)(nil),                                       // 440: forge.SwitchMetadataUpdateRequest
+	(*PowerShelfMetadataUpdateRequest)(nil),                                   // 441: forge.PowerShelfMetadataUpdateRequest
+	(*DpuAgentInventoryReport)(nil),                                           // 442: forge.DpuAgentInventoryReport
+	(*MachineComponentInventory)(nil),                                         // 443: forge.MachineComponentInventory
+	(*MachineInventorySoftwareComponent)(nil),                                 // 444: forge.MachineInventorySoftwareComponent
+	(*LldpReport)(nil),                                                        // 445: forge.LldpReport
+	(*LldpNeighborReport)(nil),                                                // 446: forge.LldpNeighborReport
+	(*InterfaceLldp)(nil),                                                     // 447: forge.InterfaceLldp
+	(*HealthSourceOrigin)(nil),                                                // 448: forge.HealthSourceOrigin
+	(*ControllerStateReason)(nil),                                             // 449: forge.ControllerStateReason
+	(*ControllerStateSourceReference)(nil),                                    // 450: forge.ControllerStateSourceReference
+	(*StateSla)(nil),                                                          // 451: forge.StateSla
+	(*InstanceTenantStatus)(nil),                                              // 452: forge.InstanceTenantStatus
+	(*MachineEvent)(nil),                                                      // 453: forge.MachineEvent
+	(*MachineInterface)(nil),                                                  // 454: forge.MachineInterface
+	(*InfinibandStatusObservation)(nil),                                       // 455: forge.InfinibandStatusObservation
+	(*MachineIbInterface)(nil),                                                // 456: forge.MachineIbInterface
+	(*DhcpDiscovery)(nil),                                                     // 457: forge.DhcpDiscovery
+	(*ExpireDhcpLeaseRequest)(nil),                                            // 458: forge.ExpireDhcpLeaseRequest
+	(*ExpireDhcpLeaseResponse)(nil),                                           // 459: forge.ExpireDhcpLeaseResponse
+	(*DhcpRecord)(nil),                                                        // 460: forge.DhcpRecord
+	(*NetworkSegmentList)(nil),                                                // 461: forge.NetworkSegmentList
+	(*SSHKeyValidationRequest)(nil),                                           // 462: forge.SSHKeyValidationRequest
+	(*SSHKeyValidationResponse)(nil),                                          // 463: forge.SSHKeyValidationResponse
+	(*GetBmcCredentialsRequest)(nil),                                          // 464: forge.GetBmcCredentialsRequest
+	(*GetSwitchNvosCredentialsRequest)(nil),                                   // 465: forge.GetSwitchNvosCredentialsRequest
+	(*GetBmcCredentialsResponse)(nil),                                         // 466: forge.GetBmcCredentialsResponse
+	(*BmcCredentials)(nil),                                                    // 467: forge.BmcCredentials
+	(*GetSiteExplorationRequest)(nil),                                         // 468: forge.GetSiteExplorationRequest
+	(*ClearSiteExplorationErrorRequest)(nil),                                  // 469: forge.ClearSiteExplorationErrorRequest
+	(*ReExploreEndpointRequest)(nil),                                          // 470: forge.ReExploreEndpointRequest
+	(*RefreshEndpointReportRequest)(nil),                                      // 471: forge.RefreshEndpointReportRequest
+	(*DeleteExploredEndpointRequest)(nil),                                     // 472: forge.DeleteExploredEndpointRequest
+	(*PauseExploredEndpointRemediationRequest)(nil),                           // 473: forge.PauseExploredEndpointRemediationRequest
+	(*DeleteExploredEndpointResponse)(nil),                                    // 474: forge.DeleteExploredEndpointResponse
+	(*BmcEndpointRequest)(nil),                                                // 475: forge.BmcEndpointRequest
+	(*SshTimeoutConfig)(nil),                                                  // 476: forge.SshTimeoutConfig
+	(*SshRequest)(nil),                                                        // 477: forge.SshRequest
+	(*CopyBfbToDpuRshimRequest)(nil),                                          // 478: forge.CopyBfbToDpuRshimRequest
+	(*UpdateMachineHardwareInfoRequest)(nil),                                  // 479: forge.UpdateMachineHardwareInfoRequest
+	(*MachineHardwareInfo)(nil),                                               // 480: forge.MachineHardwareInfo
+	(*ManagedHostNetworkConfigRequest)(nil),                                   // 481: forge.ManagedHostNetworkConfigRequest
+	(*ManagedHostNetworkConfigResponse)(nil),                                  // 482: forge.ManagedHostNetworkConfigResponse
+	(*ManagedHostServiceInterfaceConfig)(nil),                                 // 483: forge.ManagedHostServiceInterfaceConfig
+	(*ServiceVpcSlotInventory)(nil),                                           // 484: forge.ServiceVpcSlotInventory
+	(*ServiceVpcSlot)(nil),                                                    // 485: forge.ServiceVpcSlot
+	(*ManagedHostDpuExtensionServiceConfig)(nil),                              // 486: forge.ManagedHostDpuExtensionServiceConfig
+	(*ManagedHostQuarantineState)(nil),                                        // 487: forge.ManagedHostQuarantineState
+	(*GetManagedHostQuarantineStateRequest)(nil),                              // 488: forge.GetManagedHostQuarantineStateRequest
+	(*GetManagedHostQuarantineStateResponse)(nil),                             // 489: forge.GetManagedHostQuarantineStateResponse
+	(*SetManagedHostQuarantineStateRequest)(nil),                              // 490: forge.SetManagedHostQuarantineStateRequest
+	(*SetManagedHostQuarantineStateResponse)(nil),                             // 491: forge.SetManagedHostQuarantineStateResponse
+	(*ClearManagedHostQuarantineStateRequest)(nil),                            // 492: forge.ClearManagedHostQuarantineStateRequest
+	(*ClearManagedHostQuarantineStateResponse)(nil),                           // 493: forge.ClearManagedHostQuarantineStateResponse
+	(*ManagedHostNetworkConfig)(nil),                                          // 494: forge.ManagedHostNetworkConfig
+	(*FlatInterfaceConfig)(nil),                                               // 495: forge.FlatInterfaceConfig
+	(*FlatInterfaceRoutingProfile)(nil),                                       // 496: forge.FlatInterfaceRoutingProfile
+	(*FlatInterfaceIpv6Config)(nil),                                           // 497: forge.FlatInterfaceIpv6Config
+	(*FlatInterfaceNetworkSecurityGroupConfig)(nil),                           // 498: forge.FlatInterfaceNetworkSecurityGroupConfig
+	(*ManagedHostNetworkStatusRequest)(nil),                                   // 499: forge.ManagedHostNetworkStatusRequest
+	(*ManagedHostNetworkStatusResponse)(nil),                                  // 500: forge.ManagedHostNetworkStatusResponse
+	(*DpuAgentUpgradeCheckRequest)(nil),                                       // 501: forge.DpuAgentUpgradeCheckRequest
+	(*DpuAgentUpgradeCheckResponse)(nil),                                      // 502: forge.DpuAgentUpgradeCheckResponse
+	(*DpuAgentUpgradePolicyRequest)(nil),                                      // 503: forge.DpuAgentUpgradePolicyRequest
+	(*DpuAgentUpgradePolicyResponse)(nil),                                     // 504: forge.DpuAgentUpgradePolicyResponse
+	(*AdminForceDeleteMachineRequest)(nil),                                    // 505: forge.AdminForceDeleteMachineRequest
+	(*ReservedAddress)(nil),                                                   // 506: forge.ReservedAddress
+	(*AdminFindReservedAddressesRequest)(nil),                                 // 507: forge.AdminFindReservedAddressesRequest
+	(*AdminReservedAddressIdList)(nil),                                        // 508: forge.AdminReservedAddressIdList
+	(*AdminReservedAddressesByIdsRequest)(nil),                                // 509: forge.AdminReservedAddressesByIdsRequest
+	(*AdminFindReservedAddressesResponse)(nil),                                // 510: forge.AdminFindReservedAddressesResponse
+	(*AdminReleaseReservedAddressesRequest)(nil),                              // 511: forge.AdminReleaseReservedAddressesRequest
+	(*AdminReleaseReservedAddressesResponse)(nil),                             // 512: forge.AdminReleaseReservedAddressesResponse
+	(*DecommissionManagedHostRequest)(nil),                                    // 513: forge.DecommissionManagedHostRequest
+	(*DecommissionManagedHostResponse)(nil),                                   // 514: forge.DecommissionManagedHostResponse
+	(*AdminForceDeleteMachineResponse)(nil),                                   // 515: forge.AdminForceDeleteMachineResponse
+	(*DisableSecureBootResponse)(nil),                                         // 516: forge.DisableSecureBootResponse
+	(*LockdownRequest)(nil),                                                   // 517: forge.LockdownRequest
+	(*LockdownResponse)(nil),                                                  // 518: forge.LockdownResponse
+	(*LockdownStatusRequest)(nil),                                             // 519: forge.LockdownStatusRequest
+	(*MachineSetupStatusRequest)(nil),                                         // 520: forge.MachineSetupStatusRequest
+	(*MachineSetupRequest)(nil),                                               // 521: forge.MachineSetupRequest
+	(*MachineSetupResponse)(nil),                                              // 522: forge.MachineSetupResponse
+	(*SetDpuFirstBootOrderRequest)(nil),                                       // 523: forge.SetDpuFirstBootOrderRequest
+	(*SetDpuFirstBootOrderResponse)(nil),                                      // 524: forge.SetDpuFirstBootOrderResponse
+	(*AdminRebootRequest)(nil),                                                // 525: forge.AdminRebootRequest
+	(*AdminRebootResponse)(nil),                                               // 526: forge.AdminRebootResponse
+	(*AdminBmcResetRequest)(nil),                                              // 527: forge.AdminBmcResetRequest
+	(*AdminBmcResetResponse)(nil),                                             // 528: forge.AdminBmcResetResponse
+	(*EnableInfiniteBootRequest)(nil),                                         // 529: forge.EnableInfiniteBootRequest
+	(*EnableInfiniteBootResponse)(nil),                                        // 530: forge.EnableInfiniteBootResponse
+	(*IsInfiniteBootEnabledRequest)(nil),                                      // 531: forge.IsInfiniteBootEnabledRequest
+	(*IsInfiniteBootEnabledResponse)(nil),                                     // 532: forge.IsInfiniteBootEnabledResponse
+	(*BMCMetaDataGetRequest)(nil),                                             // 533: forge.BMCMetaDataGetRequest
+	(*ConsoleEscapeSequence)(nil),                                             // 534: forge.ConsoleEscapeSequence
+	(*ConsoleEscapePair)(nil),                                                 // 535: forge.ConsoleEscapePair
+	(*ConsoleFallback)(nil),                                                   // 536: forge.ConsoleFallback
+	(*SshShellConsoleSpec)(nil),                                               // 537: forge.SshShellConsoleSpec
+	(*SshDirectConsoleSpec)(nil),                                              // 538: forge.SshDirectConsoleSpec
+	(*IpmiSolConsoleSpec)(nil),                                                // 539: forge.IpmiSolConsoleSpec
+	(*NoConsoleSpec)(nil),                                                     // 540: forge.NoConsoleSpec
+	(*ConsoleSpec)(nil),                                                       // 541: forge.ConsoleSpec
+	(*BMCMetaDataGetResponse)(nil),                                            // 542: forge.BMCMetaDataGetResponse
+	(*MachineCredentialsUpdateRequest)(nil),                                   // 543: forge.MachineCredentialsUpdateRequest
+	(*MachineCredentialsUpdateResponse)(nil),                                  // 544: forge.MachineCredentialsUpdateResponse
+	(*ForgeAgentControlRequest)(nil),                                          // 545: forge.ForgeAgentControlRequest
+	(*ForgeAgentControlResponse)(nil),                                         // 546: forge.ForgeAgentControlResponse
+	(*MachineDiscoveryInfo)(nil),                                              // 547: forge.MachineDiscoveryInfo
+	(*MachineDiscoveryCompletedRequest)(nil),                                  // 548: forge.MachineDiscoveryCompletedRequest
+	(*MachineCleanupInfo)(nil),                                                // 549: forge.MachineCleanupInfo
+	(*MachineCertificate)(nil),                                                // 550: forge.MachineCertificate
+	(*MachineCertificateRenewRequest)(nil),                                    // 551: forge.MachineCertificateRenewRequest
+	(*MachineCertificateResult)(nil),                                          // 552: forge.MachineCertificateResult
+	(*MachineDiscoveryResult)(nil),                                            // 553: forge.MachineDiscoveryResult
+	(*MachineDiscoveryCompletedResponse)(nil),                                 // 554: forge.MachineDiscoveryCompletedResponse
+	(*MachineCleanupResult)(nil),                                              // 555: forge.MachineCleanupResult
+	(*ForgeScoutErrorReport)(nil),                                             // 556: forge.ForgeScoutErrorReport
+	(*ForgeScoutErrorReportResult)(nil),                                       // 557: forge.ForgeScoutErrorReportResult
+	(*PxeInstructionRequest)(nil),                                             // 558: forge.PxeInstructionRequest
+	(*PxeInstructions)(nil),                                                   // 559: forge.PxeInstructions
+	(*CloudInitDiscoveryInstructions)(nil),                                    // 560: forge.CloudInitDiscoveryInstructions
+	(*CloudInitMetaData)(nil),                                                 // 561: forge.CloudInitMetaData
+	(*CloudInitInstructionsRequest)(nil),                                      // 562: forge.CloudInitInstructionsRequest
+	(*CloudInitInstructions)(nil),                                             // 563: forge.CloudInitInstructions
+	(*DpuNetworkStatus)(nil),                                                  // 564: forge.DpuNetworkStatus
+	(*ServiceVpcNetworkStatusObservation)(nil),                                // 565: forge.ServiceVpcNetworkStatusObservation
+	(*ServiceVpcInterfaceStatusObservation)(nil),                              // 566: forge.ServiceVpcInterfaceStatusObservation
+	(*LastDhcpRequest)(nil),                                                   // 567: forge.LastDhcpRequest
+	(*DpuExtensionServiceStatusObservation)(nil),                              // 568: forge.DpuExtensionServiceStatusObservation
+	(*DpuExtensionServiceComponent)(nil),                                      // 569: forge.DpuExtensionServiceComponent
+	(*OptionalHealthReport)(nil),                                              // 570: forge.OptionalHealthReport
+	(*HealthReportEntry)(nil),                                                 // 571: forge.HealthReportEntry
+	(*InsertMachineHealthReportRequest)(nil),                                  // 572: forge.InsertMachineHealthReportRequest
+	(*InsertRackHealthReportRequest)(nil),                                     // 573: forge.InsertRackHealthReportRequest
+	(*RemoveRackHealthReportRequest)(nil),                                     // 574: forge.RemoveRackHealthReportRequest
+	(*ListRackHealthReportsRequest)(nil),                                      // 575: forge.ListRackHealthReportsRequest
+	(*InsertSwitchHealthReportRequest)(nil),                                   // 576: forge.InsertSwitchHealthReportRequest
+	(*RemoveSwitchHealthReportRequest)(nil),                                   // 577: forge.RemoveSwitchHealthReportRequest
+	(*ListSwitchHealthReportsRequest)(nil),                                    // 578: forge.ListSwitchHealthReportsRequest
+	(*InsertPowerShelfHealthReportRequest)(nil),                               // 579: forge.InsertPowerShelfHealthReportRequest
+	(*RemovePowerShelfHealthReportRequest)(nil),                               // 580: forge.RemovePowerShelfHealthReportRequest
+	(*ListPowerShelfHealthReportsRequest)(nil),                                // 581: forge.ListPowerShelfHealthReportsRequest
+	(*ListHealthReportResponse)(nil),                                          // 582: forge.ListHealthReportResponse
+	(*RemoveMachineHealthReportRequest)(nil),                                  // 583: forge.RemoveMachineHealthReportRequest
+	(*ListNVLinkDomainHealthReportsRequest)(nil),                              // 584: forge.ListNVLinkDomainHealthReportsRequest
+	(*InsertNVLinkDomainHealthReportRequest)(nil),                             // 585: forge.InsertNVLinkDomainHealthReportRequest
+	(*RemoveNVLinkDomainHealthReportRequest)(nil),                             // 586: forge.RemoveNVLinkDomainHealthReportRequest
+	(*InstanceInterfaceStatusObservation)(nil),                                // 587: forge.InstanceInterfaceStatusObservation
+	(*FabricInterfaceData)(nil),                                               // 588: forge.FabricInterfaceData
+	(*LinkData)(nil),                                                          // 589: forge.LinkData
+	(*Tenant)(nil),                                                            // 590: forge.Tenant
+	(*CreateTenantRequest)(nil),                                               // 591: forge.CreateTenantRequest
+	(*CreateTenantResponse)(nil),                                              // 592: forge.CreateTenantResponse
+	(*UpdateTenantRequest)(nil),                                               // 593: forge.UpdateTenantRequest
+	(*UpdateTenantResponse)(nil),                                              // 594: forge.UpdateTenantResponse
+	(*FindTenantRequest)(nil),                                                 // 595: forge.FindTenantRequest
+	(*FindTenantResponse)(nil),                                                // 596: forge.FindTenantResponse
+	(*TenantKeysetIdentifier)(nil),                                            // 597: forge.TenantKeysetIdentifier
+	(*TenantPublicKey)(nil),                                                   // 598: forge.TenantPublicKey
+	(*TenantKeysetContent)(nil),                                               // 599: forge.TenantKeysetContent
+	(*TenantKeyset)(nil),                                                      // 600: forge.TenantKeyset
+	(*CreateTenantKeysetRequest)(nil),                                         // 601: forge.CreateTenantKeysetRequest
+	(*CreateTenantKeysetResponse)(nil),                                        // 602: forge.CreateTenantKeysetResponse
+	(*TenantKeySetList)(nil),                                                  // 603: forge.TenantKeySetList
+	(*UpdateTenantKeysetRequest)(nil),                                         // 604: forge.UpdateTenantKeysetRequest
+	(*UpdateTenantKeysetResponse)(nil),                                        // 605: forge.UpdateTenantKeysetResponse
+	(*DeleteTenantKeysetRequest)(nil),                                         // 606: forge.DeleteTenantKeysetRequest
+	(*DeleteTenantKeysetResponse)(nil),                                        // 607: forge.DeleteTenantKeysetResponse
+	(*TenantKeysetSearchFilter)(nil),                                          // 608: forge.TenantKeysetSearchFilter
+	(*TenantKeysetIdList)(nil),                                                // 609: forge.TenantKeysetIdList
+	(*TenantKeysetsByIdsRequest)(nil),                                         // 610: forge.TenantKeysetsByIdsRequest
+	(*ValidateTenantPublicKeyRequest)(nil),                                    // 611: forge.ValidateTenantPublicKeyRequest
+	(*ValidateTenantPublicKeyResponse)(nil),                                   // 612: forge.ValidateTenantPublicKeyResponse
+	(*ListResourcePoolsRequest)(nil),                                          // 613: forge.ListResourcePoolsRequest
+	(*ResourcePools)(nil),                                                     // 614: forge.ResourcePools
+	(*ResourcePool)(nil),                                                      // 615: forge.ResourcePool
+	(*GrowResourcePoolRequest)(nil),                                           // 616: forge.GrowResourcePoolRequest
+	(*GrowResourcePoolResponse)(nil),                                          // 617: forge.GrowResourcePoolResponse
+	(*Range)(nil),                                                             // 618: forge.Range
+	(*MigrateVpcVniResponse)(nil),                                             // 619: forge.MigrateVpcVniResponse
+	(*MaintenanceRequest)(nil),                                                // 620: forge.MaintenanceRequest
+	(*SetDynamicConfigRequest)(nil),                                           // 621: forge.SetDynamicConfigRequest
+	(*FindIpAddressRequest)(nil),                                              // 622: forge.FindIpAddressRequest
+	(*FindIpAddressResponse)(nil),                                             // 623: forge.FindIpAddressResponse
+	(*IdentifyUuidRequest)(nil),                                               // 624: forge.IdentifyUuidRequest
+	(*IdentifyUuidResponse)(nil),                                              // 625: forge.IdentifyUuidResponse
+	(*FindBmcIpsRequest)(nil),                                                 // 626: forge.FindBmcIpsRequest
+	(*IdentifyMacRequest)(nil),                                                // 627: forge.IdentifyMacRequest
+	(*IdentifyMacResponse)(nil),                                               // 628: forge.IdentifyMacResponse
+	(*IdentifySerialRequest)(nil),                                             // 629: forge.IdentifySerialRequest
+	(*IdentifySerialResponse)(nil),                                            // 630: forge.IdentifySerialResponse
+	(*DpuReprovisioningRequest)(nil),                                          // 631: forge.DpuReprovisioningRequest
+	(*DpuReprovisioningListRequest)(nil),                                      // 632: forge.DpuReprovisioningListRequest
+	(*DpuReprovisioningListResponse)(nil),                                     // 633: forge.DpuReprovisioningListResponse
+	(*HostReprovisioningRequest)(nil),                                         // 634: forge.HostReprovisioningRequest
+	(*BmcCredentialRotationRequest)(nil),                                      // 635: forge.BmcCredentialRotationRequest
+	(*UefiCredentialRotationRequest)(nil),                                     // 636: forge.UefiCredentialRotationRequest
+	(*NicLockdownCredentialRotationRequest)(nil),                              // 637: forge.NicLockdownCredentialRotationRequest
+	(*HostReprovisioningListRequest)(nil),                                     // 638: forge.HostReprovisioningListRequest
+	(*HostReprovisioningListResponse)(nil),                                    // 639: forge.HostReprovisioningListResponse
+	(*DpuOsOperationalState)(nil),                                             // 640: forge.DpuOsOperationalState
+	(*DpuRepresentorStatus)(nil),                                              // 641: forge.DpuRepresentorStatus
+	(*DpuInfoStatusObservation)(nil),                                          // 642: forge.DpuInfoStatusObservation
+	(*DpuInfo)(nil),                                                           // 643: forge.DpuInfo
+	(*GetDpuInfoListRequest)(nil),                                             // 644: forge.GetDpuInfoListRequest
+	(*GetDpuInfoListResponse)(nil),                                            // 645: forge.GetDpuInfoListResponse
+	(*IpAddressMatch)(nil),                                                    // 646: forge.IpAddressMatch
+	(*MachineBootOverride)(nil),                                               // 647: forge.MachineBootOverride
+	(*ConnectedDevice)(nil),                                                   // 648: forge.ConnectedDevice
+	(*ConnectedDeviceList)(nil),                                               // 649: forge.ConnectedDeviceList
+	(*BmcIpList)(nil),                                                         // 650: forge.BmcIpList
+	(*BmcIp)(nil),                                                             // 651: forge.BmcIp
+	(*MacAddressBmcIp)(nil),                                                   // 652: forge.MacAddressBmcIp
+	(*MachineIdBmcIpPairs)(nil),                                               // 653: forge.MachineIdBmcIpPairs
+	(*MachineIdBmcIp)(nil),                                                    // 654: forge.MachineIdBmcIp
+	(*NetworkDevice)(nil),                                                     // 655: forge.NetworkDevice
+	(*NetworkTopologyRequest)(nil),                                            // 656: forge.NetworkTopologyRequest
+	(*NetworkDeviceIdList)(nil),                                               // 657: forge.NetworkDeviceIdList
+	(*NetworkTopologyData)(nil),                                               // 658: forge.NetworkTopologyData
+	(*RouteServers)(nil),                                                      // 659: forge.RouteServers
+	(*RouteServerEntries)(nil),                                                // 660: forge.RouteServerEntries
+	(*RouteServer)(nil),                                                       // 661: forge.RouteServer
+	(*SetHostUefiPasswordRequest)(nil),                                        // 662: forge.SetHostUefiPasswordRequest
+	(*SetHostUefiPasswordResponse)(nil),                                       // 663: forge.SetHostUefiPasswordResponse
+	(*ClearHostUefiPasswordRequest)(nil),                                      // 664: forge.ClearHostUefiPasswordRequest
+	(*ClearHostUefiPasswordResponse)(nil),                                     // 665: forge.ClearHostUefiPasswordResponse
+	(*SetDpuUefiPasswordRequest)(nil),                                         // 666: forge.SetDpuUefiPasswordRequest
+	(*SetDpuUefiPasswordResponse)(nil),                                        // 667: forge.SetDpuUefiPasswordResponse
+	(*OsImageAttributes)(nil),                                                 // 668: forge.OsImageAttributes
+	(*OsImage)(nil),                                                           // 669: forge.OsImage
+	(*ListOsImageRequest)(nil),                                                // 670: forge.ListOsImageRequest
+	(*ListOsImageResponse)(nil),                                               // 671: forge.ListOsImageResponse
+	(*DeleteOsImageRequest)(nil),                                              // 672: forge.DeleteOsImageRequest
+	(*DeleteOsImageResponse)(nil),                                             // 673: forge.DeleteOsImageResponse
+	(*GetIpxeTemplateRequest)(nil),                                            // 674: forge.GetIpxeTemplateRequest
+	(*ListIpxeTemplatesRequest)(nil),                                          // 675: forge.ListIpxeTemplatesRequest
+	(*IpxeTemplateList)(nil),                                                  // 676: forge.IpxeTemplateList
+	(*ExpectedHostNic)(nil),                                                   // 677: forge.ExpectedHostNic
+	(*HostLifecycleProfile)(nil),                                              // 678: forge.HostLifecycleProfile
+	(*ExpectedMachine)(nil),                                                   // 679: forge.ExpectedMachine
+	(*ExpectedMachineRequest)(nil),                                            // 680: forge.ExpectedMachineRequest
+	(*ExpectedMachineList)(nil),                                               // 681: forge.ExpectedMachineList
+	(*LinkedExpectedMachineList)(nil),                                         // 682: forge.LinkedExpectedMachineList
+	(*LinkedExpectedMachine)(nil),                                             // 683: forge.LinkedExpectedMachine
+	(*UnexpectedMachineList)(nil),                                             // 684: forge.UnexpectedMachineList
+	(*UnexpectedMachine)(nil),                                                 // 685: forge.UnexpectedMachine
+	(*BatchExpectedMachineOperationRequest)(nil),                              // 686: forge.BatchExpectedMachineOperationRequest
+	(*ExpectedMachineOperationResult)(nil),                                    // 687: forge.ExpectedMachineOperationResult
+	(*BatchExpectedMachineOperationResponse)(nil),                             // 688: forge.BatchExpectedMachineOperationResponse
+	(*MachineRebootCompletedResponse)(nil),                                    // 689: forge.MachineRebootCompletedResponse
+	(*MachineRebootCompletedRequest)(nil),                                     // 690: forge.MachineRebootCompletedRequest
+	(*ScoutFirmwareUpgradeStatusRequest)(nil),                                 // 691: forge.ScoutFirmwareUpgradeStatusRequest
+	(*MachineValidationCompletedRequest)(nil),                                 // 692: forge.MachineValidationCompletedRequest
+	(*MachineValidationCompletedResponse)(nil),                                // 693: forge.MachineValidationCompletedResponse
+	(*MachineValidationResult)(nil),                                           // 694: forge.MachineValidationResult
+	(*MachineValidationResultPostRequest)(nil),                                // 695: forge.MachineValidationResultPostRequest
+	(*MachineValidationResultList)(nil),                                       // 696: forge.MachineValidationResultList
+	(*MachineValidationGetRequest)(nil),                                       // 697: forge.MachineValidationGetRequest
+	(*MachineValidationStatus)(nil),                                           // 698: forge.MachineValidationStatus
+	(*MachineValidationRun)(nil),                                              // 699: forge.MachineValidationRun
+	(*MachineSetAutoUpdateRequest)(nil),                                       // 700: forge.MachineSetAutoUpdateRequest
+	(*MachineSetAutoUpdateResponse)(nil),                                      // 701: forge.MachineSetAutoUpdateResponse
+	(*GetMachineValidationExternalConfigRequest)(nil),                         // 702: forge.GetMachineValidationExternalConfigRequest
+	(*MachineValidationExternalConfig)(nil),                                   // 703: forge.MachineValidationExternalConfig
+	(*GetMachineValidationExternalConfigResponse)(nil),                        // 704: forge.GetMachineValidationExternalConfigResponse
+	(*GetMachineValidationExternalConfigsRequest)(nil),                        // 705: forge.GetMachineValidationExternalConfigsRequest
+	(*GetMachineValidationExternalConfigsResponse)(nil),                       // 706: forge.GetMachineValidationExternalConfigsResponse
+	(*AddUpdateMachineValidationExternalConfigRequest)(nil),                   // 707: forge.AddUpdateMachineValidationExternalConfigRequest
+	(*RemoveMachineValidationExternalConfigRequest)(nil),                      // 708: forge.RemoveMachineValidationExternalConfigRequest
+	(*MachineValidationOnDemandRequest)(nil),                                  // 709: forge.MachineValidationOnDemandRequest
+	(*MachineValidationOnDemandResponse)(nil),                                 // 710: forge.MachineValidationOnDemandResponse
+	(*FirmwareUpgradeActivity)(nil),                                           // 711: forge.FirmwareUpgradeActivity
+	(*NvosUpdateActivity)(nil),                                                // 712: forge.NvosUpdateActivity
+	(*ConfigureNmxClusterActivity)(nil),                                       // 713: forge.ConfigureNmxClusterActivity
+	(*PowerSequenceActivity)(nil),                                             // 714: forge.PowerSequenceActivity
+	(*MaintenanceActivityConfig)(nil),                                         // 715: forge.MaintenanceActivityConfig
+	(*RackMaintenanceScope)(nil),                                              // 716: forge.RackMaintenanceScope
+	(*RackMaintenanceOnDemandRequest)(nil),                                    // 717: forge.RackMaintenanceOnDemandRequest
+	(*RackMaintenanceOnDemandResponse)(nil),                                   // 718: forge.RackMaintenanceOnDemandResponse
+	(*RackMaintenanceTerminateRequest)(nil),                                   // 719: forge.RackMaintenanceTerminateRequest
+	(*RackMaintenanceTerminateResponse)(nil),                                  // 720: forge.RackMaintenanceTerminateResponse
+	(*AdminPowerControlRequest)(nil),                                          // 721: forge.AdminPowerControlRequest
+	(*AdminPowerControlResponse)(nil),                                         // 722: forge.AdminPowerControlResponse
+	(*AdminChassisResetRequest)(nil),                                          // 723: forge.AdminChassisResetRequest
+	(*AdminChassisResetResponse)(nil),                                         // 724: forge.AdminChassisResetResponse
+	(*GetRedfishJobStateRequest)(nil),                                         // 725: forge.GetRedfishJobStateRequest
+	(*GetRedfishJobStateResponse)(nil),                                        // 726: forge.GetRedfishJobStateResponse
+	(*MachineValidationRunList)(nil),                                          // 727: forge.MachineValidationRunList
+	(*MachineValidationRunListGetRequest)(nil),                                // 728: forge.MachineValidationRunListGetRequest
+	(*MachineValidationRunItemSearchFilter)(nil),                              // 729: forge.MachineValidationRunItemSearchFilter
+	(*MachineValidationRunItemIdList)(nil),                                    // 730: forge.MachineValidationRunItemIdList
+	(*MachineValidationRunItemsByIdsRequest)(nil),                             // 731: forge.MachineValidationRunItemsByIdsRequest
+	(*MachineValidationRunItemList)(nil),                                      // 732: forge.MachineValidationRunItemList
+	(*MachineValidationRunItem)(nil),                                          // 733: forge.MachineValidationRunItem
+	(*MachineValidationAttemptGetRequest)(nil),                                // 734: forge.MachineValidationAttemptGetRequest
+	(*MachineValidationAttemptSearchFilter)(nil),                              // 735: forge.MachineValidationAttemptSearchFilter
+	(*MachineValidationAttemptList)(nil),                                      // 736: forge.MachineValidationAttemptList
+	(*MachineValidationAttempt)(nil),                                          // 737: forge.MachineValidationAttempt
+	(*MachineValidationHeartbeatRequest)(nil),                                 // 738: forge.MachineValidationHeartbeatRequest
+	(*MachineValidationHeartbeatResponse)(nil),                                // 739: forge.MachineValidationHeartbeatResponse
+	(*IsBmcInManagedHostResponse)(nil),                                        // 740: forge.IsBmcInManagedHostResponse
+	(*BmcDriverSelection)(nil),                                                // 741: forge.BmcDriverSelection
+	(*BmcCredentialStatusResponse)(nil),                                       // 742: forge.BmcCredentialStatusResponse
+	(*MachineValidationTestsGetRequest)(nil),                                  // 743: forge.MachineValidationTestsGetRequest
+	(*MachineValidationTestUpdateRequest)(nil),                                // 744: forge.MachineValidationTestUpdateRequest
+	(*MachineValidationTestAddRequest)(nil),                                   // 745: forge.MachineValidationTestAddRequest
+	(*MachineValidationTestAddUpdateResponse)(nil),                            // 746: forge.MachineValidationTestAddUpdateResponse
+	(*MachineValidationTestsGetResponse)(nil),                                 // 747: forge.MachineValidationTestsGetResponse
+	(*MachineValidationTestVerfiedRequest)(nil),                               // 748: forge.MachineValidationTestVerfiedRequest
+	(*MachineValidationTestVerfiedResponse)(nil),                              // 749: forge.MachineValidationTestVerfiedResponse
+	(*MachineValidationTest)(nil),                                             // 750: forge.MachineValidationTest
+	(*MachineValidationPlugin)(nil),                                           // 751: forge.MachineValidationPlugin
+	(*MachineValidationTestFullHostApprovalRequest)(nil),                      // 752: forge.MachineValidationTestFullHostApprovalRequest
+	(*MachineValidationTestFullHostApprovalResponse)(nil),                     // 753: forge.MachineValidationTestFullHostApprovalResponse
+	(*MachineValidationTestNextVersionResponse)(nil),                          // 754: forge.MachineValidationTestNextVersionResponse
+	(*MachineValidationTestNextVersionRequest)(nil),                           // 755: forge.MachineValidationTestNextVersionRequest
+	(*MachineValidationTestEnableDisableTestRequest)(nil),                     // 756: forge.MachineValidationTestEnableDisableTestRequest
+	(*MachineValidationTestEnableDisableTestResponse)(nil),                    // 757: forge.MachineValidationTestEnableDisableTestResponse
+	(*MachineValidationRunRequest)(nil),                                       // 758: forge.MachineValidationRunRequest
+	(*MachineValidationRunResponse)(nil),                                      // 759: forge.MachineValidationRunResponse
+	(*MachineCapabilityAttributesCpu)(nil),                                    // 760: forge.MachineCapabilityAttributesCpu
+	(*MachineCapabilityAttributesGpu)(nil),                                    // 761: forge.MachineCapabilityAttributesGpu
+	(*MachineCapabilityAttributesMemory)(nil),                                 // 762: forge.MachineCapabilityAttributesMemory
+	(*MachineCapabilityAttributesStorage)(nil),                                // 763: forge.MachineCapabilityAttributesStorage
+	(*MachineCapabilityAttributesNetwork)(nil),                                // 764: forge.MachineCapabilityAttributesNetwork
+	(*MachineCapabilityAttributesInfiniband)(nil),                             // 765: forge.MachineCapabilityAttributesInfiniband
+	(*MachineCapabilityAttributesDpu)(nil),                                    // 766: forge.MachineCapabilityAttributesDpu
+	(*MachineCapabilitiesSet)(nil),                                            // 767: forge.MachineCapabilitiesSet
+	(*InstanceTypeAttributes)(nil),                                            // 768: forge.InstanceTypeAttributes
+	(*InstanceType)(nil),                                                      // 769: forge.InstanceType
+	(*InstanceTypeMachineCapabilityFilterAttributes)(nil),                     // 770: forge.InstanceTypeMachineCapabilityFilterAttributes
+	(*CreateInstanceTypeRequest)(nil),                                         // 771: forge.CreateInstanceTypeRequest
+	(*CreateInstanceTypeResponse)(nil),                                        // 772: forge.CreateInstanceTypeResponse
+	(*FindInstanceTypeIdsRequest)(nil),                                        // 773: forge.FindInstanceTypeIdsRequest
+	(*FindInstanceTypeIdsResponse)(nil),                                       // 774: forge.FindInstanceTypeIdsResponse
+	(*FindInstanceTypesByIdsRequest)(nil),                                     // 775: forge.FindInstanceTypesByIdsRequest
+	(*FindInstanceTypesByIdsResponse)(nil),                                    // 776: forge.FindInstanceTypesByIdsResponse
+	(*DeleteInstanceTypeRequest)(nil),                                         // 777: forge.DeleteInstanceTypeRequest
+	(*DeleteInstanceTypeResponse)(nil),                                        // 778: forge.DeleteInstanceTypeResponse
+	(*UpdateInstanceTypeResponse)(nil),                                        // 779: forge.UpdateInstanceTypeResponse
+	(*UpdateInstanceTypeRequest)(nil),                                         // 780: forge.UpdateInstanceTypeRequest
+	(*AssociateMachinesWithInstanceTypeRequest)(nil),                          // 781: forge.AssociateMachinesWithInstanceTypeRequest
+	(*AssociateMachinesWithInstanceTypeResponse)(nil),                         // 782: forge.AssociateMachinesWithInstanceTypeResponse
+	(*RemoveMachineInstanceTypeAssociationRequest)(nil),                       // 783: forge.RemoveMachineInstanceTypeAssociationRequest
+	(*RemoveMachineInstanceTypeAssociationResponse)(nil),                      // 784: forge.RemoveMachineInstanceTypeAssociationResponse
+	(*RedfishBrowseRequest)(nil),                                              // 785: forge.RedfishBrowseRequest
+	(*RedfishBrowseResponse)(nil),                                             // 786: forge.RedfishBrowseResponse
+	(*RedfishListActionsRequest)(nil),                                         // 787: forge.RedfishListActionsRequest
+	(*RedfishListActionsResponse)(nil),                                        // 788: forge.RedfishListActionsResponse
+	(*RedfishAction)(nil),                                                     // 789: forge.RedfishAction
+	(*OptionalRedfishActionResult)(nil),                                       // 790: forge.OptionalRedfishActionResult
+	(*RedfishActionResult)(nil),                                               // 791: forge.RedfishActionResult
+	(*RedfishCreateActionRequest)(nil),                                        // 792: forge.RedfishCreateActionRequest
+	(*RedfishCreateActionResponse)(nil),                                       // 793: forge.RedfishCreateActionResponse
+	(*RedfishActionID)(nil),                                                   // 794: forge.RedfishActionID
+	(*RedfishApproveActionResponse)(nil),                                      // 795: forge.RedfishApproveActionResponse
+	(*RedfishApplyActionResponse)(nil),                                        // 796: forge.RedfishApplyActionResponse
+	(*RedfishCancelActionResponse)(nil),                                       // 797: forge.RedfishCancelActionResponse
+	(*UfmBrowseRequest)(nil),                                                  // 798: forge.UfmBrowseRequest
+	(*UfmBrowseResponse)(nil),                                                 // 799: forge.UfmBrowseResponse
+	(*NetworkSecurityGroupAttributes)(nil),                                    // 800: forge.NetworkSecurityGroupAttributes
+	(*NetworkSecurityGroup)(nil),                                              // 801: forge.NetworkSecurityGroup
+	(*CreateNetworkSecurityGroupRequest)(nil),                                 // 802: forge.CreateNetworkSecurityGroupRequest
+	(*CreateNetworkSecurityGroupResponse)(nil),                                // 803: forge.CreateNetworkSecurityGroupResponse
+	(*FindNetworkSecurityGroupIdsRequest)(nil),                                // 804: forge.FindNetworkSecurityGroupIdsRequest
+	(*FindNetworkSecurityGroupIdsResponse)(nil),                               // 805: forge.FindNetworkSecurityGroupIdsResponse
+	(*FindNetworkSecurityGroupsByIdsRequest)(nil),                             // 806: forge.FindNetworkSecurityGroupsByIdsRequest
+	(*FindNetworkSecurityGroupsByIdsResponse)(nil),                            // 807: forge.FindNetworkSecurityGroupsByIdsResponse
+	(*UpdateNetworkSecurityGroupResponse)(nil),                                // 808: forge.UpdateNetworkSecurityGroupResponse
+	(*UpdateNetworkSecurityGroupRequest)(nil),                                 // 809: forge.UpdateNetworkSecurityGroupRequest
+	(*DeleteNetworkSecurityGroupRequest)(nil),                                 // 810: forge.DeleteNetworkSecurityGroupRequest
+	(*DeleteNetworkSecurityGroupResponse)(nil),                                // 811: forge.DeleteNetworkSecurityGroupResponse
+	(*NetworkSecurityGroupStatus)(nil),                                        // 812: forge.NetworkSecurityGroupStatus
+	(*NetworkSecurityGroupPropagationObjectStatus)(nil),                       // 813: forge.NetworkSecurityGroupPropagationObjectStatus
+	(*GetNetworkSecurityGroupPropagationStatusResponse)(nil),                  // 814: forge.GetNetworkSecurityGroupPropagationStatusResponse
+	(*NetworkSecurityGroupIdList)(nil),                                        // 815: forge.NetworkSecurityGroupIdList
+	(*GetNetworkSecurityGroupPropagationStatusRequest)(nil),                   // 816: forge.GetNetworkSecurityGroupPropagationStatusRequest
+	(*NetworkSecurityGroupRuleAttributes)(nil),                                // 817: forge.NetworkSecurityGroupRuleAttributes
+	(*ResolvedNetworkSecurityGroupRule)(nil),                                  // 818: forge.ResolvedNetworkSecurityGroupRule
+	(*GetNetworkSecurityGroupAttachmentsRequest)(nil),                         // 819: forge.GetNetworkSecurityGroupAttachmentsRequest
+	(*NetworkSecurityGroupAttachments)(nil),                                   // 820: forge.NetworkSecurityGroupAttachments
+	(*GetNetworkSecurityGroupAttachmentsResponse)(nil),                        // 821: forge.GetNetworkSecurityGroupAttachmentsResponse
+	(*GetDesiredFirmwareVersionsRequest)(nil),                                 // 822: forge.GetDesiredFirmwareVersionsRequest
+	(*GetDesiredFirmwareVersionsResponse)(nil),                                // 823: forge.GetDesiredFirmwareVersionsResponse
+	(*DesiredFirmwareVersionEntry)(nil),                                       // 824: forge.DesiredFirmwareVersionEntry
+	(*SkuComponentChassis)(nil),                                               // 825: forge.SkuComponentChassis
+	(*SkuComponentCpu)(nil),                                                   // 826: forge.SkuComponentCpu
+	(*SkuComponentGpu)(nil),                                                   // 827: forge.SkuComponentGpu
+	(*SkuComponentEthernetDevices)(nil),                                       // 828: forge.SkuComponentEthernetDevices
+	(*SkuComponentInfinibandDevices)(nil),                                     // 829: forge.SkuComponentInfinibandDevices
+	(*SkuComponentStorage)(nil),                                               // 830: forge.SkuComponentStorage
+	(*SkuComponentStorageController)(nil),                                     // 831: forge.SkuComponentStorageController
+	(*SkuComponentMemory)(nil),                                                // 832: forge.SkuComponentMemory
+	(*SkuComponentTpm)(nil),                                                   // 833: forge.SkuComponentTpm
+	(*SkuComponents)(nil),                                                     // 834: forge.SkuComponents
+	(*Sku)(nil),                                                               // 835: forge.Sku
+	(*SkuMachinePair)(nil),                                                    // 836: forge.SkuMachinePair
+	(*RemoveSkuRequest)(nil),                                                  // 837: forge.RemoveSkuRequest
+	(*SkuList)(nil),                                                           // 838: forge.SkuList
+	(*SkuIdList)(nil),                                                         // 839: forge.SkuIdList
+	(*SkuStatus)(nil),                                                         // 840: forge.SkuStatus
+	(*SkusByIdsRequest)(nil),                                                  // 841: forge.SkusByIdsRequest
+	(*SkuSearchFilter)(nil),                                                   // 842: forge.SkuSearchFilter
+	(*DpaInterface)(nil),                                                      // 843: forge.DpaInterface
+	(*DpaInterfaceCreationRequest)(nil),                                       // 844: forge.DpaInterfaceCreationRequest
+	(*DpaInterfaceIdList)(nil),                                                // 845: forge.DpaInterfaceIdList
+	(*DpaInterfacesByIdsRequest)(nil),                                         // 846: forge.DpaInterfacesByIdsRequest
+	(*DpaInterfaceList)(nil),                                                  // 847: forge.DpaInterfaceList
+	(*DpaNetworkObservationSetRequest)(nil),                                   // 848: forge.DpaNetworkObservationSetRequest
+	(*DpaInterfaceDeletionRequest)(nil),                                       // 849: forge.DpaInterfaceDeletionRequest
+	(*DpaInterfaceDeletionResult)(nil),                                        // 850: forge.DpaInterfaceDeletionResult
+	(*SkuUpdateMetadataRequest)(nil),                                          // 851: forge.SkuUpdateMetadataRequest
+	(*PowerOptionRequest)(nil),                                                // 852: forge.PowerOptionRequest
+	(*PowerOptionUpdateRequest)(nil),                                          // 853: forge.PowerOptionUpdateRequest
+	(*PowerOptions)(nil),                                                      // 854: forge.PowerOptions
+	(*PowerOptionResponse)(nil),                                               // 855: forge.PowerOptionResponse
+	(*ComputeAllocationAttributes)(nil),                                       // 856: forge.ComputeAllocationAttributes
+	(*ComputeAllocation)(nil),                                                 // 857: forge.ComputeAllocation
+	(*CreateComputeAllocationRequest)(nil),                                    // 858: forge.CreateComputeAllocationRequest
+	(*CreateComputeAllocationResponse)(nil),                                   // 859: forge.CreateComputeAllocationResponse
+	(*FindComputeAllocationIdsRequest)(nil),                                   // 860: forge.FindComputeAllocationIdsRequest
+	(*FindComputeAllocationIdsResponse)(nil),                                  // 861: forge.FindComputeAllocationIdsResponse
+	(*FindComputeAllocationsByIdsRequest)(nil),                                // 862: forge.FindComputeAllocationsByIdsRequest
+	(*FindComputeAllocationsByIdsResponse)(nil),                               // 863: forge.FindComputeAllocationsByIdsResponse
+	(*UpdateComputeAllocationResponse)(nil),                                   // 864: forge.UpdateComputeAllocationResponse
+	(*UpdateComputeAllocationRequest)(nil),                                    // 865: forge.UpdateComputeAllocationRequest
+	(*DeleteComputeAllocationRequest)(nil),                                    // 866: forge.DeleteComputeAllocationRequest
+	(*DeleteComputeAllocationResponse)(nil),                                   // 867: forge.DeleteComputeAllocationResponse
+	(*InstanceTypeAllocationStats)(nil),                                       // 868: forge.InstanceTypeAllocationStats
+	(*GetRackRequest)(nil),                                                    // 869: forge.GetRackRequest
+	(*GetRackResponse)(nil),                                                   // 870: forge.GetRackResponse
+	(*RackList)(nil),                                                          // 871: forge.RackList
+	(*RackSearchFilter)(nil),                                                  // 872: forge.RackSearchFilter
+	(*RackIdList)(nil),                                                        // 873: forge.RackIdList
+	(*RacksByIdsRequest)(nil),                                                 // 874: forge.RacksByIdsRequest
+	(*Rack)(nil),                                                              // 875: forge.Rack
+	(*RackConfig)(nil),                                                        // 876: forge.RackConfig
+	(*RackStatus)(nil),                                                        // 877: forge.RackStatus
+	(*RackStateHistoriesRequest)(nil),                                         // 878: forge.RackStateHistoriesRequest
+	(*RackHealthHistoriesRequest)(nil),                                        // 879: forge.RackHealthHistoriesRequest
+	(*DeleteRackRequest)(nil),                                                 // 880: forge.DeleteRackRequest
+	(*AdminForceDeleteRackRequest)(nil),                                       // 881: forge.AdminForceDeleteRackRequest
+	(*AdminForceDeleteRackResponse)(nil),                                      // 882: forge.AdminForceDeleteRackResponse
+	(*RackCapabilityCompute)(nil),                                             // 883: forge.RackCapabilityCompute
+	(*RackCapabilitySwitch)(nil),                                              // 884: forge.RackCapabilitySwitch
+	(*RackCapabilityPowerShelf)(nil),                                          // 885: forge.RackCapabilityPowerShelf
+	(*RackCapabilitiesSet)(nil),                                               // 886: forge.RackCapabilitiesSet
+	(*RackProfile)(nil),                                                       // 887: forge.RackProfile
+	(*GetRackProfileRequest)(nil),                                             // 888: forge.GetRackProfileRequest
+	(*GetRackProfileResponse)(nil),                                            // 889: forge.GetRackProfileResponse
+	(*ConfiguredRackProfile)(nil),                                             // 890: forge.ConfiguredRackProfile
+	(*ListRackProfilesResponse)(nil),                                          // 891: forge.ListRackProfilesResponse
+	(*RackManagerForgeRequest)(nil),                                           // 892: forge.RackManagerForgeRequest
+	(*RackManagerForgeResponse)(nil),                                          // 893: forge.RackManagerForgeResponse
+	(*MachineNVLinkInfo)(nil),                                                 // 894: forge.MachineNVLinkInfo
+	(*UpdateMachineNvLinkInfoRequest)(nil),                                    // 895: forge.UpdateMachineNvLinkInfoRequest
+	(*MachineSpxStatusObservation)(nil),                                       // 896: forge.MachineSpxStatusObservation
+	(*MachineSpxAttachmentStatusObservation)(nil),                             // 897: forge.MachineSpxAttachmentStatusObservation
+	(*AstraConfig)(nil),                                                       // 898: forge.AstraConfig
+	(*AstraMultiplaneInterface)(nil),                                          // 899: forge.AstraMultiplaneInterface
+	(*AstraAttachmentVf)(nil),                                                 // 900: forge.AstraAttachmentVf
+	(*AstraAttachmentOvs)(nil),                                                // 901: forge.AstraAttachmentOvs
+	(*AstraAttachment)(nil),                                                   // 902: forge.AstraAttachment
+	(*AstraConfigStatus)(nil),                                                 // 903: forge.AstraConfigStatus
+	(*AstraMultiplaneInterfaceStatus)(nil),                                    // 904: forge.AstraMultiplaneInterfaceStatus
+	(*AstraAttachmentStatus)(nil),                                             // 905: forge.AstraAttachmentStatus
+	(*AstraStatus)(nil),                                                       // 906: forge.AstraStatus
+	(*NVLinkGpu)(nil),                                                         // 907: forge.NVLinkGpu
+	(*MachineNVLinkStatusObservation)(nil),                                    // 908: forge.MachineNVLinkStatusObservation
+	(*MachineNVLinkGpuStatusObservation)(nil),                                 // 909: forge.MachineNVLinkGpuStatusObservation
+	(*NmxcBrowseRequest)(nil),                                                 // 910: forge.NmxcBrowseRequest
+	(*NmxcBrowseResponse)(nil),                                                // 911: forge.NmxcBrowseResponse
+	(*NVLinkPartition)(nil),                                                   // 912: forge.NVLinkPartition
+	(*NVLinkPartitionList)(nil),                                               // 913: forge.NVLinkPartitionList
+	(*NVLinkPartitionSearchConfig)(nil),                                       // 914: forge.NVLinkPartitionSearchConfig
+	(*NVLinkPartitionQuery)(nil),                                              // 915: forge.NVLinkPartitionQuery
+	(*NVLinkPartitionSearchFilter)(nil),                                       // 916: forge.NVLinkPartitionSearchFilter
+	(*NVLinkPartitionsByIdsRequest)(nil),                                      // 917: forge.NVLinkPartitionsByIdsRequest
+	(*NVLinkPartitionIdList)(nil),                                             // 918: forge.NVLinkPartitionIdList
+	(*NVLinkFabricSearchFilter)(nil),                                          // 919: forge.NVLinkFabricSearchFilter
+	(*NVLinkLogicalPartitionConfig)(nil),                                      // 920: forge.NVLinkLogicalPartitionConfig
+	(*NVLinkLogicalPartitionStatus)(nil),                                      // 921: forge.NVLinkLogicalPartitionStatus
+	(*NVLinkLogicalPartition)(nil),                                            // 922: forge.NVLinkLogicalPartition
+	(*NVLinkLogicalPartitionList)(nil),                                        // 923: forge.NVLinkLogicalPartitionList
+	(*NVLinkLogicalPartitionCreationRequest)(nil),                             // 924: forge.NVLinkLogicalPartitionCreationRequest
+	(*NVLinkLogicalPartitionDeletionRequest)(nil),                             // 925: forge.NVLinkLogicalPartitionDeletionRequest
+	(*NVLinkLogicalPartitionDeletionResult)(nil),                              // 926: forge.NVLinkLogicalPartitionDeletionResult
+	(*NVLinkLogicalPartitionSearchFilter)(nil),                                // 927: forge.NVLinkLogicalPartitionSearchFilter
+	(*NVLinkLogicalPartitionsByIdsRequest)(nil),                               // 928: forge.NVLinkLogicalPartitionsByIdsRequest
+	(*NVLinkLogicalPartitionIdList)(nil),                                      // 929: forge.NVLinkLogicalPartitionIdList
+	(*NVLinkLogicalPartitionUpdateRequest)(nil),                               // 930: forge.NVLinkLogicalPartitionUpdateRequest
+	(*NVLinkLogicalPartitionUpdateResult)(nil),                                // 931: forge.NVLinkLogicalPartitionUpdateResult
+	(*CreateBmcUserRequest)(nil),                                              // 932: forge.CreateBmcUserRequest
+	(*CreateBmcUserResponse)(nil),                                             // 933: forge.CreateBmcUserResponse
+	(*DeleteBmcUserRequest)(nil),                                              // 934: forge.DeleteBmcUserRequest
+	(*DeleteBmcUserResponse)(nil),                                             // 935: forge.DeleteBmcUserResponse
+	(*SetBmcRootPasswordRequest)(nil),                                         // 936: forge.SetBmcRootPasswordRequest
+	(*SetBmcRootPasswordResponse)(nil),                                        // 937: forge.SetBmcRootPasswordResponse
+	(*ProbeBmcVendorRequest)(nil),                                             // 938: forge.ProbeBmcVendorRequest
+	(*ProbeBmcVendorResponse)(nil),                                            // 939: forge.ProbeBmcVendorResponse
+	(*SetFirmwareUpdateTimeWindowRequest)(nil),                                // 940: forge.SetFirmwareUpdateTimeWindowRequest
+	(*SetFirmwareUpdateTimeWindowResponse)(nil),                               // 941: forge.SetFirmwareUpdateTimeWindowResponse
+	(*UpsertHostFirmwareConfigRequest)(nil),                                   // 942: forge.UpsertHostFirmwareConfigRequest
+	(*DeleteHostFirmwareConfigRequest)(nil),                                   // 943: forge.DeleteHostFirmwareConfigRequest
+	(*HostFirmwareComponentRef)(nil),                                          // 944: forge.HostFirmwareComponentRef
+	(*UpsertHostFirmwareComponentConfig)(nil),                                 // 945: forge.UpsertHostFirmwareComponentConfig
+	(*HostFirmwareComponentConfigResponse)(nil),                               // 946: forge.HostFirmwareComponentConfigResponse
+	(*HostFirmwareVersionConfig)(nil),                                         // 947: forge.HostFirmwareVersionConfig
+	(*HostFirmwareUpgradeScript)(nil),                                         // 948: forge.HostFirmwareUpgradeScript
+	(*HostFirmwareArtifact)(nil),                                              // 949: forge.HostFirmwareArtifact
+	(*HostFirmwareConfigResponse)(nil),                                        // 950: forge.HostFirmwareConfigResponse
+	(*ListHostFirmwareRequest)(nil),                                           // 951: forge.ListHostFirmwareRequest
+	(*ListHostFirmwareResponse)(nil),                                          // 952: forge.ListHostFirmwareResponse
+	(*AvailableHostFirmware)(nil),                                             // 953: forge.AvailableHostFirmware
+	(*TrimTableRequest)(nil),                                                  // 954: forge.TrimTableRequest
+	(*TrimTableResponse)(nil),                                                 // 955: forge.TrimTableResponse
+	(*NvlinkNmxcEndpoint)(nil),                                                // 956: forge.NvlinkNmxcEndpoint
+	(*NvlinkNmxcEndpointList)(nil),                                            // 957: forge.NvlinkNmxcEndpointList
+	(*DeleteNvlinkNmxcEndpointRequest)(nil),                                   // 958: forge.DeleteNvlinkNmxcEndpointRequest
+	(*CreateRemediationRequest)(nil),                                          // 959: forge.CreateRemediationRequest
+	(*CreateRemediationResponse)(nil),                                         // 960: forge.CreateRemediationResponse
+	(*RemediationIdList)(nil),                                                 // 961: forge.RemediationIdList
+	(*RemediationList)(nil),                                                   // 962: forge.RemediationList
+	(*Remediation)(nil),                                                       // 963: forge.Remediation
+	(*ApproveRemediationRequest)(nil),                                         // 964: forge.ApproveRemediationRequest
+	(*RevokeRemediationRequest)(nil),                                          // 965: forge.RevokeRemediationRequest
+	(*EnableRemediationRequest)(nil),                                          // 966: forge.EnableRemediationRequest
+	(*DisableRemediationRequest)(nil),                                         // 967: forge.DisableRemediationRequest
+	(*FindAppliedRemediationIdsRequest)(nil),                                  // 968: forge.FindAppliedRemediationIdsRequest
+	(*AppliedRemediationIdList)(nil),                                          // 969: forge.AppliedRemediationIdList
+	(*FindAppliedRemediationsRequest)(nil),                                    // 970: forge.FindAppliedRemediationsRequest
+	(*AppliedRemediation)(nil),                                                // 971: forge.AppliedRemediation
+	(*AppliedRemediationList)(nil),                                            // 972: forge.AppliedRemediationList
+	(*GetNextRemediationForMachineRequest)(nil),                               // 973: forge.GetNextRemediationForMachineRequest
+	(*GetNextRemediationForMachineResponse)(nil),                              // 974: forge.GetNextRemediationForMachineResponse
+	(*RemediationAppliedRequest)(nil),                                         // 975: forge.RemediationAppliedRequest
+	(*RemediationApplicationStatus)(nil),                                      // 976: forge.RemediationApplicationStatus
+	(*SetPrimaryDpuRequest)(nil),                                              // 977: forge.SetPrimaryDpuRequest
+	(*SetPrimaryInterfaceRequest)(nil),                                        // 978: forge.SetPrimaryInterfaceRequest
+	(*UsernamePassword)(nil),                                                  // 979: forge.UsernamePassword
+	(*SessionToken)(nil),                                                      // 980: forge.SessionToken
+	(*DpuExtensionServiceCredential)(nil),                                     // 981: forge.DpuExtensionServiceCredential
+	(*DpuExtensionServiceVersionInfo)(nil),                                    // 982: forge.DpuExtensionServiceVersionInfo
+	(*DpuExtensionService)(nil),                                               // 983: forge.DpuExtensionService
+	(*ServiceVpcInterfaceRequirement)(nil),                                    // 984: forge.ServiceVpcInterfaceRequirement
+	(*CreateDpuExtensionServiceRequest)(nil),                                  // 985: forge.CreateDpuExtensionServiceRequest
+	(*ServiceVpcInterfaceRequirements)(nil),                                   // 986: forge.ServiceVpcInterfaceRequirements
+	(*UpdateDpuExtensionServiceRequest)(nil),                                  // 987: forge.UpdateDpuExtensionServiceRequest
+	(*DeleteDpuExtensionServiceRequest)(nil),                                  // 988: forge.DeleteDpuExtensionServiceRequest
+	(*DeleteDpuExtensionServiceResponse)(nil),                                 // 989: forge.DeleteDpuExtensionServiceResponse
+	(*DpuExtensionServiceSearchFilter)(nil),                                   // 990: forge.DpuExtensionServiceSearchFilter
+	(*DpuExtensionServiceIdList)(nil),                                         // 991: forge.DpuExtensionServiceIdList
+	(*DpuExtensionServicesByIdsRequest)(nil),                                  // 992: forge.DpuExtensionServicesByIdsRequest
+	(*DpuExtensionServiceList)(nil),                                           // 993: forge.DpuExtensionServiceList
+	(*GetDpuExtensionServiceVersionsInfoRequest)(nil),                         // 994: forge.GetDpuExtensionServiceVersionsInfoRequest
+	(*DpuExtensionServiceVersionInfoList)(nil),                                // 995: forge.DpuExtensionServiceVersionInfoList
+	(*FindInstancesByDpuExtensionServiceRequest)(nil),                         // 996: forge.FindInstancesByDpuExtensionServiceRequest
+	(*FindInstancesByDpuExtensionServiceResponse)(nil),                        // 997: forge.FindInstancesByDpuExtensionServiceResponse
+	(*InstanceDpuExtensionServiceInfo)(nil),                                   // 998: forge.InstanceDpuExtensionServiceInfo
+	(*DpuExtensionServiceObservabilityConfigPrometheus)(nil),                  // 999: forge.DpuExtensionServiceObservabilityConfigPrometheus
+	(*DpuExtensionServiceObservabilityConfigLogging)(nil),                     // 1000: forge.DpuExtensionServiceObservabilityConfigLogging
+	(*DpuExtensionServiceObservabilityConfig)(nil),                            // 1001: forge.DpuExtensionServiceObservabilityConfig
+	(*DpuExtensionServiceObservability)(nil),                                  // 1002: forge.DpuExtensionServiceObservability
+	(*ScoutStreamApiBoundMessage)(nil),                                        // 1003: forge.ScoutStreamApiBoundMessage
+	(*ScoutStreamScoutBoundMessage)(nil),                                      // 1004: forge.ScoutStreamScoutBoundMessage
+	(*ScoutStreamInitRequest)(nil),                                            // 1005: forge.ScoutStreamInitRequest
+	(*ScoutStreamShowConnectionsRequest)(nil),                                 // 1006: forge.ScoutStreamShowConnectionsRequest
+	(*ScoutStreamShowConnectionsResponse)(nil),                                // 1007: forge.ScoutStreamShowConnectionsResponse
+	(*ScoutStreamDisconnectRequest)(nil),                                      // 1008: forge.ScoutStreamDisconnectRequest
+	(*ScoutStreamDisconnectResponse)(nil),                                     // 1009: forge.ScoutStreamDisconnectResponse
+	(*ScoutStreamAdminPingRequest)(nil),                                       // 1010: forge.ScoutStreamAdminPingRequest
+	(*ScoutStreamAdminPingResponse)(nil),                                      // 1011: forge.ScoutStreamAdminPingResponse
+	(*ScoutStreamAgentPingRequest)(nil),                                       // 1012: forge.ScoutStreamAgentPingRequest
+	(*ScoutStreamAgentPingResponse)(nil),                                      // 1013: forge.ScoutStreamAgentPingResponse
+	(*ScoutStreamConnectionInfo)(nil),                                         // 1014: forge.ScoutStreamConnectionInfo
+	(*ScoutStreamError)(nil),                                                  // 1015: forge.ScoutStreamError
+	(*PrefixFilterPolicyEntry)(nil),                                           // 1016: forge.PrefixFilterPolicyEntry
+	(*RoutingProfile)(nil),                                                    // 1017: forge.RoutingProfile
+	(*DomainLegacy)(nil),                                                      // 1018: forge.DomainLegacy
+	(*DomainListLegacy)(nil),                                                  // 1019: forge.DomainListLegacy
+	(*DomainDeletionLegacy)(nil),                                              // 1020: forge.DomainDeletionLegacy
+	(*DomainDeletionResultLegacy)(nil),                                        // 1021: forge.DomainDeletionResultLegacy
+	(*DomainSearchQueryLegacy)(nil),                                           // 1022: forge.DomainSearchQueryLegacy
+	(*PxeDomain)(nil),                                                         // 1023: forge.PxeDomain
+	(*MachinePositionQuery)(nil),                                              // 1024: forge.MachinePositionQuery
+	(*MachinePositionInfoList)(nil),                                           // 1025: forge.MachinePositionInfoList
+	(*MachinePositionInfo)(nil),                                               // 1026: forge.MachinePositionInfo
+	(*ModifyDPFStateRequest)(nil),                                             // 1027: forge.ModifyDPFStateRequest
+	(*DPFStateResponse)(nil),                                                  // 1028: forge.DPFStateResponse
+	(*GetDPFStateRequest)(nil),                                                // 1029: forge.GetDPFStateRequest
+	(*GetDPFHostSnapshotRequest)(nil),                                         // 1030: forge.GetDPFHostSnapshotRequest
+	(*DPFHostSnapshotResponse)(nil),                                           // 1031: forge.DPFHostSnapshotResponse
+	(*GetDPFServiceVersionsRequest)(nil),                                      // 1032: forge.GetDPFServiceVersionsRequest
+	(*DPFServiceVersion)(nil),                                                 // 1033: forge.DPFServiceVersion
+	(*DPFServiceVersionsResponse)(nil),                                        // 1034: forge.DPFServiceVersionsResponse
+	(*ReleaseDPUServiceSyncHoldRequest)(nil),                                  // 1035: forge.ReleaseDPUServiceSyncHoldRequest
+	(*DPUServiceSyncReleaseResult)(nil),                                       // 1036: forge.DPUServiceSyncReleaseResult
+	(*ReleaseDPUServiceSyncHoldResponse)(nil),                                 // 1037: forge.ReleaseDPUServiceSyncHoldResponse
+	(*FindPendingDPUServiceSyncIdsRequest)(nil),                               // 1038: forge.FindPendingDPUServiceSyncIdsRequest
+	(*FindPendingDPUServiceSyncsByIdsRequest)(nil),                            // 1039: forge.FindPendingDPUServiceSyncsByIdsRequest
+	(*ListDPUServiceSyncHistoryRequest)(nil),                                  // 1040: forge.ListDPUServiceSyncHistoryRequest
+	(*PendingDPUServiceSync)(nil),                                             // 1041: forge.PendingDPUServiceSync
+	(*ListPendingDPUServiceSyncsResponse)(nil),                                // 1042: forge.ListPendingDPUServiceSyncsResponse
+	(*ComponentResult)(nil),                                                   // 1043: forge.ComponentResult
+	(*SwitchIdList)(nil),                                                      // 1044: forge.SwitchIdList
+	(*PowerShelfIdList)(nil),                                                  // 1045: forge.PowerShelfIdList
+	(*MacAddressList)(nil),                                                    // 1046: forge.MacAddressList
+	(*GetComponentInventoryRequest)(nil),                                      // 1047: forge.GetComponentInventoryRequest
+	(*ComponentInventoryEntry)(nil),                                           // 1048: forge.ComponentInventoryEntry
+	(*GetComponentInventoryResponse)(nil),                                     // 1049: forge.GetComponentInventoryResponse
+	(*GetComponentPowerDetailsRequest)(nil),                                   // 1050: forge.GetComponentPowerDetailsRequest
+	(*ComponentPowerError)(nil),                                               // 1051: forge.ComponentPowerError
+	(*ComponentPowerObservation)(nil),                                         // 1052: forge.ComponentPowerObservation
+	(*ComponentPowerPolicy)(nil),                                              // 1053: forge.ComponentPowerPolicy
+	(*ComponentPowerAction)(nil),                                              // 1054: forge.ComponentPowerAction
+	(*ComponentPowerActionDetails)(nil),                                       // 1055: forge.ComponentPowerActionDetails
+	(*ComponentPowerDetails)(nil),                                             // 1056: forge.ComponentPowerDetails
+	(*GetComponentPowerDetailsResponse)(nil),                                  // 1057: forge.GetComponentPowerDetailsResponse
+	(*ComponentPowerControlRequest)(nil),                                      // 1058: forge.ComponentPowerControlRequest
+	(*ComponentPowerControlResponse)(nil),                                     // 1059: forge.ComponentPowerControlResponse
+	(*ComponentConfigureSwitchCertificateRequest)(nil),                        // 1060: forge.ComponentConfigureSwitchCertificateRequest
+	(*ComponentConfigureSwitchCertificateResponse)(nil),                       // 1061: forge.ComponentConfigureSwitchCertificateResponse
+	(*ComponentResetRequest)(nil),                                             // 1062: forge.ComponentResetRequest
+	(*ComponentResetResponse)(nil),                                            // 1063: forge.ComponentResetResponse
+	(*GetComponentResetStatusRequest)(nil),                                    // 1064: forge.GetComponentResetStatusRequest
+	(*ComponentResetStatus)(nil),                                              // 1065: forge.ComponentResetStatus
+	(*GetComponentResetStatusResponse)(nil),                                   // 1066: forge.GetComponentResetStatusResponse
+	(*FirmwareUpdateStatus)(nil),                                              // 1067: forge.FirmwareUpdateStatus
+	(*UpdateComputeTrayFirmwareTarget)(nil),                                   // 1068: forge.UpdateComputeTrayFirmwareTarget
+	(*UpdateSwitchFirmwareTarget)(nil),                                        // 1069: forge.UpdateSwitchFirmwareTarget
+	(*UpdatePowerShelfFirmwareTarget)(nil),                                    // 1070: forge.UpdatePowerShelfFirmwareTarget
+	(*UpdateFirmwareObjectTarget)(nil),                                        // 1071: forge.UpdateFirmwareObjectTarget
+	(*UpdateComponentFirmwareRequest)(nil),                                    // 1072: forge.UpdateComponentFirmwareRequest
+	(*UpdateComponentFirmwareResponse)(nil),                                   // 1073: forge.UpdateComponentFirmwareResponse
+	(*GetComponentFirmwareStatusRequest)(nil),                                 // 1074: forge.GetComponentFirmwareStatusRequest
+	(*GetComponentFirmwareStatusResponse)(nil),                                // 1075: forge.GetComponentFirmwareStatusResponse
+	(*ListComponentFirmwareVersionsRequest)(nil),                              // 1076: forge.ListComponentFirmwareVersionsRequest
+	(*ComputeTrayFirmwareVersions)(nil),                                       // 1077: forge.ComputeTrayFirmwareVersions
+	(*DeviceFirmwareVersions)(nil),                                            // 1078: forge.DeviceFirmwareVersions
+	(*ListComponentFirmwareVersionsResponse)(nil),                             // 1079: forge.ListComponentFirmwareVersionsResponse
+	(*SpxPartitionCreationRequest)(nil),                                       // 1080: forge.SpxPartitionCreationRequest
+	(*SpxPartition)(nil),                                                      // 1081: forge.SpxPartition
+	(*SpxPartitionIdList)(nil),                                                // 1082: forge.SpxPartitionIdList
+	(*SpxPartitionDeletionRequest)(nil),                                       // 1083: forge.SpxPartitionDeletionRequest
+	(*SpxPartitionDeletionResult)(nil),                                        // 1084: forge.SpxPartitionDeletionResult
+	(*SpxPartitionSearchFilter)(nil),                                          // 1085: forge.SpxPartitionSearchFilter
+	(*SpxPartitionList)(nil),                                                  // 1086: forge.SpxPartitionList
+	(*SpxPartitionsByIdsRequest)(nil),                                         // 1087: forge.SpxPartitionsByIdsRequest
+	(*AdminForceDeleteSwitchRequest)(nil),                                     // 1088: forge.AdminForceDeleteSwitchRequest
+	(*AdminForceDeleteSwitchResponse)(nil),                                    // 1089: forge.AdminForceDeleteSwitchResponse
+	(*AdminForceDeletePowerShelfRequest)(nil),                                 // 1090: forge.AdminForceDeletePowerShelfRequest
+	(*AdminForceDeletePowerShelfResponse)(nil),                                // 1091: forge.AdminForceDeletePowerShelfResponse
+	(*OperatingSystem)(nil),                                                   // 1092: forge.OperatingSystem
+	(*CreateOperatingSystemRequest)(nil),                                      // 1093: forge.CreateOperatingSystemRequest
+	(*IpxeTemplateParameters)(nil),                                            // 1094: forge.IpxeTemplateParameters
+	(*IpxeTemplateArtifacts)(nil),                                             // 1095: forge.IpxeTemplateArtifacts
+	(*UpdateOperatingSystemRequest)(nil),                                      // 1096: forge.UpdateOperatingSystemRequest
+	(*DeleteOperatingSystemRequest)(nil),                                      // 1097: forge.DeleteOperatingSystemRequest
+	(*DeleteOperatingSystemResponse)(nil),                                     // 1098: forge.DeleteOperatingSystemResponse
+	(*OperatingSystemSearchFilter)(nil),                                       // 1099: forge.OperatingSystemSearchFilter
+	(*OperatingSystemIdList)(nil),                                             // 1100: forge.OperatingSystemIdList
+	(*OperatingSystemsByIdsRequest)(nil),                                      // 1101: forge.OperatingSystemsByIdsRequest
+	(*OperatingSystemList)(nil),                                               // 1102: forge.OperatingSystemList
+	(*GetOperatingSystemCachableIpxeTemplateArtifactsRequest)(nil),            // 1103: forge.GetOperatingSystemCachableIpxeTemplateArtifactsRequest
+	(*IpxeTemplateArtifactList)(nil),                                          // 1104: forge.IpxeTemplateArtifactList
+	(*IpxeTemplateArtifactUpdateRequest)(nil),                                 // 1105: forge.IpxeTemplateArtifactUpdateRequest
+	(*UpdateOperatingSystemIpxeTemplateArtifactRequest)(nil),                  // 1106: forge.UpdateOperatingSystemIpxeTemplateArtifactRequest
+	(*ReWrapSecretsRequest)(nil),                                              // 1107: forge.ReWrapSecretsRequest
+	(*ReWrapSecretsResponse)(nil),                                             // 1108: forge.ReWrapSecretsResponse
+	(*GetMachineBootInterfacesRequest)(nil),                                   // 1109: forge.GetMachineBootInterfacesRequest
+	(*MachineBootInterface)(nil),                                              // 1110: forge.MachineBootInterface
+	(*MachineInterfaceBootInterface)(nil),                                     // 1111: forge.MachineInterfaceBootInterface
+	(*PredictedBootInterface)(nil),                                            // 1112: forge.PredictedBootInterface
+	(*ExploredBootInterface)(nil),                                             // 1113: forge.ExploredBootInterface
+	(*RetainedBootInterface)(nil),                                             // 1114: forge.RetainedBootInterface
+	(*GetMachineBootInterfacesResponse)(nil),                                  // 1115: forge.GetMachineBootInterfacesResponse
+	(*GetContainerRegistryCredentialRequest)(nil),                             // 1116: forge.GetContainerRegistryCredentialRequest
+	(*GetContainerRegistryCredentialResponse)(nil),                            // 1117: forge.GetContainerRegistryCredentialResponse
+	(*SetContainerRegistryCredentialRequest)(nil),                             // 1118: forge.SetContainerRegistryCredentialRequest
+	(*SitePrefix)(nil),                                                        // 1119: forge.SitePrefix
+	(*SitePrefixConfig)(nil),                                                  // 1120: forge.SitePrefixConfig
+	(*SitePrefixStatus)(nil),                                                  // 1121: forge.SitePrefixStatus
+	(*SitePrefixQuotaUsage)(nil),                                              // 1122: forge.SitePrefixQuotaUsage
+	(*SitePrefixCreationRequest)(nil),                                         // 1123: forge.SitePrefixCreationRequest
+	(*SitePrefixUpdateRequest)(nil),                                           // 1124: forge.SitePrefixUpdateRequest
+	(*SitePrefixDeletionRequest)(nil),                                         // 1125: forge.SitePrefixDeletionRequest
+	(*SitePrefixDeletionResult)(nil),                                          // 1126: forge.SitePrefixDeletionResult
+	(*SitePrefixStateHistoriesRequest)(nil),                                   // 1127: forge.SitePrefixStateHistoriesRequest
+	(*SitePrefixSearchFilter)(nil),                                            // 1128: forge.SitePrefixSearchFilter
+	(*SitePrefixesByIdsRequest)(nil),                                          // 1129: forge.SitePrefixesByIdsRequest
+	(*SitePrefixIdList)(nil),                                                  // 1130: forge.SitePrefixIdList
+	(*SitePrefixList)(nil),                                                    // 1131: forge.SitePrefixList
+	(*InterfaceAddressConfig)(nil),                                            // 1132: forge.InterfaceAddressConfig
+	(*ManagedHostResetRequest)(nil),                                           // 1133: forge.ManagedHostResetRequest
+	(*ManagedHostResetListRequest)(nil),                                       // 1134: forge.ManagedHostResetListRequest
+	(*ManagedHostResetListResponse)(nil),                                      // 1135: forge.ManagedHostResetListResponse
+	(*VpcReleaseInactiveVniRequest)(nil),                                      // 1136: forge.VpcReleaseInactiveVniRequest
+	(*VpcReleaseInactiveVniResult)(nil),                                       // 1137: forge.VpcReleaseInactiveVniResult
+	(*VpcRoutingStateRequest)(nil),                                            // 1138: forge.VpcRoutingStateRequest
+	(*VpcRoutingState)(nil),                                                   // 1139: forge.VpcRoutingState
+	(*VpcRetainedVniAllocation)(nil),                                          // 1140: forge.VpcRetainedVniAllocation
+	(*VpcChangeRoutingProfileRequest)(nil),                                    // 1141: forge.VpcChangeRoutingProfileRequest
+	(*PatchExpectedPowerShelfRequest)(nil),                                    // 1142: forge.PatchExpectedPowerShelfRequest
+	(*PatchExpectedSwitchRequest)(nil),                                        // 1143: forge.PatchExpectedSwitchRequest
+	(*PatchExpectedMachineRequest)(nil),                                       // 1144: forge.PatchExpectedMachineRequest
+	(*PatchExpectedMachinesRequest)(nil),                                      // 1145: forge.PatchExpectedMachinesRequest
+	(*MachineValidationAttemptLogChunk)(nil),                                  // 1146: forge.MachineValidationAttemptLogChunk
+	(*MachineValidationAttemptLogAppendRequest)(nil),                          // 1147: forge.MachineValidationAttemptLogAppendRequest
+	(*MachineValidationAttemptLogAppendResponse)(nil),                         // 1148: forge.MachineValidationAttemptLogAppendResponse
+	(*MachineValidationAttemptLogGetRequest)(nil),                             // 1149: forge.MachineValidationAttemptLogGetRequest
+	(*MachineValidationAttemptLogList)(nil),                                   // 1150: forge.MachineValidationAttemptLogList
+	(*IpAddress)(nil),                                                         // 1151: forge.IpAddress
+	(*SwitchNvosPortInfo)(nil),                                                // 1152: forge.SwitchNvosPortInfo
+	(*NicFirmwareProfile)(nil),                                                // 1153: forge.NicFirmwareProfile
+	(*NicFirmwareProfileConfig)(nil),                                          // 1154: forge.NicFirmwareProfileConfig
+	(*NicFirmwareProfileEntry)(nil),                                           // 1155: forge.NicFirmwareProfileEntry
+	(*NicFirmwareArtifact)(nil),                                               // 1156: forge.NicFirmwareArtifact
+	(*CreateNicFirmwareProfileRequest)(nil),                                   // 1157: forge.CreateNicFirmwareProfileRequest
+	(*NicFirmwareProfileResponse)(nil),                                        // 1158: forge.NicFirmwareProfileResponse
+	(*FindNicFirmwareProfileIdsRequest)(nil),                                  // 1159: forge.FindNicFirmwareProfileIdsRequest
+	(*FindNicFirmwareProfileIdsResponse)(nil),                                 // 1160: forge.FindNicFirmwareProfileIdsResponse
+	(*FindNicFirmwareProfilesByIdsRequest)(nil),                               // 1161: forge.FindNicFirmwareProfilesByIdsRequest
+	(*FindNicFirmwareProfilesByIdsResponse)(nil),                              // 1162: forge.FindNicFirmwareProfilesByIdsResponse
+	(*UpdateNicFirmwareProfileRequest)(nil),                                   // 1163: forge.UpdateNicFirmwareProfileRequest
+	(*DeleteNicFirmwareProfileRequest)(nil),                                   // 1164: forge.DeleteNicFirmwareProfileRequest
+	(*NicFirmwareHardware)(nil),                                               // 1165: forge.NicFirmwareHardware
+	(*NicFirmwareSiteSelection)(nil),                                          // 1166: forge.NicFirmwareSiteSelection
+	(*SetNicFirmwareSiteSelectionRequest)(nil),                                // 1167: forge.SetNicFirmwareSiteSelectionRequest
+	(*NicFirmwareSiteSelectionResponse)(nil),                                  // 1168: forge.NicFirmwareSiteSelectionResponse
+	(*NicFirmwareSiteSelectionSearchFilter)(nil),                              // 1169: forge.NicFirmwareSiteSelectionSearchFilter
+	(*FindNicFirmwareSiteSelectionIdsResponse)(nil),                           // 1170: forge.FindNicFirmwareSiteSelectionIdsResponse
+	(*FindNicFirmwareSiteSelectionsByIdsRequest)(nil),                         // 1171: forge.FindNicFirmwareSiteSelectionsByIdsRequest
+	(*FindNicFirmwareSiteSelectionsByIdsResponse)(nil),                        // 1172: forge.FindNicFirmwareSiteSelectionsByIdsResponse
+	(*NicFirmwareCardSelector)(nil),                                           // 1173: forge.NicFirmwareCardSelector
+	(*NicFirmwareCardSelection)(nil),                                          // 1174: forge.NicFirmwareCardSelection
+	(*NicFirmwareCardSelections)(nil),                                         // 1175: forge.NicFirmwareCardSelections
+	(*SetMachineNicFirmwareConfigRequest)(nil),                                // 1176: forge.SetMachineNicFirmwareConfigRequest
+	(*TenantNicFirmwareConfig)(nil),                                           // 1177: forge.TenantNicFirmwareConfig
+	(*GetTenantNicFirmwareConfigRequest)(nil),                                 // 1178: forge.GetTenantNicFirmwareConfigRequest
+	(*GetTenantNicFirmwareConfigResponse)(nil),                                // 1179: forge.GetTenantNicFirmwareConfigResponse
+	(*SetTenantNicFirmwareConfigRequest)(nil),                                 // 1180: forge.SetTenantNicFirmwareConfigRequest
+	(*SetTenantNicFirmwareConfigResponse)(nil),                                // 1181: forge.SetTenantNicFirmwareConfigResponse
+	(*GetDesiredNicFirmwareRequest)(nil),                                      // 1182: forge.GetDesiredNicFirmwareRequest
+	(*NicFirmwareResolution)(nil),                                             // 1183: forge.NicFirmwareResolution
+	(*NicFirmwareDeviceTarget)(nil),                                           // 1184: forge.NicFirmwareDeviceTarget
+	(*GetDesiredNicFirmwareResponse)(nil),                                     // 1185: forge.GetDesiredNicFirmwareResponse
+	(*ListMachineAttestationStatusesRequest)(nil),                             // 1186: forge.ListMachineAttestationStatusesRequest
+	(*SpdmMachineAttestationFleetRequest)(nil),                                // 1187: forge.SpdmMachineAttestationFleetRequest
+	(*SpdmMachineAttestationMachineRequest)(nil),                              // 1188: forge.SpdmMachineAttestationMachineRequest
+	(*SpdmMachineAttestationStatus)(nil),                                      // 1189: forge.SpdmMachineAttestationStatus
+	(*ListMachineAttestationStatusesResponse)(nil),                            // 1190: forge.ListMachineAttestationStatusesResponse
+	(*NvLinkDomain)(nil),                                                      // 1191: forge.NvLinkDomain
+	(*NvLinkDomainStatus)(nil),                                                // 1192: forge.NvLinkDomainStatus
+	(*NvLinkDomainMember)(nil),                                                // 1193: forge.NvLinkDomainMember
+	(*CreateNvLinkDomainRequest)(nil),                                         // 1194: forge.CreateNvLinkDomainRequest
+	(*NvLinkDomainRequest)(nil),                                               // 1195: forge.NvLinkDomainRequest
+	(*NvLinkDomainSearchFilter)(nil),                                          // 1196: forge.NvLinkDomainSearchFilter
+	(*NvLinkDomainIdList)(nil),                                                // 1197: forge.NvLinkDomainIdList
+	(*NvLinkDomainsByIdsRequest)(nil),                                         // 1198: forge.NvLinkDomainsByIdsRequest
+	(*NvLinkDomainList)(nil),                                                  // 1199: forge.NvLinkDomainList
+	(*DhcpOptions)(nil),                                                       // 1200: forge.DhcpOptions
+	(*DhcpOptionsV4)(nil),                                                     // 1201: forge.DhcpOptionsV4
+	(*DhcpOptionsV6)(nil),                                                     // 1202: forge.DhcpOptionsV6
+	(*DhcpOptionSet)(nil),                                                     // 1203: forge.DhcpOptionSet
+	(*CreateDhcpOptionSetRequest)(nil),                                        // 1204: forge.CreateDhcpOptionSetRequest
+	(*CreateDhcpOptionSetResponse)(nil),                                       // 1205: forge.CreateDhcpOptionSetResponse
+	(*FindDhcpOptionSetIdsRequest)(nil),                                       // 1206: forge.FindDhcpOptionSetIdsRequest
+	(*FindDhcpOptionSetIdsResponse)(nil),                                      // 1207: forge.FindDhcpOptionSetIdsResponse
+	(*FindDhcpOptionSetsByIdsRequest)(nil),                                    // 1208: forge.FindDhcpOptionSetsByIdsRequest
+	(*FindDhcpOptionSetsByIdsResponse)(nil),                                   // 1209: forge.FindDhcpOptionSetsByIdsResponse
+	(*UpdateDhcpOptionSetRequest)(nil),                                        // 1210: forge.UpdateDhcpOptionSetRequest
+	(*UpdateDhcpOptionSetResponse)(nil),                                       // 1211: forge.UpdateDhcpOptionSetResponse
+	(*DeleteDhcpOptionSetRequest)(nil),                                        // 1212: forge.DeleteDhcpOptionSetRequest
+	(*DeleteDhcpOptionSetResponse)(nil),                                       // 1213: forge.DeleteDhcpOptionSetResponse
+	(*InspectResourcePoolsRequest)(nil),                                       // 1214: forge.InspectResourcePoolsRequest
+	(*InspectResourcePoolsResponse)(nil),                                      // 1215: forge.InspectResourcePoolsResponse
+	(*ResourcePoolInspection)(nil),                                            // 1216: forge.ResourcePoolInspection
+	(*ResourcePoolStats)(nil),                                                 // 1217: forge.ResourcePoolStats
+	(*MachineSpxMultiplaneRequest)(nil),                                       // 1218: forge.MachineSpxMultiplaneRequest
+	(*MachineSpxMultiplaneMaintenanceUpdateRequest)(nil),                      // 1219: forge.MachineSpxMultiplaneMaintenanceUpdateRequest
+	(*SpxMultiplaneRange)(nil),                                                // 1220: forge.SpxMultiplaneRange
+	(*MachineSpxMultiplane)(nil),                                              // 1221: forge.MachineSpxMultiplane
+	(*MachineSpxMultiplaneInterface)(nil),                                     // 1222: forge.MachineSpxMultiplaneInterface
+	(*MachineSpxMultiplaneDpuStatus)(nil),                                     // 1223: forge.MachineSpxMultiplaneDpuStatus
+	(*ReplaceSkuComponentsRequest)(nil),                                       // 1224: forge.ReplaceSkuComponentsRequest
+	(*MachineUpdatePolicy)(nil),                                               // 1225: forge.MachineUpdatePolicy
+	(*HostStatesByIdsRequest)(nil),                                            // 1226: forge.HostStatesByIdsRequest
+	(*HostStateList)(nil),                                                     // 1227: forge.HostStateList
+	(*HostState)(nil),                                                         // 1228: forge.HostState
+	(*HostAllocation)(nil),                                                    // 1229: forge.HostAllocation
+	(*HostExploredFirmware)(nil),                                              // 1230: forge.HostExploredFirmware
+	(*HostUpdateEligibility)(nil),                                             // 1231: forge.HostUpdateEligibility
+	(*HostFirmwareInventory)(nil),                                             // 1232: forge.HostFirmwareInventory
+	(*HostFirmwareComponentInventory)(nil),                                    // 1233: forge.HostFirmwareComponentInventory
+	(*HostFirmwareInventoryEntry)(nil),                                        // 1234: forge.HostFirmwareInventoryEntry
+	(*RoutingProfileSearchFilter)(nil),                                        // 1235: forge.RoutingProfileSearchFilter
+	(*RoutingProfileNameList)(nil),                                            // 1236: forge.RoutingProfileNameList
+	(*RoutingProfilesByNamesRequest)(nil),                                     // 1237: forge.RoutingProfilesByNamesRequest
+	(*NamedRoutingProfile)(nil),                                               // 1238: forge.NamedRoutingProfile
+	(*NamedRoutingProfileConfig)(nil),                                         // 1239: forge.NamedRoutingProfileConfig
+	(*NamedRoutingProfileList)(nil),                                           // 1240: forge.NamedRoutingProfileList
+	(*ComponentCredentialOverrides)(nil),                                      // 1241: forge.ComponentCredentialOverrides
+	(*GetRmsJobStatusRequest)(nil),                                            // 1242: forge.GetRmsJobStatusRequest
+	(*GetRmsJobStatusResponse)(nil),                                           // 1243: forge.GetRmsJobStatusResponse
+	(*RmsJobStatus)(nil),                                                      // 1244: forge.RmsJobStatus
+	(*AddNetworkSegmentPrefixRequest)(nil),                                    // 1245: forge.AddNetworkSegmentPrefixRequest
+	(*MachineStatesByIdsRequest)(nil),                                         // 1246: forge.MachineStatesByIdsRequest
+	(*MachineStateSummary)(nil),                                               // 1247: forge.MachineStateSummary
+	(*MachineStateList)(nil),                                                  // 1248: forge.MachineStateList
+	(*PowerShelfRackReprovisioningSkip)(nil),                                  // 1249: forge.PowerShelfRackReprovisioningSkip
+	(*GetComponentFirmwareDetailsRequest)(nil),                                // 1250: forge.GetComponentFirmwareDetailsRequest
+	(*GetComponentFirmwareDetailsResponse)(nil),                               // 1251: forge.GetComponentFirmwareDetailsResponse
+	(*ComponentFirmwareDetails)(nil),                                          // 1252: forge.ComponentFirmwareDetails
+	(*ComponentFirmwareError)(nil),                                            // 1253: forge.ComponentFirmwareError
+	(*ComponentFirmwareInstalled)(nil),                                        // 1254: forge.ComponentFirmwareInstalled
+	(*ComponentFirmwareInventory)(nil),                                        // 1255: forge.ComponentFirmwareInventory
+	(*ComponentFirmwareInventoryEntry)(nil),                                   // 1256: forge.ComponentFirmwareInventoryEntry
+	(*ComponentFirmwareInstalledComponent)(nil),                               // 1257: forge.ComponentFirmwareInstalledComponent
+	(*ComponentFirmwareExpected)(nil),                                         // 1258: forge.ComponentFirmwareExpected
+	(*ComponentHostFirmwareExpectations)(nil),                                 // 1259: forge.ComponentHostFirmwareExpectations
+	(*ComponentHostFirmwareExpectation)(nil),                                  // 1260: forge.ComponentHostFirmwareExpectation
+	(*ComponentFirmwareComparisons)(nil),                                      // 1261: forge.ComponentFirmwareComparisons
+	(*ComponentFirmwareComparison)(nil),                                       // 1262: forge.ComponentFirmwareComparison
+	(*ComponentFirmwareActions)(nil),                                          // 1263: forge.ComponentFirmwareActions
+	(*ComponentStoredFirmwareActions)(nil),                                    // 1264: forge.ComponentStoredFirmwareActions
+	(*ComponentFirmwareWorkTarget)(nil),                                       // 1265: forge.ComponentFirmwareWorkTarget
+	(*ComponentHostFirmwareTarget)(nil),                                       // 1266: forge.ComponentHostFirmwareTarget
+	(*ComponentFirmwareObjectTarget)(nil),                                     // 1267: forge.ComponentFirmwareObjectTarget
+	(*ComponentNvosFirmwareTarget)(nil),                                       // 1268: forge.ComponentNvosFirmwareTarget
+	(*ComponentCurrentFirmwareWork)(nil),                                      // 1269: forge.ComponentCurrentFirmwareWork
+	(*ComponentFirmwareRequest)(nil),                                          // 1270: forge.ComponentFirmwareRequest
+	(*ComponentFirmwareBackendWork)(nil),                                      // 1271: forge.ComponentFirmwareBackendWork
+	(*ComponentFirmwareActiveJob)(nil),                                        // 1272: forge.ComponentFirmwareActiveJob
+	(*ComponentFirmwareUnresolvedReference)(nil),                              // 1273: forge.ComponentFirmwareUnresolvedReference
+	(*ComponentFirmwareLocalStage)(nil),                                       // 1274: forge.ComponentFirmwareLocalStage
+	(*CancelVpcCreationRequest)(nil),                                          // 1275: forge.CancelVpcCreationRequest
+	(*CancelVpcCreationResponse)(nil),                                         // 1276: forge.CancelVpcCreationResponse
+	(*NicFirmwareDispatchStatus)(nil),                                         // 1277: forge.NicFirmwareDispatchStatus
+	nil,                                                                       // 1278: forge.RuntimeConfig.DpuNicFirmwareUpdateVersionEntry
+	(*DNSMessage_DNSQuestion)(nil),                                            // 1279: forge.DNSMessage.DNSQuestion
+	(*DNSMessage_DNSResponse)(nil),                                            // 1280: forge.DNSMessage.DNSResponse
+	(*DNSMessage_DNSResponse_DNSRR)(nil),                                      // 1281: forge.DNSMessage.DNSResponse.DNSRR
+	nil,                                                                       // 1282: forge.FabricManagerConfig.ConfigMapEntry
+	nil,                                                                       // 1283: forge.StateHistories.HistoriesEntry
+	nil,                                                                       // 1284: forge.MachineStateHistories.HistoriesEntry
+	nil,                                                                       // 1285: forge.HealthHistories.HistoriesEntry
+	(*MachineCredentialsUpdateRequest_Credentials)(nil),                       // 1286: forge.MachineCredentialsUpdateRequest.Credentials
+	(*ForgeAgentControlResponse_ForgeAgentControlExtraInfo)(nil),              // 1287: forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo
+	(*ForgeAgentControlResponse_Noop)(nil),                                    // 1288: forge.ForgeAgentControlResponse.Noop
+	(*ForgeAgentControlResponse_Reset)(nil),                                   // 1289: forge.ForgeAgentControlResponse.Reset
+	(*ForgeAgentControlResponse_Discovery)(nil),                               // 1290: forge.ForgeAgentControlResponse.Discovery
+	(*ForgeAgentControlResponse_Rebuild)(nil),                                 // 1291: forge.ForgeAgentControlResponse.Rebuild
+	(*ForgeAgentControlResponse_Retry)(nil),                                   // 1292: forge.ForgeAgentControlResponse.Retry
+	(*ForgeAgentControlResponse_Measure)(nil),                                 // 1293: forge.ForgeAgentControlResponse.Measure
+	(*ForgeAgentControlResponse_LogError)(nil),                                // 1294: forge.ForgeAgentControlResponse.LogError
+	(*ForgeAgentControlResponse_MachineValidation)(nil),                       // 1295: forge.ForgeAgentControlResponse.MachineValidation
+	(*ForgeAgentControlResponse_MachineValidationFilter)(nil),                 // 1296: forge.ForgeAgentControlResponse.MachineValidationFilter
+	(*ForgeAgentControlResponse_MlxAction)(nil),                               // 1297: forge.ForgeAgentControlResponse.MlxAction
+	(*ForgeAgentControlResponse_MlxDeviceAction)(nil),                         // 1298: forge.ForgeAgentControlResponse.MlxDeviceAction
+	(*ForgeAgentControlResponse_MlxDeviceNoop)(nil),                           // 1299: forge.ForgeAgentControlResponse.MlxDeviceNoop
+	(*ForgeAgentControlResponse_MlxDeviceLock)(nil),                           // 1300: forge.ForgeAgentControlResponse.MlxDeviceLock
+	(*ForgeAgentControlResponse_MlxDeviceUnlock)(nil),                         // 1301: forge.ForgeAgentControlResponse.MlxDeviceUnlock
+	(*ForgeAgentControlResponse_MlxDeviceLockStatus)(nil),                     // 1302: forge.ForgeAgentControlResponse.MlxDeviceLockStatus
+	(*ForgeAgentControlResponse_MlxDeviceApplyProfile)(nil),                   // 1303: forge.ForgeAgentControlResponse.MlxDeviceApplyProfile
+	(*ForgeAgentControlResponse_MlxDeviceApplyFirmware)(nil),                  // 1304: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmware
+	(*ForgeAgentControlResponse_MlxDeviceApplyFirmwareOperation)(nil),         // 1305: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmwareOperation
+	(*ForgeAgentControlResponse_MlxDeviceUpdateFirmware)(nil),                 // 1306: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware
+	(*ForgeAgentControlResponse_MlxDeviceObserveFirmwareUpdate)(nil),          // 1307: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate
+	(*ForgeAgentControlResponse_MlxDeviceLockdown)(nil),                       // 1308: forge.ForgeAgentControlResponse.MlxDeviceLockdown
+	(*ForgeAgentControlResponse_MlxDeviceInfoReport)(nil),                     // 1309: forge.ForgeAgentControlResponse.MlxDeviceInfoReport
+	(*ForgeAgentControlResponse_FirmwareUpgrade)(nil),                         // 1310: forge.ForgeAgentControlResponse.FirmwareUpgrade
+	(*ForgeAgentControlResponse_ForgeAgentControlExtraInfo_KeyValuePair)(nil), // 1311: forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo.KeyValuePair
+	(*MachineCleanupInfo_CleanupStepResult)(nil),                              // 1312: forge.MachineCleanupInfo.CleanupStepResult
+	(*DpuReprovisioningListResponse_DpuReprovisioningListItem)(nil),           // 1313: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem
+	(*HostReprovisioningListResponse_HostReprovisioningListItem)(nil),         // 1314: forge.HostReprovisioningListResponse.HostReprovisioningListItem
+	(*MachineValidationTestUpdateRequest_Payload)(nil),                        // 1315: forge.MachineValidationTestUpdateRequest.Payload
+	nil,                               // 1316: forge.RedfishBrowseResponse.HeadersEntry
+	nil,                               // 1317: forge.RedfishActionResult.HeadersEntry
+	nil,                               // 1318: forge.UfmBrowseResponse.HeadersEntry
+	nil,                               // 1319: forge.DesiredFirmwareVersionEntry.ComponentVersionsEntry
+	nil,                               // 1320: forge.NmxcBrowseResponse.HeadersEntry
+	(*DPFStateResponse_DPFState)(nil), // 1321: forge.DPFStateResponse.DPFState
+	(*GetMachineBootInterfacesResponse_Reconciliation)(nil),       // 1322: forge.GetMachineBootInterfacesResponse.Reconciliation
+	(*ManagedHostResetListResponse_ManagedHostResetListItem)(nil), // 1323: forge.ManagedHostResetListResponse.ManagedHostResetListItem
+	(*NicFirmwareDispatchStatus_MlxAdmin)(nil),                    // 1324: forge.NicFirmwareDispatchStatus.MlxAdmin
+	(*NicFirmwareDispatchStatus_InstanceReboot)(nil),              // 1325: forge.NicFirmwareDispatchStatus.InstanceReboot
+	(*UUID)(nil),                                         // 1326: common.UUID
+	(*MachineId)(nil),                                    // 1327: common.MachineId
+	(*timestamppb.Timestamp)(nil),                        // 1328: google.protobuf.Timestamp
+	(*StringList)(nil),                                   // 1329: common.StringList
+	(*VpcId)(nil),                                        // 1330: common.VpcId
+	(*RouteTarget)(nil),                                  // 1331: common.RouteTarget
+	(*RouteTargets)(nil),                                 // 1332: common.RouteTargets
+	(*NVLinkLogicalPartitionId)(nil),                     // 1333: common.NVLinkLogicalPartitionId
+	(*VpcPrefixId)(nil),                                  // 1334: common.VpcPrefixId
+	(*SitePrefixId)(nil),                                 // 1335: common.SitePrefixId
+	(*VpcPeeringId)(nil),                                 // 1336: common.VpcPeeringId
+	(*IBPartitionId)(nil),                                // 1337: common.IBPartitionId
+	(*HealthReport)(nil),                                 // 1338: health.HealthReport
+	(*PowerShelfId)(nil),                                 // 1339: common.PowerShelfId
+	(*RackId)(nil),                                       // 1340: common.RackId
+	(*NVLinkDomainId)(nil),                               // 1341: common.NVLinkDomainId
+	(*SwitchId)(nil),                                     // 1342: common.SwitchId
+	(*RackGroupId)(nil),                                  // 1343: common.RackGroupId
+	(*RackProfileId)(nil),                                // 1344: common.RackProfileId
+	(*DomainId)(nil),                                     // 1345: common.DomainId
+	(*NetworkSegmentId)(nil),                             // 1346: common.NetworkSegmentId
+	(*NetworkPrefixId)(nil),                              // 1347: common.NetworkPrefixId
+	(*InstanceId)(nil),                                   // 1348: common.InstanceId
+	(*ExternalValidationRequestId)(nil),                  // 1349: common.ExternalValidationRequestId
+	(*IpxeTemplateId)(nil),                               // 1350: common.IpxeTemplateId
+	(*OperatingSystemId)(nil),                            // 1351: common.OperatingSystemId
+	(*DhcpOptionSetId)(nil),                              // 1352: common.DhcpOptionSetId
+	(*SpxPartitionId)(nil),                               // 1353: common.SpxPartitionId
+	(*MachineInterfaceId)(nil),                           // 1354: common.MachineInterfaceId
+	(*DiscoveryInfo)(nil),                                // 1355: machine_discovery.DiscoveryInfo
+	(*LldpSwitchData)(nil),                               // 1356: machine_discovery.LldpSwitchData
+	(*durationpb.Duration)(nil),                          // 1357: google.protobuf.Duration
+	(*Gpu)(nil),                                          // 1358: machine_discovery.Gpu
+	(*DeviceId)(nil),                                     // 1359: common.DeviceId
+	(*MachineValidationId)(nil),                          // 1360: common.MachineValidationId
+	(*Uint32List)(nil),                                   // 1361: common.Uint32List
+	(*DpaInterfaceId)(nil),                               // 1362: common.DpaInterfaceId
+	(*ComputeAllocationId)(nil),                          // 1363: common.ComputeAllocationId
+	(*RackHardwareType)(nil),                             // 1364: common.RackHardwareType
+	(*NVLinkPartitionId)(nil),                            // 1365: common.NVLinkPartitionId
+	(*RemediationId)(nil),                                // 1366: common.RemediationId
+	(*MlxDeviceLockdownResponse)(nil),                    // 1367: mlx_device.MlxDeviceLockdownResponse
+	(*MlxDeviceProfileSyncResponse)(nil),                 // 1368: mlx_device.MlxDeviceProfileSyncResponse
+	(*MlxDeviceProfileCompareResponse)(nil),              // 1369: mlx_device.MlxDeviceProfileCompareResponse
+	(*MlxDeviceInfoDeviceResponse)(nil),                  // 1370: mlx_device.MlxDeviceInfoDeviceResponse
+	(*MlxDeviceInfoReportResponse)(nil),                  // 1371: mlx_device.MlxDeviceInfoReportResponse
+	(*MlxDeviceRegistryListResponse)(nil),                // 1372: mlx_device.MlxDeviceRegistryListResponse
+	(*MlxDeviceRegistryShowResponse)(nil),                // 1373: mlx_device.MlxDeviceRegistryShowResponse
+	(*MlxDeviceConfigQueryResponse)(nil),                 // 1374: mlx_device.MlxDeviceConfigQueryResponse
+	(*MlxDeviceConfigSetResponse)(nil),                   // 1375: mlx_device.MlxDeviceConfigSetResponse
+	(*MlxDeviceConfigSyncResponse)(nil),                  // 1376: mlx_device.MlxDeviceConfigSyncResponse
+	(*MlxDeviceConfigCompareResponse)(nil),               // 1377: mlx_device.MlxDeviceConfigCompareResponse
+	(*MlxDeviceLockdownLockRequest)(nil),                 // 1378: mlx_device.MlxDeviceLockdownLockRequest
+	(*MlxDeviceLockdownUnlockRequest)(nil),               // 1379: mlx_device.MlxDeviceLockdownUnlockRequest
+	(*MlxDeviceLockdownStatusRequest)(nil),               // 1380: mlx_device.MlxDeviceLockdownStatusRequest
+	(*MlxDeviceProfileSyncRequest)(nil),                  // 1381: mlx_device.MlxDeviceProfileSyncRequest
+	(*MlxDeviceProfileCompareRequest)(nil),               // 1382: mlx_device.MlxDeviceProfileCompareRequest
+	(*MlxDeviceInfoDeviceRequest)(nil),                   // 1383: mlx_device.MlxDeviceInfoDeviceRequest
+	(*MlxDeviceInfoReportRequest)(nil),                   // 1384: mlx_device.MlxDeviceInfoReportRequest
+	(*MlxDeviceRegistryListRequest)(nil),                 // 1385: mlx_device.MlxDeviceRegistryListRequest
+	(*MlxDeviceRegistryShowRequest)(nil),                 // 1386: mlx_device.MlxDeviceRegistryShowRequest
+	(*MlxDeviceConfigQueryRequest)(nil),                  // 1387: mlx_device.MlxDeviceConfigQueryRequest
+	(*MlxDeviceConfigSetRequest)(nil),                    // 1388: mlx_device.MlxDeviceConfigSetRequest
+	(*MlxDeviceConfigSyncRequest)(nil),                   // 1389: mlx_device.MlxDeviceConfigSyncRequest
+	(*MlxDeviceConfigCompareRequest)(nil),                // 1390: mlx_device.MlxDeviceConfigCompareRequest
+	(*Domain)(nil),                                       // 1391: dns.Domain
+	(*MachineIdList)(nil),                                // 1392: common.MachineIdList
+	(*EndpointExplorationReport)(nil),                    // 1393: site_explorer.EndpointExplorationReport
+	(SystemPowerControl)(0),                              // 1394: common.SystemPowerControl
+	(*fieldmaskpb.FieldMask)(nil),                        // 1395: google.protobuf.FieldMask
+	(*FirmwareSpec)(nil),                                 // 1396: mlx_device.FirmwareSpec
+	(*emptypb.Empty)(nil),                                // 1397: google.protobuf.Empty
+	(*MlxDeviceIdentity)(nil),                            // 1398: mlx_device.MlxDeviceIdentity
+	(*HealthProbeAlert)(nil),                             // 1399: health.HealthProbeAlert
+	(*SerializableMlxConfigProfile)(nil),                 // 1400: mlx_device.SerializableMlxConfigProfile
+	(*FirmwareFlasherProfile)(nil),                       // 1401: mlx_device.FirmwareFlasherProfile
+	(*FirmwareArtifactDigests)(nil),                      // 1402: mlx_device.FirmwareArtifactDigests
+	(*MlxDeviceSelector)(nil),                            // 1403: mlx_device.MlxDeviceSelector
+	(FirmwareDeliveryMode)(0),                            // 1404: mlx_device.FirmwareDeliveryMode
+	(*ScoutFirmwareUpgradeTask)(nil),                     // 1405: scout_firmware_upgrade.ScoutFirmwareUpgradeTask
+	(*StreamConsoleLogsRequest)(nil),                     // 1406: console_log.StreamConsoleLogsRequest
+	(*CreateDomainRequest)(nil),                          // 1407: dns.CreateDomainRequest
+	(*UpdateDomainRequest)(nil),                          // 1408: dns.UpdateDomainRequest
+	(*DomainDeletionRequest)(nil),                        // 1409: dns.DomainDeletionRequest
+	(*DomainSearchQuery)(nil),                            // 1410: dns.DomainSearchQuery
+	(*DnsResourceRecordLookupRequest)(nil),               // 1411: dns.DnsResourceRecordLookupRequest
+	(*GetAllDomainsRequest)(nil),                         // 1412: dns.GetAllDomainsRequest
+	(*DomainMetadataRequest)(nil),                        // 1413: dns.DomainMetadataRequest
+	(*ExploredEndpointSearchFilter)(nil),                 // 1414: site_explorer.ExploredEndpointSearchFilter
+	(*ExploredEndpointsByIdsRequest)(nil),                // 1415: site_explorer.ExploredEndpointsByIdsRequest
+	(*ExploredManagedHostSearchFilter)(nil),              // 1416: site_explorer.ExploredManagedHostSearchFilter
+	(*ExploredManagedHostsByIdsRequest)(nil),             // 1417: site_explorer.ExploredManagedHostsByIdsRequest
+	(*ExploredMlxDeviceHostSearchFilter)(nil),            // 1418: site_explorer.ExploredMlxDeviceHostSearchFilter
+	(*ExploredMlxDevicesByIdsRequest)(nil),               // 1419: site_explorer.ExploredMlxDevicesByIdsRequest
+	(*CreateMeasurementBundleRequest)(nil),               // 1420: measured_boot.CreateMeasurementBundleRequest
+	(*DeleteMeasurementBundleRequest)(nil),               // 1421: measured_boot.DeleteMeasurementBundleRequest
+	(*RenameMeasurementBundleRequest)(nil),               // 1422: measured_boot.RenameMeasurementBundleRequest
+	(*UpdateMeasurementBundleRequest)(nil),               // 1423: measured_boot.UpdateMeasurementBundleRequest
+	(*ShowMeasurementBundleRequest)(nil),                 // 1424: measured_boot.ShowMeasurementBundleRequest
+	(*ShowMeasurementBundlesRequest)(nil),                // 1425: measured_boot.ShowMeasurementBundlesRequest
+	(*ListMeasurementBundlesRequest)(nil),                // 1426: measured_boot.ListMeasurementBundlesRequest
+	(*ListMeasurementBundleMachinesRequest)(nil),         // 1427: measured_boot.ListMeasurementBundleMachinesRequest
+	(*FindClosestBundleMatchRequest)(nil),                // 1428: measured_boot.FindClosestBundleMatchRequest
+	(*DeleteMeasurementJournalRequest)(nil),              // 1429: measured_boot.DeleteMeasurementJournalRequest
+	(*ShowMeasurementJournalRequest)(nil),                // 1430: measured_boot.ShowMeasurementJournalRequest
+	(*ShowMeasurementJournalsRequest)(nil),               // 1431: measured_boot.ShowMeasurementJournalsRequest
+	(*ListMeasurementJournalRequest)(nil),                // 1432: measured_boot.ListMeasurementJournalRequest
+	(*AttestCandidateMachineRequest)(nil),                // 1433: measured_boot.AttestCandidateMachineRequest
+	(*ShowCandidateMachineRequest)(nil),                  // 1434: measured_boot.ShowCandidateMachineRequest
+	(*ShowCandidateMachinesRequest)(nil),                 // 1435: measured_boot.ShowCandidateMachinesRequest
+	(*ListCandidateMachinesRequest)(nil),                 // 1436: measured_boot.ListCandidateMachinesRequest
+	(*CreateMeasurementSystemProfileRequest)(nil),        // 1437: measured_boot.CreateMeasurementSystemProfileRequest
+	(*DeleteMeasurementSystemProfileRequest)(nil),        // 1438: measured_boot.DeleteMeasurementSystemProfileRequest
+	(*RenameMeasurementSystemProfileRequest)(nil),        // 1439: measured_boot.RenameMeasurementSystemProfileRequest
+	(*ShowMeasurementSystemProfileRequest)(nil),          // 1440: measured_boot.ShowMeasurementSystemProfileRequest
+	(*ShowMeasurementSystemProfilesRequest)(nil),         // 1441: measured_boot.ShowMeasurementSystemProfilesRequest
+	(*ListMeasurementSystemProfilesRequest)(nil),         // 1442: measured_boot.ListMeasurementSystemProfilesRequest
+	(*ListMeasurementSystemProfileBundlesRequest)(nil),   // 1443: measured_boot.ListMeasurementSystemProfileBundlesRequest
+	(*ListMeasurementSystemProfileMachinesRequest)(nil),  // 1444: measured_boot.ListMeasurementSystemProfileMachinesRequest
+	(*CreateMeasurementReportRequest)(nil),               // 1445: measured_boot.CreateMeasurementReportRequest
+	(*DeleteMeasurementReportRequest)(nil),               // 1446: measured_boot.DeleteMeasurementReportRequest
+	(*PromoteMeasurementReportRequest)(nil),              // 1447: measured_boot.PromoteMeasurementReportRequest
+	(*RevokeMeasurementReportRequest)(nil),               // 1448: measured_boot.RevokeMeasurementReportRequest
+	(*ShowMeasurementReportForIdRequest)(nil),            // 1449: measured_boot.ShowMeasurementReportForIdRequest
+	(*ShowMeasurementReportsForMachineRequest)(nil),      // 1450: measured_boot.ShowMeasurementReportsForMachineRequest
+	(*ShowMeasurementReportsRequest)(nil),                // 1451: measured_boot.ShowMeasurementReportsRequest
+	(*ListMeasurementReportRequest)(nil),                 // 1452: measured_boot.ListMeasurementReportRequest
+	(*MatchMeasurementReportRequest)(nil),                // 1453: measured_boot.MatchMeasurementReportRequest
+	(*ImportSiteMeasurementsRequest)(nil),                // 1454: measured_boot.ImportSiteMeasurementsRequest
+	(*ExportSiteMeasurementsRequest)(nil),                // 1455: measured_boot.ExportSiteMeasurementsRequest
+	(*AddMeasurementTrustedMachineRequest)(nil),          // 1456: measured_boot.AddMeasurementTrustedMachineRequest
+	(*RemoveMeasurementTrustedMachineRequest)(nil),       // 1457: measured_boot.RemoveMeasurementTrustedMachineRequest
+	(*AddMeasurementTrustedProfileRequest)(nil),          // 1458: measured_boot.AddMeasurementTrustedProfileRequest
+	(*RemoveMeasurementTrustedProfileRequest)(nil),       // 1459: measured_boot.RemoveMeasurementTrustedProfileRequest
+	(*ListMeasurementTrustedMachinesRequest)(nil),        // 1460: measured_boot.ListMeasurementTrustedMachinesRequest
+	(*ListMeasurementTrustedProfilesRequest)(nil),        // 1461: measured_boot.ListMeasurementTrustedProfilesRequest
+	(*ListAttestationSummaryRequest)(nil),                // 1462: measured_boot.ListAttestationSummaryRequest
+	(*PublishMlxDeviceReportRequest)(nil),                // 1463: mlx_device.PublishMlxDeviceReportRequest
+	(*PublishMlxObservationReportRequest)(nil),           // 1464: mlx_device.PublishMlxObservationReportRequest
+	(*MlxAdminProfileSyncRequest)(nil),                   // 1465: mlx_device.MlxAdminProfileSyncRequest
+	(*MlxAdminProfileShowRequest)(nil),                   // 1466: mlx_device.MlxAdminProfileShowRequest
+	(*MlxAdminProfileCompareRequest)(nil),                // 1467: mlx_device.MlxAdminProfileCompareRequest
+	(*MlxAdminProfileListRequest)(nil),                   // 1468: mlx_device.MlxAdminProfileListRequest
+	(*MlxAdminLockdownLockRequest)(nil),                  // 1469: mlx_device.MlxAdminLockdownLockRequest
+	(*MlxAdminLockdownUnlockRequest)(nil),                // 1470: mlx_device.MlxAdminLockdownUnlockRequest
+	(*MlxAdminLockdownStatusRequest)(nil),                // 1471: mlx_device.MlxAdminLockdownStatusRequest
+	(*MlxAdminDeviceInfoRequest)(nil),                    // 1472: mlx_device.MlxAdminDeviceInfoRequest
+	(*MlxAdminDeviceReportRequest)(nil),                  // 1473: mlx_device.MlxAdminDeviceReportRequest
+	(*MlxAdminDeviceIdentitiesRequest)(nil),              // 1474: mlx_device.MlxAdminDeviceIdentitiesRequest
+	(*MlxAdminRegistryListRequest)(nil),                  // 1475: mlx_device.MlxAdminRegistryListRequest
+	(*MlxAdminRegistryShowRequest)(nil),                  // 1476: mlx_device.MlxAdminRegistryShowRequest
+	(*MlxAdminConfigQueryRequest)(nil),                   // 1477: mlx_device.MlxAdminConfigQueryRequest
+	(*MlxAdminConfigSetRequest)(nil),                     // 1478: mlx_device.MlxAdminConfigSetRequest
+	(*MlxAdminConfigSyncRequest)(nil),                    // 1479: mlx_device.MlxAdminConfigSyncRequest
+	(*MlxAdminConfigCompareRequest)(nil),                 // 1480: mlx_device.MlxAdminConfigCompareRequest
+	(*ExternalValidationHoldSearchFilter)(nil),           // 1481: forge.ExternalValidationHoldSearchFilter
+	(*ExternalValidationHoldsByIdsRequest)(nil),          // 1482: forge.ExternalValidationHoldsByIdsRequest
+	(*StartExternalValidationRequest)(nil),               // 1483: forge.StartExternalValidationRequest
+	(*CancelExternalValidationRequest)(nil),              // 1484: forge.CancelExternalValidationRequest
+	(*CompleteExternalValidationRequest)(nil),            // 1485: forge.CompleteExternalValidationRequest
+	(*RemoveExternalValidationHoldRequest)(nil),          // 1486: forge.RemoveExternalValidationHoldRequest
+	(*ConsoleLogLine)(nil),                               // 1487: console_log.ConsoleLogLine
+	(*DomainDeletionResult)(nil),                         // 1488: dns.DomainDeletionResult
+	(*DomainList)(nil),                                   // 1489: dns.DomainList
+	(*DnsResourceRecordLookupResponse)(nil),              // 1490: dns.DnsResourceRecordLookupResponse
+	(*GetAllDomainsResponse)(nil),                        // 1491: dns.GetAllDomainsResponse
+	(*DomainMetadataResponse)(nil),                       // 1492: dns.DomainMetadataResponse
+	(*SiteExplorationReport)(nil),                        // 1493: site_explorer.SiteExplorationReport
+	(*SiteExplorerLastRunResponse)(nil),                  // 1494: site_explorer.SiteExplorerLastRunResponse
+	(*ExploredEndpoint)(nil),                             // 1495: site_explorer.ExploredEndpoint
+	(*ExploredEndpointIdList)(nil),                       // 1496: site_explorer.ExploredEndpointIdList
+	(*ExploredEndpointList)(nil),                         // 1497: site_explorer.ExploredEndpointList
+	(*ExploredManagedHostIdList)(nil),                    // 1498: site_explorer.ExploredManagedHostIdList
+	(*ExploredManagedHostList)(nil),                      // 1499: site_explorer.ExploredManagedHostList
+	(*ExploredMlxDeviceHostIdList)(nil),                  // 1500: site_explorer.ExploredMlxDeviceHostIdList
+	(*ExploredMlxDeviceList)(nil),                        // 1501: site_explorer.ExploredMlxDeviceList
+	(*CreateMeasurementBundleResponse)(nil),              // 1502: measured_boot.CreateMeasurementBundleResponse
+	(*DeleteMeasurementBundleResponse)(nil),              // 1503: measured_boot.DeleteMeasurementBundleResponse
+	(*RenameMeasurementBundleResponse)(nil),              // 1504: measured_boot.RenameMeasurementBundleResponse
+	(*UpdateMeasurementBundleResponse)(nil),              // 1505: measured_boot.UpdateMeasurementBundleResponse
+	(*ShowMeasurementBundleResponse)(nil),                // 1506: measured_boot.ShowMeasurementBundleResponse
+	(*ShowMeasurementBundlesResponse)(nil),               // 1507: measured_boot.ShowMeasurementBundlesResponse
+	(*ListMeasurementBundlesResponse)(nil),               // 1508: measured_boot.ListMeasurementBundlesResponse
+	(*ListMeasurementBundleMachinesResponse)(nil),        // 1509: measured_boot.ListMeasurementBundleMachinesResponse
+	(*DeleteMeasurementJournalResponse)(nil),             // 1510: measured_boot.DeleteMeasurementJournalResponse
+	(*ShowMeasurementJournalResponse)(nil),               // 1511: measured_boot.ShowMeasurementJournalResponse
+	(*ShowMeasurementJournalsResponse)(nil),              // 1512: measured_boot.ShowMeasurementJournalsResponse
+	(*ListMeasurementJournalResponse)(nil),               // 1513: measured_boot.ListMeasurementJournalResponse
+	(*AttestCandidateMachineResponse)(nil),               // 1514: measured_boot.AttestCandidateMachineResponse
+	(*ShowCandidateMachineResponse)(nil),                 // 1515: measured_boot.ShowCandidateMachineResponse
+	(*ShowCandidateMachinesResponse)(nil),                // 1516: measured_boot.ShowCandidateMachinesResponse
+	(*ListCandidateMachinesResponse)(nil),                // 1517: measured_boot.ListCandidateMachinesResponse
+	(*CreateMeasurementSystemProfileResponse)(nil),       // 1518: measured_boot.CreateMeasurementSystemProfileResponse
+	(*DeleteMeasurementSystemProfileResponse)(nil),       // 1519: measured_boot.DeleteMeasurementSystemProfileResponse
+	(*RenameMeasurementSystemProfileResponse)(nil),       // 1520: measured_boot.RenameMeasurementSystemProfileResponse
+	(*ShowMeasurementSystemProfileResponse)(nil),         // 1521: measured_boot.ShowMeasurementSystemProfileResponse
+	(*ShowMeasurementSystemProfilesResponse)(nil),        // 1522: measured_boot.ShowMeasurementSystemProfilesResponse
+	(*ListMeasurementSystemProfilesResponse)(nil),        // 1523: measured_boot.ListMeasurementSystemProfilesResponse
+	(*ListMeasurementSystemProfileBundlesResponse)(nil),  // 1524: measured_boot.ListMeasurementSystemProfileBundlesResponse
+	(*ListMeasurementSystemProfileMachinesResponse)(nil), // 1525: measured_boot.ListMeasurementSystemProfileMachinesResponse
+	(*CreateMeasurementReportResponse)(nil),              // 1526: measured_boot.CreateMeasurementReportResponse
+	(*DeleteMeasurementReportResponse)(nil),              // 1527: measured_boot.DeleteMeasurementReportResponse
+	(*PromoteMeasurementReportResponse)(nil),             // 1528: measured_boot.PromoteMeasurementReportResponse
+	(*RevokeMeasurementReportResponse)(nil),              // 1529: measured_boot.RevokeMeasurementReportResponse
+	(*ShowMeasurementReportForIdResponse)(nil),           // 1530: measured_boot.ShowMeasurementReportForIdResponse
+	(*ShowMeasurementReportsForMachineResponse)(nil),     // 1531: measured_boot.ShowMeasurementReportsForMachineResponse
+	(*ShowMeasurementReportsResponse)(nil),               // 1532: measured_boot.ShowMeasurementReportsResponse
+	(*ListMeasurementReportResponse)(nil),                // 1533: measured_boot.ListMeasurementReportResponse
+	(*MatchMeasurementReportResponse)(nil),               // 1534: measured_boot.MatchMeasurementReportResponse
+	(*ImportSiteMeasurementsResponse)(nil),               // 1535: measured_boot.ImportSiteMeasurementsResponse
+	(*ExportSiteMeasurementsResponse)(nil),               // 1536: measured_boot.ExportSiteMeasurementsResponse
+	(*AddMeasurementTrustedMachineResponse)(nil),         // 1537: measured_boot.AddMeasurementTrustedMachineResponse
+	(*RemoveMeasurementTrustedMachineResponse)(nil),      // 1538: measured_boot.RemoveMeasurementTrustedMachineResponse
+	(*AddMeasurementTrustedProfileResponse)(nil),         // 1539: measured_boot.AddMeasurementTrustedProfileResponse
+	(*RemoveMeasurementTrustedProfileResponse)(nil),      // 1540: measured_boot.RemoveMeasurementTrustedProfileResponse
+	(*ListMeasurementTrustedMachinesResponse)(nil),       // 1541: measured_boot.ListMeasurementTrustedMachinesResponse
+	(*ListMeasurementTrustedProfilesResponse)(nil),       // 1542: measured_boot.ListMeasurementTrustedProfilesResponse
+	(*ListAttestationSummaryResponse)(nil),               // 1543: measured_boot.ListAttestationSummaryResponse
+	(*LockdownStatus)(nil),                               // 1544: site_explorer.LockdownStatus
+	(*PublishMlxDeviceReportResponse)(nil),               // 1545: mlx_device.PublishMlxDeviceReportResponse
+	(*PublishMlxObservationReportResponse)(nil),          // 1546: mlx_device.PublishMlxObservationReportResponse
+	(*MlxAdminProfileSyncResponse)(nil),                  // 1547: mlx_device.MlxAdminProfileSyncResponse
+	(*MlxAdminProfileShowResponse)(nil),                  // 1548: mlx_device.MlxAdminProfileShowResponse
+	(*MlxAdminProfileCompareResponse)(nil),               // 1549: mlx_device.MlxAdminProfileCompareResponse
+	(*MlxAdminProfileListResponse)(nil),                  // 1550: mlx_device.MlxAdminProfileListResponse
+	(*MlxAdminLockdownLockResponse)(nil),                 // 1551: mlx_device.MlxAdminLockdownLockResponse
+	(*MlxAdminLockdownUnlockResponse)(nil),               // 1552: mlx_device.MlxAdminLockdownUnlockResponse
+	(*MlxAdminLockdownStatusResponse)(nil),               // 1553: mlx_device.MlxAdminLockdownStatusResponse
+	(*MlxAdminDeviceInfoResponse)(nil),                   // 1554: mlx_device.MlxAdminDeviceInfoResponse
+	(*MlxAdminDeviceReportResponse)(nil),                 // 1555: mlx_device.MlxAdminDeviceReportResponse
+	(*MlxAdminDeviceIdentitiesResponse)(nil),             // 1556: mlx_device.MlxAdminDeviceIdentitiesResponse
+	(*MlxAdminRegistryListResponse)(nil),                 // 1557: mlx_device.MlxAdminRegistryListResponse
+	(*MlxAdminRegistryShowResponse)(nil),                 // 1558: mlx_device.MlxAdminRegistryShowResponse
+	(*MlxAdminConfigQueryResponse)(nil),                  // 1559: mlx_device.MlxAdminConfigQueryResponse
+	(*MlxAdminConfigSetResponse)(nil),                    // 1560: mlx_device.MlxAdminConfigSetResponse
+	(*MlxAdminConfigSyncResponse)(nil),                   // 1561: mlx_device.MlxAdminConfigSyncResponse
+	(*MlxAdminConfigCompareResponse)(nil),                // 1562: mlx_device.MlxAdminConfigCompareResponse
+	(*ExternalValidationHoldIdList)(nil),                 // 1563: forge.ExternalValidationHoldIdList
+	(*ExternalValidationHoldList)(nil),                   // 1564: forge.ExternalValidationHoldList
+	(*StartExternalValidationResponse)(nil),              // 1565: forge.StartExternalValidationResponse
+	(*ExternalValidationAttempt)(nil),                    // 1566: forge.ExternalValidationAttempt
 }
 var file_nico_nico_proto_depIdxs = []int32{
-	448,  // 0: forge.LifecycleStatus.state_reason:type_name -> forge.ControllerStateReason
-	450,  // 1: forge.LifecycleStatus.sla:type_name -> forge.StateSla
+	449,  // 0: forge.LifecycleStatus.state_reason:type_name -> forge.ControllerStateReason
+	451,  // 1: forge.LifecycleStatus.sla:type_name -> forge.StateSla
 	0,    // 2: forge.SpdmAttestationJobStatus.attestation_status:type_name -> forge.SpdmAttestationStatus
-	1325, // 3: forge.SpdmAttestationJobStatus.job_id:type_name -> common.UUID
-	1326, // 4: forge.SpdmAttestationJobStatus.machine_ids:type_name -> common.MachineId
-	1326, // 5: forge.SpdmMachineAttestationTriggerResponse.machine_id:type_name -> common.MachineId
+	1326, // 3: forge.SpdmAttestationJobStatus.job_id:type_name -> common.UUID
+	1327, // 4: forge.SpdmAttestationJobStatus.machine_ids:type_name -> common.MachineId
+	1327, // 5: forge.SpdmMachineAttestationTriggerResponse.machine_id:type_name -> common.MachineId
 	1,    // 6: forge.SpdmMachineAttestationTriggerResponse.outcome:type_name -> forge.SpdmSchedulingOutcome
-	1327, // 7: forge.SpdmMachineAttestationTriggerResponse.started_at:type_name -> google.protobuf.Timestamp
-	1325, // 8: forge.SpdmMachineAttestationTriggerResponse.job_id:type_name -> common.UUID
-	1326, // 9: forge.SpdmAttestationDetails.machine_id:type_name -> common.MachineId
-	1327, // 10: forge.SpdmAttestationDetails.started_at:type_name -> google.protobuf.Timestamp
-	1327, // 11: forge.SpdmAttestationDetails.cancelled_at:type_name -> google.protobuf.Timestamp
-	1327, // 12: forge.SpdmAttestationDetails.completed_at:type_name -> google.protobuf.Timestamp
+	1328, // 7: forge.SpdmMachineAttestationTriggerResponse.started_at:type_name -> google.protobuf.Timestamp
+	1326, // 8: forge.SpdmMachineAttestationTriggerResponse.job_id:type_name -> common.UUID
+	1327, // 9: forge.SpdmAttestationDetails.machine_id:type_name -> common.MachineId
+	1328, // 10: forge.SpdmAttestationDetails.started_at:type_name -> google.protobuf.Timestamp
+	1328, // 11: forge.SpdmAttestationDetails.cancelled_at:type_name -> google.protobuf.Timestamp
+	1328, // 12: forge.SpdmAttestationDetails.completed_at:type_name -> google.protobuf.Timestamp
 	2,    // 13: forge.SpdmAttestationDetails.cancellation_target:type_name -> forge.SpdmCancellationTarget
-	147,  // 14: forge.SpdmGetAttestationResponse.attestations_details:type_name -> forge.SpdmAttestationDetails
-	1326, // 15: forge.SpdmMachineAttestationTriggerRequest.machine_id:type_name -> common.MachineId
+	148,  // 14: forge.SpdmGetAttestationResponse.attestations_details:type_name -> forge.SpdmAttestationDetails
+	1327, // 15: forge.SpdmMachineAttestationTriggerRequest.machine_id:type_name -> common.MachineId
 	3,    // 16: forge.SpdmListAttestationRequest.selector:type_name -> forge.SpdmListAttestationRequestSelector
-	145,  // 17: forge.SpdmListAttestationResponse.statuses:type_name -> forge.SpdmAttestationJobStatus
+	146,  // 17: forge.SpdmListAttestationResponse.statuses:type_name -> forge.SpdmAttestationJobStatus
 	4,    // 18: forge.AttesterSelection.mode:type_name -> forge.AttesterSelectionMode
-	152,  // 19: forge.AttesterSelection.component_ids:type_name -> forge.ComponentIdMatch
-	153,  // 20: forge.AttestationProfile.selection:type_name -> forge.AttesterSelection
-	1327, // 21: forge.AttestationProfile.updated_at:type_name -> google.protobuf.Timestamp
-	153,  // 22: forge.CreateAttestationProfileRequest.selection:type_name -> forge.AttesterSelection
-	153,  // 23: forge.UpdateAttestationProfileRequest.selection:type_name -> forge.AttesterSelection
-	154,  // 24: forge.ListAttestationProfilesResponse.profiles:type_name -> forge.AttestationProfile
+	153,  // 19: forge.AttesterSelection.component_ids:type_name -> forge.ComponentIdMatch
+	154,  // 20: forge.AttestationProfile.selection:type_name -> forge.AttesterSelection
+	1328, // 21: forge.AttestationProfile.updated_at:type_name -> google.protobuf.Timestamp
+	154,  // 22: forge.CreateAttestationProfileRequest.selection:type_name -> forge.AttesterSelection
+	154,  // 23: forge.UpdateAttestationProfileRequest.selection:type_name -> forge.AttesterSelection
+	155,  // 24: forge.ListAttestationProfilesResponse.profiles:type_name -> forge.AttestationProfile
 	5,    // 25: forge.AttestationCoverageEntry.coverage:type_name -> forge.AttestationCoverage
 	4,    // 26: forge.AttestationCoverageEntry.mode:type_name -> forge.AttesterSelectionMode
-	162,  // 27: forge.AttestationCoverageEntry.attester_sets:type_name -> forge.AttesterSet
-	161,  // 28: forge.GetAttestationCoverageResponse.entries:type_name -> forge.AttestationCoverageEntry
+	163,  // 27: forge.AttestationCoverageEntry.attester_sets:type_name -> forge.AttesterSet
+	162,  // 28: forge.GetAttestationCoverageResponse.entries:type_name -> forge.AttestationCoverageEntry
 	4,    // 29: forge.GetAttestationCoverageResponse.any_profile_mode:type_name -> forge.AttesterSelectionMode
-	1327, // 30: forge.TenantIdentitySigningKey.expire_at:type_name -> google.protobuf.Timestamp
-	168,  // 31: forge.SetTenantIdentityConfigRequest.config:type_name -> forge.TenantIdentityConfig
-	168,  // 32: forge.TenantIdentityConfigResponse.config:type_name -> forge.TenantIdentityConfig
-	1327, // 33: forge.TenantIdentityConfigResponse.created_at:type_name -> google.protobuf.Timestamp
-	1327, // 34: forge.TenantIdentityConfigResponse.updated_at:type_name -> google.protobuf.Timestamp
-	167,  // 35: forge.TenantIdentityConfigResponse.signing_keys:type_name -> forge.TenantIdentitySigningKey
-	172,  // 36: forge.TokenDelegationResponse.client_secret_basic:type_name -> forge.ClientSecretBasicResponse
-	1327, // 37: forge.TokenDelegationResponse.created_at:type_name -> google.protobuf.Timestamp
-	1327, // 38: forge.TokenDelegationResponse.updated_at:type_name -> google.protobuf.Timestamp
-	171,  // 39: forge.TokenDelegation.client_secret_basic:type_name -> forge.ClientSecretBasic
-	175,  // 40: forge.TokenDelegationRequest.config:type_name -> forge.TokenDelegation
-	178,  // 41: forge.ReencryptTenantIdentitySecretsResponse.failures:type_name -> forge.ReencryptTenantIdentityFailure
+	1328, // 30: forge.TenantIdentitySigningKey.expire_at:type_name -> google.protobuf.Timestamp
+	169,  // 31: forge.SetTenantIdentityConfigRequest.config:type_name -> forge.TenantIdentityConfig
+	169,  // 32: forge.TenantIdentityConfigResponse.config:type_name -> forge.TenantIdentityConfig
+	1328, // 33: forge.TenantIdentityConfigResponse.created_at:type_name -> google.protobuf.Timestamp
+	1328, // 34: forge.TenantIdentityConfigResponse.updated_at:type_name -> google.protobuf.Timestamp
+	168,  // 35: forge.TenantIdentityConfigResponse.signing_keys:type_name -> forge.TenantIdentitySigningKey
+	173,  // 36: forge.TokenDelegationResponse.client_secret_basic:type_name -> forge.ClientSecretBasicResponse
+	1328, // 37: forge.TokenDelegationResponse.created_at:type_name -> google.protobuf.Timestamp
+	1328, // 38: forge.TokenDelegationResponse.updated_at:type_name -> google.protobuf.Timestamp
+	172,  // 39: forge.TokenDelegation.client_secret_basic:type_name -> forge.ClientSecretBasic
+	176,  // 40: forge.TokenDelegationRequest.config:type_name -> forge.TokenDelegation
+	179,  // 41: forge.ReencryptTenantIdentitySecretsResponse.failures:type_name -> forge.ReencryptTenantIdentityFailure
 	6,    // 42: forge.JwksRequest.kind:type_name -> forge.JwksKind
 	7,    // 43: forge.MachineIngestionStateResponse.machine_ingestion_state:type_name -> forge.MachineIngestionState
-	186,  // 44: forge.TpmCaAddedCaStatus.id:type_name -> forge.TpmCaCertId
-	1326, // 45: forge.TpmEkCertStatus.machine_id:type_name -> common.MachineId
-	187,  // 46: forge.TpmEkCertStatusCollection.tpm_ek_cert_statuses:type_name -> forge.TpmEkCertStatus
-	190,  // 47: forge.TpmCaCertDetailCollection.tpm_ca_cert_details:type_name -> forge.TpmCaCertDetail
-	1326, // 48: forge.AttestQuoteRequest.machine_id:type_name -> common.MachineId
-	549,  // 49: forge.AttestQuoteResponse.machine_certificate:type_name -> forge.MachineCertificate
+	187,  // 44: forge.TpmCaAddedCaStatus.id:type_name -> forge.TpmCaCertId
+	1327, // 45: forge.TpmEkCertStatus.machine_id:type_name -> common.MachineId
+	188,  // 46: forge.TpmEkCertStatusCollection.tpm_ek_cert_statuses:type_name -> forge.TpmEkCertStatus
+	191,  // 47: forge.TpmCaCertDetailCollection.tpm_ca_cert_details:type_name -> forge.TpmCaCertDetail
+	1327, // 48: forge.AttestQuoteRequest.machine_id:type_name -> common.MachineId
+	550,  // 49: forge.AttestQuoteResponse.machine_certificate:type_name -> forge.MachineCertificate
 	8,    // 50: forge.CredentialCreationRequest.credential_type:type_name -> forge.CredentialType
 	8,    // 51: forge.CredentialDeletionRequest.credential_type:type_name -> forge.CredentialType
 	9,    // 52: forge.RotateCredentialRequest.credential_type:type_name -> forge.RotationCredentialType
 	9,    // 53: forge.RotateCredentialResult.credential_type:type_name -> forge.RotationCredentialType
-	1327, // 54: forge.RotateCredentialResult.started_at:type_name -> google.protobuf.Timestamp
+	1328, // 54: forge.RotateCredentialResult.started_at:type_name -> google.protobuf.Timestamp
 	9,    // 55: forge.CredentialRotationStatusRequest.credential_type:type_name -> forge.RotationCredentialType
-	1327, // 56: forge.DeviceCredentialRotationStatus.quarantined_until:type_name -> google.protobuf.Timestamp
-	1327, // 57: forge.DeviceCredentialRotationStatus.last_attempt_at:type_name -> google.protobuf.Timestamp
-	1327, // 58: forge.CredentialRotationStatusResult.started_at:type_name -> google.protobuf.Timestamp
-	202,  // 59: forge.CredentialRotationStatusResult.device:type_name -> forge.DeviceCredentialRotationStatus
+	1328, // 56: forge.DeviceCredentialRotationStatus.quarantined_until:type_name -> google.protobuf.Timestamp
+	1328, // 57: forge.DeviceCredentialRotationStatus.last_attempt_at:type_name -> google.protobuf.Timestamp
+	1328, // 58: forge.CredentialRotationStatusResult.started_at:type_name -> google.protobuf.Timestamp
+	203,  // 59: forge.CredentialRotationStatusResult.device:type_name -> forge.DeviceCredentialRotationStatus
 	10,   // 60: forge.BuildInfo.capabilities:type_name -> forge.BuildCapability
-	208,  // 61: forge.BuildInfo.runtime_config:type_name -> forge.RuntimeConfig
-	1277, // 62: forge.RuntimeConfig.dpu_nic_firmware_update_version:type_name -> forge.RuntimeConfig.DpuNicFirmwareUpdateVersionEntry
-	1328, // 63: forge.RuntimeConfig.site_fabric_null_routes:type_name -> common.StringList
-	1224, // 64: forge.RuntimeConfig.machine_update_policy:type_name -> forge.MachineUpdatePolicy
-	1278, // 65: forge.DNSMessage.question:type_name -> forge.DNSMessage.DNSQuestion
-	1279, // 66: forge.DNSMessage.response:type_name -> forge.DNSMessage.DNSResponse
-	1329, // 67: forge.VpcSearchQuery.id:type_name -> common.VpcId
-	345,  // 68: forge.VpcSearchFilter.label:type_name -> forge.Label
-	1329, // 69: forge.VpcIdList.vpc_ids:type_name -> common.VpcId
-	1329, // 70: forge.VpcsByIdsRequest.vpc_ids:type_name -> common.VpcId
-	1015, // 71: forge.PrefixFilterPolicyEntries.values:type_name -> forge.PrefixFilterPolicyEntry
+	209,  // 61: forge.BuildInfo.runtime_config:type_name -> forge.RuntimeConfig
+	1278, // 62: forge.RuntimeConfig.dpu_nic_firmware_update_version:type_name -> forge.RuntimeConfig.DpuNicFirmwareUpdateVersionEntry
+	1329, // 63: forge.RuntimeConfig.site_fabric_null_routes:type_name -> common.StringList
+	1225, // 64: forge.RuntimeConfig.machine_update_policy:type_name -> forge.MachineUpdatePolicy
+	1279, // 65: forge.DNSMessage.question:type_name -> forge.DNSMessage.DNSQuestion
+	1280, // 66: forge.DNSMessage.response:type_name -> forge.DNSMessage.DNSResponse
+	1330, // 67: forge.VpcSearchQuery.id:type_name -> common.VpcId
+	346,  // 68: forge.VpcSearchFilter.label:type_name -> forge.Label
+	1330, // 69: forge.VpcIdList.vpc_ids:type_name -> common.VpcId
+	1330, // 70: forge.VpcsByIdsRequest.vpc_ids:type_name -> common.VpcId
+	1016, // 71: forge.PrefixFilterPolicyEntries.values:type_name -> forge.PrefixFilterPolicyEntry
 	11,   // 72: forge.PrefixRouteTarget.match_type:type_name -> forge.ExportPrefixMatchType
-	1330, // 73: forge.PrefixRouteTarget.route_targets:type_name -> common.RouteTarget
-	223,  // 74: forge.PrefixRouteTargets.values:type_name -> forge.PrefixRouteTarget
-	1331, // 75: forge.VpcRoutingProfileOverrides.route_target_imports:type_name -> common.RouteTargets
-	1331, // 76: forge.VpcRoutingProfileOverrides.route_targets_on_exports:type_name -> common.RouteTargets
-	222,  // 77: forge.VpcRoutingProfileOverrides.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntries
-	222,  // 78: forge.VpcRoutingProfileOverrides.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntries
-	224,  // 79: forge.VpcRoutingProfileOverrides.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTargets
-	1330, // 80: forge.VpcEffectiveRoutingProfile.route_target_imports:type_name -> common.RouteTarget
-	1330, // 81: forge.VpcEffectiveRoutingProfile.route_targets_on_exports:type_name -> common.RouteTarget
-	1015, // 82: forge.VpcEffectiveRoutingProfile.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntry
-	1015, // 83: forge.VpcEffectiveRoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
-	223,  // 84: forge.VpcEffectiveRoutingProfile.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTarget
+	1331, // 73: forge.PrefixRouteTarget.route_targets:type_name -> common.RouteTarget
+	224,  // 74: forge.PrefixRouteTargets.values:type_name -> forge.PrefixRouteTarget
+	1332, // 75: forge.VpcRoutingProfileOverrides.route_target_imports:type_name -> common.RouteTargets
+	1332, // 76: forge.VpcRoutingProfileOverrides.route_targets_on_exports:type_name -> common.RouteTargets
+	223,  // 77: forge.VpcRoutingProfileOverrides.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntries
+	223,  // 78: forge.VpcRoutingProfileOverrides.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntries
+	225,  // 79: forge.VpcRoutingProfileOverrides.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTargets
+	1331, // 80: forge.VpcEffectiveRoutingProfile.route_target_imports:type_name -> common.RouteTarget
+	1331, // 81: forge.VpcEffectiveRoutingProfile.route_targets_on_exports:type_name -> common.RouteTarget
+	1016, // 82: forge.VpcEffectiveRoutingProfile.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntry
+	1016, // 83: forge.VpcEffectiveRoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
+	224,  // 84: forge.VpcEffectiveRoutingProfile.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTarget
 	12,   // 85: forge.VpcConfig.network_virtualization_type:type_name -> forge.VpcVirtualizationType
-	1332, // 86: forge.VpcConfig.default_nvlink_logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	225,  // 87: forge.VpcConfig.routing_profile_overrides:type_name -> forge.VpcRoutingProfileOverrides
-	226,  // 88: forge.VpcStatus.effective_routing_profile:type_name -> forge.VpcEffectiveRoutingProfile
-	1329, // 89: forge.Vpc.id:type_name -> common.VpcId
-	1327, // 90: forge.Vpc.created:type_name -> google.protobuf.Timestamp
-	1327, // 91: forge.Vpc.updated:type_name -> google.protobuf.Timestamp
-	1327, // 92: forge.Vpc.deleted:type_name -> google.protobuf.Timestamp
-	346,  // 93: forge.Vpc.metadata:type_name -> forge.Metadata
-	228,  // 94: forge.Vpc.status:type_name -> forge.VpcStatus
-	227,  // 95: forge.Vpc.config:type_name -> forge.VpcConfig
+	1333, // 86: forge.VpcConfig.default_nvlink_logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	226,  // 87: forge.VpcConfig.routing_profile_overrides:type_name -> forge.VpcRoutingProfileOverrides
+	227,  // 88: forge.VpcStatus.effective_routing_profile:type_name -> forge.VpcEffectiveRoutingProfile
+	1330, // 89: forge.Vpc.id:type_name -> common.VpcId
+	1328, // 90: forge.Vpc.created:type_name -> google.protobuf.Timestamp
+	1328, // 91: forge.Vpc.updated:type_name -> google.protobuf.Timestamp
+	1328, // 92: forge.Vpc.deleted:type_name -> google.protobuf.Timestamp
+	347,  // 93: forge.Vpc.metadata:type_name -> forge.Metadata
+	229,  // 94: forge.Vpc.status:type_name -> forge.VpcStatus
+	228,  // 95: forge.Vpc.config:type_name -> forge.VpcConfig
 	12,   // 96: forge.VpcCreationRequest.network_virtualization_type:type_name -> forge.VpcVirtualizationType
-	1329, // 97: forge.VpcCreationRequest.id:type_name -> common.VpcId
-	346,  // 98: forge.VpcCreationRequest.metadata:type_name -> forge.Metadata
-	1332, // 99: forge.VpcCreationRequest.default_nvlink_logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	225,  // 100: forge.VpcCreationRequest.routing_profile_overrides:type_name -> forge.VpcRoutingProfileOverrides
-	1329, // 101: forge.VpcUpdateRequest.id:type_name -> common.VpcId
-	346,  // 102: forge.VpcUpdateRequest.metadata:type_name -> forge.Metadata
-	1332, // 103: forge.VpcUpdateRequest.default_nvlink_logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	225,  // 104: forge.VpcUpdateRequest.routing_profile_overrides:type_name -> forge.VpcRoutingProfileOverrides
-	229,  // 105: forge.VpcUpdateResult.vpc:type_name -> forge.Vpc
-	1329, // 106: forge.VpcUpdateVirtualizationRequest.id:type_name -> common.VpcId
+	1330, // 97: forge.VpcCreationRequest.id:type_name -> common.VpcId
+	347,  // 98: forge.VpcCreationRequest.metadata:type_name -> forge.Metadata
+	1333, // 99: forge.VpcCreationRequest.default_nvlink_logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	226,  // 100: forge.VpcCreationRequest.routing_profile_overrides:type_name -> forge.VpcRoutingProfileOverrides
+	1330, // 101: forge.VpcUpdateRequest.id:type_name -> common.VpcId
+	347,  // 102: forge.VpcUpdateRequest.metadata:type_name -> forge.Metadata
+	1333, // 103: forge.VpcUpdateRequest.default_nvlink_logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	226,  // 104: forge.VpcUpdateRequest.routing_profile_overrides:type_name -> forge.VpcRoutingProfileOverrides
+	230,  // 105: forge.VpcUpdateResult.vpc:type_name -> forge.Vpc
+	1330, // 106: forge.VpcUpdateVirtualizationRequest.id:type_name -> common.VpcId
 	12,   // 107: forge.VpcUpdateVirtualizationRequest.network_virtualization_type:type_name -> forge.VpcVirtualizationType
-	1329, // 108: forge.VpcDeletionRequest.id:type_name -> common.VpcId
-	229,  // 109: forge.VpcList.vpcs:type_name -> forge.Vpc
-	1333, // 110: forge.VpcPrefix.id:type_name -> common.VpcPrefixId
-	1329, // 111: forge.VpcPrefix.vpc_id:type_name -> common.VpcId
-	239,  // 112: forge.VpcPrefix.config:type_name -> forge.VpcPrefixConfig
-	240,  // 113: forge.VpcPrefix.status:type_name -> forge.VpcPrefixStatus
-	346,  // 114: forge.VpcPrefix.metadata:type_name -> forge.Metadata
-	1334, // 115: forge.VpcPrefix.site_prefix_id:type_name -> common.SitePrefixId
-	144,  // 116: forge.VpcPrefixStatus.lifecycle:type_name -> forge.LifecycleStatus
+	1330, // 108: forge.VpcDeletionRequest.id:type_name -> common.VpcId
+	230,  // 109: forge.VpcList.vpcs:type_name -> forge.Vpc
+	1334, // 110: forge.VpcPrefix.id:type_name -> common.VpcPrefixId
+	1330, // 111: forge.VpcPrefix.vpc_id:type_name -> common.VpcId
+	240,  // 112: forge.VpcPrefix.config:type_name -> forge.VpcPrefixConfig
+	241,  // 113: forge.VpcPrefix.status:type_name -> forge.VpcPrefixStatus
+	347,  // 114: forge.VpcPrefix.metadata:type_name -> forge.Metadata
+	1335, // 115: forge.VpcPrefix.site_prefix_id:type_name -> common.SitePrefixId
+	145,  // 116: forge.VpcPrefixStatus.lifecycle:type_name -> forge.LifecycleStatus
 	15,   // 117: forge.VpcPrefixStatus.tenant_state:type_name -> forge.TenantState
-	1333, // 118: forge.VpcPrefixCreationRequest.id:type_name -> common.VpcPrefixId
-	1329, // 119: forge.VpcPrefixCreationRequest.vpc_id:type_name -> common.VpcId
-	239,  // 120: forge.VpcPrefixCreationRequest.config:type_name -> forge.VpcPrefixConfig
-	346,  // 121: forge.VpcPrefixCreationRequest.metadata:type_name -> forge.Metadata
-	1334, // 122: forge.VpcPrefixCreationRequest.site_prefix_id:type_name -> common.SitePrefixId
-	1329, // 123: forge.VpcPrefixSearchQuery.vpc_id:type_name -> common.VpcId
-	1333, // 124: forge.VpcPrefixSearchQuery.tenant_prefix_id:type_name -> common.VpcPrefixId
+	1334, // 118: forge.VpcPrefixCreationRequest.id:type_name -> common.VpcPrefixId
+	1330, // 119: forge.VpcPrefixCreationRequest.vpc_id:type_name -> common.VpcId
+	240,  // 120: forge.VpcPrefixCreationRequest.config:type_name -> forge.VpcPrefixConfig
+	347,  // 121: forge.VpcPrefixCreationRequest.metadata:type_name -> forge.Metadata
+	1335, // 122: forge.VpcPrefixCreationRequest.site_prefix_id:type_name -> common.SitePrefixId
+	1330, // 123: forge.VpcPrefixSearchQuery.vpc_id:type_name -> common.VpcId
+	1334, // 124: forge.VpcPrefixSearchQuery.tenant_prefix_id:type_name -> common.VpcPrefixId
 	13,   // 125: forge.VpcPrefixSearchQuery.prefix_match_type:type_name -> forge.PrefixMatchType
 	17,   // 126: forge.VpcPrefixSearchQuery.deleted:type_name -> forge.DeletedFilter
-	1334, // 127: forge.VpcPrefixSearchQuery.site_prefix_id:type_name -> common.SitePrefixId
-	1333, // 128: forge.VpcPrefixGetRequest.vpc_prefix_ids:type_name -> common.VpcPrefixId
+	1335, // 127: forge.VpcPrefixSearchQuery.site_prefix_id:type_name -> common.SitePrefixId
+	1334, // 128: forge.VpcPrefixGetRequest.vpc_prefix_ids:type_name -> common.VpcPrefixId
 	17,   // 129: forge.VpcPrefixGetRequest.deleted:type_name -> forge.DeletedFilter
-	1333, // 130: forge.VpcPrefixIdList.vpc_prefix_ids:type_name -> common.VpcPrefixId
-	238,  // 131: forge.VpcPrefixList.vpc_prefixes:type_name -> forge.VpcPrefix
-	1333, // 132: forge.VpcPrefixUpdateRequest.id:type_name -> common.VpcPrefixId
-	239,  // 133: forge.VpcPrefixUpdateRequest.config:type_name -> forge.VpcPrefixConfig
-	346,  // 134: forge.VpcPrefixUpdateRequest.metadata:type_name -> forge.Metadata
-	1333, // 135: forge.VpcPrefixDeletionRequest.id:type_name -> common.VpcPrefixId
-	1333, // 136: forge.VpcPrefixStateHistoriesRequest.vpc_prefix_ids:type_name -> common.VpcPrefixId
-	1335, // 137: forge.VpcPeering.id:type_name -> common.VpcPeeringId
-	1329, // 138: forge.VpcPeering.vpc_id:type_name -> common.VpcId
-	1329, // 139: forge.VpcPeering.peer_vpc_id:type_name -> common.VpcId
+	1334, // 130: forge.VpcPrefixIdList.vpc_prefix_ids:type_name -> common.VpcPrefixId
+	239,  // 131: forge.VpcPrefixList.vpc_prefixes:type_name -> forge.VpcPrefix
+	1334, // 132: forge.VpcPrefixUpdateRequest.id:type_name -> common.VpcPrefixId
+	240,  // 133: forge.VpcPrefixUpdateRequest.config:type_name -> forge.VpcPrefixConfig
+	347,  // 134: forge.VpcPrefixUpdateRequest.metadata:type_name -> forge.Metadata
+	1334, // 135: forge.VpcPrefixDeletionRequest.id:type_name -> common.VpcPrefixId
+	1334, // 136: forge.VpcPrefixStateHistoriesRequest.vpc_prefix_ids:type_name -> common.VpcPrefixId
+	1336, // 137: forge.VpcPeering.id:type_name -> common.VpcPeeringId
+	1330, // 138: forge.VpcPeering.vpc_id:type_name -> common.VpcId
+	1330, // 139: forge.VpcPeering.peer_vpc_id:type_name -> common.VpcId
 	14,   // 140: forge.VpcPeering.state:type_name -> forge.VpcPeeringState
-	1335, // 141: forge.VpcPeeringIdList.vpc_peering_ids:type_name -> common.VpcPeeringId
-	250,  // 142: forge.VpcPeeringList.vpc_peerings:type_name -> forge.VpcPeering
-	1329, // 143: forge.VpcPeeringCreationRequest.vpc_id:type_name -> common.VpcId
-	1329, // 144: forge.VpcPeeringCreationRequest.peer_vpc_id:type_name -> common.VpcId
-	1335, // 145: forge.VpcPeeringCreationRequest.id:type_name -> common.VpcPeeringId
-	1329, // 146: forge.VpcPeeringSearchFilter.vpc_id:type_name -> common.VpcId
-	1335, // 147: forge.VpcPeeringsByIdsRequest.vpc_peering_ids:type_name -> common.VpcPeeringId
-	1335, // 148: forge.VpcPeeringDeletionRequest.id:type_name -> common.VpcPeeringId
+	1336, // 141: forge.VpcPeeringIdList.vpc_peering_ids:type_name -> common.VpcPeeringId
+	251,  // 142: forge.VpcPeeringList.vpc_peerings:type_name -> forge.VpcPeering
+	1330, // 143: forge.VpcPeeringCreationRequest.vpc_id:type_name -> common.VpcId
+	1330, // 144: forge.VpcPeeringCreationRequest.peer_vpc_id:type_name -> common.VpcId
+	1336, // 145: forge.VpcPeeringCreationRequest.id:type_name -> common.VpcPeeringId
+	1330, // 146: forge.VpcPeeringSearchFilter.vpc_id:type_name -> common.VpcId
+	1336, // 147: forge.VpcPeeringsByIdsRequest.vpc_peering_ids:type_name -> common.VpcPeeringId
+	1336, // 148: forge.VpcPeeringDeletionRequest.id:type_name -> common.VpcPeeringId
 	15,   // 149: forge.IBPartitionStatus.state:type_name -> forge.TenantState
-	448,  // 150: forge.IBPartitionStatus.state_reason:type_name -> forge.ControllerStateReason
-	450,  // 151: forge.IBPartitionStatus.state_sla:type_name -> forge.StateSla
-	1336, // 152: forge.IBPartition.id:type_name -> common.IBPartitionId
-	258,  // 153: forge.IBPartition.config:type_name -> forge.IBPartitionConfig
-	259,  // 154: forge.IBPartition.status:type_name -> forge.IBPartitionStatus
-	346,  // 155: forge.IBPartition.metadata:type_name -> forge.Metadata
-	260,  // 156: forge.IBPartitionList.ib_partitions:type_name -> forge.IBPartition
-	258,  // 157: forge.IBPartitionCreationRequest.config:type_name -> forge.IBPartitionConfig
-	1336, // 158: forge.IBPartitionCreationRequest.id:type_name -> common.IBPartitionId
-	346,  // 159: forge.IBPartitionCreationRequest.metadata:type_name -> forge.Metadata
-	1336, // 160: forge.IBPartitionUpdateRequest.id:type_name -> common.IBPartitionId
-	258,  // 161: forge.IBPartitionUpdateRequest.config:type_name -> forge.IBPartitionConfig
-	346,  // 162: forge.IBPartitionUpdateRequest.metadata:type_name -> forge.Metadata
-	1336, // 163: forge.IBPartitionDeletionRequest.id:type_name -> common.IBPartitionId
-	1336, // 164: forge.IBPartitionsByIdsRequest.ib_partition_ids:type_name -> common.IBPartitionId
-	1336, // 165: forge.IBPartitionIdList.ib_partition_ids:type_name -> common.IBPartitionId
-	448,  // 166: forge.PowerShelfStatus.state_reason:type_name -> forge.ControllerStateReason
-	450,  // 167: forge.PowerShelfStatus.state_sla:type_name -> forge.StateSla
-	1337, // 168: forge.PowerShelfStatus.health:type_name -> health.HealthReport
-	447,  // 169: forge.PowerShelfStatus.health_sources:type_name -> forge.HealthSourceOrigin
-	144,  // 170: forge.PowerShelfStatus.lifecycle:type_name -> forge.LifecycleStatus
-	1248, // 171: forge.PowerShelfStatus.rack_firmware_reprovisioning_skip:type_name -> forge.PowerShelfRackReprovisioningSkip
-	1338, // 172: forge.PowerShelf.id:type_name -> common.PowerShelfId
-	269,  // 173: forge.PowerShelf.config:type_name -> forge.PowerShelfConfig
-	270,  // 174: forge.PowerShelf.status:type_name -> forge.PowerShelfStatus
-	1327, // 175: forge.PowerShelf.deleted:type_name -> google.protobuf.Timestamp
-	346,  // 176: forge.PowerShelf.metadata:type_name -> forge.Metadata
-	428,  // 177: forge.PowerShelf.bmc_info:type_name -> forge.BmcInfo
-	1339, // 178: forge.PowerShelf.rack_id:type_name -> common.RackId
-	1340, // 179: forge.PowerShelf.nvlink_domain_uuid:type_name -> common.NVLinkDomainId
-	271,  // 180: forge.PowerShelfList.power_shelves:type_name -> forge.PowerShelf
-	269,  // 181: forge.PowerShelfCreationRequest.config:type_name -> forge.PowerShelfConfig
-	1338, // 182: forge.PowerShelfCreationRequest.id:type_name -> common.PowerShelfId
-	1338, // 183: forge.DecommissionPowerShelfRequest.power_shelf_id:type_name -> common.PowerShelfId
-	1338, // 184: forge.PowerShelfDeletionRequest.id:type_name -> common.PowerShelfId
-	1338, // 185: forge.PowerShelfMaintenanceRequest.power_shelf_ids:type_name -> common.PowerShelfId
+	449,  // 150: forge.IBPartitionStatus.state_reason:type_name -> forge.ControllerStateReason
+	451,  // 151: forge.IBPartitionStatus.state_sla:type_name -> forge.StateSla
+	1337, // 152: forge.IBPartition.id:type_name -> common.IBPartitionId
+	259,  // 153: forge.IBPartition.config:type_name -> forge.IBPartitionConfig
+	260,  // 154: forge.IBPartition.status:type_name -> forge.IBPartitionStatus
+	347,  // 155: forge.IBPartition.metadata:type_name -> forge.Metadata
+	261,  // 156: forge.IBPartitionList.ib_partitions:type_name -> forge.IBPartition
+	259,  // 157: forge.IBPartitionCreationRequest.config:type_name -> forge.IBPartitionConfig
+	1337, // 158: forge.IBPartitionCreationRequest.id:type_name -> common.IBPartitionId
+	347,  // 159: forge.IBPartitionCreationRequest.metadata:type_name -> forge.Metadata
+	1337, // 160: forge.IBPartitionUpdateRequest.id:type_name -> common.IBPartitionId
+	259,  // 161: forge.IBPartitionUpdateRequest.config:type_name -> forge.IBPartitionConfig
+	347,  // 162: forge.IBPartitionUpdateRequest.metadata:type_name -> forge.Metadata
+	1337, // 163: forge.IBPartitionDeletionRequest.id:type_name -> common.IBPartitionId
+	1337, // 164: forge.IBPartitionsByIdsRequest.ib_partition_ids:type_name -> common.IBPartitionId
+	1337, // 165: forge.IBPartitionIdList.ib_partition_ids:type_name -> common.IBPartitionId
+	449,  // 166: forge.PowerShelfStatus.state_reason:type_name -> forge.ControllerStateReason
+	451,  // 167: forge.PowerShelfStatus.state_sla:type_name -> forge.StateSla
+	1338, // 168: forge.PowerShelfStatus.health:type_name -> health.HealthReport
+	448,  // 169: forge.PowerShelfStatus.health_sources:type_name -> forge.HealthSourceOrigin
+	145,  // 170: forge.PowerShelfStatus.lifecycle:type_name -> forge.LifecycleStatus
+	1249, // 171: forge.PowerShelfStatus.rack_firmware_reprovisioning_skip:type_name -> forge.PowerShelfRackReprovisioningSkip
+	1339, // 172: forge.PowerShelf.id:type_name -> common.PowerShelfId
+	270,  // 173: forge.PowerShelf.config:type_name -> forge.PowerShelfConfig
+	271,  // 174: forge.PowerShelf.status:type_name -> forge.PowerShelfStatus
+	1328, // 175: forge.PowerShelf.deleted:type_name -> google.protobuf.Timestamp
+	347,  // 176: forge.PowerShelf.metadata:type_name -> forge.Metadata
+	429,  // 177: forge.PowerShelf.bmc_info:type_name -> forge.BmcInfo
+	1340, // 178: forge.PowerShelf.rack_id:type_name -> common.RackId
+	1341, // 179: forge.PowerShelf.nvlink_domain_uuid:type_name -> common.NVLinkDomainId
+	272,  // 180: forge.PowerShelfList.power_shelves:type_name -> forge.PowerShelf
+	270,  // 181: forge.PowerShelfCreationRequest.config:type_name -> forge.PowerShelfConfig
+	1339, // 182: forge.PowerShelfCreationRequest.id:type_name -> common.PowerShelfId
+	1339, // 183: forge.DecommissionPowerShelfRequest.power_shelf_id:type_name -> common.PowerShelfId
+	1339, // 184: forge.PowerShelfDeletionRequest.id:type_name -> common.PowerShelfId
+	1339, // 185: forge.PowerShelfMaintenanceRequest.power_shelf_ids:type_name -> common.PowerShelfId
 	16,   // 186: forge.PowerShelfMaintenanceRequest.operation:type_name -> forge.PowerShelfMaintenanceOperation
-	1338, // 187: forge.PowerShelfStateHistoriesRequest.power_shelf_ids:type_name -> common.PowerShelfId
-	1338, // 188: forge.PowerShelfHealthHistoriesRequest.power_shelf_ids:type_name -> common.PowerShelfId
-	1327, // 189: forge.PowerShelfHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
-	1327, // 190: forge.PowerShelfHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
-	1338, // 191: forge.PowerShelfQuery.power_shelf_id:type_name -> common.PowerShelfId
-	1339, // 192: forge.PowerShelfSearchFilter.rack_id:type_name -> common.RackId
+	1339, // 187: forge.PowerShelfStateHistoriesRequest.power_shelf_ids:type_name -> common.PowerShelfId
+	1339, // 188: forge.PowerShelfHealthHistoriesRequest.power_shelf_ids:type_name -> common.PowerShelfId
+	1328, // 189: forge.PowerShelfHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
+	1328, // 190: forge.PowerShelfHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
+	1339, // 191: forge.PowerShelfQuery.power_shelf_id:type_name -> common.PowerShelfId
+	1340, // 192: forge.PowerShelfSearchFilter.rack_id:type_name -> common.RackId
 	17,   // 193: forge.PowerShelfSearchFilter.deleted:type_name -> forge.DeletedFilter
-	1338, // 194: forge.PowerShelvesByIdsRequest.power_shelf_ids:type_name -> common.PowerShelfId
-	346,  // 195: forge.ExpectedPowerShelf.metadata:type_name -> forge.Metadata
-	1339, // 196: forge.ExpectedPowerShelf.rack_id:type_name -> common.RackId
-	1325, // 197: forge.ExpectedPowerShelf.expected_power_shelf_id:type_name -> common.UUID
-	1325, // 198: forge.ExpectedPowerShelfRequest.expected_power_shelf_id:type_name -> common.UUID
-	284,  // 199: forge.ExpectedPowerShelfList.expected_power_shelves:type_name -> forge.ExpectedPowerShelf
-	288,  // 200: forge.LinkedExpectedPowerShelfList.expected_power_shelves:type_name -> forge.LinkedExpectedPowerShelf
-	1338, // 201: forge.LinkedExpectedPowerShelf.power_shelf_id:type_name -> common.PowerShelfId
-	1325, // 202: forge.LinkedExpectedPowerShelf.expected_power_shelf_id:type_name -> common.UUID
-	1339, // 203: forge.LinkedExpectedPowerShelf.rack_id:type_name -> common.RackId
-	290,  // 204: forge.SwitchConfig.fabric_manager_config:type_name -> forge.FabricManagerConfig
-	1281, // 205: forge.FabricManagerConfig.config_map:type_name -> forge.FabricManagerConfig.ConfigMapEntry
+	1339, // 194: forge.PowerShelvesByIdsRequest.power_shelf_ids:type_name -> common.PowerShelfId
+	347,  // 195: forge.ExpectedPowerShelf.metadata:type_name -> forge.Metadata
+	1340, // 196: forge.ExpectedPowerShelf.rack_id:type_name -> common.RackId
+	1326, // 197: forge.ExpectedPowerShelf.expected_power_shelf_id:type_name -> common.UUID
+	1326, // 198: forge.ExpectedPowerShelfRequest.expected_power_shelf_id:type_name -> common.UUID
+	285,  // 199: forge.ExpectedPowerShelfList.expected_power_shelves:type_name -> forge.ExpectedPowerShelf
+	289,  // 200: forge.LinkedExpectedPowerShelfList.expected_power_shelves:type_name -> forge.LinkedExpectedPowerShelf
+	1339, // 201: forge.LinkedExpectedPowerShelf.power_shelf_id:type_name -> common.PowerShelfId
+	1326, // 202: forge.LinkedExpectedPowerShelf.expected_power_shelf_id:type_name -> common.UUID
+	1340, // 203: forge.LinkedExpectedPowerShelf.rack_id:type_name -> common.RackId
+	291,  // 204: forge.SwitchConfig.fabric_manager_config:type_name -> forge.FabricManagerConfig
+	1282, // 205: forge.FabricManagerConfig.config_map:type_name -> forge.FabricManagerConfig.ConfigMapEntry
 	18,   // 206: forge.FabricManagerStatus.fabric_manager_state:type_name -> forge.FabricManagerState
-	448,  // 207: forge.SwitchStatus.state_reason:type_name -> forge.ControllerStateReason
-	450,  // 208: forge.SwitchStatus.state_sla:type_name -> forge.StateSla
-	1337, // 209: forge.SwitchStatus.health:type_name -> health.HealthReport
-	447,  // 210: forge.SwitchStatus.health_sources:type_name -> forge.HealthSourceOrigin
-	144,  // 211: forge.SwitchStatus.lifecycle:type_name -> forge.LifecycleStatus
-	291,  // 212: forge.SwitchStatus.fabric_manager_status_details:type_name -> forge.FabricManagerStatus
-	1151, // 213: forge.SwitchStatus.nvos_ports:type_name -> forge.SwitchNvosPortInfo
-	1341, // 214: forge.Switch.id:type_name -> common.SwitchId
-	289,  // 215: forge.Switch.config:type_name -> forge.SwitchConfig
-	292,  // 216: forge.Switch.status:type_name -> forge.SwitchStatus
-	1327, // 217: forge.Switch.deleted:type_name -> google.protobuf.Timestamp
-	428,  // 218: forge.Switch.bmc_info:type_name -> forge.BmcInfo
-	346,  // 219: forge.Switch.metadata:type_name -> forge.Metadata
-	1339, // 220: forge.Switch.rack_id:type_name -> common.RackId
-	293,  // 221: forge.Switch.placement_in_rack:type_name -> forge.PlacementInRack
-	431,  // 222: forge.Switch.nvos_info:type_name -> forge.SwitchNvosInfo
-	1340, // 223: forge.Switch.nvlink_domain_uuid:type_name -> common.NVLinkDomainId
-	294,  // 224: forge.SwitchList.switches:type_name -> forge.Switch
-	289,  // 225: forge.SwitchCreationRequest.config:type_name -> forge.SwitchConfig
-	1325, // 226: forge.SwitchCreationRequest.id:type_name -> common.UUID
-	293,  // 227: forge.SwitchCreationRequest.placement_in_rack:type_name -> forge.PlacementInRack
-	1341, // 228: forge.SwitchDeletionRequest.id:type_name -> common.SwitchId
-	1341, // 229: forge.DecommissionSwitchRequest.switch_id:type_name -> common.SwitchId
-	1327, // 230: forge.StateHistoryRecord.time:type_name -> google.protobuf.Timestamp
-	301,  // 231: forge.StateHistoryRecords.records:type_name -> forge.StateHistoryRecord
-	1341, // 232: forge.SwitchStateHistoriesRequest.switch_ids:type_name -> common.SwitchId
-	1341, // 233: forge.SwitchHealthHistoriesRequest.switch_ids:type_name -> common.SwitchId
-	1327, // 234: forge.SwitchHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
-	1327, // 235: forge.SwitchHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
-	1282, // 236: forge.StateHistories.histories:type_name -> forge.StateHistories.HistoriesEntry
-	1341, // 237: forge.SwitchQuery.switch_id:type_name -> common.SwitchId
-	1339, // 238: forge.SwitchSearchFilter.rack_id:type_name -> common.RackId
+	449,  // 207: forge.SwitchStatus.state_reason:type_name -> forge.ControllerStateReason
+	451,  // 208: forge.SwitchStatus.state_sla:type_name -> forge.StateSla
+	1338, // 209: forge.SwitchStatus.health:type_name -> health.HealthReport
+	448,  // 210: forge.SwitchStatus.health_sources:type_name -> forge.HealthSourceOrigin
+	145,  // 211: forge.SwitchStatus.lifecycle:type_name -> forge.LifecycleStatus
+	292,  // 212: forge.SwitchStatus.fabric_manager_status_details:type_name -> forge.FabricManagerStatus
+	1152, // 213: forge.SwitchStatus.nvos_ports:type_name -> forge.SwitchNvosPortInfo
+	1342, // 214: forge.Switch.id:type_name -> common.SwitchId
+	290,  // 215: forge.Switch.config:type_name -> forge.SwitchConfig
+	293,  // 216: forge.Switch.status:type_name -> forge.SwitchStatus
+	1328, // 217: forge.Switch.deleted:type_name -> google.protobuf.Timestamp
+	429,  // 218: forge.Switch.bmc_info:type_name -> forge.BmcInfo
+	347,  // 219: forge.Switch.metadata:type_name -> forge.Metadata
+	1340, // 220: forge.Switch.rack_id:type_name -> common.RackId
+	294,  // 221: forge.Switch.placement_in_rack:type_name -> forge.PlacementInRack
+	432,  // 222: forge.Switch.nvos_info:type_name -> forge.SwitchNvosInfo
+	1341, // 223: forge.Switch.nvlink_domain_uuid:type_name -> common.NVLinkDomainId
+	295,  // 224: forge.SwitchList.switches:type_name -> forge.Switch
+	290,  // 225: forge.SwitchCreationRequest.config:type_name -> forge.SwitchConfig
+	1326, // 226: forge.SwitchCreationRequest.id:type_name -> common.UUID
+	294,  // 227: forge.SwitchCreationRequest.placement_in_rack:type_name -> forge.PlacementInRack
+	1342, // 228: forge.SwitchDeletionRequest.id:type_name -> common.SwitchId
+	1342, // 229: forge.DecommissionSwitchRequest.switch_id:type_name -> common.SwitchId
+	1328, // 230: forge.StateHistoryRecord.time:type_name -> google.protobuf.Timestamp
+	302,  // 231: forge.StateHistoryRecords.records:type_name -> forge.StateHistoryRecord
+	1342, // 232: forge.SwitchStateHistoriesRequest.switch_ids:type_name -> common.SwitchId
+	1342, // 233: forge.SwitchHealthHistoriesRequest.switch_ids:type_name -> common.SwitchId
+	1328, // 234: forge.SwitchHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
+	1328, // 235: forge.SwitchHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
+	1283, // 236: forge.StateHistories.histories:type_name -> forge.StateHistories.HistoriesEntry
+	1342, // 237: forge.SwitchQuery.switch_id:type_name -> common.SwitchId
+	1340, // 238: forge.SwitchSearchFilter.rack_id:type_name -> common.RackId
 	17,   // 239: forge.SwitchSearchFilter.deleted:type_name -> forge.DeletedFilter
-	1341, // 240: forge.SwitchesByIdsRequest.switch_ids:type_name -> common.SwitchId
-	346,  // 241: forge.ExpectedSwitch.metadata:type_name -> forge.Metadata
-	1339, // 242: forge.ExpectedSwitch.rack_id:type_name -> common.RackId
-	1325, // 243: forge.ExpectedSwitch.expected_switch_id:type_name -> common.UUID
-	309,  // 244: forge.ExpectedSwitch.nvos_interfaces:type_name -> forge.ExpectedNvosInterface
-	1325, // 245: forge.ExpectedSwitchRequest.expected_switch_id:type_name -> common.UUID
-	310,  // 246: forge.ExpectedSwitchList.expected_switches:type_name -> forge.ExpectedSwitch
-	314,  // 247: forge.LinkedExpectedSwitchList.expected_switches:type_name -> forge.LinkedExpectedSwitch
-	1341, // 248: forge.LinkedExpectedSwitch.switch_id:type_name -> common.SwitchId
-	1325, // 249: forge.LinkedExpectedSwitch.expected_switch_id:type_name -> common.UUID
-	1339, // 250: forge.LinkedExpectedSwitch.rack_id:type_name -> common.RackId
-	1342, // 251: forge.ExpectedRackGroup.rack_group_id:type_name -> common.RackGroupId
-	346,  // 252: forge.ExpectedRackGroup.metadata:type_name -> forge.Metadata
-	316,  // 253: forge.ExpectedRackGroup.racks:type_name -> forge.ExpectedRackGroupRack
-	1339, // 254: forge.ExpectedRackGroupRack.rack_id:type_name -> common.RackId
-	317,  // 255: forge.ExpectedRackGroupRack.members:type_name -> forge.ExpectedRackGroupMember
-	315,  // 256: forge.ExpectedRackGroupList.expected_rack_groups:type_name -> forge.ExpectedRackGroup
-	1342, // 257: forge.ExpectedRackGroupIdList.rack_group_ids:type_name -> common.RackGroupId
-	1342, // 258: forge.ExpectedRackGroupsByIdsRequest.rack_group_ids:type_name -> common.RackGroupId
-	1339, // 259: forge.ExpectedRack.rack_id:type_name -> common.RackId
-	1343, // 260: forge.ExpectedRack.rack_profile_id:type_name -> common.RackProfileId
-	346,  // 261: forge.ExpectedRack.metadata:type_name -> forge.Metadata
-	1342, // 262: forge.ExpectedRack.rack_group_id:type_name -> common.RackGroupId
-	323,  // 263: forge.ExpectedRackList.expected_racks:type_name -> forge.ExpectedRack
-	1329, // 264: forge.NetworkSegmentConfig.vpc_id:type_name -> common.VpcId
-	1344, // 265: forge.NetworkSegmentConfig.subdomain_id:type_name -> common.DomainId
+	1342, // 240: forge.SwitchesByIdsRequest.switch_ids:type_name -> common.SwitchId
+	347,  // 241: forge.ExpectedSwitch.metadata:type_name -> forge.Metadata
+	1340, // 242: forge.ExpectedSwitch.rack_id:type_name -> common.RackId
+	1326, // 243: forge.ExpectedSwitch.expected_switch_id:type_name -> common.UUID
+	310,  // 244: forge.ExpectedSwitch.nvos_interfaces:type_name -> forge.ExpectedNvosInterface
+	1326, // 245: forge.ExpectedSwitchRequest.expected_switch_id:type_name -> common.UUID
+	311,  // 246: forge.ExpectedSwitchList.expected_switches:type_name -> forge.ExpectedSwitch
+	315,  // 247: forge.LinkedExpectedSwitchList.expected_switches:type_name -> forge.LinkedExpectedSwitch
+	1342, // 248: forge.LinkedExpectedSwitch.switch_id:type_name -> common.SwitchId
+	1326, // 249: forge.LinkedExpectedSwitch.expected_switch_id:type_name -> common.UUID
+	1340, // 250: forge.LinkedExpectedSwitch.rack_id:type_name -> common.RackId
+	1343, // 251: forge.ExpectedRackGroup.rack_group_id:type_name -> common.RackGroupId
+	347,  // 252: forge.ExpectedRackGroup.metadata:type_name -> forge.Metadata
+	317,  // 253: forge.ExpectedRackGroup.racks:type_name -> forge.ExpectedRackGroupRack
+	1340, // 254: forge.ExpectedRackGroupRack.rack_id:type_name -> common.RackId
+	318,  // 255: forge.ExpectedRackGroupRack.members:type_name -> forge.ExpectedRackGroupMember
+	316,  // 256: forge.ExpectedRackGroupList.expected_rack_groups:type_name -> forge.ExpectedRackGroup
+	1343, // 257: forge.ExpectedRackGroupIdList.rack_group_ids:type_name -> common.RackGroupId
+	1343, // 258: forge.ExpectedRackGroupsByIdsRequest.rack_group_ids:type_name -> common.RackGroupId
+	1340, // 259: forge.ExpectedRack.rack_id:type_name -> common.RackId
+	1344, // 260: forge.ExpectedRack.rack_profile_id:type_name -> common.RackProfileId
+	347,  // 261: forge.ExpectedRack.metadata:type_name -> forge.Metadata
+	1343, // 262: forge.ExpectedRack.rack_group_id:type_name -> common.RackGroupId
+	324,  // 263: forge.ExpectedRackList.expected_racks:type_name -> forge.ExpectedRack
+	1330, // 264: forge.NetworkSegmentConfig.vpc_id:type_name -> common.VpcId
+	1345, // 265: forge.NetworkSegmentConfig.subdomain_id:type_name -> common.DomainId
 	19,   // 266: forge.NetworkSegmentConfig.segment_type:type_name -> forge.NetworkSegmentType
-	340,  // 267: forge.NetworkSegmentConfig.prefixes:type_name -> forge.NetworkPrefix
+	341,  // 267: forge.NetworkSegmentConfig.prefixes:type_name -> forge.NetworkPrefix
 	20,   // 268: forge.NetworkSegmentStatus.flags:type_name -> forge.NetworkSegmentFlag
-	144,  // 269: forge.NetworkSegmentStatus.lifecycle:type_name -> forge.LifecycleStatus
+	145,  // 269: forge.NetworkSegmentStatus.lifecycle:type_name -> forge.LifecycleStatus
 	15,   // 270: forge.NetworkSegmentStatus.tenant_state:type_name -> forge.TenantState
-	1345, // 271: forge.NetworkSegment.id:type_name -> common.NetworkSegmentId
-	1327, // 272: forge.NetworkSegment.created:type_name -> google.protobuf.Timestamp
-	1327, // 273: forge.NetworkSegment.updated:type_name -> google.protobuf.Timestamp
-	1327, // 274: forge.NetworkSegment.deleted:type_name -> google.protobuf.Timestamp
-	328,  // 275: forge.NetworkSegment.config:type_name -> forge.NetworkSegmentConfig
-	329,  // 276: forge.NetworkSegment.status:type_name -> forge.NetworkSegmentStatus
-	346,  // 277: forge.NetworkSegment.metadata:type_name -> forge.Metadata
-	1329, // 278: forge.NetworkSegmentCreationRequest.vpc_id:type_name -> common.VpcId
-	1344, // 279: forge.NetworkSegmentCreationRequest.subdomain_id:type_name -> common.DomainId
-	340,  // 280: forge.NetworkSegmentCreationRequest.prefixes:type_name -> forge.NetworkPrefix
+	1346, // 271: forge.NetworkSegment.id:type_name -> common.NetworkSegmentId
+	1328, // 272: forge.NetworkSegment.created:type_name -> google.protobuf.Timestamp
+	1328, // 273: forge.NetworkSegment.updated:type_name -> google.protobuf.Timestamp
+	1328, // 274: forge.NetworkSegment.deleted:type_name -> google.protobuf.Timestamp
+	329,  // 275: forge.NetworkSegment.config:type_name -> forge.NetworkSegmentConfig
+	330,  // 276: forge.NetworkSegment.status:type_name -> forge.NetworkSegmentStatus
+	347,  // 277: forge.NetworkSegment.metadata:type_name -> forge.Metadata
+	1330, // 278: forge.NetworkSegmentCreationRequest.vpc_id:type_name -> common.VpcId
+	1345, // 279: forge.NetworkSegmentCreationRequest.subdomain_id:type_name -> common.DomainId
+	341,  // 280: forge.NetworkSegmentCreationRequest.prefixes:type_name -> forge.NetworkPrefix
 	19,   // 281: forge.NetworkSegmentCreationRequest.segment_type:type_name -> forge.NetworkSegmentType
-	1345, // 282: forge.NetworkSegmentCreationRequest.id:type_name -> common.NetworkSegmentId
-	1345, // 283: forge.NetworkSegmentDeletionRequest.id:type_name -> common.NetworkSegmentId
-	1345, // 284: forge.AttachNetworkSegmentToVpcRequest.network_segment_id:type_name -> common.NetworkSegmentId
-	1329, // 285: forge.AttachNetworkSegmentToVpcRequest.vpc_id:type_name -> common.VpcId
-	1345, // 286: forge.NetworkSegmentStateHistoriesRequest.network_segment_ids:type_name -> common.NetworkSegmentId
-	1345, // 287: forge.NetworkSegmentIdList.network_segments_ids:type_name -> common.NetworkSegmentId
-	1345, // 288: forge.NetworkSegmentsByIdsRequest.network_segments_ids:type_name -> common.NetworkSegmentId
-	1346, // 289: forge.NetworkPrefix.id:type_name -> common.NetworkPrefixId
-	126,  // 290: forge.InstancePowerRequest.operation:type_name -> forge.InstancePowerRequest.Operation
-	1347, // 291: forge.InstancePowerRequest.instance_id:type_name -> common.InstanceId
-	382,  // 292: forge.InstanceList.instances:type_name -> forge.Instance
-	345,  // 293: forge.Metadata.labels:type_name -> forge.Label
-	345,  // 294: forge.InstanceSearchFilter.label:type_name -> forge.Label
-	1347, // 295: forge.InstanceIdList.instance_ids:type_name -> common.InstanceId
-	1347, // 296: forge.InstancesByIdsRequest.instance_ids:type_name -> common.InstanceId
-	1326, // 297: forge.InstanceAllocationRequest.machine_id:type_name -> common.MachineId
-	360,  // 298: forge.InstanceAllocationRequest.config:type_name -> forge.InstanceConfig
-	1347, // 299: forge.InstanceAllocationRequest.instance_id:type_name -> common.InstanceId
-	346,  // 300: forge.InstanceAllocationRequest.metadata:type_name -> forge.Metadata
-	1348, // 301: forge.InstanceAllocationRequest.external_validation_request_id:type_name -> common.ExternalValidationRequestId
-	350,  // 302: forge.BatchInstanceAllocationRequest.instance_requests:type_name -> forge.InstanceAllocationRequest
-	382,  // 303: forge.BatchInstanceAllocationResponse.instances:type_name -> forge.Instance
+	1346, // 282: forge.NetworkSegmentCreationRequest.id:type_name -> common.NetworkSegmentId
+	1346, // 283: forge.NetworkSegmentDeletionRequest.id:type_name -> common.NetworkSegmentId
+	1346, // 284: forge.AttachNetworkSegmentToVpcRequest.network_segment_id:type_name -> common.NetworkSegmentId
+	1330, // 285: forge.AttachNetworkSegmentToVpcRequest.vpc_id:type_name -> common.VpcId
+	1346, // 286: forge.NetworkSegmentStateHistoriesRequest.network_segment_ids:type_name -> common.NetworkSegmentId
+	1346, // 287: forge.NetworkSegmentIdList.network_segments_ids:type_name -> common.NetworkSegmentId
+	1346, // 288: forge.NetworkSegmentsByIdsRequest.network_segments_ids:type_name -> common.NetworkSegmentId
+	1347, // 289: forge.NetworkPrefix.id:type_name -> common.NetworkPrefixId
+	127,  // 290: forge.InstancePowerRequest.operation:type_name -> forge.InstancePowerRequest.Operation
+	1348, // 291: forge.InstancePowerRequest.instance_id:type_name -> common.InstanceId
+	383,  // 292: forge.InstanceList.instances:type_name -> forge.Instance
+	346,  // 293: forge.Metadata.labels:type_name -> forge.Label
+	346,  // 294: forge.InstanceSearchFilter.label:type_name -> forge.Label
+	1348, // 295: forge.InstanceIdList.instance_ids:type_name -> common.InstanceId
+	1348, // 296: forge.InstancesByIdsRequest.instance_ids:type_name -> common.InstanceId
+	1327, // 297: forge.InstanceAllocationRequest.machine_id:type_name -> common.MachineId
+	361,  // 298: forge.InstanceAllocationRequest.config:type_name -> forge.InstanceConfig
+	1348, // 299: forge.InstanceAllocationRequest.instance_id:type_name -> common.InstanceId
+	347,  // 300: forge.InstanceAllocationRequest.metadata:type_name -> forge.Metadata
+	1349, // 301: forge.InstanceAllocationRequest.external_validation_request_id:type_name -> common.ExternalValidationRequestId
+	351,  // 302: forge.BatchInstanceAllocationRequest.instance_requests:type_name -> forge.InstanceAllocationRequest
+	383,  // 303: forge.BatchInstanceAllocationResponse.instances:type_name -> forge.Instance
 	21,   // 304: forge.IpxeTemplateArtifact.cache_strategy:type_name -> forge.IpxeTemplateArtifactCacheStrategy
-	1349, // 305: forge.IpxeTemplate.id:type_name -> common.IpxeTemplateId
+	1350, // 305: forge.IpxeTemplate.id:type_name -> common.IpxeTemplateId
 	22,   // 306: forge.IpxeTemplate.visibility:type_name -> forge.IpxeTemplateVisibility
-	359,  // 307: forge.InstanceOperatingSystemConfig.ipxe:type_name -> forge.InlineIpxe
-	1325, // 308: forge.InstanceOperatingSystemConfig.os_image_id:type_name -> common.UUID
-	1350, // 309: forge.InstanceOperatingSystemConfig.operating_system_id:type_name -> common.OperatingSystemId
-	358,  // 310: forge.InstanceOperatingSystemConfig.external:type_name -> forge.ExternalBoot
-	1351, // 311: forge.ExternalBoot.dhcp_option_set_id:type_name -> common.DhcpOptionSetId
-	356,  // 312: forge.InstanceConfig.tenant:type_name -> forge.TenantConfig
-	357,  // 313: forge.InstanceConfig.os:type_name -> forge.InstanceOperatingSystemConfig
-	361,  // 314: forge.InstanceConfig.network:type_name -> forge.InstanceNetworkConfig
-	363,  // 315: forge.InstanceConfig.infiniband:type_name -> forge.InstanceInfinibandConfig
-	365,  // 316: forge.InstanceConfig.dpu_extension_services:type_name -> forge.InstanceDpuExtensionServicesConfig
-	366,  // 317: forge.InstanceConfig.nvlink:type_name -> forge.InstanceNVLinkConfig
-	367,  // 318: forge.InstanceConfig.spxconfig:type_name -> forge.InstanceSpxConfig
-	384,  // 319: forge.InstanceNetworkConfig.interfaces:type_name -> forge.InstanceInterfaceConfig
-	362,  // 320: forge.InstanceNetworkConfig.auto_config:type_name -> forge.InstanceNetworkAutoConfig
-	1329, // 321: forge.InstanceNetworkAutoConfig.vpc_id:type_name -> common.VpcId
-	388,  // 322: forge.InstanceInfinibandConfig.ib_interfaces:type_name -> forge.InstanceIBInterfaceConfig
-	1329, // 323: forge.InstanceDpuExtensionServiceConfig.service_vpc_ids:type_name -> common.VpcId
-	364,  // 324: forge.InstanceDpuExtensionServicesConfig.service_configs:type_name -> forge.InstanceDpuExtensionServiceConfig
-	393,  // 325: forge.InstanceNVLinkConfig.gpu_configs:type_name -> forge.InstanceNVLinkGpuConfig
-	370,  // 326: forge.InstanceSpxConfig.spx_attachments:type_name -> forge.InstanceSpxAttachment
-	1352, // 327: forge.InstanceSpxAttachment.spx_partition_id:type_name -> common.SpxPartitionId
+	360,  // 307: forge.InstanceOperatingSystemConfig.ipxe:type_name -> forge.InlineIpxe
+	1326, // 308: forge.InstanceOperatingSystemConfig.os_image_id:type_name -> common.UUID
+	1351, // 309: forge.InstanceOperatingSystemConfig.operating_system_id:type_name -> common.OperatingSystemId
+	359,  // 310: forge.InstanceOperatingSystemConfig.external:type_name -> forge.ExternalBoot
+	1352, // 311: forge.ExternalBoot.dhcp_option_set_id:type_name -> common.DhcpOptionSetId
+	357,  // 312: forge.InstanceConfig.tenant:type_name -> forge.TenantConfig
+	358,  // 313: forge.InstanceConfig.os:type_name -> forge.InstanceOperatingSystemConfig
+	362,  // 314: forge.InstanceConfig.network:type_name -> forge.InstanceNetworkConfig
+	364,  // 315: forge.InstanceConfig.infiniband:type_name -> forge.InstanceInfinibandConfig
+	366,  // 316: forge.InstanceConfig.dpu_extension_services:type_name -> forge.InstanceDpuExtensionServicesConfig
+	367,  // 317: forge.InstanceConfig.nvlink:type_name -> forge.InstanceNVLinkConfig
+	368,  // 318: forge.InstanceConfig.spxconfig:type_name -> forge.InstanceSpxConfig
+	385,  // 319: forge.InstanceNetworkConfig.interfaces:type_name -> forge.InstanceInterfaceConfig
+	363,  // 320: forge.InstanceNetworkConfig.auto_config:type_name -> forge.InstanceNetworkAutoConfig
+	1330, // 321: forge.InstanceNetworkAutoConfig.vpc_id:type_name -> common.VpcId
+	389,  // 322: forge.InstanceInfinibandConfig.ib_interfaces:type_name -> forge.InstanceIBInterfaceConfig
+	1330, // 323: forge.InstanceDpuExtensionServiceConfig.service_vpc_ids:type_name -> common.VpcId
+	365,  // 324: forge.InstanceDpuExtensionServicesConfig.service_configs:type_name -> forge.InstanceDpuExtensionServiceConfig
+	394,  // 325: forge.InstanceNVLinkConfig.gpu_configs:type_name -> forge.InstanceNVLinkGpuConfig
+	371,  // 326: forge.InstanceSpxConfig.spx_attachments:type_name -> forge.InstanceSpxAttachment
+	1353, // 327: forge.InstanceSpxAttachment.spx_partition_id:type_name -> common.SpxPartitionId
 	23,   // 328: forge.InstanceSpxAttachment.attachment_type:type_name -> forge.SpxAttachmentType
-	368,  // 329: forge.InstanceSpxAttachment.attachment_vf:type_name -> forge.SpxAttachmentVf
-	369,  // 330: forge.InstanceSpxAttachment.attachment_ovs:type_name -> forge.SpxAttachmentOvs
-	1347, // 331: forge.InstanceOperatingSystemUpdateRequest.instance_id:type_name -> common.InstanceId
-	357,  // 332: forge.InstanceOperatingSystemUpdateRequest.os:type_name -> forge.InstanceOperatingSystemConfig
-	1347, // 333: forge.InstanceConfigUpdateRequest.instance_id:type_name -> common.InstanceId
-	360,  // 334: forge.InstanceConfigUpdateRequest.config:type_name -> forge.InstanceConfig
-	346,  // 335: forge.InstanceConfigUpdateRequest.metadata:type_name -> forge.Metadata
-	451,  // 336: forge.InstanceStatus.tenant:type_name -> forge.InstanceTenantStatus
-	376,  // 337: forge.InstanceStatus.network:type_name -> forge.InstanceNetworkStatus
-	377,  // 338: forge.InstanceStatus.infiniband:type_name -> forge.InstanceInfinibandStatus
-	380,  // 339: forge.InstanceStatus.dpu_extension_services:type_name -> forge.InstanceDpuExtensionServicesStatus
-	33,   // 340: forge.InstanceStatus.configs_synced:type_name -> forge.SyncState
-	383,  // 341: forge.InstanceStatus.update:type_name -> forge.InstanceUpdateStatus
-	381,  // 342: forge.InstanceStatus.nvlink:type_name -> forge.InstanceNVLinkStatus
-	374,  // 343: forge.InstanceStatus.spx_status:type_name -> forge.InstanceSpxStatus
-	375,  // 344: forge.InstanceSpxStatus.attachment_statuses:type_name -> forge.InstanceSpxAttachmentStatus
-	33,   // 345: forge.InstanceSpxStatus.configs_synced:type_name -> forge.SyncState
+	369,  // 329: forge.InstanceSpxAttachment.attachment_vf:type_name -> forge.SpxAttachmentVf
+	370,  // 330: forge.InstanceSpxAttachment.attachment_ovs:type_name -> forge.SpxAttachmentOvs
+	1348, // 331: forge.InstanceOperatingSystemUpdateRequest.instance_id:type_name -> common.InstanceId
+	358,  // 332: forge.InstanceOperatingSystemUpdateRequest.os:type_name -> forge.InstanceOperatingSystemConfig
+	1348, // 333: forge.InstanceConfigUpdateRequest.instance_id:type_name -> common.InstanceId
+	361,  // 334: forge.InstanceConfigUpdateRequest.config:type_name -> forge.InstanceConfig
+	347,  // 335: forge.InstanceConfigUpdateRequest.metadata:type_name -> forge.Metadata
+	452,  // 336: forge.InstanceStatus.tenant:type_name -> forge.InstanceTenantStatus
+	377,  // 337: forge.InstanceStatus.network:type_name -> forge.InstanceNetworkStatus
+	378,  // 338: forge.InstanceStatus.infiniband:type_name -> forge.InstanceInfinibandStatus
+	381,  // 339: forge.InstanceStatus.dpu_extension_services:type_name -> forge.InstanceDpuExtensionServicesStatus
+	34,   // 340: forge.InstanceStatus.configs_synced:type_name -> forge.SyncState
+	384,  // 341: forge.InstanceStatus.update:type_name -> forge.InstanceUpdateStatus
+	382,  // 342: forge.InstanceStatus.nvlink:type_name -> forge.InstanceNVLinkStatus
+	375,  // 343: forge.InstanceStatus.spx_status:type_name -> forge.InstanceSpxStatus
+	376,  // 344: forge.InstanceSpxStatus.attachment_statuses:type_name -> forge.InstanceSpxAttachmentStatus
+	34,   // 345: forge.InstanceSpxStatus.configs_synced:type_name -> forge.SyncState
 	23,   // 346: forge.InstanceSpxAttachmentStatus.attachment_type:type_name -> forge.SpxAttachmentType
-	1352, // 347: forge.InstanceSpxAttachmentStatus.spx_partition_id:type_name -> common.SpxPartitionId
-	390,  // 348: forge.InstanceNetworkStatus.interfaces:type_name -> forge.InstanceInterfaceStatus
-	33,   // 349: forge.InstanceNetworkStatus.configs_synced:type_name -> forge.SyncState
-	391,  // 350: forge.InstanceInfinibandStatus.ib_interfaces:type_name -> forge.InstanceIBInterfaceStatus
-	33,   // 351: forge.InstanceInfinibandStatus.configs_synced:type_name -> forge.SyncState
-	1326, // 352: forge.DpuExtensionServiceStatus.dpu_machine_id:type_name -> common.MachineId
-	87,   // 353: forge.DpuExtensionServiceStatus.status:type_name -> forge.DpuExtensionServiceDeploymentStatus
-	568,  // 354: forge.DpuExtensionServiceStatus.components:type_name -> forge.DpuExtensionServiceComponent
-	87,   // 355: forge.InstanceDpuExtensionServiceStatus.deployment_status:type_name -> forge.DpuExtensionServiceDeploymentStatus
-	378,  // 356: forge.InstanceDpuExtensionServiceStatus.dpu_statuses:type_name -> forge.DpuExtensionServiceStatus
-	1325, // 357: forge.InstanceDpuExtensionServiceStatus.attachment_id:type_name -> common.UUID
-	379,  // 358: forge.InstanceDpuExtensionServicesStatus.dpu_extension_services:type_name -> forge.InstanceDpuExtensionServiceStatus
-	33,   // 359: forge.InstanceDpuExtensionServicesStatus.configs_synced:type_name -> forge.SyncState
-	392,  // 360: forge.InstanceNVLinkStatus.gpu_statuses:type_name -> forge.InstanceNVLinkGpuStatus
-	33,   // 361: forge.InstanceNVLinkStatus.configs_synced:type_name -> forge.SyncState
-	1347, // 362: forge.Instance.id:type_name -> common.InstanceId
-	1326, // 363: forge.Instance.machine_id:type_name -> common.MachineId
-	346,  // 364: forge.Instance.metadata:type_name -> forge.Metadata
-	360,  // 365: forge.Instance.config:type_name -> forge.InstanceConfig
-	373,  // 366: forge.Instance.status:type_name -> forge.InstanceStatus
-	127,  // 367: forge.InstanceUpdateStatus.module:type_name -> forge.InstanceUpdateStatus.Module
-	1327, // 368: forge.InstanceUpdateStatus.trigger_received_at:type_name -> google.protobuf.Timestamp
-	1327, // 369: forge.InstanceUpdateStatus.update_triggered_at:type_name -> google.protobuf.Timestamp
-	49,   // 370: forge.InstanceInterfaceConfig.function_type:type_name -> forge.InterfaceFunctionType
-	1345, // 371: forge.InstanceInterfaceConfig.network_segment_id:type_name -> common.NetworkSegmentId
-	1345, // 372: forge.InstanceInterfaceConfig.segment_id:type_name -> common.NetworkSegmentId
-	1333, // 373: forge.InstanceInterfaceConfig.vpc_prefix_id:type_name -> common.VpcPrefixId
-	385,  // 374: forge.InstanceInterfaceConfig.vpc:type_name -> forge.InstanceInterfaceVpcSelection
-	386,  // 375: forge.InstanceInterfaceConfig.ipv6_interface_config:type_name -> forge.InstanceInterfaceIpv6Config
-	387,  // 376: forge.InstanceInterfaceConfig.routing_profile:type_name -> forge.InstanceInterfaceRoutingProfile
-	1329, // 377: forge.InstanceInterfaceVpcSelection.vpc_id:type_name -> common.VpcId
+	1353, // 347: forge.InstanceSpxAttachmentStatus.spx_partition_id:type_name -> common.SpxPartitionId
+	391,  // 348: forge.InstanceNetworkStatus.interfaces:type_name -> forge.InstanceInterfaceStatus
+	34,   // 349: forge.InstanceNetworkStatus.configs_synced:type_name -> forge.SyncState
+	392,  // 350: forge.InstanceInfinibandStatus.ib_interfaces:type_name -> forge.InstanceIBInterfaceStatus
+	34,   // 351: forge.InstanceInfinibandStatus.configs_synced:type_name -> forge.SyncState
+	1327, // 352: forge.DpuExtensionServiceStatus.dpu_machine_id:type_name -> common.MachineId
+	88,   // 353: forge.DpuExtensionServiceStatus.status:type_name -> forge.DpuExtensionServiceDeploymentStatus
+	569,  // 354: forge.DpuExtensionServiceStatus.components:type_name -> forge.DpuExtensionServiceComponent
+	88,   // 355: forge.InstanceDpuExtensionServiceStatus.deployment_status:type_name -> forge.DpuExtensionServiceDeploymentStatus
+	379,  // 356: forge.InstanceDpuExtensionServiceStatus.dpu_statuses:type_name -> forge.DpuExtensionServiceStatus
+	1326, // 357: forge.InstanceDpuExtensionServiceStatus.attachment_id:type_name -> common.UUID
+	380,  // 358: forge.InstanceDpuExtensionServicesStatus.dpu_extension_services:type_name -> forge.InstanceDpuExtensionServiceStatus
+	34,   // 359: forge.InstanceDpuExtensionServicesStatus.configs_synced:type_name -> forge.SyncState
+	393,  // 360: forge.InstanceNVLinkStatus.gpu_statuses:type_name -> forge.InstanceNVLinkGpuStatus
+	34,   // 361: forge.InstanceNVLinkStatus.configs_synced:type_name -> forge.SyncState
+	1348, // 362: forge.Instance.id:type_name -> common.InstanceId
+	1327, // 363: forge.Instance.machine_id:type_name -> common.MachineId
+	347,  // 364: forge.Instance.metadata:type_name -> forge.Metadata
+	361,  // 365: forge.Instance.config:type_name -> forge.InstanceConfig
+	374,  // 366: forge.Instance.status:type_name -> forge.InstanceStatus
+	128,  // 367: forge.InstanceUpdateStatus.module:type_name -> forge.InstanceUpdateStatus.Module
+	1328, // 368: forge.InstanceUpdateStatus.trigger_received_at:type_name -> google.protobuf.Timestamp
+	1328, // 369: forge.InstanceUpdateStatus.update_triggered_at:type_name -> google.protobuf.Timestamp
+	50,   // 370: forge.InstanceInterfaceConfig.function_type:type_name -> forge.InterfaceFunctionType
+	1346, // 371: forge.InstanceInterfaceConfig.network_segment_id:type_name -> common.NetworkSegmentId
+	1346, // 372: forge.InstanceInterfaceConfig.segment_id:type_name -> common.NetworkSegmentId
+	1334, // 373: forge.InstanceInterfaceConfig.vpc_prefix_id:type_name -> common.VpcPrefixId
+	386,  // 374: forge.InstanceInterfaceConfig.vpc:type_name -> forge.InstanceInterfaceVpcSelection
+	387,  // 375: forge.InstanceInterfaceConfig.ipv6_interface_config:type_name -> forge.InstanceInterfaceIpv6Config
+	388,  // 376: forge.InstanceInterfaceConfig.routing_profile:type_name -> forge.InstanceInterfaceRoutingProfile
+	1330, // 377: forge.InstanceInterfaceVpcSelection.vpc_id:type_name -> common.VpcId
 	24,   // 378: forge.InstanceInterfaceVpcSelection.family_mode:type_name -> forge.InstanceInterfaceIpFamilyMode
-	1333, // 379: forge.InstanceInterfaceIpv6Config.vpc_prefix_id:type_name -> common.VpcPrefixId
-	1015, // 380: forge.InstanceInterfaceRoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
-	49,   // 381: forge.InstanceIBInterfaceConfig.function_type:type_name -> forge.InterfaceFunctionType
-	1336, // 382: forge.InstanceIBInterfaceConfig.ib_partition_id:type_name -> common.IBPartitionId
-	1333, // 383: forge.InstanceInterfaceResolvedVpcPrefixes.ipv4_vpc_prefix_id:type_name -> common.VpcPrefixId
-	1333, // 384: forge.InstanceInterfaceResolvedVpcPrefixes.ipv6_vpc_prefix_id:type_name -> common.VpcPrefixId
-	1329, // 385: forge.InstanceInterfaceStatus.vpc_id:type_name -> common.VpcId
-	389,  // 386: forge.InstanceInterfaceStatus.resolved_vpc_prefixes:type_name -> forge.InstanceInterfaceResolvedVpcPrefixes
-	1340, // 387: forge.InstanceNVLinkGpuStatus.domain_id:type_name -> common.NVLinkDomainId
-	1332, // 388: forge.InstanceNVLinkGpuStatus.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	1332, // 389: forge.InstanceNVLinkGpuConfig.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	1347, // 390: forge.InstancePhoneHomeLastContactRequest.instance_id:type_name -> common.InstanceId
-	1327, // 391: forge.InstancePhoneHomeLastContactResponse.timestamp:type_name -> google.protobuf.Timestamp
+	1334, // 379: forge.InstanceInterfaceIpv6Config.vpc_prefix_id:type_name -> common.VpcPrefixId
+	1016, // 380: forge.InstanceInterfaceRoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
+	50,   // 381: forge.InstanceIBInterfaceConfig.function_type:type_name -> forge.InterfaceFunctionType
+	1337, // 382: forge.InstanceIBInterfaceConfig.ib_partition_id:type_name -> common.IBPartitionId
+	1334, // 383: forge.InstanceInterfaceResolvedVpcPrefixes.ipv4_vpc_prefix_id:type_name -> common.VpcPrefixId
+	1334, // 384: forge.InstanceInterfaceResolvedVpcPrefixes.ipv6_vpc_prefix_id:type_name -> common.VpcPrefixId
+	1330, // 385: forge.InstanceInterfaceStatus.vpc_id:type_name -> common.VpcId
+	390,  // 386: forge.InstanceInterfaceStatus.resolved_vpc_prefixes:type_name -> forge.InstanceInterfaceResolvedVpcPrefixes
+	1341, // 387: forge.InstanceNVLinkGpuStatus.domain_id:type_name -> common.NVLinkDomainId
+	1333, // 388: forge.InstanceNVLinkGpuStatus.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	1333, // 389: forge.InstanceNVLinkGpuConfig.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	1348, // 390: forge.InstancePhoneHomeLastContactRequest.instance_id:type_name -> common.InstanceId
+	1328, // 391: forge.InstancePhoneHomeLastContactResponse.timestamp:type_name -> google.protobuf.Timestamp
 	25,   // 392: forge.Issue.category:type_name -> forge.IssueCategory
-	397,  // 393: forge.DeleteAttribution.initiated_by:type_name -> forge.DeleteInitiatedBy
-	1347, // 394: forge.InstanceReleaseRequest.id:type_name -> common.InstanceId
-	396,  // 395: forge.InstanceReleaseRequest.issue:type_name -> forge.Issue
-	398,  // 396: forge.InstanceReleaseRequest.delete_attribution:type_name -> forge.DeleteAttribution
-	399,  // 397: forge.BatchInstanceReleaseRequest.release_requests:type_name -> forge.InstanceReleaseRequest
-	1347, // 398: forge.InstanceReleaseOutcome.id:type_name -> common.InstanceId
+	398,  // 393: forge.DeleteAttribution.initiated_by:type_name -> forge.DeleteInitiatedBy
+	1348, // 394: forge.InstanceReleaseRequest.id:type_name -> common.InstanceId
+	397,  // 395: forge.InstanceReleaseRequest.issue:type_name -> forge.Issue
+	399,  // 396: forge.InstanceReleaseRequest.delete_attribution:type_name -> forge.DeleteAttribution
+	400,  // 397: forge.BatchInstanceReleaseRequest.release_requests:type_name -> forge.InstanceReleaseRequest
+	1348, // 398: forge.InstanceReleaseOutcome.id:type_name -> common.InstanceId
 	26,   // 399: forge.InstanceReleaseOutcome.status:type_name -> forge.InstanceReleaseStatusCode
-	402,  // 400: forge.BatchInstanceReleaseResponse.results:type_name -> forge.InstanceReleaseOutcome
-	1326, // 401: forge.MachinesByIdsRequest.machine_ids:type_name -> common.MachineId
-	1339, // 402: forge.MachineSearchConfig.rack_id:type_name -> common.RackId
-	1326, // 403: forge.MachineStateHistoriesRequest.machine_ids:type_name -> common.MachineId
-	1283, // 404: forge.MachineStateHistories.histories:type_name -> forge.MachineStateHistories.HistoriesEntry
-	452,  // 405: forge.MachineStateHistoryRecords.records:type_name -> forge.MachineEvent
-	1326, // 406: forge.MachineHealthHistoriesRequest.machine_ids:type_name -> common.MachineId
-	1327, // 407: forge.MachineHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
-	1327, // 408: forge.MachineHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
-	1284, // 409: forge.HealthHistories.histories:type_name -> forge.HealthHistories.HistoriesEntry
-	412,  // 410: forge.HealthHistoryRecords.records:type_name -> forge.HealthHistoryRecord
-	1337, // 411: forge.HealthHistoryRecord.health:type_name -> health.HealthReport
-	1327, // 412: forge.HealthHistoryRecord.time:type_name -> google.protobuf.Timestamp
-	589,  // 413: forge.TenantList.tenants:type_name -> forge.Tenant
-	453,  // 414: forge.InterfaceList.interfaces:type_name -> forge.MachineInterface
-	434,  // 415: forge.MachineList.machines:type_name -> forge.Machine
-	1353, // 416: forge.InterfaceDeleteQuery.id:type_name -> common.MachineInterfaceId
-	1353, // 417: forge.InterfaceSearchQuery.id:type_name -> common.MachineInterfaceId
-	1353, // 418: forge.AssignStaticAddressRequest.interface_id:type_name -> common.MachineInterfaceId
-	1353, // 419: forge.AssignStaticAddressResponse.interface_id:type_name -> common.MachineInterfaceId
+	403,  // 400: forge.BatchInstanceReleaseResponse.results:type_name -> forge.InstanceReleaseOutcome
+	1327, // 401: forge.MachinesByIdsRequest.machine_ids:type_name -> common.MachineId
+	1340, // 402: forge.MachineSearchConfig.rack_id:type_name -> common.RackId
+	1327, // 403: forge.MachineStateHistoriesRequest.machine_ids:type_name -> common.MachineId
+	1284, // 404: forge.MachineStateHistories.histories:type_name -> forge.MachineStateHistories.HistoriesEntry
+	453,  // 405: forge.MachineStateHistoryRecords.records:type_name -> forge.MachineEvent
+	1327, // 406: forge.MachineHealthHistoriesRequest.machine_ids:type_name -> common.MachineId
+	1328, // 407: forge.MachineHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
+	1328, // 408: forge.MachineHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
+	1285, // 409: forge.HealthHistories.histories:type_name -> forge.HealthHistories.HistoriesEntry
+	413,  // 410: forge.HealthHistoryRecords.records:type_name -> forge.HealthHistoryRecord
+	1338, // 411: forge.HealthHistoryRecord.health:type_name -> health.HealthReport
+	1328, // 412: forge.HealthHistoryRecord.time:type_name -> google.protobuf.Timestamp
+	590,  // 413: forge.TenantList.tenants:type_name -> forge.Tenant
+	454,  // 414: forge.InterfaceList.interfaces:type_name -> forge.MachineInterface
+	435,  // 415: forge.MachineList.machines:type_name -> forge.Machine
+	1354, // 416: forge.InterfaceDeleteQuery.id:type_name -> common.MachineInterfaceId
+	1354, // 417: forge.InterfaceSearchQuery.id:type_name -> common.MachineInterfaceId
+	1354, // 418: forge.AssignStaticAddressRequest.interface_id:type_name -> common.MachineInterfaceId
+	1354, // 419: forge.AssignStaticAddressResponse.interface_id:type_name -> common.MachineInterfaceId
 	27,   // 420: forge.AssignStaticAddressResponse.status:type_name -> forge.AssignStaticAddressStatus
-	1353, // 421: forge.RemoveStaticAddressRequest.interface_id:type_name -> common.MachineInterfaceId
-	1353, // 422: forge.RemoveStaticAddressResponse.interface_id:type_name -> common.MachineInterfaceId
+	1354, // 421: forge.RemoveStaticAddressRequest.interface_id:type_name -> common.MachineInterfaceId
+	1354, // 422: forge.RemoveStaticAddressResponse.interface_id:type_name -> common.MachineInterfaceId
 	28,   // 423: forge.RemoveStaticAddressResponse.status:type_name -> forge.RemoveStaticAddressStatus
-	1353, // 424: forge.FindInterfaceAddressesRequest.interface_id:type_name -> common.MachineInterfaceId
-	1353, // 425: forge.FindInterfaceAddressesResponse.interface_id:type_name -> common.MachineInterfaceId
-	426,  // 426: forge.FindInterfaceAddressesResponse.addresses:type_name -> forge.InterfaceAddress
-	1353, // 427: forge.BmcInfo.machine_interface_id:type_name -> common.MachineInterfaceId
-	1353, // 428: forge.BmcEndpoint.machine_interface_id:type_name -> common.MachineInterfaceId
-	1327, // 429: forge.MachineConfig.maintenance_start_time:type_name -> google.protobuf.Timestamp
-	435,  // 430: forge.MachineConfig.dpf:type_name -> forge.DpfMachineState
-	1173, // 431: forge.MachineConfig.nic_firmware_card_selections:type_name -> forge.NicFirmwareCardSelection
-	453,  // 432: forge.MachineStatus.interfaces:type_name -> forge.MachineInterface
-	1354, // 433: forge.MachineStatus.discovery_info:type_name -> machine_discovery.DiscoveryInfo
-	1327, // 434: forge.MachineStatus.last_reboot_time:type_name -> google.protobuf.Timestamp
-	1327, // 435: forge.MachineStatus.last_observation_time:type_name -> google.protobuf.Timestamp
-	1326, // 436: forge.MachineStatus.associated_host_machine_id:type_name -> common.MachineId
-	1326, // 437: forge.MachineStatus.associated_dpu_machine_ids:type_name -> common.MachineId
-	1327, // 438: forge.MachineStatus.last_reboot_requested_time:type_name -> google.protobuf.Timestamp
-	1337, // 439: forge.MachineStatus.health:type_name -> health.HealthReport
-	447,  // 440: forge.MachineStatus.health_sources:type_name -> forge.HealthSourceOrigin
-	454,  // 441: forge.MachineStatus.infiniband:type_name -> forge.InfinibandStatusObservation
-	766,  // 442: forge.MachineStatus.capabilities:type_name -> forge.MachineCapabilitiesSet
-	839,  // 443: forge.MachineStatus.hw_sku:type_name -> forge.SkuStatus
-	486,  // 444: forge.MachineStatus.quarantine:type_name -> forge.ManagedHostQuarantineState
-	893,  // 445: forge.MachineStatus.nvlink_info:type_name -> forge.MachineNVLinkInfo
-	907,  // 446: forge.MachineStatus.nvlink:type_name -> forge.MachineNVLinkStatusObservation
-	895,  // 447: forge.MachineStatus.spx:type_name -> forge.MachineSpxStatusObservation
-	436,  // 448: forge.MachineStatus.instance_network_restrictions:type_name -> forge.InstanceNetworkRestrictions
-	144,  // 449: forge.MachineStatus.lifecycle:type_name -> forge.LifecycleStatus
-	446,  // 450: forge.MachineStatus.lldp_neighbors:type_name -> forge.InterfaceLldp
-	430,  // 451: forge.MachineStatus.bmc_status:type_name -> forge.BmcStatus
-	1276, // 452: forge.MachineStatus.nic_firmware_dispatch:type_name -> forge.NicFirmwareDispatchStatus
-	1326, // 453: forge.Machine.id:type_name -> common.MachineId
-	448,  // 454: forge.Machine.state_reason:type_name -> forge.ControllerStateReason
-	450,  // 455: forge.Machine.state_sla:type_name -> forge.StateSla
-	452,  // 456: forge.Machine.events:type_name -> forge.MachineEvent
+	1354, // 424: forge.FindInterfaceAddressesRequest.interface_id:type_name -> common.MachineInterfaceId
+	1354, // 425: forge.FindInterfaceAddressesResponse.interface_id:type_name -> common.MachineInterfaceId
+	427,  // 426: forge.FindInterfaceAddressesResponse.addresses:type_name -> forge.InterfaceAddress
+	1354, // 427: forge.BmcInfo.machine_interface_id:type_name -> common.MachineInterfaceId
+	1354, // 428: forge.BmcEndpoint.machine_interface_id:type_name -> common.MachineInterfaceId
+	1328, // 429: forge.MachineConfig.maintenance_start_time:type_name -> google.protobuf.Timestamp
+	436,  // 430: forge.MachineConfig.dpf:type_name -> forge.DpfMachineState
+	1174, // 431: forge.MachineConfig.nic_firmware_card_selections:type_name -> forge.NicFirmwareCardSelection
+	454,  // 432: forge.MachineStatus.interfaces:type_name -> forge.MachineInterface
+	1355, // 433: forge.MachineStatus.discovery_info:type_name -> machine_discovery.DiscoveryInfo
+	1328, // 434: forge.MachineStatus.last_reboot_time:type_name -> google.protobuf.Timestamp
+	1328, // 435: forge.MachineStatus.last_observation_time:type_name -> google.protobuf.Timestamp
+	1327, // 436: forge.MachineStatus.associated_host_machine_id:type_name -> common.MachineId
+	1327, // 437: forge.MachineStatus.associated_dpu_machine_ids:type_name -> common.MachineId
+	1328, // 438: forge.MachineStatus.last_reboot_requested_time:type_name -> google.protobuf.Timestamp
+	1338, // 439: forge.MachineStatus.health:type_name -> health.HealthReport
+	448,  // 440: forge.MachineStatus.health_sources:type_name -> forge.HealthSourceOrigin
+	455,  // 441: forge.MachineStatus.infiniband:type_name -> forge.InfinibandStatusObservation
+	767,  // 442: forge.MachineStatus.capabilities:type_name -> forge.MachineCapabilitiesSet
+	840,  // 443: forge.MachineStatus.hw_sku:type_name -> forge.SkuStatus
+	487,  // 444: forge.MachineStatus.quarantine:type_name -> forge.ManagedHostQuarantineState
+	894,  // 445: forge.MachineStatus.nvlink_info:type_name -> forge.MachineNVLinkInfo
+	908,  // 446: forge.MachineStatus.nvlink:type_name -> forge.MachineNVLinkStatusObservation
+	896,  // 447: forge.MachineStatus.spx:type_name -> forge.MachineSpxStatusObservation
+	437,  // 448: forge.MachineStatus.instance_network_restrictions:type_name -> forge.InstanceNetworkRestrictions
+	145,  // 449: forge.MachineStatus.lifecycle:type_name -> forge.LifecycleStatus
+	447,  // 450: forge.MachineStatus.lldp_neighbors:type_name -> forge.InterfaceLldp
+	431,  // 451: forge.MachineStatus.bmc_status:type_name -> forge.BmcStatus
+	1277, // 452: forge.MachineStatus.nic_firmware_dispatch:type_name -> forge.NicFirmwareDispatchStatus
+	1327, // 453: forge.Machine.id:type_name -> common.MachineId
+	449,  // 454: forge.Machine.state_reason:type_name -> forge.ControllerStateReason
+	451,  // 455: forge.Machine.state_sla:type_name -> forge.StateSla
+	453,  // 456: forge.Machine.events:type_name -> forge.MachineEvent
 	29,   // 457: forge.Machine.machine_type:type_name -> forge.MachineType
-	428,  // 458: forge.Machine.bmc_info:type_name -> forge.BmcInfo
-	442,  // 459: forge.Machine.inventory:type_name -> forge.MachineComponentInventory
-	346,  // 460: forge.Machine.metadata:type_name -> forge.Metadata
-	1339, // 461: forge.Machine.rack_id:type_name -> common.RackId
-	293,  // 462: forge.Machine.placement_in_rack:type_name -> forge.PlacementInRack
-	432,  // 463: forge.Machine.config:type_name -> forge.MachineConfig
-	433,  // 464: forge.Machine.status:type_name -> forge.MachineStatus
-	429,  // 465: forge.Machine.bmc:type_name -> forge.BmcEndpoint
-	30,   // 466: forge.InstanceNetworkRestrictions.network_segment_membership_type:type_name -> forge.InstanceNetworkSegmentMembershipType
-	1345, // 467: forge.InstanceNetworkRestrictions.network_segment_ids:type_name -> common.NetworkSegmentId
-	1326, // 468: forge.MachineMetadataUpdateRequest.machine_id:type_name -> common.MachineId
-	346,  // 469: forge.MachineMetadataUpdateRequest.metadata:type_name -> forge.Metadata
-	1339, // 470: forge.RackMetadataUpdateRequest.rack_id:type_name -> common.RackId
-	346,  // 471: forge.RackMetadataUpdateRequest.metadata:type_name -> forge.Metadata
-	1341, // 472: forge.SwitchMetadataUpdateRequest.switch_id:type_name -> common.SwitchId
-	346,  // 473: forge.SwitchMetadataUpdateRequest.metadata:type_name -> forge.Metadata
-	1338, // 474: forge.PowerShelfMetadataUpdateRequest.power_shelf_id:type_name -> common.PowerShelfId
-	346,  // 475: forge.PowerShelfMetadataUpdateRequest.metadata:type_name -> forge.Metadata
-	1326, // 476: forge.DpuAgentInventoryReport.machine_id:type_name -> common.MachineId
-	442,  // 477: forge.DpuAgentInventoryReport.inventory:type_name -> forge.MachineComponentInventory
-	443,  // 478: forge.MachineComponentInventory.components:type_name -> forge.MachineInventorySoftwareComponent
-	31,   // 479: forge.LldpReport.result:type_name -> forge.LldpReportResult
-	446,  // 480: forge.LldpReport.interfaces:type_name -> forge.InterfaceLldp
-	1326, // 481: forge.LldpNeighborReport.machine_id:type_name -> common.MachineId
-	444,  // 482: forge.LldpNeighborReport.report:type_name -> forge.LldpReport
-	1355, // 483: forge.InterfaceLldp.lldp:type_name -> machine_discovery.LldpSwitchData
-	50,   // 484: forge.HealthSourceOrigin.mode:type_name -> forge.HealthReportApplyMode
-	32,   // 485: forge.ControllerStateReason.outcome:type_name -> forge.ControllerStateOutcome
-	449,  // 486: forge.ControllerStateReason.source_ref:type_name -> forge.ControllerStateSourceReference
-	1356, // 487: forge.StateSla.sla:type_name -> google.protobuf.Duration
-	15,   // 488: forge.InstanceTenantStatus.state:type_name -> forge.TenantState
-	1327, // 489: forge.MachineEvent.time:type_name -> google.protobuf.Timestamp
-	1353, // 490: forge.MachineInterface.id:type_name -> common.MachineInterfaceId
-	1326, // 491: forge.MachineInterface.attached_dpu_machine_id:type_name -> common.MachineId
-	1326, // 492: forge.MachineInterface.machine_id:type_name -> common.MachineId
-	1345, // 493: forge.MachineInterface.segment_id:type_name -> common.NetworkSegmentId
-	1344, // 494: forge.MachineInterface.domain_id:type_name -> common.DomainId
-	1327, // 495: forge.MachineInterface.created:type_name -> google.protobuf.Timestamp
-	1327, // 496: forge.MachineInterface.last_dhcp:type_name -> google.protobuf.Timestamp
-	1338, // 497: forge.MachineInterface.power_shelf_id:type_name -> common.PowerShelfId
-	1341, // 498: forge.MachineInterface.switch_id:type_name -> common.SwitchId
-	35,   // 499: forge.MachineInterface.association_type:type_name -> forge.InterfaceAssociationType
-	36,   // 500: forge.MachineInterface.interface_type:type_name -> forge.InterfaceType
-	455,  // 501: forge.InfinibandStatusObservation.ib_interfaces:type_name -> forge.MachineIbInterface
-	1327, // 502: forge.InfinibandStatusObservation.observed_at:type_name -> google.protobuf.Timestamp
-	1328, // 503: forge.MachineIbInterface.associated_pkeys:type_name -> common.StringList
-	1328, // 504: forge.MachineIbInterface.associated_partition_ids:type_name -> common.StringList
-	37,   // 505: forge.DhcpDiscovery.address_family:type_name -> forge.AddressFamily
-	38,   // 506: forge.DhcpDiscovery.message_kind:type_name -> forge.MessageKind
-	39,   // 507: forge.ExpireDhcpLeaseResponse.status:type_name -> forge.ExpireDhcpLeaseStatus
-	1326, // 508: forge.DhcpRecord.machine_id:type_name -> common.MachineId
-	1353, // 509: forge.DhcpRecord.machine_interface_id:type_name -> common.MachineInterfaceId
-	1345, // 510: forge.DhcpRecord.segment_id:type_name -> common.NetworkSegmentId
-	1344, // 511: forge.DhcpRecord.subdomain_id:type_name -> common.DomainId
-	1327, // 512: forge.DhcpRecord.last_invalidation_time:type_name -> google.protobuf.Timestamp
-	330,  // 513: forge.NetworkSegmentList.network_segments:type_name -> forge.NetworkSegment
-	40,   // 514: forge.SSHKeyValidationResponse.role:type_name -> forge.UserRoles
-	1341, // 515: forge.GetSwitchNvosCredentialsRequest.switch_id:type_name -> common.SwitchId
-	466,  // 516: forge.GetBmcCredentialsResponse.credentials:type_name -> forge.BmcCredentials
-	978,  // 517: forge.BmcCredentials.username_password:type_name -> forge.UsernamePassword
-	979,  // 518: forge.BmcCredentials.session_token:type_name -> forge.SessionToken
-	474,  // 519: forge.SshRequest.endpoint_request:type_name -> forge.BmcEndpointRequest
-	476,  // 520: forge.CopyBfbToDpuRshimRequest.ssh_request:type_name -> forge.SshRequest
-	1326, // 521: forge.UpdateMachineHardwareInfoRequest.machine_id:type_name -> common.MachineId
-	479,  // 522: forge.UpdateMachineHardwareInfoRequest.info:type_name -> forge.MachineHardwareInfo
-	41,   // 523: forge.UpdateMachineHardwareInfoRequest.update_type:type_name -> forge.MachineHardwareInfoUpdateType
-	1357, // 524: forge.MachineHardwareInfo.gpus:type_name -> machine_discovery.Gpu
-	1326, // 525: forge.ManagedHostNetworkConfigRequest.dpu_machine_id:type_name -> common.MachineId
-	493,  // 526: forge.ManagedHostNetworkConfigResponse.managed_host_config:type_name -> forge.ManagedHostNetworkConfig
-	494,  // 527: forge.ManagedHostNetworkConfigResponse.admin_interface:type_name -> forge.FlatInterfaceConfig
-	494,  // 528: forge.ManagedHostNetworkConfigResponse.tenant_interfaces:type_name -> forge.FlatInterfaceConfig
-	1347, // 529: forge.ManagedHostNetworkConfigResponse.instance_id:type_name -> common.InstanceId
-	12,   // 530: forge.ManagedHostNetworkConfigResponse.network_virtualization_type:type_name -> forge.VpcVirtualizationType
-	43,   // 531: forge.ManagedHostNetworkConfigResponse.vpc_isolation_behavior:type_name -> forge.VpcIsolationBehaviorType
-	1328, // 532: forge.ManagedHostNetworkConfigResponse.site_fabric_null_routes:type_name -> common.StringList
-	382,  // 533: forge.ManagedHostNetworkConfigResponse.instance:type_name -> forge.Instance
-	1330, // 534: forge.ManagedHostNetworkConfigResponse.common_internal_route_target:type_name -> common.RouteTarget
-	1330, // 535: forge.ManagedHostNetworkConfigResponse.additional_route_target_imports:type_name -> common.RouteTarget
-	817,  // 536: forge.ManagedHostNetworkConfigResponse.network_security_policy_overrides:type_name -> forge.ResolvedNetworkSecurityGroupRule
-	485,  // 537: forge.ManagedHostNetworkConfigResponse.dpu_extension_services:type_name -> forge.ManagedHostDpuExtensionServiceConfig
-	1016, // 538: forge.ManagedHostNetworkConfigResponse.routing_profile:type_name -> forge.RoutingProfile
-	897,  // 539: forge.ManagedHostNetworkConfigResponse.astra_config:type_name -> forge.AstraConfig
-	482,  // 540: forge.ManagedHostNetworkConfigResponse.service_interfaces:type_name -> forge.ManagedHostServiceInterfaceConfig
-	483,  // 541: forge.ManagedHostNetworkConfigResponse.service_vpc_slot_inventory:type_name -> forge.ServiceVpcSlotInventory
-	1325, // 542: forge.ManagedHostServiceInterfaceConfig.attachment_id:type_name -> common.UUID
-	1329, // 543: forge.ManagedHostServiceInterfaceConfig.vpc_id:type_name -> common.VpcId
-	1016, // 544: forge.ManagedHostServiceInterfaceConfig.vpc_routing_profile:type_name -> forge.RoutingProfile
-	495,  // 545: forge.ManagedHostServiceInterfaceConfig.interface_routing_profile:type_name -> forge.FlatInterfaceRoutingProfile
-	497,  // 546: forge.ManagedHostServiceInterfaceConfig.network_security_group:type_name -> forge.FlatInterfaceNetworkSecurityGroupConfig
-	1325, // 547: forge.ManagedHostServiceInterfaceConfig.internal_uuid:type_name -> common.UUID
-	484,  // 548: forge.ServiceVpcSlotInventory.slots:type_name -> forge.ServiceVpcSlot
-	83,   // 549: forge.ManagedHostDpuExtensionServiceConfig.service_type:type_name -> forge.DpuExtensionServiceType
-	980,  // 550: forge.ManagedHostDpuExtensionServiceConfig.credential:type_name -> forge.DpuExtensionServiceCredential
-	1001, // 551: forge.ManagedHostDpuExtensionServiceConfig.observability:type_name -> forge.DpuExtensionServiceObservability
-	42,   // 552: forge.ManagedHostQuarantineState.mode:type_name -> forge.ManagedHostQuarantineMode
-	1326, // 553: forge.GetManagedHostQuarantineStateRequest.machine_id:type_name -> common.MachineId
-	486,  // 554: forge.GetManagedHostQuarantineStateResponse.quarantine_state:type_name -> forge.ManagedHostQuarantineState
-	1326, // 555: forge.SetManagedHostQuarantineStateRequest.machine_id:type_name -> common.MachineId
-	486,  // 556: forge.SetManagedHostQuarantineStateRequest.quarantine_state:type_name -> forge.ManagedHostQuarantineState
-	486,  // 557: forge.SetManagedHostQuarantineStateResponse.prior_quarantine_state:type_name -> forge.ManagedHostQuarantineState
-	1326, // 558: forge.ClearManagedHostQuarantineStateRequest.machine_id:type_name -> common.MachineId
-	486,  // 559: forge.ClearManagedHostQuarantineStateResponse.prior_quarantine_state:type_name -> forge.ManagedHostQuarantineState
-	486,  // 560: forge.ManagedHostNetworkConfig.quarantine_state:type_name -> forge.ManagedHostQuarantineState
-	49,   // 561: forge.FlatInterfaceConfig.function_type:type_name -> forge.InterfaceFunctionType
-	496,  // 562: forge.FlatInterfaceConfig.ipv6_interface_config:type_name -> forge.FlatInterfaceIpv6Config
-	1016, // 563: forge.FlatInterfaceConfig.vpc_routing_profile:type_name -> forge.RoutingProfile
-	495,  // 564: forge.FlatInterfaceConfig.interface_routing_profile:type_name -> forge.FlatInterfaceRoutingProfile
-	1131, // 565: forge.FlatInterfaceConfig.addresses:type_name -> forge.InterfaceAddressConfig
-	497,  // 566: forge.FlatInterfaceConfig.network_security_group:type_name -> forge.FlatInterfaceNetworkSecurityGroupConfig
-	1325, // 567: forge.FlatInterfaceConfig.internal_uuid:type_name -> common.UUID
-	1199, // 568: forge.FlatInterfaceConfig.tenant_dhcp_options:type_name -> forge.DhcpOptions
-	1015, // 569: forge.FlatInterfaceRoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
-	67,   // 570: forge.FlatInterfaceNetworkSecurityGroupConfig.source:type_name -> forge.NetworkSecurityGroupSource
-	817,  // 571: forge.FlatInterfaceNetworkSecurityGroupConfig.rules:type_name -> forge.ResolvedNetworkSecurityGroupRule
-	563,  // 572: forge.ManagedHostNetworkStatusResponse.all:type_name -> forge.DpuNetworkStatus
-	1327, // 573: forge.DpuAgentUpgradeCheckRequest.binary_mtime:type_name -> google.protobuf.Timestamp
-	44,   // 574: forge.DpuAgentUpgradePolicyRequest.new_policy:type_name -> forge.AgentUpgradePolicy
-	44,   // 575: forge.DpuAgentUpgradePolicyResponse.active_policy:type_name -> forge.AgentUpgradePolicy
-	505,  // 576: forge.AdminFindReservedAddressesResponse.reserved_addresses:type_name -> forge.ReservedAddress
-	1326, // 577: forge.DecommissionManagedHostRequest.machine_id:type_name -> common.MachineId
-	474,  // 578: forge.LockdownRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	1326, // 579: forge.LockdownRequest.machine_id:type_name -> common.MachineId
-	45,   // 580: forge.LockdownRequest.action:type_name -> forge.LockdownAction
-	474,  // 581: forge.LockdownStatusRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	1326, // 582: forge.LockdownStatusRequest.machine_id:type_name -> common.MachineId
-	474,  // 583: forge.MachineSetupStatusRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 584: forge.MachineSetupRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 585: forge.SetDpuFirstBootOrderRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 586: forge.AdminRebootRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 587: forge.AdminBmcResetRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	1358, // 588: forge.AdminBmcResetRequest.device_id:type_name -> common.DeviceId
-	128,  // 589: forge.AdminBmcResetRequest.reset_type:type_name -> forge.AdminBmcResetRequest.ResetType
-	474,  // 590: forge.EnableInfiniteBootRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 591: forge.IsInfiniteBootEnabledRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	1326, // 592: forge.BMCMetaDataGetRequest.machine_id:type_name -> common.MachineId
-	40,   // 593: forge.BMCMetaDataGetRequest.role:type_name -> forge.UserRoles
-	46,   // 594: forge.BMCMetaDataGetRequest.request_type:type_name -> forge.BMCRequestType
-	474,  // 595: forge.BMCMetaDataGetRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	534,  // 596: forge.ConsoleEscapeSequence.pair:type_name -> forge.ConsoleEscapePair
-	535,  // 597: forge.SshShellConsoleSpec.fallback:type_name -> forge.ConsoleFallback
-	533,  // 598: forge.SshShellConsoleSpec.escape_filter:type_name -> forge.ConsoleEscapeSequence
-	533,  // 599: forge.IpmiSolConsoleSpec.escape_filter:type_name -> forge.ConsoleEscapeSequence
-	536,  // 600: forge.ConsoleSpec.ssh_shell:type_name -> forge.SshShellConsoleSpec
-	537,  // 601: forge.ConsoleSpec.ssh_direct:type_name -> forge.SshDirectConsoleSpec
-	538,  // 602: forge.ConsoleSpec.ipmi_sol:type_name -> forge.IpmiSolConsoleSpec
-	539,  // 603: forge.ConsoleSpec.none:type_name -> forge.NoConsoleSpec
-	540,  // 604: forge.BMCMetaDataGetResponse.console_spec:type_name -> forge.ConsoleSpec
-	1326, // 605: forge.MachineCredentialsUpdateRequest.machine_id:type_name -> common.MachineId
-	1285, // 606: forge.MachineCredentialsUpdateRequest.credentials:type_name -> forge.MachineCredentialsUpdateRequest.Credentials
-	1326, // 607: forge.ForgeAgentControlRequest.machine_id:type_name -> common.MachineId
-	130,  // 608: forge.ForgeAgentControlResponse.legacy_action:type_name -> forge.ForgeAgentControlResponse.LegacyAction
-	1286, // 609: forge.ForgeAgentControlResponse.data:type_name -> forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo
-	1287, // 610: forge.ForgeAgentControlResponse.noop:type_name -> forge.ForgeAgentControlResponse.Noop
-	1288, // 611: forge.ForgeAgentControlResponse.reset:type_name -> forge.ForgeAgentControlResponse.Reset
-	1289, // 612: forge.ForgeAgentControlResponse.discovery:type_name -> forge.ForgeAgentControlResponse.Discovery
-	1290, // 613: forge.ForgeAgentControlResponse.rebuild:type_name -> forge.ForgeAgentControlResponse.Rebuild
-	1291, // 614: forge.ForgeAgentControlResponse.retry:type_name -> forge.ForgeAgentControlResponse.Retry
-	1292, // 615: forge.ForgeAgentControlResponse.measure:type_name -> forge.ForgeAgentControlResponse.Measure
-	1293, // 616: forge.ForgeAgentControlResponse.log_error:type_name -> forge.ForgeAgentControlResponse.LogError
-	1294, // 617: forge.ForgeAgentControlResponse.machine_validation:type_name -> forge.ForgeAgentControlResponse.MachineValidation
-	1296, // 618: forge.ForgeAgentControlResponse.mlx_action:type_name -> forge.ForgeAgentControlResponse.MlxAction
-	1309, // 619: forge.ForgeAgentControlResponse.firmware_upgrade:type_name -> forge.ForgeAgentControlResponse.FirmwareUpgrade
-	1308, // 620: forge.ForgeAgentControlResponse.mlx_device_info_report:type_name -> forge.ForgeAgentControlResponse.MlxDeviceInfoReport
-	1289, // 621: forge.ForgeAgentControlResponse.rediscovery:type_name -> forge.ForgeAgentControlResponse.Discovery
-	1353, // 622: forge.MachineDiscoveryInfo.machine_interface_id:type_name -> common.MachineInterfaceId
-	1354, // 623: forge.MachineDiscoveryInfo.info:type_name -> machine_discovery.DiscoveryInfo
-	47,   // 624: forge.MachineDiscoveryInfo.discovery_reporter:type_name -> forge.MachineDiscoveryReporter
-	1326, // 625: forge.MachineDiscoveryCompletedRequest.machine_id:type_name -> common.MachineId
-	1326, // 626: forge.MachineCleanupInfo.machine_id:type_name -> common.MachineId
-	1311, // 627: forge.MachineCleanupInfo.nvme:type_name -> forge.MachineCleanupInfo.CleanupStepResult
-	1311, // 628: forge.MachineCleanupInfo.ram:type_name -> forge.MachineCleanupInfo.CleanupStepResult
-	1311, // 629: forge.MachineCleanupInfo.mem_overwrite:type_name -> forge.MachineCleanupInfo.CleanupStepResult
-	1311, // 630: forge.MachineCleanupInfo.ib:type_name -> forge.MachineCleanupInfo.CleanupStepResult
-	1311, // 631: forge.MachineCleanupInfo.hdd:type_name -> forge.MachineCleanupInfo.CleanupStepResult
-	131,  // 632: forge.MachineCleanupInfo.result:type_name -> forge.MachineCleanupInfo.CleanupResult
-	549,  // 633: forge.MachineCertificateResult.machine_certificate:type_name -> forge.MachineCertificate
-	1326, // 634: forge.MachineDiscoveryResult.machine_id:type_name -> common.MachineId
-	549,  // 635: forge.MachineDiscoveryResult.machine_certificate:type_name -> forge.MachineCertificate
-	192,  // 636: forge.MachineDiscoveryResult.attest_key_challenge:type_name -> forge.AttestKeyBindChallenge
-	1353, // 637: forge.MachineDiscoveryResult.machine_interface_id:type_name -> common.MachineInterfaceId
-	1326, // 638: forge.ForgeScoutErrorReport.machine_id:type_name -> common.MachineId
-	1353, // 639: forge.ForgeScoutErrorReport.machine_interface_id:type_name -> common.MachineInterfaceId
-	34,   // 640: forge.PxeInstructionRequest.arch:type_name -> forge.MachineArchitecture
-	1353, // 641: forge.PxeInstructionRequest.interface_id:type_name -> common.MachineInterfaceId
-	453,  // 642: forge.CloudInitDiscoveryInstructions.machine_interface:type_name -> forge.MachineInterface
-	1022, // 643: forge.CloudInitDiscoveryInstructions.domain:type_name -> forge.PxeDomain
-	48,   // 644: forge.CloudInitDiscoveryInstructions.bootstrap_ca_source:type_name -> forge.BootstrapCaSource
-	110,  // 645: forge.CloudInitDiscoveryInstructions.dpu_nvconfig_profile:type_name -> forge.DpuNvConfigProfile
-	559,  // 646: forge.CloudInitInstructions.discovery_instructions:type_name -> forge.CloudInitDiscoveryInstructions
-	560,  // 647: forge.CloudInitInstructions.metadata:type_name -> forge.CloudInitMetaData
-	1326, // 648: forge.DpuNetworkStatus.dpu_machine_id:type_name -> common.MachineId
-	1327, // 649: forge.DpuNetworkStatus.observed_at:type_name -> google.protobuf.Timestamp
-	586,  // 650: forge.DpuNetworkStatus.interfaces:type_name -> forge.InstanceInterfaceStatusObservation
-	1347, // 651: forge.DpuNetworkStatus.instance_id:type_name -> common.InstanceId
-	1337, // 652: forge.DpuNetworkStatus.dpu_health:type_name -> health.HealthReport
-	587,  // 653: forge.DpuNetworkStatus.fabric_interfaces:type_name -> forge.FabricInterfaceData
-	566,  // 654: forge.DpuNetworkStatus.last_dhcp_requests:type_name -> forge.LastDhcpRequest
-	567,  // 655: forge.DpuNetworkStatus.dpu_extension_services:type_name -> forge.DpuExtensionServiceStatusObservation
-	902,  // 656: forge.DpuNetworkStatus.astra_config_status:type_name -> forge.AstraConfigStatus
-	444,  // 657: forge.DpuNetworkStatus.lldp:type_name -> forge.LldpReport
-	564,  // 658: forge.DpuNetworkStatus.service_vpc_network_observation:type_name -> forge.ServiceVpcNetworkStatusObservation
-	565,  // 659: forge.ServiceVpcNetworkStatusObservation.interfaces:type_name -> forge.ServiceVpcInterfaceStatusObservation
-	1325, // 660: forge.ServiceVpcInterfaceStatusObservation.internal_uuid:type_name -> common.UUID
-	811,  // 661: forge.ServiceVpcInterfaceStatusObservation.network_security_group:type_name -> forge.NetworkSecurityGroupStatus
-	1353, // 662: forge.LastDhcpRequest.host_interface_id:type_name -> common.MachineInterfaceId
-	83,   // 663: forge.DpuExtensionServiceStatusObservation.service_type:type_name -> forge.DpuExtensionServiceType
-	87,   // 664: forge.DpuExtensionServiceStatusObservation.state:type_name -> forge.DpuExtensionServiceDeploymentStatus
-	568,  // 665: forge.DpuExtensionServiceStatusObservation.components:type_name -> forge.DpuExtensionServiceComponent
-	1337, // 666: forge.OptionalHealthReport.report:type_name -> health.HealthReport
-	1337, // 667: forge.HealthReportEntry.report:type_name -> health.HealthReport
-	50,   // 668: forge.HealthReportEntry.mode:type_name -> forge.HealthReportApplyMode
-	1326, // 669: forge.InsertMachineHealthReportRequest.machine_id:type_name -> common.MachineId
-	570,  // 670: forge.InsertMachineHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
-	1339, // 671: forge.InsertRackHealthReportRequest.rack_id:type_name -> common.RackId
-	570,  // 672: forge.InsertRackHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
-	1339, // 673: forge.RemoveRackHealthReportRequest.rack_id:type_name -> common.RackId
-	1339, // 674: forge.ListRackHealthReportsRequest.rack_id:type_name -> common.RackId
-	1341, // 675: forge.InsertSwitchHealthReportRequest.switch_id:type_name -> common.SwitchId
-	570,  // 676: forge.InsertSwitchHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
-	1341, // 677: forge.RemoveSwitchHealthReportRequest.switch_id:type_name -> common.SwitchId
-	1341, // 678: forge.ListSwitchHealthReportsRequest.switch_id:type_name -> common.SwitchId
-	1338, // 679: forge.InsertPowerShelfHealthReportRequest.power_shelf_id:type_name -> common.PowerShelfId
-	570,  // 680: forge.InsertPowerShelfHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
-	1338, // 681: forge.RemovePowerShelfHealthReportRequest.power_shelf_id:type_name -> common.PowerShelfId
-	1338, // 682: forge.ListPowerShelfHealthReportsRequest.power_shelf_id:type_name -> common.PowerShelfId
-	570,  // 683: forge.ListHealthReportResponse.health_report_entries:type_name -> forge.HealthReportEntry
-	1326, // 684: forge.RemoveMachineHealthReportRequest.machine_id:type_name -> common.MachineId
-	1340, // 685: forge.ListNVLinkDomainHealthReportsRequest.domain_id:type_name -> common.NVLinkDomainId
-	1340, // 686: forge.InsertNVLinkDomainHealthReportRequest.domain_id:type_name -> common.NVLinkDomainId
-	570,  // 687: forge.InsertNVLinkDomainHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
-	1340, // 688: forge.RemoveNVLinkDomainHealthReportRequest.domain_id:type_name -> common.NVLinkDomainId
-	49,   // 689: forge.InstanceInterfaceStatusObservation.function_type:type_name -> forge.InterfaceFunctionType
-	811,  // 690: forge.InstanceInterfaceStatusObservation.network_security_group:type_name -> forge.NetworkSecurityGroupStatus
-	1325, // 691: forge.InstanceInterfaceStatusObservation.internal_uuid:type_name -> common.UUID
-	588,  // 692: forge.FabricInterfaceData.link_data:type_name -> forge.LinkData
-	346,  // 693: forge.Tenant.metadata:type_name -> forge.Metadata
-	346,  // 694: forge.CreateTenantRequest.metadata:type_name -> forge.Metadata
-	589,  // 695: forge.CreateTenantResponse.tenant:type_name -> forge.Tenant
-	346,  // 696: forge.UpdateTenantRequest.metadata:type_name -> forge.Metadata
-	589,  // 697: forge.UpdateTenantResponse.tenant:type_name -> forge.Tenant
-	589,  // 698: forge.FindTenantResponse.tenant:type_name -> forge.Tenant
-	597,  // 699: forge.TenantKeysetContent.public_keys:type_name -> forge.TenantPublicKey
-	596,  // 700: forge.TenantKeyset.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
-	598,  // 701: forge.TenantKeyset.keyset_content:type_name -> forge.TenantKeysetContent
-	596,  // 702: forge.CreateTenantKeysetRequest.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
-	598,  // 703: forge.CreateTenantKeysetRequest.keyset_content:type_name -> forge.TenantKeysetContent
-	599,  // 704: forge.CreateTenantKeysetResponse.keyset:type_name -> forge.TenantKeyset
-	599,  // 705: forge.TenantKeySetList.keyset:type_name -> forge.TenantKeyset
-	596,  // 706: forge.UpdateTenantKeysetRequest.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
-	598,  // 707: forge.UpdateTenantKeysetRequest.keyset_content:type_name -> forge.TenantKeysetContent
-	596,  // 708: forge.DeleteTenantKeysetRequest.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
-	596,  // 709: forge.TenantKeysetIdList.keyset_ids:type_name -> forge.TenantKeysetIdentifier
-	596,  // 710: forge.TenantKeysetsByIdsRequest.keyset_ids:type_name -> forge.TenantKeysetIdentifier
-	614,  // 711: forge.ResourcePools.pools:type_name -> forge.ResourcePool
-	52,   // 712: forge.MaintenanceRequest.operation:type_name -> forge.MaintenanceOperation
-	1326, // 713: forge.MaintenanceRequest.host_id:type_name -> common.MachineId
-	53,   // 714: forge.SetDynamicConfigRequest.setting:type_name -> forge.ConfigSetting
-	645,  // 715: forge.FindIpAddressResponse.matches:type_name -> forge.IpAddressMatch
-	1325, // 716: forge.IdentifyUuidRequest.uuid:type_name -> common.UUID
-	1325, // 717: forge.IdentifyUuidResponse.uuid:type_name -> common.UUID
-	54,   // 718: forge.IdentifyUuidResponse.object_type:type_name -> forge.UuidType
-	55,   // 719: forge.IdentifyMacResponse.object_type:type_name -> forge.MacOwner
-	1326, // 720: forge.IdentifySerialResponse.machine_id:type_name -> common.MachineId
-	1326, // 721: forge.DpuReprovisioningRequest.dpu_id:type_name -> common.MachineId
-	132,  // 722: forge.DpuReprovisioningRequest.mode:type_name -> forge.DpuReprovisioningRequest.Mode
-	56,   // 723: forge.DpuReprovisioningRequest.initiator:type_name -> forge.UpdateInitiator
-	1326, // 724: forge.DpuReprovisioningRequest.machine_id:type_name -> common.MachineId
-	1312, // 725: forge.DpuReprovisioningListResponse.dpus:type_name -> forge.DpuReprovisioningListResponse.DpuReprovisioningListItem
-	1326, // 726: forge.HostReprovisioningRequest.machine_id:type_name -> common.MachineId
-	133,  // 727: forge.HostReprovisioningRequest.mode:type_name -> forge.HostReprovisioningRequest.Mode
-	56,   // 728: forge.HostReprovisioningRequest.initiator:type_name -> forge.UpdateInitiator
-	134,  // 729: forge.BmcCredentialRotationRequest.mode:type_name -> forge.BmcCredentialRotationRequest.Mode
-	1358, // 730: forge.BmcCredentialRotationRequest.device_id:type_name -> common.DeviceId
-	135,  // 731: forge.UefiCredentialRotationRequest.mode:type_name -> forge.UefiCredentialRotationRequest.Mode
-	1326, // 732: forge.UefiCredentialRotationRequest.machine_id:type_name -> common.MachineId
-	136,  // 733: forge.NicLockdownCredentialRotationRequest.mode:type_name -> forge.NicLockdownCredentialRotationRequest.Mode
-	1326, // 734: forge.NicLockdownCredentialRotationRequest.machine_id:type_name -> common.MachineId
-	1313, // 735: forge.HostReprovisioningListResponse.hosts:type_name -> forge.HostReprovisioningListResponse.HostReprovisioningListItem
-	639,  // 736: forge.DpuInfoStatusObservation.os_operational_state:type_name -> forge.DpuOsOperationalState
-	640,  // 737: forge.DpuInfoStatusObservation.representors:type_name -> forge.DpuRepresentorStatus
-	1327, // 738: forge.DpuInfoStatusObservation.last_heartbeat:type_name -> google.protobuf.Timestamp
-	641,  // 739: forge.DpuInfo.observed_status:type_name -> forge.DpuInfoStatusObservation
-	642,  // 740: forge.GetDpuInfoListResponse.dpu_list:type_name -> forge.DpuInfo
-	57,   // 741: forge.IpAddressMatch.ip_type:type_name -> forge.IpType
-	1353, // 742: forge.MachineBootOverride.machine_interface_id:type_name -> common.MachineInterfaceId
-	1326, // 743: forge.ConnectedDevice.id:type_name -> common.MachineId
-	647,  // 744: forge.ConnectedDeviceList.connected_devices:type_name -> forge.ConnectedDevice
-	653,  // 745: forge.MachineIdBmcIpPairs.pairs:type_name -> forge.MachineIdBmcIp
-	1326, // 746: forge.MachineIdBmcIp.machine_id:type_name -> common.MachineId
-	647,  // 747: forge.NetworkDevice.devices:type_name -> forge.ConnectedDevice
-	654,  // 748: forge.NetworkTopologyData.network_devices:type_name -> forge.NetworkDevice
-	58,   // 749: forge.RouteServers.source_type:type_name -> forge.RouteServerSourceType
-	660,  // 750: forge.RouteServerEntries.route_servers:type_name -> forge.RouteServer
-	58,   // 751: forge.RouteServer.source_type:type_name -> forge.RouteServerSourceType
-	1326, // 752: forge.SetHostUefiPasswordRequest.host_id:type_name -> common.MachineId
-	1326, // 753: forge.ClearHostUefiPasswordRequest.host_id:type_name -> common.MachineId
-	1326, // 754: forge.SetDpuUefiPasswordRequest.dpu_id:type_name -> common.MachineId
-	1325, // 755: forge.OsImageAttributes.id:type_name -> common.UUID
-	667,  // 756: forge.OsImage.attributes:type_name -> forge.OsImageAttributes
-	59,   // 757: forge.OsImage.status:type_name -> forge.OsImageStatus
-	668,  // 758: forge.ListOsImageResponse.images:type_name -> forge.OsImage
-	1325, // 759: forge.DeleteOsImageRequest.id:type_name -> common.UUID
-	1349, // 760: forge.GetIpxeTemplateRequest.id:type_name -> common.IpxeTemplateId
-	355,  // 761: forge.IpxeTemplateList.templates:type_name -> forge.IpxeTemplate
-	19,   // 762: forge.ExpectedHostNic.network_segment_type:type_name -> forge.NetworkSegmentType
-	104,  // 763: forge.ExpectedHostNic.role:type_name -> forge.ExpectedInterfaceRole
-	105,  // 764: forge.ExpectedHostNic.ip_allocation:type_name -> forge.ExpectedInterfaceIpAllocation
-	346,  // 765: forge.ExpectedMachine.metadata:type_name -> forge.Metadata
-	1325, // 766: forge.ExpectedMachine.id:type_name -> common.UUID
-	676,  // 767: forge.ExpectedMachine.host_nics:type_name -> forge.ExpectedHostNic
-	1339, // 768: forge.ExpectedMachine.rack_id:type_name -> common.RackId
-	60,   // 769: forge.ExpectedMachine.dpu_mode:type_name -> forge.DpuMode
-	677,  // 770: forge.ExpectedMachine.host_lifecycle_profile:type_name -> forge.HostLifecycleProfile
-	61,   // 771: forge.ExpectedMachine.bmc_ip_allocation:type_name -> forge.BmcIpAllocationType
-	1325, // 772: forge.ExpectedMachineRequest.id:type_name -> common.UUID
-	678,  // 773: forge.ExpectedMachineList.expected_machines:type_name -> forge.ExpectedMachine
-	682,  // 774: forge.LinkedExpectedMachineList.expected_machines:type_name -> forge.LinkedExpectedMachine
-	1326, // 775: forge.LinkedExpectedMachine.machine_id:type_name -> common.MachineId
-	1325, // 776: forge.LinkedExpectedMachine.expected_machine_id:type_name -> common.UUID
-	684,  // 777: forge.UnexpectedMachineList.unexpected_machines:type_name -> forge.UnexpectedMachine
-	1326, // 778: forge.UnexpectedMachine.machine_id:type_name -> common.MachineId
-	680,  // 779: forge.BatchExpectedMachineOperationRequest.expected_machines:type_name -> forge.ExpectedMachineList
-	1325, // 780: forge.ExpectedMachineOperationResult.id:type_name -> common.UUID
-	678,  // 781: forge.ExpectedMachineOperationResult.expected_machine:type_name -> forge.ExpectedMachine
-	686,  // 782: forge.BatchExpectedMachineOperationResponse.results:type_name -> forge.ExpectedMachineOperationResult
-	1326, // 783: forge.MachineRebootCompletedRequest.machine_id:type_name -> common.MachineId
-	1326, // 784: forge.ScoutFirmwareUpgradeStatusRequest.machine_id:type_name -> common.MachineId
-	1326, // 785: forge.MachineValidationCompletedRequest.machine_id:type_name -> common.MachineId
-	1359, // 786: forge.MachineValidationCompletedRequest.validation_id:type_name -> common.MachineValidationId
-	1327, // 787: forge.MachineValidationResult.start_time:type_name -> google.protobuf.Timestamp
-	1327, // 788: forge.MachineValidationResult.end_time:type_name -> google.protobuf.Timestamp
-	1359, // 789: forge.MachineValidationResult.validation_id:type_name -> common.MachineValidationId
-	693,  // 790: forge.MachineValidationResultPostRequest.result:type_name -> forge.MachineValidationResult
-	693,  // 791: forge.MachineValidationResultList.results:type_name -> forge.MachineValidationResult
-	1326, // 792: forge.MachineValidationGetRequest.machine_id:type_name -> common.MachineId
-	1359, // 793: forge.MachineValidationGetRequest.validation_id:type_name -> common.MachineValidationId
-	62,   // 794: forge.MachineValidationStatus.started:type_name -> forge.MachineValidationStarted
-	63,   // 795: forge.MachineValidationStatus.in_progress:type_name -> forge.MachineValidationInProgress
-	64,   // 796: forge.MachineValidationStatus.completed:type_name -> forge.MachineValidationCompleted
-	1359, // 797: forge.MachineValidationRun.validation_id:type_name -> common.MachineValidationId
-	1326, // 798: forge.MachineValidationRun.machine_id:type_name -> common.MachineId
-	1327, // 799: forge.MachineValidationRun.start_time:type_name -> google.protobuf.Timestamp
-	1327, // 800: forge.MachineValidationRun.end_time:type_name -> google.protobuf.Timestamp
-	697,  // 801: forge.MachineValidationRun.status:type_name -> forge.MachineValidationStatus
-	1356, // 802: forge.MachineValidationRun.duration_to_complete:type_name -> google.protobuf.Duration
-	1327, // 803: forge.MachineValidationRun.last_heartbeat_at:type_name -> google.protobuf.Timestamp
-	1326, // 804: forge.MachineSetAutoUpdateRequest.machine_id:type_name -> common.MachineId
-	137,  // 805: forge.MachineSetAutoUpdateRequest.action:type_name -> forge.MachineSetAutoUpdateRequest.SetAutoupdateAction
-	1327, // 806: forge.MachineValidationExternalConfig.timestamp:type_name -> google.protobuf.Timestamp
-	702,  // 807: forge.GetMachineValidationExternalConfigResponse.config:type_name -> forge.MachineValidationExternalConfig
-	702,  // 808: forge.GetMachineValidationExternalConfigsResponse.configs:type_name -> forge.MachineValidationExternalConfig
-	1326, // 809: forge.MachineValidationOnDemandRequest.machine_id:type_name -> common.MachineId
-	138,  // 810: forge.MachineValidationOnDemandRequest.action:type_name -> forge.MachineValidationOnDemandRequest.Action
-	1359, // 811: forge.MachineValidationOnDemandResponse.validation_id:type_name -> common.MachineValidationId
-	698,  // 812: forge.MachineValidationOnDemandResponse.run:type_name -> forge.MachineValidationRun
-	710,  // 813: forge.MaintenanceActivityConfig.firmware_upgrade:type_name -> forge.FirmwareUpgradeActivity
-	712,  // 814: forge.MaintenanceActivityConfig.configure_nmx_cluster:type_name -> forge.ConfigureNmxClusterActivity
-	713,  // 815: forge.MaintenanceActivityConfig.power_sequence:type_name -> forge.PowerSequenceActivity
-	711,  // 816: forge.MaintenanceActivityConfig.nvos_update:type_name -> forge.NvosUpdateActivity
-	714,  // 817: forge.RackMaintenanceScope.activities:type_name -> forge.MaintenanceActivityConfig
-	1339, // 818: forge.RackMaintenanceOnDemandRequest.rack_id:type_name -> common.RackId
-	715,  // 819: forge.RackMaintenanceOnDemandRequest.scope:type_name -> forge.RackMaintenanceScope
-	1339, // 820: forge.RackMaintenanceTerminateRequest.rack_id:type_name -> common.RackId
-	474,  // 821: forge.AdminPowerControlRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	139,  // 822: forge.AdminPowerControlRequest.action:type_name -> forge.AdminPowerControlRequest.SystemPowerControl
-	1326, // 823: forge.AdminChassisResetRequest.machine_id:type_name -> common.MachineId
-	139,  // 824: forge.AdminChassisResetRequest.action:type_name -> forge.AdminPowerControlRequest.SystemPowerControl
-	1326, // 825: forge.GetRedfishJobStateRequest.machine_id:type_name -> common.MachineId
-	140,  // 826: forge.GetRedfishJobStateResponse.job_state:type_name -> forge.GetRedfishJobStateResponse.RedfishJobState
-	698,  // 827: forge.MachineValidationRunList.runs:type_name -> forge.MachineValidationRun
-	1326, // 828: forge.MachineValidationRunListGetRequest.machine_id:type_name -> common.MachineId
-	1359, // 829: forge.MachineValidationRunItemSearchFilter.validation_id:type_name -> common.MachineValidationId
-	1325, // 830: forge.MachineValidationRunItemIdList.run_item_ids:type_name -> common.UUID
-	1325, // 831: forge.MachineValidationRunItemsByIdsRequest.run_item_ids:type_name -> common.UUID
-	732,  // 832: forge.MachineValidationRunItemList.run_items:type_name -> forge.MachineValidationRunItem
-	1325, // 833: forge.MachineValidationRunItem.run_item_id:type_name -> common.UUID
-	1359, // 834: forge.MachineValidationRunItem.validation_id:type_name -> common.MachineValidationId
-	1356, // 835: forge.MachineValidationRunItem.timeout:type_name -> google.protobuf.Duration
-	1327, // 836: forge.MachineValidationRunItem.started_at:type_name -> google.protobuf.Timestamp
-	1327, // 837: forge.MachineValidationRunItem.ended_at:type_name -> google.protobuf.Timestamp
-	1327, // 838: forge.MachineValidationRunItem.last_heartbeat_at:type_name -> google.protobuf.Timestamp
-	1325, // 839: forge.MachineValidationRunItem.current_attempt_id:type_name -> common.UUID
-	750,  // 840: forge.MachineValidationRunItem.plugin:type_name -> forge.MachineValidationPlugin
-	1325, // 841: forge.MachineValidationAttemptGetRequest.attempt_id:type_name -> common.UUID
-	1325, // 842: forge.MachineValidationAttemptSearchFilter.run_item_id:type_name -> common.UUID
-	736,  // 843: forge.MachineValidationAttemptList.attempts:type_name -> forge.MachineValidationAttempt
-	1325, // 844: forge.MachineValidationAttempt.attempt_id:type_name -> common.UUID
-	1325, // 845: forge.MachineValidationAttempt.run_item_id:type_name -> common.UUID
-	1327, // 846: forge.MachineValidationAttempt.started_at:type_name -> google.protobuf.Timestamp
-	1327, // 847: forge.MachineValidationAttempt.ended_at:type_name -> google.protobuf.Timestamp
-	1327, // 848: forge.MachineValidationAttempt.last_heartbeat_at:type_name -> google.protobuf.Timestamp
-	1359, // 849: forge.MachineValidationHeartbeatRequest.validation_id:type_name -> common.MachineValidationId
-	1325, // 850: forge.MachineValidationHeartbeatRequest.run_item_id:type_name -> common.UUID
-	1325, // 851: forge.MachineValidationHeartbeatRequest.attempt_id:type_name -> common.UUID
-	1314, // 852: forge.MachineValidationTestUpdateRequest.payload:type_name -> forge.MachineValidationTestUpdateRequest.Payload
-	750,  // 853: forge.MachineValidationTestAddRequest.plugin:type_name -> forge.MachineValidationPlugin
-	749,  // 854: forge.MachineValidationTestsGetResponse.tests:type_name -> forge.MachineValidationTest
-	750,  // 855: forge.MachineValidationTest.plugin:type_name -> forge.MachineValidationPlugin
-	1359, // 856: forge.MachineValidationRunRequest.validation_id:type_name -> common.MachineValidationId
-	1356, // 857: forge.MachineValidationRunRequest.duration_to_complete:type_name -> google.protobuf.Duration
-	749,  // 858: forge.MachineValidationRunRequest.selected_tests:type_name -> forge.MachineValidationTest
-	65,   // 859: forge.MachineCapabilityAttributesGpu.device_type:type_name -> forge.MachineCapabilityDeviceType
-	65,   // 860: forge.MachineCapabilityAttributesNetwork.device_type:type_name -> forge.MachineCapabilityDeviceType
-	759,  // 861: forge.MachineCapabilitiesSet.cpu:type_name -> forge.MachineCapabilityAttributesCpu
-	760,  // 862: forge.MachineCapabilitiesSet.gpu:type_name -> forge.MachineCapabilityAttributesGpu
-	761,  // 863: forge.MachineCapabilitiesSet.memory:type_name -> forge.MachineCapabilityAttributesMemory
-	762,  // 864: forge.MachineCapabilitiesSet.storage:type_name -> forge.MachineCapabilityAttributesStorage
-	763,  // 865: forge.MachineCapabilitiesSet.network:type_name -> forge.MachineCapabilityAttributesNetwork
-	764,  // 866: forge.MachineCapabilitiesSet.infiniband:type_name -> forge.MachineCapabilityAttributesInfiniband
-	765,  // 867: forge.MachineCapabilitiesSet.dpu:type_name -> forge.MachineCapabilityAttributesDpu
-	769,  // 868: forge.InstanceTypeAttributes.desired_capabilities:type_name -> forge.InstanceTypeMachineCapabilityFilterAttributes
-	767,  // 869: forge.InstanceType.attributes:type_name -> forge.InstanceTypeAttributes
-	346,  // 870: forge.InstanceType.metadata:type_name -> forge.Metadata
-	867,  // 871: forge.InstanceType.allocation_stats:type_name -> forge.InstanceTypeAllocationStats
-	66,   // 872: forge.InstanceTypeMachineCapabilityFilterAttributes.capability_type:type_name -> forge.MachineCapabilityType
-	1360, // 873: forge.InstanceTypeMachineCapabilityFilterAttributes.inactive_devices:type_name -> common.Uint32List
-	65,   // 874: forge.InstanceTypeMachineCapabilityFilterAttributes.device_type:type_name -> forge.MachineCapabilityDeviceType
-	346,  // 875: forge.CreateInstanceTypeRequest.metadata:type_name -> forge.Metadata
-	767,  // 876: forge.CreateInstanceTypeRequest.instance_type_attributes:type_name -> forge.InstanceTypeAttributes
-	768,  // 877: forge.CreateInstanceTypeResponse.instance_type:type_name -> forge.InstanceType
-	768,  // 878: forge.FindInstanceTypesByIdsResponse.instance_types:type_name -> forge.InstanceType
-	768,  // 879: forge.UpdateInstanceTypeResponse.instance_type:type_name -> forge.InstanceType
-	346,  // 880: forge.UpdateInstanceTypeRequest.metadata:type_name -> forge.Metadata
-	767,  // 881: forge.UpdateInstanceTypeRequest.instance_type_attributes:type_name -> forge.InstanceTypeAttributes
-	1315, // 882: forge.RedfishBrowseResponse.headers:type_name -> forge.RedfishBrowseResponse.HeadersEntry
-	788,  // 883: forge.RedfishListActionsResponse.actions:type_name -> forge.RedfishAction
-	1327, // 884: forge.RedfishAction.approver_dates:type_name -> google.protobuf.Timestamp
-	1327, // 885: forge.RedfishAction.applied_at:type_name -> google.protobuf.Timestamp
-	789,  // 886: forge.RedfishAction.results:type_name -> forge.OptionalRedfishActionResult
-	790,  // 887: forge.OptionalRedfishActionResult.result:type_name -> forge.RedfishActionResult
-	1316, // 888: forge.RedfishActionResult.headers:type_name -> forge.RedfishActionResult.HeadersEntry
-	1327, // 889: forge.RedfishActionResult.completed_at:type_name -> google.protobuf.Timestamp
-	1317, // 890: forge.UfmBrowseResponse.headers:type_name -> forge.UfmBrowseResponse.HeadersEntry
-	816,  // 891: forge.NetworkSecurityGroupAttributes.rules:type_name -> forge.NetworkSecurityGroupRuleAttributes
-	346,  // 892: forge.NetworkSecurityGroup.metadata:type_name -> forge.Metadata
-	799,  // 893: forge.NetworkSecurityGroup.attributes:type_name -> forge.NetworkSecurityGroupAttributes
-	346,  // 894: forge.CreateNetworkSecurityGroupRequest.metadata:type_name -> forge.Metadata
-	799,  // 895: forge.CreateNetworkSecurityGroupRequest.network_security_group_attributes:type_name -> forge.NetworkSecurityGroupAttributes
-	800,  // 896: forge.CreateNetworkSecurityGroupResponse.network_security_group:type_name -> forge.NetworkSecurityGroup
-	800,  // 897: forge.FindNetworkSecurityGroupsByIdsResponse.network_security_groups:type_name -> forge.NetworkSecurityGroup
-	800,  // 898: forge.UpdateNetworkSecurityGroupResponse.network_security_group:type_name -> forge.NetworkSecurityGroup
-	346,  // 899: forge.UpdateNetworkSecurityGroupRequest.metadata:type_name -> forge.Metadata
-	799,  // 900: forge.UpdateNetworkSecurityGroupRequest.network_security_group_attributes:type_name -> forge.NetworkSecurityGroupAttributes
-	67,   // 901: forge.NetworkSecurityGroupStatus.source:type_name -> forge.NetworkSecurityGroupSource
-	68,   // 902: forge.NetworkSecurityGroupPropagationObjectStatus.status:type_name -> forge.NetworkSecurityGroupPropagationStatus
-	812,  // 903: forge.GetNetworkSecurityGroupPropagationStatusResponse.vpcs:type_name -> forge.NetworkSecurityGroupPropagationObjectStatus
-	812,  // 904: forge.GetNetworkSecurityGroupPropagationStatusResponse.instances:type_name -> forge.NetworkSecurityGroupPropagationObjectStatus
-	814,  // 905: forge.GetNetworkSecurityGroupPropagationStatusRequest.network_security_group_ids:type_name -> forge.NetworkSecurityGroupIdList
-	69,   // 906: forge.NetworkSecurityGroupRuleAttributes.direction:type_name -> forge.NetworkSecurityGroupRuleDirection
-	70,   // 907: forge.NetworkSecurityGroupRuleAttributes.protocol:type_name -> forge.NetworkSecurityGroupRuleProtocol
-	71,   // 908: forge.NetworkSecurityGroupRuleAttributes.action:type_name -> forge.NetworkSecurityGroupRuleAction
-	816,  // 909: forge.ResolvedNetworkSecurityGroupRule.rule:type_name -> forge.NetworkSecurityGroupRuleAttributes
-	819,  // 910: forge.GetNetworkSecurityGroupAttachmentsResponse.attachments:type_name -> forge.NetworkSecurityGroupAttachments
-	823,  // 911: forge.GetDesiredFirmwareVersionsResponse.entries:type_name -> forge.DesiredFirmwareVersionEntry
-	1318, // 912: forge.DesiredFirmwareVersionEntry.component_versions:type_name -> forge.DesiredFirmwareVersionEntry.ComponentVersionsEntry
-	824,  // 913: forge.SkuComponents.chassis:type_name -> forge.SkuComponentChassis
-	825,  // 914: forge.SkuComponents.cpus:type_name -> forge.SkuComponentCpu
-	826,  // 915: forge.SkuComponents.gpus:type_name -> forge.SkuComponentGpu
-	827,  // 916: forge.SkuComponents.ethernet_devices:type_name -> forge.SkuComponentEthernetDevices
-	828,  // 917: forge.SkuComponents.infiniband_devices:type_name -> forge.SkuComponentInfinibandDevices
-	829,  // 918: forge.SkuComponents.storage:type_name -> forge.SkuComponentStorage
-	831,  // 919: forge.SkuComponents.memory:type_name -> forge.SkuComponentMemory
-	832,  // 920: forge.SkuComponents.tpm:type_name -> forge.SkuComponentTpm
-	1327, // 921: forge.Sku.created:type_name -> google.protobuf.Timestamp
-	833,  // 922: forge.Sku.components:type_name -> forge.SkuComponents
-	1326, // 923: forge.Sku.associated_machine_ids:type_name -> common.MachineId
-	1327, // 924: forge.Sku.updated:type_name -> google.protobuf.Timestamp
-	1326, // 925: forge.SkuMachinePair.machine_id:type_name -> common.MachineId
-	1326, // 926: forge.RemoveSkuRequest.machine_id:type_name -> common.MachineId
-	834,  // 927: forge.SkuList.skus:type_name -> forge.Sku
-	1327, // 928: forge.SkuStatus.verify_request_time:type_name -> google.protobuf.Timestamp
-	1327, // 929: forge.SkuStatus.last_match_attempt:type_name -> google.protobuf.Timestamp
-	1327, // 930: forge.SkuStatus.last_generate_attempt:type_name -> google.protobuf.Timestamp
-	1361, // 931: forge.DpaInterface.id:type_name -> common.DpaInterfaceId
-	1326, // 932: forge.DpaInterface.machine_id:type_name -> common.MachineId
-	1327, // 933: forge.DpaInterface.created:type_name -> google.protobuf.Timestamp
-	1327, // 934: forge.DpaInterface.updated:type_name -> google.protobuf.Timestamp
-	1327, // 935: forge.DpaInterface.deleted:type_name -> google.protobuf.Timestamp
-	301,  // 936: forge.DpaInterface.history:type_name -> forge.StateHistoryRecord
-	1327, // 937: forge.DpaInterface.last_hb_time:type_name -> google.protobuf.Timestamp
-	72,   // 938: forge.DpaInterface.interface_type:type_name -> forge.DpaInterfaceType
-	1326, // 939: forge.DpaInterfaceCreationRequest.machine_id:type_name -> common.MachineId
-	72,   // 940: forge.DpaInterfaceCreationRequest.interface_type:type_name -> forge.DpaInterfaceType
-	1361, // 941: forge.DpaInterfaceIdList.ids:type_name -> common.DpaInterfaceId
-	1361, // 942: forge.DpaInterfacesByIdsRequest.ids:type_name -> common.DpaInterfaceId
-	842,  // 943: forge.DpaInterfaceList.interfaces:type_name -> forge.DpaInterface
-	1361, // 944: forge.DpaNetworkObservationSetRequest.id:type_name -> common.DpaInterfaceId
-	1361, // 945: forge.DpaInterfaceDeletionRequest.id:type_name -> common.DpaInterfaceId
-	1326, // 946: forge.PowerOptionRequest.machine_id:type_name -> common.MachineId
-	1326, // 947: forge.PowerOptionUpdateRequest.machine_id:type_name -> common.MachineId
-	73,   // 948: forge.PowerOptionUpdateRequest.power_state:type_name -> forge.PowerState
-	73,   // 949: forge.PowerOptions.desired_state:type_name -> forge.PowerState
-	1327, // 950: forge.PowerOptions.desired_state_updated_at:type_name -> google.protobuf.Timestamp
-	73,   // 951: forge.PowerOptions.actual_state:type_name -> forge.PowerState
-	1327, // 952: forge.PowerOptions.actual_state_updated_at:type_name -> google.protobuf.Timestamp
-	1326, // 953: forge.PowerOptions.host_id:type_name -> common.MachineId
-	1327, // 954: forge.PowerOptions.next_power_state_fetch_at:type_name -> google.protobuf.Timestamp
-	1327, // 955: forge.PowerOptions.tried_triggering_on_at:type_name -> google.protobuf.Timestamp
-	1327, // 956: forge.PowerOptions.wait_until_time_before_performing_next_power_action:type_name -> google.protobuf.Timestamp
-	853,  // 957: forge.PowerOptionResponse.response:type_name -> forge.PowerOptions
-	1362, // 958: forge.ComputeAllocation.id:type_name -> common.ComputeAllocationId
-	855,  // 959: forge.ComputeAllocation.attributes:type_name -> forge.ComputeAllocationAttributes
-	346,  // 960: forge.ComputeAllocation.metadata:type_name -> forge.Metadata
-	1362, // 961: forge.CreateComputeAllocationRequest.id:type_name -> common.ComputeAllocationId
-	346,  // 962: forge.CreateComputeAllocationRequest.metadata:type_name -> forge.Metadata
-	855,  // 963: forge.CreateComputeAllocationRequest.attributes:type_name -> forge.ComputeAllocationAttributes
-	856,  // 964: forge.CreateComputeAllocationResponse.allocation:type_name -> forge.ComputeAllocation
-	1362, // 965: forge.FindComputeAllocationIdsResponse.ids:type_name -> common.ComputeAllocationId
-	1362, // 966: forge.FindComputeAllocationsByIdsRequest.ids:type_name -> common.ComputeAllocationId
-	856,  // 967: forge.FindComputeAllocationsByIdsResponse.allocations:type_name -> forge.ComputeAllocation
-	856,  // 968: forge.UpdateComputeAllocationResponse.allocation:type_name -> forge.ComputeAllocation
-	1362, // 969: forge.UpdateComputeAllocationRequest.id:type_name -> common.ComputeAllocationId
-	346,  // 970: forge.UpdateComputeAllocationRequest.metadata:type_name -> forge.Metadata
-	855,  // 971: forge.UpdateComputeAllocationRequest.attributes:type_name -> forge.ComputeAllocationAttributes
-	1362, // 972: forge.DeleteComputeAllocationRequest.id:type_name -> common.ComputeAllocationId
-	874,  // 973: forge.GetRackResponse.rack:type_name -> forge.Rack
-	874,  // 974: forge.RackList.racks:type_name -> forge.Rack
-	345,  // 975: forge.RackSearchFilter.label:type_name -> forge.Label
-	17,   // 976: forge.RackSearchFilter.deleted:type_name -> forge.DeletedFilter
-	1339, // 977: forge.RackIdList.rack_ids:type_name -> common.RackId
-	1339, // 978: forge.RacksByIdsRequest.rack_ids:type_name -> common.RackId
-	1339, // 979: forge.Rack.id:type_name -> common.RackId
-	1327, // 980: forge.Rack.created:type_name -> google.protobuf.Timestamp
-	1327, // 981: forge.Rack.updated:type_name -> google.protobuf.Timestamp
-	1327, // 982: forge.Rack.deleted:type_name -> google.protobuf.Timestamp
-	346,  // 983: forge.Rack.metadata:type_name -> forge.Metadata
-	875,  // 984: forge.Rack.config:type_name -> forge.RackConfig
-	876,  // 985: forge.Rack.status:type_name -> forge.RackStatus
-	1342, // 986: forge.Rack.rack_group_id:type_name -> common.RackGroupId
-	1337, // 987: forge.RackStatus.health:type_name -> health.HealthReport
-	447,  // 988: forge.RackStatus.health_sources:type_name -> forge.HealthSourceOrigin
-	144,  // 989: forge.RackStatus.lifecycle:type_name -> forge.LifecycleStatus
-	1339, // 990: forge.RackStateHistoriesRequest.rack_ids:type_name -> common.RackId
-	1339, // 991: forge.RackHealthHistoriesRequest.rack_ids:type_name -> common.RackId
-	1327, // 992: forge.RackHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
-	1327, // 993: forge.RackHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
-	1339, // 994: forge.AdminForceDeleteRackRequest.rack_id:type_name -> common.RackId
-	882,  // 995: forge.RackCapabilitiesSet.compute:type_name -> forge.RackCapabilityCompute
-	883,  // 996: forge.RackCapabilitiesSet.switch:type_name -> forge.RackCapabilitySwitch
-	884,  // 997: forge.RackCapabilitiesSet.power_shelf:type_name -> forge.RackCapabilityPowerShelf
-	1363, // 998: forge.RackProfile.rack_hardware_type:type_name -> common.RackHardwareType
-	74,   // 999: forge.RackProfile.rack_hardware_topology:type_name -> forge.RackHardwareTopology
-	76,   // 1000: forge.RackProfile.rack_hardware_class:type_name -> forge.RackHardwareClass
-	885,  // 1001: forge.RackProfile.capabilities:type_name -> forge.RackCapabilitiesSet
-	75,   // 1002: forge.RackProfile.product_family:type_name -> forge.RackProductFamily
-	1339, // 1003: forge.GetRackProfileRequest.rack_id:type_name -> common.RackId
-	1339, // 1004: forge.GetRackProfileResponse.rack_id:type_name -> common.RackId
-	1343, // 1005: forge.GetRackProfileResponse.rack_profile_id:type_name -> common.RackProfileId
-	886,  // 1006: forge.GetRackProfileResponse.profile:type_name -> forge.RackProfile
-	1343, // 1007: forge.ConfiguredRackProfile.rack_profile_id:type_name -> common.RackProfileId
-	886,  // 1008: forge.ConfiguredRackProfile.profile:type_name -> forge.RackProfile
-	889,  // 1009: forge.ListRackProfilesResponse.rack_profiles:type_name -> forge.ConfiguredRackProfile
-	77,   // 1010: forge.RackManagerForgeRequest.cmd:type_name -> forge.RackManagerForgeCmd
-	1340, // 1011: forge.MachineNVLinkInfo.domain_uuid:type_name -> common.NVLinkDomainId
-	906,  // 1012: forge.MachineNVLinkInfo.gpus:type_name -> forge.NVLinkGpu
-	1326, // 1013: forge.UpdateMachineNvLinkInfoRequest.machine_id:type_name -> common.MachineId
-	893,  // 1014: forge.UpdateMachineNvLinkInfoRequest.nvlink_info:type_name -> forge.MachineNVLinkInfo
-	896,  // 1015: forge.MachineSpxStatusObservation.attachment_status:type_name -> forge.MachineSpxAttachmentStatusObservation
-	1327, // 1016: forge.MachineSpxStatusObservation.observed_at:type_name -> google.protobuf.Timestamp
-	1352, // 1017: forge.MachineSpxAttachmentStatusObservation.partition_id:type_name -> common.SpxPartitionId
-	23,   // 1018: forge.MachineSpxAttachmentStatusObservation.attachment_type:type_name -> forge.SpxAttachmentType
-	1327, // 1019: forge.MachineSpxAttachmentStatusObservation.observed_at:type_name -> google.protobuf.Timestamp
-	901,  // 1020: forge.AstraConfig.astra_attachments:type_name -> forge.AstraAttachment
-	898,  // 1021: forge.AstraConfig.multiplane_interfaces:type_name -> forge.AstraMultiplaneInterface
-	23,   // 1022: forge.AstraAttachment.attachment_type:type_name -> forge.SpxAttachmentType
-	899,  // 1023: forge.AstraAttachment.attachment_vf:type_name -> forge.AstraAttachmentVf
-	900,  // 1024: forge.AstraAttachment.attachment_ovs:type_name -> forge.AstraAttachmentOvs
-	904,  // 1025: forge.AstraConfigStatus.astra_attachments_status:type_name -> forge.AstraAttachmentStatus
-	903,  // 1026: forge.AstraConfigStatus.multiplane_interfaces_status:type_name -> forge.AstraMultiplaneInterfaceStatus
-	1327, // 1027: forge.AstraMultiplaneInterfaceStatus.observed_at:type_name -> google.protobuf.Timestamp
-	23,   // 1028: forge.AstraAttachmentStatus.attachment_type:type_name -> forge.SpxAttachmentType
-	905,  // 1029: forge.AstraAttachmentStatus.status:type_name -> forge.AstraStatus
-	899,  // 1030: forge.AstraAttachmentStatus.attachment_vf:type_name -> forge.AstraAttachmentVf
-	900,  // 1031: forge.AstraAttachmentStatus.attachment_ovs:type_name -> forge.AstraAttachmentOvs
-	78,   // 1032: forge.AstraStatus.phase:type_name -> forge.AstraPhase
-	908,  // 1033: forge.MachineNVLinkStatusObservation.gpu_status:type_name -> forge.MachineNVLinkGpuStatusObservation
-	1364, // 1034: forge.MachineNVLinkGpuStatusObservation.partition_id:type_name -> common.NVLinkPartitionId
-	1332, // 1035: forge.MachineNVLinkGpuStatusObservation.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	1340, // 1036: forge.MachineNVLinkGpuStatusObservation.domain_id:type_name -> common.NVLinkDomainId
-	79,   // 1037: forge.NmxcBrowseRequest.operation:type_name -> forge.NmxcBrowseOperation
-	1339, // 1038: forge.NmxcBrowseRequest.rack_id:type_name -> common.RackId
-	1319, // 1039: forge.NmxcBrowseResponse.headers:type_name -> forge.NmxcBrowseResponse.HeadersEntry
-	1364, // 1040: forge.NVLinkPartition.id:type_name -> common.NVLinkPartitionId
-	1340, // 1041: forge.NVLinkPartition.domain_uuid:type_name -> common.NVLinkDomainId
-	1332, // 1042: forge.NVLinkPartition.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
-	911,  // 1043: forge.NVLinkPartitionList.partitions:type_name -> forge.NVLinkPartition
-	1325, // 1044: forge.NVLinkPartitionQuery.id:type_name -> common.UUID
-	913,  // 1045: forge.NVLinkPartitionQuery.search_config:type_name -> forge.NVLinkPartitionSearchConfig
-	1364, // 1046: forge.NVLinkPartitionsByIdsRequest.partition_ids:type_name -> common.NVLinkPartitionId
-	1364, // 1047: forge.NVLinkPartitionIdList.partition_ids:type_name -> common.NVLinkPartitionId
-	346,  // 1048: forge.NVLinkLogicalPartitionConfig.metadata:type_name -> forge.Metadata
-	15,   // 1049: forge.NVLinkLogicalPartitionStatus.state:type_name -> forge.TenantState
-	1332, // 1050: forge.NVLinkLogicalPartition.id:type_name -> common.NVLinkLogicalPartitionId
-	919,  // 1051: forge.NVLinkLogicalPartition.config:type_name -> forge.NVLinkLogicalPartitionConfig
-	920,  // 1052: forge.NVLinkLogicalPartition.status:type_name -> forge.NVLinkLogicalPartitionStatus
-	1327, // 1053: forge.NVLinkLogicalPartition.created:type_name -> google.protobuf.Timestamp
-	921,  // 1054: forge.NVLinkLogicalPartitionList.partitions:type_name -> forge.NVLinkLogicalPartition
-	919,  // 1055: forge.NVLinkLogicalPartitionCreationRequest.config:type_name -> forge.NVLinkLogicalPartitionConfig
-	1332, // 1056: forge.NVLinkLogicalPartitionCreationRequest.id:type_name -> common.NVLinkLogicalPartitionId
-	1332, // 1057: forge.NVLinkLogicalPartitionDeletionRequest.id:type_name -> common.NVLinkLogicalPartitionId
-	1332, // 1058: forge.NVLinkLogicalPartitionsByIdsRequest.partition_ids:type_name -> common.NVLinkLogicalPartitionId
-	1332, // 1059: forge.NVLinkLogicalPartitionIdList.partition_ids:type_name -> common.NVLinkLogicalPartitionId
-	1332, // 1060: forge.NVLinkLogicalPartitionUpdateRequest.id:type_name -> common.NVLinkLogicalPartitionId
-	919,  // 1061: forge.NVLinkLogicalPartitionUpdateRequest.config:type_name -> forge.NVLinkLogicalPartitionConfig
-	474,  // 1062: forge.CreateBmcUserRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 1063: forge.DeleteBmcUserRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 1064: forge.SetBmcRootPasswordRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	474,  // 1065: forge.ProbeBmcVendorRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
-	1326, // 1066: forge.SetFirmwareUpdateTimeWindowRequest.machine_ids:type_name -> common.MachineId
-	1327, // 1067: forge.SetFirmwareUpdateTimeWindowRequest.start_timestamp:type_name -> google.protobuf.Timestamp
-	1327, // 1068: forge.SetFirmwareUpdateTimeWindowRequest.end_timestamp:type_name -> google.protobuf.Timestamp
-	944,  // 1069: forge.UpsertHostFirmwareConfigRequest.components:type_name -> forge.UpsertHostFirmwareComponentConfig
-	80,   // 1070: forge.UpsertHostFirmwareConfigRequest.ordering:type_name -> forge.HostFirmwareComponentType
-	943,  // 1071: forge.UpsertHostFirmwareConfigRequest.component_ordering:type_name -> forge.HostFirmwareComponentRef
-	80,   // 1072: forge.HostFirmwareComponentRef.type:type_name -> forge.HostFirmwareComponentType
-	80,   // 1073: forge.UpsertHostFirmwareComponentConfig.type:type_name -> forge.HostFirmwareComponentType
-	946,  // 1074: forge.UpsertHostFirmwareComponentConfig.firmware:type_name -> forge.HostFirmwareVersionConfig
-	80,   // 1075: forge.HostFirmwareComponentConfigResponse.type:type_name -> forge.HostFirmwareComponentType
-	946,  // 1076: forge.HostFirmwareComponentConfigResponse.firmware:type_name -> forge.HostFirmwareVersionConfig
-	948,  // 1077: forge.HostFirmwareVersionConfig.artifacts:type_name -> forge.HostFirmwareArtifact
-	947,  // 1078: forge.HostFirmwareVersionConfig.upgrade_script:type_name -> forge.HostFirmwareUpgradeScript
-	945,  // 1079: forge.HostFirmwareConfigResponse.components:type_name -> forge.HostFirmwareComponentConfigResponse
-	80,   // 1080: forge.HostFirmwareConfigResponse.ordering:type_name -> forge.HostFirmwareComponentType
-	1327, // 1081: forge.HostFirmwareConfigResponse.created_at:type_name -> google.protobuf.Timestamp
-	1327, // 1082: forge.HostFirmwareConfigResponse.updated_at:type_name -> google.protobuf.Timestamp
-	943,  // 1083: forge.HostFirmwareConfigResponse.component_ordering:type_name -> forge.HostFirmwareComponentRef
-	952,  // 1084: forge.ListHostFirmwareResponse.available:type_name -> forge.AvailableHostFirmware
-	81,   // 1085: forge.TrimTableRequest.target:type_name -> forge.TrimTableTarget
-	955,  // 1086: forge.NvlinkNmxcEndpointList.entries:type_name -> forge.NvlinkNmxcEndpoint
-	346,  // 1087: forge.CreateRemediationRequest.metadata:type_name -> forge.Metadata
-	1365, // 1088: forge.CreateRemediationResponse.remediation_id:type_name -> common.RemediationId
-	1365, // 1089: forge.RemediationIdList.remediation_ids:type_name -> common.RemediationId
-	962,  // 1090: forge.RemediationList.remediations:type_name -> forge.Remediation
-	1365, // 1091: forge.Remediation.id:type_name -> common.RemediationId
-	346,  // 1092: forge.Remediation.metadata:type_name -> forge.Metadata
-	1327, // 1093: forge.Remediation.creation_time:type_name -> google.protobuf.Timestamp
-	1365, // 1094: forge.ApproveRemediationRequest.remediation_id:type_name -> common.RemediationId
-	1365, // 1095: forge.RevokeRemediationRequest.remediation_id:type_name -> common.RemediationId
-	1365, // 1096: forge.EnableRemediationRequest.remediation_id:type_name -> common.RemediationId
-	1365, // 1097: forge.DisableRemediationRequest.remediation_id:type_name -> common.RemediationId
-	1365, // 1098: forge.FindAppliedRemediationIdsRequest.remediation_id:type_name -> common.RemediationId
-	1326, // 1099: forge.FindAppliedRemediationIdsRequest.dpu_machine_id:type_name -> common.MachineId
-	1365, // 1100: forge.AppliedRemediationIdList.remediation_ids:type_name -> common.RemediationId
-	1326, // 1101: forge.AppliedRemediationIdList.dpu_machine_ids:type_name -> common.MachineId
-	1365, // 1102: forge.FindAppliedRemediationsRequest.remediation_id:type_name -> common.RemediationId
-	1326, // 1103: forge.FindAppliedRemediationsRequest.dpu_machine_id:type_name -> common.MachineId
-	1365, // 1104: forge.AppliedRemediation.remediation_id:type_name -> common.RemediationId
-	1326, // 1105: forge.AppliedRemediation.dpu_machine_id:type_name -> common.MachineId
-	1327, // 1106: forge.AppliedRemediation.applied_time:type_name -> google.protobuf.Timestamp
-	346,  // 1107: forge.AppliedRemediation.metadata:type_name -> forge.Metadata
-	970,  // 1108: forge.AppliedRemediationList.applied_remediations:type_name -> forge.AppliedRemediation
-	1326, // 1109: forge.GetNextRemediationForMachineRequest.dpu_machine_id:type_name -> common.MachineId
-	1365, // 1110: forge.GetNextRemediationForMachineResponse.remediation_id:type_name -> common.RemediationId
-	1365, // 1111: forge.RemediationAppliedRequest.remediation_id:type_name -> common.RemediationId
-	1326, // 1112: forge.RemediationAppliedRequest.dpu_machine_id:type_name -> common.MachineId
-	975,  // 1113: forge.RemediationAppliedRequest.status:type_name -> forge.RemediationApplicationStatus
-	346,  // 1114: forge.RemediationApplicationStatus.metadata:type_name -> forge.Metadata
-	1326, // 1115: forge.SetPrimaryDpuRequest.host_machine_id:type_name -> common.MachineId
-	1326, // 1116: forge.SetPrimaryDpuRequest.dpu_machine_id:type_name -> common.MachineId
-	1326, // 1117: forge.SetPrimaryInterfaceRequest.host_machine_id:type_name -> common.MachineId
-	1353, // 1118: forge.SetPrimaryInterfaceRequest.interface_id:type_name -> common.MachineInterfaceId
-	978,  // 1119: forge.DpuExtensionServiceCredential.username_password:type_name -> forge.UsernamePassword
-	1001, // 1120: forge.DpuExtensionServiceVersionInfo.observability:type_name -> forge.DpuExtensionServiceObservability
-	83,   // 1121: forge.DpuExtensionService.service_type:type_name -> forge.DpuExtensionServiceType
-	981,  // 1122: forge.DpuExtensionService.latest_version_info:type_name -> forge.DpuExtensionServiceVersionInfo
-	144,  // 1123: forge.DpuExtensionService.lifecycle_status:type_name -> forge.LifecycleStatus
-	82,   // 1124: forge.DpuExtensionService.dpu_target:type_name -> forge.DpuExtensionServiceDpuTarget
-	983,  // 1125: forge.DpuExtensionService.service_vpc_interfaces:type_name -> forge.ServiceVpcInterfaceRequirement
-	84,   // 1126: forge.DpuExtensionService.deployment_type:type_name -> forge.DpuExtensionServiceDeploymentType
-	86,   // 1127: forge.ServiceVpcInterfaceRequirement.address_family:type_name -> forge.ServiceVpcAddressFamily
-	83,   // 1128: forge.CreateDpuExtensionServiceRequest.service_type:type_name -> forge.DpuExtensionServiceType
-	980,  // 1129: forge.CreateDpuExtensionServiceRequest.credential:type_name -> forge.DpuExtensionServiceCredential
-	1001, // 1130: forge.CreateDpuExtensionServiceRequest.observability:type_name -> forge.DpuExtensionServiceObservability
-	82,   // 1131: forge.CreateDpuExtensionServiceRequest.dpu_target:type_name -> forge.DpuExtensionServiceDpuTarget
-	983,  // 1132: forge.CreateDpuExtensionServiceRequest.service_vpc_interfaces:type_name -> forge.ServiceVpcInterfaceRequirement
-	84,   // 1133: forge.CreateDpuExtensionServiceRequest.deployment_type:type_name -> forge.DpuExtensionServiceDeploymentType
-	983,  // 1134: forge.ServiceVpcInterfaceRequirements.interfaces:type_name -> forge.ServiceVpcInterfaceRequirement
-	980,  // 1135: forge.UpdateDpuExtensionServiceRequest.credential:type_name -> forge.DpuExtensionServiceCredential
-	1001, // 1136: forge.UpdateDpuExtensionServiceRequest.observability:type_name -> forge.DpuExtensionServiceObservability
-	985,  // 1137: forge.UpdateDpuExtensionServiceRequest.service_vpc_interfaces:type_name -> forge.ServiceVpcInterfaceRequirements
-	83,   // 1138: forge.DpuExtensionServiceSearchFilter.service_type:type_name -> forge.DpuExtensionServiceType
-	982,  // 1139: forge.DpuExtensionServiceList.services:type_name -> forge.DpuExtensionService
-	981,  // 1140: forge.DpuExtensionServiceVersionInfoList.version_infos:type_name -> forge.DpuExtensionServiceVersionInfo
-	997,  // 1141: forge.FindInstancesByDpuExtensionServiceResponse.instances:type_name -> forge.InstanceDpuExtensionServiceInfo
-	1325, // 1142: forge.InstanceDpuExtensionServiceInfo.attachment_id:type_name -> common.UUID
-	1329, // 1143: forge.InstanceDpuExtensionServiceInfo.service_vpc_ids:type_name -> common.VpcId
-	998,  // 1144: forge.DpuExtensionServiceObservabilityConfig.prometheus:type_name -> forge.DpuExtensionServiceObservabilityConfigPrometheus
-	999,  // 1145: forge.DpuExtensionServiceObservabilityConfig.logging:type_name -> forge.DpuExtensionServiceObservabilityConfigLogging
-	1000, // 1146: forge.DpuExtensionServiceObservability.configs:type_name -> forge.DpuExtensionServiceObservabilityConfig
-	1325, // 1147: forge.ScoutStreamApiBoundMessage.flow_uuid:type_name -> common.UUID
-	1004, // 1148: forge.ScoutStreamApiBoundMessage.init:type_name -> forge.ScoutStreamInitRequest
-	1366, // 1149: forge.ScoutStreamApiBoundMessage.mlx_device_lockdown_response:type_name -> mlx_device.MlxDeviceLockdownResponse
-	1367, // 1150: forge.ScoutStreamApiBoundMessage.mlx_device_profile_sync_response:type_name -> mlx_device.MlxDeviceProfileSyncResponse
-	1368, // 1151: forge.ScoutStreamApiBoundMessage.mlx_device_profile_compare_response:type_name -> mlx_device.MlxDeviceProfileCompareResponse
-	1369, // 1152: forge.ScoutStreamApiBoundMessage.mlx_device_info_device_response:type_name -> mlx_device.MlxDeviceInfoDeviceResponse
-	1370, // 1153: forge.ScoutStreamApiBoundMessage.mlx_device_info_report_response:type_name -> mlx_device.MlxDeviceInfoReportResponse
-	1371, // 1154: forge.ScoutStreamApiBoundMessage.mlx_device_registry_list_response:type_name -> mlx_device.MlxDeviceRegistryListResponse
-	1372, // 1155: forge.ScoutStreamApiBoundMessage.mlx_device_registry_show_response:type_name -> mlx_device.MlxDeviceRegistryShowResponse
-	1373, // 1156: forge.ScoutStreamApiBoundMessage.mlx_device_config_query_response:type_name -> mlx_device.MlxDeviceConfigQueryResponse
-	1374, // 1157: forge.ScoutStreamApiBoundMessage.mlx_device_config_set_response:type_name -> mlx_device.MlxDeviceConfigSetResponse
-	1375, // 1158: forge.ScoutStreamApiBoundMessage.mlx_device_config_sync_response:type_name -> mlx_device.MlxDeviceConfigSyncResponse
-	1376, // 1159: forge.ScoutStreamApiBoundMessage.mlx_device_config_compare_response:type_name -> mlx_device.MlxDeviceConfigCompareResponse
-	1012, // 1160: forge.ScoutStreamApiBoundMessage.scout_stream_agent_ping_response:type_name -> forge.ScoutStreamAgentPingResponse
-	1325, // 1161: forge.ScoutStreamScoutBoundMessage.flow_uuid:type_name -> common.UUID
-	1377, // 1162: forge.ScoutStreamScoutBoundMessage.mlx_device_lockdown_lock_request:type_name -> mlx_device.MlxDeviceLockdownLockRequest
-	1378, // 1163: forge.ScoutStreamScoutBoundMessage.mlx_device_lockdown_unlock_request:type_name -> mlx_device.MlxDeviceLockdownUnlockRequest
-	1379, // 1164: forge.ScoutStreamScoutBoundMessage.mlx_device_lockdown_status_request:type_name -> mlx_device.MlxDeviceLockdownStatusRequest
-	1380, // 1165: forge.ScoutStreamScoutBoundMessage.mlx_device_profile_sync_request:type_name -> mlx_device.MlxDeviceProfileSyncRequest
-	1381, // 1166: forge.ScoutStreamScoutBoundMessage.mlx_device_profile_compare_request:type_name -> mlx_device.MlxDeviceProfileCompareRequest
-	1382, // 1167: forge.ScoutStreamScoutBoundMessage.mlx_device_info_device_request:type_name -> mlx_device.MlxDeviceInfoDeviceRequest
-	1383, // 1168: forge.ScoutStreamScoutBoundMessage.mlx_device_info_report_request:type_name -> mlx_device.MlxDeviceInfoReportRequest
-	1384, // 1169: forge.ScoutStreamScoutBoundMessage.mlx_device_registry_list_request:type_name -> mlx_device.MlxDeviceRegistryListRequest
-	1385, // 1170: forge.ScoutStreamScoutBoundMessage.mlx_device_registry_show_request:type_name -> mlx_device.MlxDeviceRegistryShowRequest
-	1386, // 1171: forge.ScoutStreamScoutBoundMessage.mlx_device_config_query_request:type_name -> mlx_device.MlxDeviceConfigQueryRequest
-	1387, // 1172: forge.ScoutStreamScoutBoundMessage.mlx_device_config_set_request:type_name -> mlx_device.MlxDeviceConfigSetRequest
-	1388, // 1173: forge.ScoutStreamScoutBoundMessage.mlx_device_config_sync_request:type_name -> mlx_device.MlxDeviceConfigSyncRequest
-	1389, // 1174: forge.ScoutStreamScoutBoundMessage.mlx_device_config_compare_request:type_name -> mlx_device.MlxDeviceConfigCompareRequest
-	1011, // 1175: forge.ScoutStreamScoutBoundMessage.scout_stream_agent_ping_request:type_name -> forge.ScoutStreamAgentPingRequest
-	1326, // 1176: forge.ScoutStreamInitRequest.machine_id:type_name -> common.MachineId
-	1013, // 1177: forge.ScoutStreamShowConnectionsResponse.scout_stream_connections:type_name -> forge.ScoutStreamConnectionInfo
-	1326, // 1178: forge.ScoutStreamDisconnectRequest.machine_id:type_name -> common.MachineId
-	1326, // 1179: forge.ScoutStreamDisconnectResponse.machine_id:type_name -> common.MachineId
-	1326, // 1180: forge.ScoutStreamAdminPingRequest.machine_id:type_name -> common.MachineId
-	1014, // 1181: forge.ScoutStreamAgentPingResponse.error:type_name -> forge.ScoutStreamError
-	1326, // 1182: forge.ScoutStreamConnectionInfo.machine_id:type_name -> common.MachineId
-	88,   // 1183: forge.ScoutStreamError.status:type_name -> forge.ScoutStreamErrorStatus
-	1330, // 1184: forge.RoutingProfile.route_target_imports:type_name -> common.RouteTarget
-	1330, // 1185: forge.RoutingProfile.route_targets_on_exports:type_name -> common.RouteTarget
-	1015, // 1186: forge.RoutingProfile.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntry
-	1015, // 1187: forge.RoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
-	223,  // 1188: forge.RoutingProfile.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTarget
-	1344, // 1189: forge.DomainLegacy.id:type_name -> common.DomainId
-	1327, // 1190: forge.DomainLegacy.created:type_name -> google.protobuf.Timestamp
-	1327, // 1191: forge.DomainLegacy.updated:type_name -> google.protobuf.Timestamp
-	1327, // 1192: forge.DomainLegacy.deleted:type_name -> google.protobuf.Timestamp
-	1017, // 1193: forge.DomainListLegacy.domains:type_name -> forge.DomainLegacy
-	1344, // 1194: forge.DomainDeletionLegacy.id:type_name -> common.DomainId
-	1344, // 1195: forge.DomainSearchQueryLegacy.id:type_name -> common.DomainId
-	1390, // 1196: forge.PxeDomain.new_domain:type_name -> dns.Domain
-	1017, // 1197: forge.PxeDomain.legacy_domain:type_name -> forge.DomainLegacy
-	1326, // 1198: forge.MachinePositionQuery.machine_ids:type_name -> common.MachineId
-	1025, // 1199: forge.MachinePositionInfoList.machine_position_info:type_name -> forge.MachinePositionInfo
-	1326, // 1200: forge.MachinePositionInfo.machine_id:type_name -> common.MachineId
-	1341, // 1201: forge.MachinePositionInfo.switch_id:type_name -> common.SwitchId
-	1338, // 1202: forge.MachinePositionInfo.power_shelf_id:type_name -> common.PowerShelfId
-	1326, // 1203: forge.ModifyDPFStateRequest.machine_id:type_name -> common.MachineId
-	1320, // 1204: forge.DPFStateResponse.dpf_states:type_name -> forge.DPFStateResponse.DPFState
-	1326, // 1205: forge.GetDPFStateRequest.machine_ids:type_name -> common.MachineId
-	1326, // 1206: forge.GetDPFHostSnapshotRequest.host_machine_id:type_name -> common.MachineId
-	1032, // 1207: forge.DPFServiceVersionsResponse.services:type_name -> forge.DPFServiceVersion
-	1391, // 1208: forge.ReleaseDPUServiceSyncHoldRequest.machine_ids:type_name -> common.MachineIdList
-	348,  // 1209: forge.ReleaseDPUServiceSyncHoldRequest.instance_ids:type_name -> forge.InstanceIdList
-	1326, // 1210: forge.DPUServiceSyncReleaseResult.machine_id:type_name -> common.MachineId
-	89,   // 1211: forge.DPUServiceSyncReleaseResult.status:type_name -> forge.DPUServiceSyncReleaseStatus
-	1035, // 1212: forge.ReleaseDPUServiceSyncHoldResponse.results:type_name -> forge.DPUServiceSyncReleaseResult
-	1326, // 1213: forge.FindPendingDPUServiceSyncsByIdsRequest.machine_ids:type_name -> common.MachineId
-	1326, // 1214: forge.ListDPUServiceSyncHistoryRequest.machine_id:type_name -> common.MachineId
-	1326, // 1215: forge.PendingDPUServiceSync.machine_id:type_name -> common.MachineId
-	1327, // 1216: forge.PendingDPUServiceSync.requested_at:type_name -> google.protobuf.Timestamp
-	1347, // 1217: forge.PendingDPUServiceSync.instance_id:type_name -> common.InstanceId
-	1327, // 1218: forge.PendingDPUServiceSync.completed_at:type_name -> google.protobuf.Timestamp
-	56,   // 1219: forge.PendingDPUServiceSync.completed_by:type_name -> forge.UpdateInitiator
-	1040, // 1220: forge.ListPendingDPUServiceSyncsResponse.pending:type_name -> forge.PendingDPUServiceSync
-	90,   // 1221: forge.ComponentResult.status:type_name -> forge.ComponentManagerStatusCode
-	1341, // 1222: forge.SwitchIdList.ids:type_name -> common.SwitchId
-	1338, // 1223: forge.PowerShelfIdList.ids:type_name -> common.PowerShelfId
-	1391, // 1224: forge.GetComponentInventoryRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1225: forge.GetComponentInventoryRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1226: forge.GetComponentInventoryRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	1045, // 1227: forge.GetComponentInventoryRequest.compute_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1228: forge.GetComponentInventoryRequest.switch_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1229: forge.GetComponentInventoryRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
-	1042, // 1230: forge.ComponentInventoryEntry.result:type_name -> forge.ComponentResult
-	1392, // 1231: forge.ComponentInventoryEntry.report:type_name -> site_explorer.EndpointExplorationReport
-	1047, // 1232: forge.GetComponentInventoryResponse.entries:type_name -> forge.ComponentInventoryEntry
-	1391, // 1233: forge.GetComponentPowerDetailsRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1234: forge.GetComponentPowerDetailsRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1235: forge.GetComponentPowerDetailsRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	93,   // 1236: forge.ComponentPowerError.code:type_name -> forge.ComponentPowerErrorCode
-	91,   // 1237: forge.ComponentPowerObservation.state:type_name -> forge.ComponentPowerState
-	1050, // 1238: forge.ComponentPowerObservation.error:type_name -> forge.ComponentPowerError
-	92,   // 1239: forge.ComponentPowerObservation.source:type_name -> forge.ComponentPowerSource
-	1327, // 1240: forge.ComponentPowerObservation.observed_at:type_name -> google.protobuf.Timestamp
-	94,   // 1241: forge.ComponentPowerPolicy.status:type_name -> forge.ComponentPowerPolicyStatus
-	73,   // 1242: forge.ComponentPowerPolicy.state:type_name -> forge.PowerState
-	92,   // 1243: forge.ComponentPowerPolicy.source:type_name -> forge.ComponentPowerSource
-	1327, // 1244: forge.ComponentPowerPolicy.updated_at:type_name -> google.protobuf.Timestamp
-	95,   // 1245: forge.ComponentPowerAction.status:type_name -> forge.ComponentPowerActionStatus
-	96,   // 1246: forge.ComponentPowerAction.operation:type_name -> forge.ComponentPowerActionOperation
-	1327, // 1247: forge.ComponentPowerAction.requested_at:type_name -> google.protobuf.Timestamp
-	1053, // 1248: forge.ComponentPowerActionDetails.actions:type_name -> forge.ComponentPowerAction
-	1050, // 1249: forge.ComponentPowerActionDetails.error:type_name -> forge.ComponentPowerError
-	1051, // 1250: forge.ComponentPowerDetails.actual:type_name -> forge.ComponentPowerObservation
-	1052, // 1251: forge.ComponentPowerDetails.desired:type_name -> forge.ComponentPowerPolicy
-	1054, // 1252: forge.ComponentPowerDetails.actions:type_name -> forge.ComponentPowerActionDetails
-	1055, // 1253: forge.GetComponentPowerDetailsResponse.entries:type_name -> forge.ComponentPowerDetails
-	1391, // 1254: forge.ComponentPowerControlRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1255: forge.ComponentPowerControlRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1256: forge.ComponentPowerControlRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	1045, // 1257: forge.ComponentPowerControlRequest.compute_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1258: forge.ComponentPowerControlRequest.switch_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1259: forge.ComponentPowerControlRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
-	1393, // 1260: forge.ComponentPowerControlRequest.action:type_name -> common.SystemPowerControl
-	1240, // 1261: forge.ComponentPowerControlRequest.credential_overrides:type_name -> forge.ComponentCredentialOverrides
-	1042, // 1262: forge.ComponentPowerControlResponse.results:type_name -> forge.ComponentResult
-	1043, // 1263: forge.ComponentConfigureSwitchCertificateRequest.switch_ids:type_name -> forge.SwitchIdList
-	1042, // 1264: forge.ComponentConfigureSwitchCertificateResponse.results:type_name -> forge.ComponentResult
-	1391, // 1265: forge.ComponentResetRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1266: forge.ComponentResetRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1267: forge.ComponentResetRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	1045, // 1268: forge.ComponentResetRequest.compute_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1269: forge.ComponentResetRequest.switch_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1270: forge.ComponentResetRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
-	97,   // 1271: forge.ComponentResetRequest.action:type_name -> forge.ComponentResetAction
-	1042, // 1272: forge.ComponentResetResponse.results:type_name -> forge.ComponentResult
-	1391, // 1273: forge.GetComponentResetStatusRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1274: forge.GetComponentResetStatusRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1275: forge.GetComponentResetStatusRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	1045, // 1276: forge.GetComponentResetStatusRequest.compute_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1277: forge.GetComponentResetStatusRequest.switch_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1278: forge.GetComponentResetStatusRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
-	97,   // 1279: forge.GetComponentResetStatusRequest.action:type_name -> forge.ComponentResetAction
-	1042, // 1280: forge.ComponentResetStatus.result:type_name -> forge.ComponentResult
-	97,   // 1281: forge.ComponentResetStatus.action:type_name -> forge.ComponentResetAction
-	98,   // 1282: forge.ComponentResetStatus.state:type_name -> forge.ComponentResetState
-	1064, // 1283: forge.GetComponentResetStatusResponse.statuses:type_name -> forge.ComponentResetStatus
-	1042, // 1284: forge.FirmwareUpdateStatus.result:type_name -> forge.ComponentResult
-	99,   // 1285: forge.FirmwareUpdateStatus.state:type_name -> forge.FirmwareUpdateState
-	1327, // 1286: forge.FirmwareUpdateStatus.updated_at:type_name -> google.protobuf.Timestamp
-	1391, // 1287: forge.UpdateComputeTrayFirmwareTarget.machine_ids:type_name -> common.MachineIdList
-	102,  // 1288: forge.UpdateComputeTrayFirmwareTarget.components:type_name -> forge.ComputeTrayComponent
-	1045, // 1289: forge.UpdateComputeTrayFirmwareTarget.bmc_macs:type_name -> forge.MacAddressList
-	1043, // 1290: forge.UpdateSwitchFirmwareTarget.switch_ids:type_name -> forge.SwitchIdList
-	100,  // 1291: forge.UpdateSwitchFirmwareTarget.components:type_name -> forge.NvSwitchComponent
-	1045, // 1292: forge.UpdateSwitchFirmwareTarget.bmc_macs:type_name -> forge.MacAddressList
-	1044, // 1293: forge.UpdatePowerShelfFirmwareTarget.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	101,  // 1294: forge.UpdatePowerShelfFirmwareTarget.components:type_name -> forge.PowerShelfComponent
-	1045, // 1295: forge.UpdatePowerShelfFirmwareTarget.pmc_macs:type_name -> forge.MacAddressList
-	872,  // 1296: forge.UpdateFirmwareObjectTarget.rack_ids:type_name -> forge.RackIdList
-	1067, // 1297: forge.UpdateComponentFirmwareRequest.compute_trays:type_name -> forge.UpdateComputeTrayFirmwareTarget
-	1068, // 1298: forge.UpdateComponentFirmwareRequest.switches:type_name -> forge.UpdateSwitchFirmwareTarget
-	1069, // 1299: forge.UpdateComponentFirmwareRequest.power_shelves:type_name -> forge.UpdatePowerShelfFirmwareTarget
-	1070, // 1300: forge.UpdateComponentFirmwareRequest.racks:type_name -> forge.UpdateFirmwareObjectTarget
-	1240, // 1301: forge.UpdateComponentFirmwareRequest.credential_overrides:type_name -> forge.ComponentCredentialOverrides
-	1042, // 1302: forge.UpdateComponentFirmwareResponse.results:type_name -> forge.ComponentResult
-	1391, // 1303: forge.GetComponentFirmwareStatusRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1304: forge.GetComponentFirmwareStatusRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1305: forge.GetComponentFirmwareStatusRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	872,  // 1306: forge.GetComponentFirmwareStatusRequest.rack_ids:type_name -> forge.RackIdList
-	1045, // 1307: forge.GetComponentFirmwareStatusRequest.compute_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1308: forge.GetComponentFirmwareStatusRequest.switch_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1309: forge.GetComponentFirmwareStatusRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
-	1240, // 1310: forge.GetComponentFirmwareStatusRequest.credential_overrides:type_name -> forge.ComponentCredentialOverrides
-	1066, // 1311: forge.GetComponentFirmwareStatusResponse.statuses:type_name -> forge.FirmwareUpdateStatus
-	1391, // 1312: forge.ListComponentFirmwareVersionsRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1313: forge.ListComponentFirmwareVersionsRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1314: forge.ListComponentFirmwareVersionsRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	872,  // 1315: forge.ListComponentFirmwareVersionsRequest.rack_ids:type_name -> forge.RackIdList
-	1045, // 1316: forge.ListComponentFirmwareVersionsRequest.compute_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1317: forge.ListComponentFirmwareVersionsRequest.switch_bmc_macs:type_name -> forge.MacAddressList
-	1045, // 1318: forge.ListComponentFirmwareVersionsRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
-	102,  // 1319: forge.ComputeTrayFirmwareVersions.component:type_name -> forge.ComputeTrayComponent
-	1042, // 1320: forge.DeviceFirmwareVersions.result:type_name -> forge.ComponentResult
-	1076, // 1321: forge.DeviceFirmwareVersions.compute_fw_versions:type_name -> forge.ComputeTrayFirmwareVersions
-	1077, // 1322: forge.ListComponentFirmwareVersionsResponse.devices:type_name -> forge.DeviceFirmwareVersions
-	346,  // 1323: forge.SpxPartitionCreationRequest.metadata:type_name -> forge.Metadata
-	1352, // 1324: forge.SpxPartitionCreationRequest.id:type_name -> common.SpxPartitionId
-	346,  // 1325: forge.SpxPartition.metadata:type_name -> forge.Metadata
-	1352, // 1326: forge.SpxPartition.id:type_name -> common.SpxPartitionId
-	1352, // 1327: forge.SpxPartitionIdList.spx_partition_ids:type_name -> common.SpxPartitionId
-	1352, // 1328: forge.SpxPartitionDeletionRequest.id:type_name -> common.SpxPartitionId
-	345,  // 1329: forge.SpxPartitionSearchFilter.label:type_name -> forge.Label
-	1080, // 1330: forge.SpxPartitionList.spx_partitions:type_name -> forge.SpxPartition
-	1352, // 1331: forge.SpxPartitionsByIdsRequest.spx_partition_ids:type_name -> common.SpxPartitionId
-	1341, // 1332: forge.AdminForceDeleteSwitchRequest.switch_id:type_name -> common.SwitchId
-	1338, // 1333: forge.AdminForceDeletePowerShelfRequest.power_shelf_id:type_name -> common.PowerShelfId
-	1350, // 1334: forge.OperatingSystem.id:type_name -> common.OperatingSystemId
-	103,  // 1335: forge.OperatingSystem.type:type_name -> forge.OperatingSystemType
-	15,   // 1336: forge.OperatingSystem.status:type_name -> forge.TenantState
-	1349, // 1337: forge.OperatingSystem.ipxe_template_id:type_name -> common.IpxeTemplateId
-	353,  // 1338: forge.OperatingSystem.ipxe_template_parameters:type_name -> forge.IpxeTemplateParameter
-	354,  // 1339: forge.OperatingSystem.ipxe_template_artifacts:type_name -> forge.IpxeTemplateArtifact
-	1350, // 1340: forge.CreateOperatingSystemRequest.id:type_name -> common.OperatingSystemId
-	1349, // 1341: forge.CreateOperatingSystemRequest.ipxe_template_id:type_name -> common.IpxeTemplateId
-	353,  // 1342: forge.CreateOperatingSystemRequest.ipxe_template_parameters:type_name -> forge.IpxeTemplateParameter
-	354,  // 1343: forge.CreateOperatingSystemRequest.ipxe_template_artifacts:type_name -> forge.IpxeTemplateArtifact
-	353,  // 1344: forge.IpxeTemplateParameters.items:type_name -> forge.IpxeTemplateParameter
-	354,  // 1345: forge.IpxeTemplateArtifacts.items:type_name -> forge.IpxeTemplateArtifact
-	1350, // 1346: forge.UpdateOperatingSystemRequest.id:type_name -> common.OperatingSystemId
-	1349, // 1347: forge.UpdateOperatingSystemRequest.ipxe_template_id:type_name -> common.IpxeTemplateId
-	1093, // 1348: forge.UpdateOperatingSystemRequest.ipxe_template_parameters:type_name -> forge.IpxeTemplateParameters
-	1094, // 1349: forge.UpdateOperatingSystemRequest.ipxe_template_artifacts:type_name -> forge.IpxeTemplateArtifacts
-	1350, // 1350: forge.DeleteOperatingSystemRequest.id:type_name -> common.OperatingSystemId
-	1350, // 1351: forge.OperatingSystemIdList.ids:type_name -> common.OperatingSystemId
-	1350, // 1352: forge.OperatingSystemsByIdsRequest.ids:type_name -> common.OperatingSystemId
-	1091, // 1353: forge.OperatingSystemList.operating_systems:type_name -> forge.OperatingSystem
-	1350, // 1354: forge.GetOperatingSystemCachableIpxeTemplateArtifactsRequest.id:type_name -> common.OperatingSystemId
-	354,  // 1355: forge.IpxeTemplateArtifactList.artifacts:type_name -> forge.IpxeTemplateArtifact
-	1350, // 1356: forge.UpdateOperatingSystemIpxeTemplateArtifactRequest.id:type_name -> common.OperatingSystemId
-	1104, // 1357: forge.UpdateOperatingSystemIpxeTemplateArtifactRequest.updates:type_name -> forge.IpxeTemplateArtifactUpdateRequest
-	1326, // 1358: forge.GetMachineBootInterfacesRequest.machine_id:type_name -> common.MachineId
-	1353, // 1359: forge.MachineInterfaceBootInterface.interface_id:type_name -> common.MachineInterfaceId
-	1327, // 1360: forge.RetainedBootInterface.recorded_at:type_name -> google.protobuf.Timestamp
-	1326, // 1361: forge.GetMachineBootInterfacesResponse.machine_id:type_name -> common.MachineId
-	1110, // 1362: forge.GetMachineBootInterfacesResponse.machine_interfaces:type_name -> forge.MachineInterfaceBootInterface
-	1111, // 1363: forge.GetMachineBootInterfacesResponse.predicted_interfaces:type_name -> forge.PredictedBootInterface
-	1112, // 1364: forge.GetMachineBootInterfacesResponse.explored_endpoints:type_name -> forge.ExploredBootInterface
-	1113, // 1365: forge.GetMachineBootInterfacesResponse.retained_interfaces:type_name -> forge.RetainedBootInterface
-	1109, // 1366: forge.GetMachineBootInterfacesResponse.default_boot_interface:type_name -> forge.MachineBootInterface
-	1109, // 1367: forge.GetMachineBootInterfacesResponse.predicted_boot_interface:type_name -> forge.MachineBootInterface
-	1321, // 1368: forge.GetMachineBootInterfacesResponse.reconciliation:type_name -> forge.GetMachineBootInterfacesResponse.Reconciliation
-	1334, // 1369: forge.SitePrefix.id:type_name -> common.SitePrefixId
-	1119, // 1370: forge.SitePrefix.config:type_name -> forge.SitePrefixConfig
-	1120, // 1371: forge.SitePrefix.status:type_name -> forge.SitePrefixStatus
-	346,  // 1372: forge.SitePrefix.metadata:type_name -> forge.Metadata
-	1327, // 1373: forge.SitePrefix.created_at:type_name -> google.protobuf.Timestamp
-	1327, // 1374: forge.SitePrefix.updated_at:type_name -> google.protobuf.Timestamp
-	108,  // 1375: forge.SitePrefixConfig.routing_scope:type_name -> forge.SitePrefixRoutingScope
-	107,  // 1376: forge.SitePrefixStatus.authority:type_name -> forge.SitePrefixAuthority
-	109,  // 1377: forge.SitePrefixStatus.lifecycle_state:type_name -> forge.SitePrefixLifecycleState
-	1121, // 1378: forge.SitePrefixStatus.quota:type_name -> forge.SitePrefixQuotaUsage
-	1334, // 1379: forge.SitePrefixCreationRequest.id:type_name -> common.SitePrefixId
-	346,  // 1380: forge.SitePrefixCreationRequest.metadata:type_name -> forge.Metadata
-	1334, // 1381: forge.SitePrefixUpdateRequest.id:type_name -> common.SitePrefixId
-	346,  // 1382: forge.SitePrefixUpdateRequest.metadata:type_name -> forge.Metadata
-	1334, // 1383: forge.SitePrefixDeletionRequest.id:type_name -> common.SitePrefixId
-	1118, // 1384: forge.SitePrefixDeletionResult.site_prefix:type_name -> forge.SitePrefix
-	1334, // 1385: forge.SitePrefixStateHistoriesRequest.site_prefix_ids:type_name -> common.SitePrefixId
-	107,  // 1386: forge.SitePrefixSearchFilter.authority:type_name -> forge.SitePrefixAuthority
-	108,  // 1387: forge.SitePrefixSearchFilter.routing_scope:type_name -> forge.SitePrefixRoutingScope
-	109,  // 1388: forge.SitePrefixSearchFilter.lifecycle_state:type_name -> forge.SitePrefixLifecycleState
-	13,   // 1389: forge.SitePrefixSearchFilter.prefix_match_type:type_name -> forge.PrefixMatchType
-	1334, // 1390: forge.SitePrefixesByIdsRequest.site_prefix_ids:type_name -> common.SitePrefixId
-	1334, // 1391: forge.SitePrefixIdList.site_prefix_ids:type_name -> common.SitePrefixId
-	1118, // 1392: forge.SitePrefixList.site_prefixes:type_name -> forge.SitePrefix
-	37,   // 1393: forge.InterfaceAddressConfig.address_family:type_name -> forge.AddressFamily
-	1326, // 1394: forge.ManagedHostResetRequest.machine_id:type_name -> common.MachineId
-	142,  // 1395: forge.ManagedHostResetRequest.mode:type_name -> forge.ManagedHostResetRequest.Mode
-	56,   // 1396: forge.ManagedHostResetRequest.initiator:type_name -> forge.UpdateInitiator
-	1322, // 1397: forge.ManagedHostResetListResponse.hosts:type_name -> forge.ManagedHostResetListResponse.ManagedHostResetListItem
-	1329, // 1398: forge.VpcReleaseInactiveVniRequest.id:type_name -> common.VpcId
-	229,  // 1399: forge.VpcReleaseInactiveVniResult.vpc:type_name -> forge.Vpc
-	1329, // 1400: forge.VpcRoutingStateRequest.id:type_name -> common.VpcId
-	1329, // 1401: forge.VpcRoutingState.id:type_name -> common.VpcId
-	1139, // 1402: forge.VpcRoutingState.retained_allocation:type_name -> forge.VpcRetainedVniAllocation
-	1329, // 1403: forge.VpcChangeRoutingProfileRequest.id:type_name -> common.VpcId
-	284,  // 1404: forge.PatchExpectedPowerShelfRequest.expected_power_shelf:type_name -> forge.ExpectedPowerShelf
-	1394, // 1405: forge.PatchExpectedPowerShelfRequest.update_mask:type_name -> google.protobuf.FieldMask
-	310,  // 1406: forge.PatchExpectedSwitchRequest.expected_switch:type_name -> forge.ExpectedSwitch
-	1394, // 1407: forge.PatchExpectedSwitchRequest.update_mask:type_name -> google.protobuf.FieldMask
-	678,  // 1408: forge.PatchExpectedMachineRequest.expected_machine:type_name -> forge.ExpectedMachine
-	1394, // 1409: forge.PatchExpectedMachineRequest.update_mask:type_name -> google.protobuf.FieldMask
-	1143, // 1410: forge.PatchExpectedMachinesRequest.patches:type_name -> forge.PatchExpectedMachineRequest
-	1325, // 1411: forge.MachineValidationAttemptLogChunk.attempt_id:type_name -> common.UUID
-	111,  // 1412: forge.MachineValidationAttemptLogChunk.stream:type_name -> forge.MachineValidationAttemptLogStream
-	1327, // 1413: forge.MachineValidationAttemptLogChunk.created_at:type_name -> google.protobuf.Timestamp
-	1325, // 1414: forge.MachineValidationAttemptLogAppendRequest.attempt_id:type_name -> common.UUID
-	111,  // 1415: forge.MachineValidationAttemptLogAppendRequest.stream:type_name -> forge.MachineValidationAttemptLogStream
-	1325, // 1416: forge.MachineValidationAttemptLogGetRequest.attempt_id:type_name -> common.UUID
-	1145, // 1417: forge.MachineValidationAttemptLogList.chunks:type_name -> forge.MachineValidationAttemptLogChunk
-	37,   // 1418: forge.IpAddress.address_family:type_name -> forge.AddressFamily
-	1150, // 1419: forge.SwitchNvosPortInfo.addresses:type_name -> forge.IpAddress
-	1153, // 1420: forge.NicFirmwareProfile.config:type_name -> forge.NicFirmwareProfileConfig
-	1154, // 1421: forge.NicFirmwareProfileConfig.entries:type_name -> forge.NicFirmwareProfileEntry
-	1395, // 1422: forge.NicFirmwareProfileEntry.firmware:type_name -> mlx_device.FirmwareSpec
-	1155, // 1423: forge.NicFirmwareProfileEntry.image:type_name -> forge.NicFirmwareArtifact
-	1155, // 1424: forge.NicFirmwareProfileEntry.device_config:type_name -> forge.NicFirmwareArtifact
-	112,  // 1425: forge.NicFirmwareProfileEntry.approach:type_name -> forge.NicFirmwareApproach
-	1153, // 1426: forge.CreateNicFirmwareProfileRequest.config:type_name -> forge.NicFirmwareProfileConfig
-	1152, // 1427: forge.NicFirmwareProfileResponse.profile:type_name -> forge.NicFirmwareProfile
-	1164, // 1428: forge.FindNicFirmwareProfileIdsRequest.hardware:type_name -> forge.NicFirmwareHardware
-	1152, // 1429: forge.FindNicFirmwareProfilesByIdsResponse.profiles:type_name -> forge.NicFirmwareProfile
-	1153, // 1430: forge.UpdateNicFirmwareProfileRequest.config:type_name -> forge.NicFirmwareProfileConfig
-	1164, // 1431: forge.NicFirmwareSiteSelection.hardware:type_name -> forge.NicFirmwareHardware
-	1164, // 1432: forge.SetNicFirmwareSiteSelectionRequest.hardware:type_name -> forge.NicFirmwareHardware
-	1396, // 1433: forge.SetNicFirmwareSiteSelectionRequest.clear:type_name -> google.protobuf.Empty
-	1165, // 1434: forge.NicFirmwareSiteSelectionResponse.site_selection:type_name -> forge.NicFirmwareSiteSelection
-	1164, // 1435: forge.FindNicFirmwareSiteSelectionIdsResponse.hardware:type_name -> forge.NicFirmwareHardware
-	1164, // 1436: forge.FindNicFirmwareSiteSelectionsByIdsRequest.hardware:type_name -> forge.NicFirmwareHardware
-	1165, // 1437: forge.FindNicFirmwareSiteSelectionsByIdsResponse.site_selections:type_name -> forge.NicFirmwareSiteSelection
-	1172, // 1438: forge.NicFirmwareCardSelection.selector:type_name -> forge.NicFirmwareCardSelector
-	1173, // 1439: forge.NicFirmwareCardSelections.selections:type_name -> forge.NicFirmwareCardSelection
-	1326, // 1440: forge.SetMachineNicFirmwareConfigRequest.machine_id:type_name -> common.MachineId
-	1396, // 1441: forge.SetMachineNicFirmwareConfigRequest.clear:type_name -> google.protobuf.Empty
-	1174, // 1442: forge.SetMachineNicFirmwareConfigRequest.card_selections:type_name -> forge.NicFirmwareCardSelections
-	1176, // 1443: forge.GetTenantNicFirmwareConfigResponse.firmware_config:type_name -> forge.TenantNicFirmwareConfig
-	1396, // 1444: forge.SetTenantNicFirmwareConfigRequest.clear:type_name -> google.protobuf.Empty
-	1176, // 1445: forge.SetTenantNicFirmwareConfigResponse.firmware_config:type_name -> forge.TenantNicFirmwareConfig
-	1326, // 1446: forge.GetDesiredNicFirmwareRequest.machine_id:type_name -> common.MachineId
-	113,  // 1447: forge.NicFirmwareResolution.scope:type_name -> forge.NicFirmwareSelectionScope
-	1154, // 1448: forge.NicFirmwareResolution.entry:type_name -> forge.NicFirmwareProfileEntry
-	1397, // 1449: forge.NicFirmwareDeviceTarget.identity:type_name -> mlx_device.MlxDeviceIdentity
-	1182, // 1450: forge.NicFirmwareDeviceTarget.firmware:type_name -> forge.NicFirmwareResolution
-	1327, // 1451: forge.GetDesiredNicFirmwareResponse.observed_at:type_name -> google.protobuf.Timestamp
-	1183, // 1452: forge.GetDesiredNicFirmwareResponse.targets:type_name -> forge.NicFirmwareDeviceTarget
-	1186, // 1453: forge.ListMachineAttestationStatusesRequest.fleet:type_name -> forge.SpdmMachineAttestationFleetRequest
-	1187, // 1454: forge.ListMachineAttestationStatusesRequest.machine:type_name -> forge.SpdmMachineAttestationMachineRequest
-	0,    // 1455: forge.SpdmMachineAttestationFleetRequest.attestation_status:type_name -> forge.SpdmAttestationStatus
-	29,   // 1456: forge.SpdmMachineAttestationFleetRequest.machine_type:type_name -> forge.MachineType
-	1326, // 1457: forge.SpdmMachineAttestationMachineRequest.machine_id:type_name -> common.MachineId
-	1326, // 1458: forge.SpdmMachineAttestationStatus.machine_id:type_name -> common.MachineId
-	0,    // 1459: forge.SpdmMachineAttestationStatus.attestation_status:type_name -> forge.SpdmAttestationStatus
-	114,  // 1460: forge.SpdmMachineAttestationStatus.attester_selection_status:type_name -> forge.SpdmAttesterSelectionStatus
-	1188, // 1461: forge.ListMachineAttestationStatusesResponse.statuses:type_name -> forge.SpdmMachineAttestationStatus
-	1325, // 1462: forge.NvLinkDomain.id:type_name -> common.UUID
-	1342, // 1463: forge.NvLinkDomain.rack_group_id:type_name -> common.RackGroupId
-	1192, // 1464: forge.NvLinkDomain.members:type_name -> forge.NvLinkDomainMember
-	1191, // 1465: forge.NvLinkDomain.status:type_name -> forge.NvLinkDomainStatus
-	1327, // 1466: forge.NvLinkDomain.deleted:type_name -> google.protobuf.Timestamp
-	144,  // 1467: forge.NvLinkDomainStatus.lifecycle:type_name -> forge.LifecycleStatus
-	1342, // 1468: forge.CreateNvLinkDomainRequest.rack_group_id:type_name -> common.RackGroupId
-	1192, // 1469: forge.CreateNvLinkDomainRequest.members:type_name -> forge.NvLinkDomainMember
-	1325, // 1470: forge.NvLinkDomainRequest.id:type_name -> common.UUID
-	1342, // 1471: forge.NvLinkDomainSearchFilter.rack_group_id:type_name -> common.RackGroupId
-	1325, // 1472: forge.NvLinkDomainIdList.ids:type_name -> common.UUID
-	1325, // 1473: forge.NvLinkDomainsByIdsRequest.ids:type_name -> common.UUID
-	1190, // 1474: forge.NvLinkDomainList.domains:type_name -> forge.NvLinkDomain
-	1200, // 1475: forge.DhcpOptions.v4:type_name -> forge.DhcpOptionsV4
-	1201, // 1476: forge.DhcpOptions.v6:type_name -> forge.DhcpOptionsV6
-	1351, // 1477: forge.DhcpOptionSet.id:type_name -> common.DhcpOptionSetId
-	346,  // 1478: forge.DhcpOptionSet.metadata:type_name -> forge.Metadata
-	1199, // 1479: forge.DhcpOptionSet.options:type_name -> forge.DhcpOptions
-	1351, // 1480: forge.CreateDhcpOptionSetRequest.id:type_name -> common.DhcpOptionSetId
-	346,  // 1481: forge.CreateDhcpOptionSetRequest.metadata:type_name -> forge.Metadata
-	1199, // 1482: forge.CreateDhcpOptionSetRequest.options:type_name -> forge.DhcpOptions
-	1202, // 1483: forge.CreateDhcpOptionSetResponse.dhcp_option_set:type_name -> forge.DhcpOptionSet
-	1351, // 1484: forge.FindDhcpOptionSetIdsResponse.ids:type_name -> common.DhcpOptionSetId
-	1351, // 1485: forge.FindDhcpOptionSetsByIdsRequest.ids:type_name -> common.DhcpOptionSetId
-	1202, // 1486: forge.FindDhcpOptionSetsByIdsResponse.dhcp_option_sets:type_name -> forge.DhcpOptionSet
-	1351, // 1487: forge.UpdateDhcpOptionSetRequest.id:type_name -> common.DhcpOptionSetId
-	346,  // 1488: forge.UpdateDhcpOptionSetRequest.metadata:type_name -> forge.Metadata
-	1199, // 1489: forge.UpdateDhcpOptionSetRequest.options:type_name -> forge.DhcpOptions
-	1202, // 1490: forge.UpdateDhcpOptionSetResponse.dhcp_option_set:type_name -> forge.DhcpOptionSet
-	1351, // 1491: forge.DeleteDhcpOptionSetRequest.id:type_name -> common.DhcpOptionSetId
-	1215, // 1492: forge.InspectResourcePoolsResponse.pools:type_name -> forge.ResourcePoolInspection
-	115,  // 1493: forge.ResourcePoolInspection.backend_kind:type_name -> forge.ResourcePoolBackendKind
-	1216, // 1494: forge.ResourcePoolInspection.stats:type_name -> forge.ResourcePoolStats
-	116,  // 1495: forge.ResourcePoolInspection.stats_status:type_name -> forge.ResourcePoolStatsStatus
-	1327, // 1496: forge.ResourcePoolInspection.observed_at:type_name -> google.protobuf.Timestamp
-	1326, // 1497: forge.MachineSpxMultiplaneRequest.machine_id:type_name -> common.MachineId
-	1326, // 1498: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.machine_id:type_name -> common.MachineId
-	1396, // 1499: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.all_rails:type_name -> google.protobuf.Empty
-	1219, // 1500: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.rail_range:type_name -> forge.SpxMultiplaneRange
-	1396, // 1501: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.all_planes:type_name -> google.protobuf.Empty
-	1219, // 1502: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.plane_range:type_name -> forge.SpxMultiplaneRange
-	1326, // 1503: forge.MachineSpxMultiplane.machine_id:type_name -> common.MachineId
-	1221, // 1504: forge.MachineSpxMultiplane.interfaces:type_name -> forge.MachineSpxMultiplaneInterface
-	1222, // 1505: forge.MachineSpxMultiplane.dpu_statuses:type_name -> forge.MachineSpxMultiplaneDpuStatus
-	1326, // 1506: forge.MachineSpxMultiplaneDpuStatus.dpu_machine_id:type_name -> common.MachineId
-	903,  // 1507: forge.MachineSpxMultiplaneDpuStatus.interfaces:type_name -> forge.AstraMultiplaneInterfaceStatus
-	833,  // 1508: forge.ReplaceSkuComponentsRequest.components:type_name -> forge.SkuComponents
-	1326, // 1509: forge.HostStatesByIdsRequest.host_ids:type_name -> common.MachineId
-	1227, // 1510: forge.HostStateList.hosts:type_name -> forge.HostState
-	1327, // 1511: forge.HostStateList.read_at:type_name -> google.protobuf.Timestamp
-	1326, // 1512: forge.HostState.id:type_name -> common.MachineId
-	448,  // 1513: forge.HostState.state_reason:type_name -> forge.ControllerStateReason
-	1339, // 1514: forge.HostState.rack_id:type_name -> common.RackId
-	1340, // 1515: forge.HostState.nvlink_domain_id:type_name -> common.NVLinkDomainId
-	1326, // 1516: forge.HostState.dpu_ids:type_name -> common.MachineId
-	1398, // 1517: forge.HostState.health_alerts:type_name -> health.HealthProbeAlert
-	486,  // 1518: forge.HostState.quarantine:type_name -> forge.ManagedHostQuarantineState
-	1228, // 1519: forge.HostState.allocation:type_name -> forge.HostAllocation
-	1229, // 1520: forge.HostState.explored:type_name -> forge.HostExploredFirmware
-	1230, // 1521: forge.HostState.update:type_name -> forge.HostUpdateEligibility
-	1327, // 1522: forge.HostState.firmware_update_window_start:type_name -> google.protobuf.Timestamp
-	1327, // 1523: forge.HostState.firmware_update_window_end:type_name -> google.protobuf.Timestamp
-	1327, // 1524: forge.HostExploredFirmware.report_at:type_name -> google.protobuf.Timestamp
-	1231, // 1525: forge.HostExploredFirmware.firmware_inventory:type_name -> forge.HostFirmwareInventory
-	1232, // 1526: forge.HostFirmwareInventory.components:type_name -> forge.HostFirmwareComponentInventory
-	1233, // 1527: forge.HostFirmwareComponentInventory.entries:type_name -> forge.HostFirmwareInventoryEntry
-	1238, // 1528: forge.NamedRoutingProfile.config:type_name -> forge.NamedRoutingProfileConfig
-	1331, // 1529: forge.NamedRoutingProfileConfig.route_target_imports:type_name -> common.RouteTargets
-	1331, // 1530: forge.NamedRoutingProfileConfig.route_targets_on_exports:type_name -> common.RouteTargets
-	222,  // 1531: forge.NamedRoutingProfileConfig.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntries
-	222,  // 1532: forge.NamedRoutingProfileConfig.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntries
-	224,  // 1533: forge.NamedRoutingProfileConfig.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTargets
-	1237, // 1534: forge.NamedRoutingProfileList.profiles:type_name -> forge.NamedRoutingProfile
-	978,  // 1535: forge.ComponentCredentialOverrides.bmc:type_name -> forge.UsernamePassword
-	978,  // 1536: forge.ComponentCredentialOverrides.nvos:type_name -> forge.UsernamePassword
-	1243, // 1537: forge.GetRmsJobStatusResponse.job_states:type_name -> forge.RmsJobStatus
-	117,  // 1538: forge.RmsJobStatus.execution_state:type_name -> forge.RmsJobExecutionState
-	118,  // 1539: forge.RmsJobStatus.error_code:type_name -> forge.RmsJobError
-	1327, // 1540: forge.RmsJobStatus.created_at:type_name -> google.protobuf.Timestamp
-	1327, // 1541: forge.RmsJobStatus.updated_at:type_name -> google.protobuf.Timestamp
-	1345, // 1542: forge.AddNetworkSegmentPrefixRequest.network_segment_id:type_name -> common.NetworkSegmentId
-	1326, // 1543: forge.MachineStatesByIdsRequest.machine_ids:type_name -> common.MachineId
-	1326, // 1544: forge.MachineStateSummary.id:type_name -> common.MachineId
-	1246, // 1545: forge.MachineStateList.machines:type_name -> forge.MachineStateSummary
-	1327, // 1546: forge.PowerShelfRackReprovisioningSkip.requested_at:type_name -> google.protobuf.Timestamp
-	1391, // 1547: forge.GetComponentFirmwareDetailsRequest.machine_ids:type_name -> common.MachineIdList
-	1043, // 1548: forge.GetComponentFirmwareDetailsRequest.switch_ids:type_name -> forge.SwitchIdList
-	1044, // 1549: forge.GetComponentFirmwareDetailsRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
-	1251, // 1550: forge.GetComponentFirmwareDetailsResponse.entries:type_name -> forge.ComponentFirmwareDetails
-	1253, // 1551: forge.ComponentFirmwareDetails.actual:type_name -> forge.ComponentFirmwareInstalled
-	1257, // 1552: forge.ComponentFirmwareDetails.desired:type_name -> forge.ComponentFirmwareExpected
-	1262, // 1553: forge.ComponentFirmwareDetails.actions:type_name -> forge.ComponentFirmwareActions
-	120,  // 1554: forge.ComponentFirmwareError.code:type_name -> forge.ComponentFirmwareErrorCode
-	119,  // 1555: forge.ComponentFirmwareInstalled.source:type_name -> forge.ComponentFirmwareSource
-	1327, // 1556: forge.ComponentFirmwareInstalled.observed_at:type_name -> google.protobuf.Timestamp
-	1254, // 1557: forge.ComponentFirmwareInstalled.inventory:type_name -> forge.ComponentFirmwareInventory
-	1252, // 1558: forge.ComponentFirmwareInstalled.error:type_name -> forge.ComponentFirmwareError
-	1255, // 1559: forge.ComponentFirmwareInventory.entries:type_name -> forge.ComponentFirmwareInventoryEntry
-	1256, // 1560: forge.ComponentFirmwareInventoryEntry.component:type_name -> forge.ComponentFirmwareInstalledComponent
-	1252, // 1561: forge.ComponentFirmwareInventoryEntry.error:type_name -> forge.ComponentFirmwareError
-	119,  // 1562: forge.ComponentFirmwareExpected.source:type_name -> forge.ComponentFirmwareSource
-	1327, // 1563: forge.ComponentFirmwareExpected.observed_at:type_name -> google.protobuf.Timestamp
-	1258, // 1564: forge.ComponentFirmwareExpected.host:type_name -> forge.ComponentHostFirmwareExpectations
-	1260, // 1565: forge.ComponentFirmwareExpected.comparisons:type_name -> forge.ComponentFirmwareComparisons
-	1252, // 1566: forge.ComponentFirmwareExpected.error:type_name -> forge.ComponentFirmwareError
-	1259, // 1567: forge.ComponentHostFirmwareExpectations.entries:type_name -> forge.ComponentHostFirmwareExpectation
-	943,  // 1568: forge.ComponentHostFirmwareExpectation.component_ref:type_name -> forge.HostFirmwareComponentRef
-	1261, // 1569: forge.ComponentFirmwareComparisons.entries:type_name -> forge.ComponentFirmwareComparison
-	121,  // 1570: forge.ComponentFirmwareComparison.status:type_name -> forge.ComponentFirmwareComparisonStatus
-	1263, // 1571: forge.ComponentFirmwareActions.stored:type_name -> forge.ComponentStoredFirmwareActions
-	1270, // 1572: forge.ComponentFirmwareActions.backend:type_name -> forge.ComponentFirmwareBackendWork
-	1268, // 1573: forge.ComponentStoredFirmwareActions.current:type_name -> forge.ComponentCurrentFirmwareWork
-	1269, // 1574: forge.ComponentStoredFirmwareActions.outstanding_requests:type_name -> forge.ComponentFirmwareRequest
-	1252, // 1575: forge.ComponentStoredFirmwareActions.error:type_name -> forge.ComponentFirmwareError
-	1252, // 1576: forge.ComponentStoredFirmwareActions.rack_context_error:type_name -> forge.ComponentFirmwareError
-	1265, // 1577: forge.ComponentFirmwareWorkTarget.host:type_name -> forge.ComponentHostFirmwareTarget
-	1266, // 1578: forge.ComponentFirmwareWorkTarget.firmware_object:type_name -> forge.ComponentFirmwareObjectTarget
-	1267, // 1579: forge.ComponentFirmwareWorkTarget.nvos:type_name -> forge.ComponentNvosFirmwareTarget
-	943,  // 1580: forge.ComponentHostFirmwareTarget.component_ref:type_name -> forge.HostFirmwareComponentRef
-	1264, // 1581: forge.ComponentCurrentFirmwareWork.target:type_name -> forge.ComponentFirmwareWorkTarget
-	1327, // 1582: forge.ComponentCurrentFirmwareWork.started_at:type_name -> google.protobuf.Timestamp
-	122,  // 1583: forge.ComponentFirmwareRequest.source:type_name -> forge.ComponentFirmwareRequestSource
-	1264, // 1584: forge.ComponentFirmwareRequest.target:type_name -> forge.ComponentFirmwareWorkTarget
-	1327, // 1585: forge.ComponentFirmwareRequest.requested_at:type_name -> google.protobuf.Timestamp
-	119,  // 1586: forge.ComponentFirmwareBackendWork.source:type_name -> forge.ComponentFirmwareSource
-	1327, // 1587: forge.ComponentFirmwareBackendWork.observed_at:type_name -> google.protobuf.Timestamp
-	1271, // 1588: forge.ComponentFirmwareBackendWork.active_jobs:type_name -> forge.ComponentFirmwareActiveJob
-	1272, // 1589: forge.ComponentFirmwareBackendWork.unresolved_references:type_name -> forge.ComponentFirmwareUnresolvedReference
-	1273, // 1590: forge.ComponentFirmwareBackendWork.local_stage:type_name -> forge.ComponentFirmwareLocalStage
-	1252, // 1591: forge.ComponentFirmwareBackendWork.error:type_name -> forge.ComponentFirmwareError
-	123,  // 1592: forge.ComponentFirmwareActiveJob.kind:type_name -> forge.ComponentFirmwareJobKind
-	124,  // 1593: forge.ComponentFirmwareActiveJob.state:type_name -> forge.ComponentFirmwareActiveJobState
-	123,  // 1594: forge.ComponentFirmwareUnresolvedReference.kind:type_name -> forge.ComponentFirmwareJobKind
-	1252, // 1595: forge.ComponentFirmwareUnresolvedReference.error:type_name -> forge.ComponentFirmwareError
-	125,  // 1596: forge.ComponentFirmwareLocalStage.state:type_name -> forge.ComponentFirmwareLocalStageState
-	1329, // 1597: forge.CancelVpcCreationRequest.id:type_name -> common.VpcId
-	229,  // 1598: forge.CancelVpcCreationResponse.created_vpc:type_name -> forge.Vpc
-	1396, // 1599: forge.CancelVpcCreationResponse.cancelled:type_name -> google.protobuf.Empty
-	1325, // 1600: forge.NicFirmwareDispatchStatus.token:type_name -> common.UUID
-	1327, // 1601: forge.NicFirmwareDispatchStatus.started_at:type_name -> google.protobuf.Timestamp
-	1327, // 1602: forge.NicFirmwareDispatchStatus.settled_at:type_name -> google.protobuf.Timestamp
-	1323, // 1603: forge.NicFirmwareDispatchStatus.mlx_admin:type_name -> forge.NicFirmwareDispatchStatus.MlxAdmin
-	1324, // 1604: forge.NicFirmwareDispatchStatus.instance_reboot:type_name -> forge.NicFirmwareDispatchStatus.InstanceReboot
-	1280, // 1605: forge.DNSMessage.DNSResponse.rrs:type_name -> forge.DNSMessage.DNSResponse.DNSRR
-	302,  // 1606: forge.StateHistories.HistoriesEntry.value:type_name -> forge.StateHistoryRecords
-	408,  // 1607: forge.MachineStateHistories.HistoriesEntry.value:type_name -> forge.MachineStateHistoryRecords
-	411,  // 1608: forge.HealthHistories.HistoriesEntry.value:type_name -> forge.HealthHistoryRecords
-	129,  // 1609: forge.MachineCredentialsUpdateRequest.Credentials.credential_purpose:type_name -> forge.MachineCredentialsUpdateRequest.CredentialPurpose
-	1310, // 1610: forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo.pair:type_name -> forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo.KeyValuePair
-	1359, // 1611: forge.ForgeAgentControlResponse.MachineValidation.validation_id:type_name -> common.MachineValidationId
-	1295, // 1612: forge.ForgeAgentControlResponse.MachineValidation.filter:type_name -> forge.ForgeAgentControlResponse.MachineValidationFilter
-	1328, // 1613: forge.ForgeAgentControlResponse.MachineValidationFilter.contexts:type_name -> common.StringList
-	1297, // 1614: forge.ForgeAgentControlResponse.MlxAction.device_actions:type_name -> forge.ForgeAgentControlResponse.MlxDeviceAction
-	1298, // 1615: forge.ForgeAgentControlResponse.MlxDeviceAction.noop:type_name -> forge.ForgeAgentControlResponse.MlxDeviceNoop
-	1299, // 1616: forge.ForgeAgentControlResponse.MlxDeviceAction.lock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLock
-	1300, // 1617: forge.ForgeAgentControlResponse.MlxDeviceAction.unlock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceUnlock
-	1302, // 1618: forge.ForgeAgentControlResponse.MlxDeviceAction.apply_profile:type_name -> forge.ForgeAgentControlResponse.MlxDeviceApplyProfile
-	1303, // 1619: forge.ForgeAgentControlResponse.MlxDeviceAction.apply_firmware:type_name -> forge.ForgeAgentControlResponse.MlxDeviceApplyFirmware
-	1304, // 1620: forge.ForgeAgentControlResponse.MlxDeviceAction.apply_firmware_operation:type_name -> forge.ForgeAgentControlResponse.MlxDeviceApplyFirmwareOperation
-	1305, // 1621: forge.ForgeAgentControlResponse.MlxDeviceAction.update_firmware:type_name -> forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware
-	1306, // 1622: forge.ForgeAgentControlResponse.MlxDeviceAction.observe_firmware_update:type_name -> forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate
-	1307, // 1623: forge.ForgeAgentControlResponse.MlxDeviceAction.lockdown:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLockdown
-	1399, // 1624: forge.ForgeAgentControlResponse.MlxDeviceApplyProfile.serialized_profile:type_name -> mlx_device.SerializableMlxConfigProfile
-	1400, // 1625: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmware.profile:type_name -> mlx_device.FirmwareFlasherProfile
-	1400, // 1626: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmwareOperation.profile:type_name -> mlx_device.FirmwareFlasherProfile
-	1400, // 1627: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.profile:type_name -> mlx_device.FirmwareFlasherProfile
-	1401, // 1628: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.expected_digests:type_name -> mlx_device.FirmwareArtifactDigests
-	1402, // 1629: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.expected_device:type_name -> mlx_device.MlxDeviceSelector
-	1403, // 1630: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.delivery_mode:type_name -> mlx_device.FirmwareDeliveryMode
-	1400, // 1631: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.profile:type_name -> mlx_device.FirmwareFlasherProfile
-	1401, // 1632: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.expected_digests:type_name -> mlx_device.FirmwareArtifactDigests
-	1402, // 1633: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.expected_device:type_name -> mlx_device.MlxDeviceSelector
-	1403, // 1634: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.delivery_mode:type_name -> mlx_device.FirmwareDeliveryMode
-	1402, // 1635: forge.ForgeAgentControlResponse.MlxDeviceLockdown.expected_device:type_name -> mlx_device.MlxDeviceSelector
-	1301, // 1636: forge.ForgeAgentControlResponse.MlxDeviceLockdown.status:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLockStatus
-	1299, // 1637: forge.ForgeAgentControlResponse.MlxDeviceLockdown.lock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLock
-	1300, // 1638: forge.ForgeAgentControlResponse.MlxDeviceLockdown.unlock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceUnlock
-	1404, // 1639: forge.ForgeAgentControlResponse.FirmwareUpgrade.task:type_name -> scout_firmware_upgrade.ScoutFirmwareUpgradeTask
-	131,  // 1640: forge.MachineCleanupInfo.CleanupStepResult.result:type_name -> forge.MachineCleanupInfo.CleanupResult
-	1326, // 1641: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem.id:type_name -> common.MachineId
-	1327, // 1642: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem.requested_at:type_name -> google.protobuf.Timestamp
-	1327, // 1643: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem.initiated_at:type_name -> google.protobuf.Timestamp
-	1326, // 1644: forge.HostReprovisioningListResponse.HostReprovisioningListItem.id:type_name -> common.MachineId
-	1327, // 1645: forge.HostReprovisioningListResponse.HostReprovisioningListItem.requested_at:type_name -> google.protobuf.Timestamp
-	1327, // 1646: forge.HostReprovisioningListResponse.HostReprovisioningListItem.initiated_at:type_name -> google.protobuf.Timestamp
-	750,  // 1647: forge.MachineValidationTestUpdateRequest.Payload.plugin:type_name -> forge.MachineValidationPlugin
-	1326, // 1648: forge.DPFStateResponse.DPFState.machine_id:type_name -> common.MachineId
-	1109, // 1649: forge.GetMachineBootInterfacesResponse.Reconciliation.desired_boot_interface:type_name -> forge.MachineBootInterface
-	1327, // 1650: forge.GetMachineBootInterfacesResponse.Reconciliation.observed_at:type_name -> google.protobuf.Timestamp
-	141,  // 1651: forge.GetMachineBootInterfacesResponse.Reconciliation.reconciliation_state:type_name -> forge.GetMachineBootInterfacesResponse.Reconciliation.State
-	106,  // 1652: forge.GetMachineBootInterfacesResponse.Reconciliation.selection_source:type_name -> forge.BootInterfaceSelectionSource
-	1327, // 1653: forge.GetMachineBootInterfacesResponse.Reconciliation.selection_updated_at:type_name -> google.protobuf.Timestamp
-	1326, // 1654: forge.ManagedHostResetListResponse.ManagedHostResetListItem.id:type_name -> common.MachineId
-	1327, // 1655: forge.ManagedHostResetListResponse.ManagedHostResetListItem.requested_at:type_name -> google.protobuf.Timestamp
-	1327, // 1656: forge.ManagedHostResetListResponse.ManagedHostResetListItem.started_at:type_name -> google.protobuf.Timestamp
-	1326, // 1657: forge.NicFirmwareDispatchStatus.MlxAdmin.machine_id:type_name -> common.MachineId
-	143,  // 1658: forge.NicFirmwareDispatchStatus.MlxAdmin.command:type_name -> forge.NicFirmwareDispatchStatus.MlxAdmin.Command
-	1326, // 1659: forge.NicFirmwareDispatchStatus.InstanceReboot.machine_id:type_name -> common.MachineId
-	1347, // 1660: forge.NicFirmwareDispatchStatus.InstanceReboot.instance_id:type_name -> common.InstanceId
-	429,  // 1661: forge.NicFirmwareDispatchStatus.InstanceReboot.bmc:type_name -> forge.BmcEndpoint
-	1327, // 1662: forge.NicFirmwareDispatchStatus.InstanceReboot.last_attempt_at:type_name -> google.protobuf.Timestamp
-	1327, // 1663: forge.NicFirmwareDispatchStatus.InstanceReboot.reconcile_after:type_name -> google.protobuf.Timestamp
-	204,  // 1664: forge.Forge.Version:input_type -> forge.VersionRequest
-	206,  // 1665: forge.Forge.GetRmsVersion:input_type -> forge.GetRmsVersionRequest
-	1241, // 1666: forge.Forge.GetRmsJobStatus:input_type -> forge.GetRmsJobStatusRequest
-	1405, // 1667: forge.Forge.StreamConsoleLogs:input_type -> console_log.StreamConsoleLogsRequest
-	1406, // 1668: forge.Forge.CreateDomain:input_type -> dns.CreateDomainRequest
-	1407, // 1669: forge.Forge.UpdateDomain:input_type -> dns.UpdateDomainRequest
-	1408, // 1670: forge.Forge.DeleteDomain:input_type -> dns.DomainDeletionRequest
-	1409, // 1671: forge.Forge.FindDomain:input_type -> dns.DomainSearchQuery
-	1017, // 1672: forge.Forge.CreateDomainLegacy:input_type -> forge.DomainLegacy
-	1017, // 1673: forge.Forge.UpdateDomainLegacy:input_type -> forge.DomainLegacy
-	1019, // 1674: forge.Forge.DeleteDomainLegacy:input_type -> forge.DomainDeletionLegacy
-	1021, // 1675: forge.Forge.FindDomainLegacy:input_type -> forge.DomainSearchQueryLegacy
-	230,  // 1676: forge.Forge.CreateVpc:input_type -> forge.VpcCreationRequest
-	1274, // 1677: forge.Forge.CancelVpcCreation:input_type -> forge.CancelVpcCreationRequest
-	231,  // 1678: forge.Forge.UpdateVpc:input_type -> forge.VpcUpdateRequest
-	1140, // 1679: forge.Forge.ChangeVpcRoutingProfile:input_type -> forge.VpcChangeRoutingProfileRequest
-	1135, // 1680: forge.Forge.ReleaseVpcInactiveVni:input_type -> forge.VpcReleaseInactiveVniRequest
-	233,  // 1681: forge.Forge.UpdateVpcVirtualization:input_type -> forge.VpcUpdateVirtualizationRequest
-	235,  // 1682: forge.Forge.DeleteVpc:input_type -> forge.VpcDeletionRequest
-	218,  // 1683: forge.Forge.FindVpcIds:input_type -> forge.VpcSearchFilter
-	220,  // 1684: forge.Forge.FindVpcsByIds:input_type -> forge.VpcsByIdsRequest
-	1137, // 1685: forge.Forge.GetVpcRoutingState:input_type -> forge.VpcRoutingStateRequest
-	1079, // 1686: forge.Forge.CreateSpxPartition:input_type -> forge.SpxPartitionCreationRequest
-	1082, // 1687: forge.Forge.DeleteSpxPartition:input_type -> forge.SpxPartitionDeletionRequest
-	1084, // 1688: forge.Forge.FindSpxPartitionIds:input_type -> forge.SpxPartitionSearchFilter
-	1086, // 1689: forge.Forge.FindSpxPartitionsByIds:input_type -> forge.SpxPartitionsByIdsRequest
-	1217, // 1690: forge.Forge.GetMachineSpxMultiplane:input_type -> forge.MachineSpxMultiplaneRequest
-	1218, // 1691: forge.Forge.UpdateMachineSpxMultiplaneMaintenance:input_type -> forge.MachineSpxMultiplaneMaintenanceUpdateRequest
-	241,  // 1692: forge.Forge.CreateVpcPrefix:input_type -> forge.VpcPrefixCreationRequest
-	242,  // 1693: forge.Forge.SearchVpcPrefixes:input_type -> forge.VpcPrefixSearchQuery
-	243,  // 1694: forge.Forge.GetVpcPrefixes:input_type -> forge.VpcPrefixGetRequest
-	246,  // 1695: forge.Forge.UpdateVpcPrefix:input_type -> forge.VpcPrefixUpdateRequest
-	247,  // 1696: forge.Forge.DeleteVpcPrefix:input_type -> forge.VpcPrefixDeletionRequest
-	1122, // 1697: forge.Forge.CreateSitePrefix:input_type -> forge.SitePrefixCreationRequest
-	1123, // 1698: forge.Forge.UpdateSitePrefix:input_type -> forge.SitePrefixUpdateRequest
-	1124, // 1699: forge.Forge.DeleteSitePrefix:input_type -> forge.SitePrefixDeletionRequest
-	1127, // 1700: forge.Forge.FindSitePrefixIds:input_type -> forge.SitePrefixSearchFilter
-	1128, // 1701: forge.Forge.FindSitePrefixesByIds:input_type -> forge.SitePrefixesByIdsRequest
-	253,  // 1702: forge.Forge.CreateVpcPeering:input_type -> forge.VpcPeeringCreationRequest
-	254,  // 1703: forge.Forge.FindVpcPeeringIds:input_type -> forge.VpcPeeringSearchFilter
-	255,  // 1704: forge.Forge.FindVpcPeeringsByIds:input_type -> forge.VpcPeeringsByIdsRequest
-	256,  // 1705: forge.Forge.DeleteVpcPeering:input_type -> forge.VpcPeeringDeletionRequest
-	337,  // 1706: forge.Forge.FindNetworkSegmentIds:input_type -> forge.NetworkSegmentSearchFilter
-	339,  // 1707: forge.Forge.FindNetworkSegmentsByIds:input_type -> forge.NetworkSegmentsByIdsRequest
-	331,  // 1708: forge.Forge.CreateNetworkSegment:input_type -> forge.NetworkSegmentCreationRequest
-	1244, // 1709: forge.Forge.AddNetworkSegmentPrefix:input_type -> forge.AddNetworkSegmentPrefixRequest
-	333,  // 1710: forge.Forge.AttachNetworkSegmentToVpc:input_type -> forge.AttachNetworkSegmentToVpcRequest
-	332,  // 1711: forge.Forge.DeleteNetworkSegment:input_type -> forge.NetworkSegmentDeletionRequest
-	217,  // 1712: forge.Forge.NetworkSegmentsForVpc:input_type -> forge.VpcSearchQuery
-	266,  // 1713: forge.Forge.FindIBPartitionIds:input_type -> forge.IBPartitionSearchFilter
-	267,  // 1714: forge.Forge.FindIBPartitionsByIds:input_type -> forge.IBPartitionsByIdsRequest
-	262,  // 1715: forge.Forge.CreateIBPartition:input_type -> forge.IBPartitionCreationRequest
-	263,  // 1716: forge.Forge.UpdateIBPartition:input_type -> forge.IBPartitionUpdateRequest
-	264,  // 1717: forge.Forge.DeleteIBPartition:input_type -> forge.IBPartitionDeletionRequest
-	221,  // 1718: forge.Forge.IBPartitionsForTenant:input_type -> forge.TenantSearchQuery
-	281,  // 1719: forge.Forge.FindPowerShelves:input_type -> forge.PowerShelfQuery
-	282,  // 1720: forge.Forge.FindPowerShelfIds:input_type -> forge.PowerShelfSearchFilter
-	283,  // 1721: forge.Forge.FindPowerShelvesByIds:input_type -> forge.PowerShelvesByIdsRequest
-	274,  // 1722: forge.Forge.DecommissionPowerShelf:input_type -> forge.DecommissionPowerShelfRequest
-	276,  // 1723: forge.Forge.DeletePowerShelf:input_type -> forge.PowerShelfDeletionRequest
-	1089, // 1724: forge.Forge.AdminForceDeletePowerShelf:input_type -> forge.AdminForceDeletePowerShelfRequest
-	278,  // 1725: forge.Forge.SetPowerShelfMaintenance:input_type -> forge.PowerShelfMaintenanceRequest
-	306,  // 1726: forge.Forge.FindSwitches:input_type -> forge.SwitchQuery
-	307,  // 1727: forge.Forge.FindSwitchIds:input_type -> forge.SwitchSearchFilter
-	308,  // 1728: forge.Forge.FindSwitchesByIds:input_type -> forge.SwitchesByIdsRequest
-	297,  // 1729: forge.Forge.DeleteSwitch:input_type -> forge.SwitchDeletionRequest
-	299,  // 1730: forge.Forge.DecommissionSwitch:input_type -> forge.DecommissionSwitchRequest
-	1087, // 1731: forge.Forge.AdminForceDeleteSwitch:input_type -> forge.AdminForceDeleteSwitchRequest
-	326,  // 1732: forge.Forge.FindIBFabricIds:input_type -> forge.IBFabricSearchFilter
-	350,  // 1733: forge.Forge.AllocateInstance:input_type -> forge.InstanceAllocationRequest
-	351,  // 1734: forge.Forge.AllocateInstances:input_type -> forge.BatchInstanceAllocationRequest
-	399,  // 1735: forge.Forge.ReleaseInstance:input_type -> forge.InstanceReleaseRequest
-	401,  // 1736: forge.Forge.ReleaseInstances:input_type -> forge.BatchInstanceReleaseRequest
-	371,  // 1737: forge.Forge.UpdateInstanceOperatingSystem:input_type -> forge.InstanceOperatingSystemUpdateRequest
-	372,  // 1738: forge.Forge.UpdateInstanceConfig:input_type -> forge.InstanceConfigUpdateRequest
-	347,  // 1739: forge.Forge.FindInstanceIds:input_type -> forge.InstanceSearchFilter
-	349,  // 1740: forge.Forge.FindInstancesByIds:input_type -> forge.InstancesByIdsRequest
-	1326, // 1741: forge.Forge.FindInstanceByMachineID:input_type -> common.MachineId
-	480,  // 1742: forge.Forge.GetManagedHostNetworkConfig:input_type -> forge.ManagedHostNetworkConfigRequest
-	563,  // 1743: forge.Forge.RecordDpuNetworkStatus:input_type -> forge.DpuNetworkStatus
-	1326, // 1744: forge.Forge.ListMachineHealthReports:input_type -> common.MachineId
-	571,  // 1745: forge.Forge.InsertMachineHealthReport:input_type -> forge.InsertMachineHealthReportRequest
-	582,  // 1746: forge.Forge.RemoveMachineHealthReport:input_type -> forge.RemoveMachineHealthReportRequest
-	574,  // 1747: forge.Forge.ListRackHealthReports:input_type -> forge.ListRackHealthReportsRequest
-	572,  // 1748: forge.Forge.InsertRackHealthReport:input_type -> forge.InsertRackHealthReportRequest
-	573,  // 1749: forge.Forge.RemoveRackHealthReport:input_type -> forge.RemoveRackHealthReportRequest
-	577,  // 1750: forge.Forge.ListSwitchHealthReports:input_type -> forge.ListSwitchHealthReportsRequest
-	575,  // 1751: forge.Forge.InsertSwitchHealthReport:input_type -> forge.InsertSwitchHealthReportRequest
-	576,  // 1752: forge.Forge.RemoveSwitchHealthReport:input_type -> forge.RemoveSwitchHealthReportRequest
-	580,  // 1753: forge.Forge.ListPowerShelfHealthReports:input_type -> forge.ListPowerShelfHealthReportsRequest
-	578,  // 1754: forge.Forge.InsertPowerShelfHealthReport:input_type -> forge.InsertPowerShelfHealthReportRequest
-	579,  // 1755: forge.Forge.RemovePowerShelfHealthReport:input_type -> forge.RemovePowerShelfHealthReportRequest
-	583,  // 1756: forge.Forge.ListNVLinkDomainHealthReports:input_type -> forge.ListNVLinkDomainHealthReportsRequest
-	584,  // 1757: forge.Forge.InsertNVLinkDomainHealthReport:input_type -> forge.InsertNVLinkDomainHealthReportRequest
-	585,  // 1758: forge.Forge.RemoveNVLinkDomainHealthReport:input_type -> forge.RemoveNVLinkDomainHealthReportRequest
-	1326, // 1759: forge.Forge.ListHealthReportOverrides:input_type -> common.MachineId
-	571,  // 1760: forge.Forge.InsertHealthReportOverride:input_type -> forge.InsertMachineHealthReportRequest
-	582,  // 1761: forge.Forge.RemoveHealthReportOverride:input_type -> forge.RemoveMachineHealthReportRequest
-	500,  // 1762: forge.Forge.DpuAgentUpgradeCheck:input_type -> forge.DpuAgentUpgradeCheckRequest
-	502,  // 1763: forge.Forge.DpuAgentUpgradePolicyAction:input_type -> forge.DpuAgentUpgradePolicyRequest
-	1410, // 1764: forge.Forge.LookupRecord:input_type -> dns.DnsResourceRecordLookupRequest
-	1411, // 1765: forge.Forge.GetAllDomains:input_type -> dns.GetAllDomainsRequest
-	1412, // 1766: forge.Forge.GetAllDomainMetadata:input_type -> dns.DomainMetadataRequest
-	342,  // 1767: forge.Forge.InvokeInstancePower:input_type -> forge.InstancePowerRequest
-	544,  // 1768: forge.Forge.ForgeAgentControl:input_type -> forge.ForgeAgentControlRequest
-	546,  // 1769: forge.Forge.DiscoverMachine:input_type -> forge.MachineDiscoveryInfo
-	550,  // 1770: forge.Forge.RenewMachineCertificate:input_type -> forge.MachineCertificateRenewRequest
-	547,  // 1771: forge.Forge.DiscoveryCompleted:input_type -> forge.MachineDiscoveryCompletedRequest
-	548,  // 1772: forge.Forge.CleanupMachineCompleted:input_type -> forge.MachineCleanupInfo
-	555,  // 1773: forge.Forge.ReportForgeScoutError:input_type -> forge.ForgeScoutErrorReport
-	456,  // 1774: forge.Forge.DiscoverDhcp:input_type -> forge.DhcpDiscovery
-	457,  // 1775: forge.Forge.ExpireDhcpLease:input_type -> forge.ExpireDhcpLeaseRequest
-	421,  // 1776: forge.Forge.AssignStaticAddress:input_type -> forge.AssignStaticAddressRequest
-	423,  // 1777: forge.Forge.RemoveStaticAddress:input_type -> forge.RemoveStaticAddressRequest
-	425,  // 1778: forge.Forge.FindInterfaceAddresses:input_type -> forge.FindInterfaceAddressesRequest
-	420,  // 1779: forge.Forge.FindInterfaces:input_type -> forge.InterfaceSearchQuery
-	419,  // 1780: forge.Forge.DeleteInterface:input_type -> forge.InterfaceDeleteQuery
-	621,  // 1781: forge.Forge.FindIpAddress:input_type -> forge.FindIpAddressRequest
-	405,  // 1782: forge.Forge.FindMachineIds:input_type -> forge.MachineSearchConfig
-	404,  // 1783: forge.Forge.FindMachinesByIds:input_type -> forge.MachinesByIdsRequest
-	1245, // 1784: forge.Forge.FindMachineStatesByIds:input_type -> forge.MachineStatesByIdsRequest
-	1225, // 1785: forge.Forge.FindHostStatesByIds:input_type -> forge.HostStatesByIdsRequest
-	406,  // 1786: forge.Forge.FindMachineStateHistories:input_type -> forge.MachineStateHistoriesRequest
-	409,  // 1787: forge.Forge.FindMachineHealthHistories:input_type -> forge.MachineHealthHistoriesRequest
-	279,  // 1788: forge.Forge.FindPowerShelfStateHistories:input_type -> forge.PowerShelfStateHistoriesRequest
-	280,  // 1789: forge.Forge.FindPowerShelfHealthHistories:input_type -> forge.PowerShelfHealthHistoriesRequest
-	877,  // 1790: forge.Forge.FindRackStateHistories:input_type -> forge.RackStateHistoriesRequest
-	878,  // 1791: forge.Forge.FindRackHealthHistories:input_type -> forge.RackHealthHistoriesRequest
-	303,  // 1792: forge.Forge.FindSwitchStateHistories:input_type -> forge.SwitchStateHistoriesRequest
-	304,  // 1793: forge.Forge.FindSwitchHealthHistories:input_type -> forge.SwitchHealthHistoriesRequest
-	335,  // 1794: forge.Forge.FindNetworkSegmentStateHistories:input_type -> forge.NetworkSegmentStateHistoriesRequest
-	249,  // 1795: forge.Forge.FindVpcPrefixStateHistories:input_type -> forge.VpcPrefixStateHistoriesRequest
-	1126, // 1796: forge.Forge.FindSitePrefixStateHistories:input_type -> forge.SitePrefixStateHistoriesRequest
-	414,  // 1797: forge.Forge.FindTenantOrganizationIds:input_type -> forge.TenantSearchFilter
-	413,  // 1798: forge.Forge.FindTenantsByOrganizationIds:input_type -> forge.TenantByOrganizationIdsRequest
-	1391, // 1799: forge.Forge.FindConnectedDevicesByDpuMachineIds:input_type -> common.MachineIdList
-	649,  // 1800: forge.Forge.FindMachineIdsByBmcIps:input_type -> forge.BmcIpList
-	650,  // 1801: forge.Forge.FindMacAddressByBmcIp:input_type -> forge.BmcIp
-	625,  // 1802: forge.Forge.FindBmcIps:input_type -> forge.FindBmcIpsRequest
-	623,  // 1803: forge.Forge.IdentifyUuid:input_type -> forge.IdentifyUuidRequest
-	626,  // 1804: forge.Forge.IdentifyMac:input_type -> forge.IdentifyMacRequest
-	628,  // 1805: forge.Forge.IdentifySerial:input_type -> forge.IdentifySerialRequest
-	532,  // 1806: forge.Forge.GetBMCMetaData:input_type -> forge.BMCMetaDataGetRequest
-	542,  // 1807: forge.Forge.UpdateMachineCredentials:input_type -> forge.MachineCredentialsUpdateRequest
-	557,  // 1808: forge.Forge.GetPxeInstructions:input_type -> forge.PxeInstructionRequest
-	561,  // 1809: forge.Forge.GetCloudInitInstructions:input_type -> forge.CloudInitInstructionsRequest
-	209,  // 1810: forge.Forge.Echo:input_type -> forge.EchoRequest
-	590,  // 1811: forge.Forge.CreateTenant:input_type -> forge.CreateTenantRequest
-	594,  // 1812: forge.Forge.FindTenant:input_type -> forge.FindTenantRequest
-	592,  // 1813: forge.Forge.UpdateTenant:input_type -> forge.UpdateTenantRequest
-	600,  // 1814: forge.Forge.CreateTenantKeyset:input_type -> forge.CreateTenantKeysetRequest
-	607,  // 1815: forge.Forge.FindTenantKeysetIds:input_type -> forge.TenantKeysetSearchFilter
-	609,  // 1816: forge.Forge.FindTenantKeysetsByIds:input_type -> forge.TenantKeysetsByIdsRequest
-	603,  // 1817: forge.Forge.UpdateTenantKeyset:input_type -> forge.UpdateTenantKeysetRequest
-	605,  // 1818: forge.Forge.DeleteTenantKeyset:input_type -> forge.DeleteTenantKeysetRequest
-	610,  // 1819: forge.Forge.ValidateTenantPublicKey:input_type -> forge.ValidateTenantPublicKeyRequest
-	463,  // 1820: forge.Forge.GetBmcCredentials:input_type -> forge.GetBmcCredentialsRequest
-	464,  // 1821: forge.Forge.GetSwitchNvosCredentials:input_type -> forge.GetSwitchNvosCredentialsRequest
-	498,  // 1822: forge.Forge.GetAllManagedHostNetworkStatus:input_type -> forge.ManagedHostNetworkStatusRequest
-	467,  // 1823: forge.Forge.GetSiteExplorationReport:input_type -> forge.GetSiteExplorationRequest
-	1396, // 1824: forge.Forge.GetSiteExplorerLastRun:input_type -> google.protobuf.Empty
-	468,  // 1825: forge.Forge.ClearSiteExplorationError:input_type -> forge.ClearSiteExplorationErrorRequest
-	474,  // 1826: forge.Forge.IsBmcInManagedHost:input_type -> forge.BmcEndpointRequest
-	474,  // 1827: forge.Forge.BmcCredentialStatus:input_type -> forge.BmcEndpointRequest
-	474,  // 1828: forge.Forge.FindBmcDriverSelection:input_type -> forge.BmcEndpointRequest
-	474,  // 1829: forge.Forge.Explore:input_type -> forge.BmcEndpointRequest
-	469,  // 1830: forge.Forge.ReExploreEndpoint:input_type -> forge.ReExploreEndpointRequest
-	470,  // 1831: forge.Forge.RefreshEndpointReport:input_type -> forge.RefreshEndpointReportRequest
-	471,  // 1832: forge.Forge.DeleteExploredEndpoint:input_type -> forge.DeleteExploredEndpointRequest
-	472,  // 1833: forge.Forge.PauseExploredEndpointRemediation:input_type -> forge.PauseExploredEndpointRemediationRequest
-	1413, // 1834: forge.Forge.FindExploredEndpointIds:input_type -> site_explorer.ExploredEndpointSearchFilter
-	1414, // 1835: forge.Forge.FindExploredEndpointsByIds:input_type -> site_explorer.ExploredEndpointsByIdsRequest
-	1415, // 1836: forge.Forge.FindExploredManagedHostIds:input_type -> site_explorer.ExploredManagedHostSearchFilter
-	1416, // 1837: forge.Forge.FindExploredManagedHostsByIds:input_type -> site_explorer.ExploredManagedHostsByIdsRequest
-	1417, // 1838: forge.Forge.FindExploredMlxDeviceHostIds:input_type -> site_explorer.ExploredMlxDeviceHostSearchFilter
-	1418, // 1839: forge.Forge.FindExploredMlxDevicesByIds:input_type -> site_explorer.ExploredMlxDevicesByIdsRequest
-	478,  // 1840: forge.Forge.UpdateMachineHardwareInfo:input_type -> forge.UpdateMachineHardwareInfoRequest
-	504,  // 1841: forge.Forge.AdminForceDeleteMachine:input_type -> forge.AdminForceDeleteMachineRequest
-	506,  // 1842: forge.Forge.AdminFindReservedAddressIds:input_type -> forge.AdminFindReservedAddressesRequest
-	508,  // 1843: forge.Forge.AdminFindReservedAddressesByIds:input_type -> forge.AdminReservedAddressesByIdsRequest
-	510,  // 1844: forge.Forge.AdminReleaseReservedAddresses:input_type -> forge.AdminReleaseReservedAddressesRequest
-	512,  // 1845: forge.Forge.DecommissionManagedHost:input_type -> forge.DecommissionManagedHostRequest
-	612,  // 1846: forge.Forge.AdminListResourcePools:input_type -> forge.ListResourcePoolsRequest
-	1213, // 1847: forge.Forge.AdminInspectResourcePools:input_type -> forge.InspectResourcePoolsRequest
-	615,  // 1848: forge.Forge.AdminGrowResourcePool:input_type -> forge.GrowResourcePoolRequest
-	437,  // 1849: forge.Forge.UpdateMachineMetadata:input_type -> forge.MachineMetadataUpdateRequest
-	438,  // 1850: forge.Forge.UpdateRackMetadata:input_type -> forge.RackMetadataUpdateRequest
-	439,  // 1851: forge.Forge.UpdateSwitchMetadata:input_type -> forge.SwitchMetadataUpdateRequest
-	440,  // 1852: forge.Forge.UpdatePowerShelfMetadata:input_type -> forge.PowerShelfMetadataUpdateRequest
-	894,  // 1853: forge.Forge.UpdateMachineNvLinkInfo:input_type -> forge.UpdateMachineNvLinkInfoRequest
-	619,  // 1854: forge.Forge.SetMaintenance:input_type -> forge.MaintenanceRequest
-	620,  // 1855: forge.Forge.SetDynamicConfig:input_type -> forge.SetDynamicConfigRequest
-	630,  // 1856: forge.Forge.TriggerDpuReprovisioning:input_type -> forge.DpuReprovisioningRequest
-	631,  // 1857: forge.Forge.ListDpuWaitingForReprovisioning:input_type -> forge.DpuReprovisioningListRequest
-	633,  // 1858: forge.Forge.TriggerHostReprovisioning:input_type -> forge.HostReprovisioningRequest
-	637,  // 1859: forge.Forge.ListHostsWaitingForReprovisioning:input_type -> forge.HostReprovisioningListRequest
-	1132, // 1860: forge.Forge.TriggerManagedHostReset:input_type -> forge.ManagedHostResetRequest
-	1133, // 1861: forge.Forge.ListManagedHostsWaitingForReset:input_type -> forge.ManagedHostResetListRequest
-	634,  // 1862: forge.Forge.TriggerBmcCredentialRotation:input_type -> forge.BmcCredentialRotationRequest
-	635,  // 1863: forge.Forge.TriggerUefiCredentialRotation:input_type -> forge.UefiCredentialRotationRequest
-	636,  // 1864: forge.Forge.TriggerNicLockdownCredentialRotation:input_type -> forge.NicLockdownCredentialRotationRequest
-	1326, // 1865: forge.Forge.MarkManualFirmwareUpgradeComplete:input_type -> common.MachineId
-	690,  // 1866: forge.Forge.ReportScoutFirmwareUpgradeStatus:input_type -> forge.ScoutFirmwareUpgradeStatusRequest
-	643,  // 1867: forge.Forge.GetDpuInfoList:input_type -> forge.GetDpuInfoListRequest
-	1353, // 1868: forge.Forge.GetMachineBootOverride:input_type -> common.MachineInterfaceId
-	646,  // 1869: forge.Forge.SetMachineBootOverride:input_type -> forge.MachineBootOverride
-	1353, // 1870: forge.Forge.ClearMachineBootOverride:input_type -> common.MachineInterfaceId
-	1108, // 1871: forge.Forge.GetMachineBootInterfaces:input_type -> forge.GetMachineBootInterfacesRequest
-	655,  // 1872: forge.Forge.GetNetworkTopology:input_type -> forge.NetworkTopologyRequest
-	656,  // 1873: forge.Forge.FindNetworkDevicesByDeviceIds:input_type -> forge.NetworkDeviceIdList
-	195,  // 1874: forge.Forge.CreateCredential:input_type -> forge.CredentialCreationRequest
-	196,  // 1875: forge.Forge.DeleteCredential:input_type -> forge.CredentialDeletionRequest
-	199,  // 1876: forge.Forge.RotateCredential:input_type -> forge.RotateCredentialRequest
-	201,  // 1877: forge.Forge.GetCredentialRotationStatus:input_type -> forge.CredentialRotationStatusRequest
-	1115, // 1878: forge.Forge.GetContainerRegistryCredential:input_type -> forge.GetContainerRegistryCredentialRequest
-	1117, // 1879: forge.Forge.SetContainerRegistryCredential:input_type -> forge.SetContainerRegistryCredentialRequest
-	1396, // 1880: forge.Forge.GetRouteServers:input_type -> google.protobuf.Empty
-	658,  // 1881: forge.Forge.AddRouteServers:input_type -> forge.RouteServers
-	658,  // 1882: forge.Forge.RemoveRouteServers:input_type -> forge.RouteServers
-	658,  // 1883: forge.Forge.ReplaceRouteServers:input_type -> forge.RouteServers
-	441,  // 1884: forge.Forge.UpdateAgentReportedInventory:input_type -> forge.DpuAgentInventoryReport
-	445,  // 1885: forge.Forge.ReportLldpNeighbors:input_type -> forge.LldpNeighborReport
-	394,  // 1886: forge.Forge.UpdateInstancePhoneHomeLastContact:input_type -> forge.InstancePhoneHomeLastContactRequest
-	661,  // 1887: forge.Forge.SetHostUefiPassword:input_type -> forge.SetHostUefiPasswordRequest
-	663,  // 1888: forge.Forge.ClearHostUefiPassword:input_type -> forge.ClearHostUefiPasswordRequest
-	665,  // 1889: forge.Forge.SetDpuUefiPassword:input_type -> forge.SetDpuUefiPasswordRequest
-	678,  // 1890: forge.Forge.AddExpectedMachine:input_type -> forge.ExpectedMachine
-	679,  // 1891: forge.Forge.DeleteExpectedMachine:input_type -> forge.ExpectedMachineRequest
-	678,  // 1892: forge.Forge.UpdateExpectedMachine:input_type -> forge.ExpectedMachine
-	1143, // 1893: forge.Forge.PatchExpectedMachine:input_type -> forge.PatchExpectedMachineRequest
-	679,  // 1894: forge.Forge.GetExpectedMachine:input_type -> forge.ExpectedMachineRequest
-	1396, // 1895: forge.Forge.GetAllExpectedMachines:input_type -> google.protobuf.Empty
-	680,  // 1896: forge.Forge.ReplaceAllExpectedMachines:input_type -> forge.ExpectedMachineList
-	1396, // 1897: forge.Forge.DeleteAllExpectedMachines:input_type -> google.protobuf.Empty
-	1396, // 1898: forge.Forge.GetAllExpectedMachinesLinked:input_type -> google.protobuf.Empty
-	1396, // 1899: forge.Forge.GetAllUnexpectedMachines:input_type -> google.protobuf.Empty
-	685,  // 1900: forge.Forge.CreateExpectedMachines:input_type -> forge.BatchExpectedMachineOperationRequest
-	685,  // 1901: forge.Forge.UpdateExpectedMachines:input_type -> forge.BatchExpectedMachineOperationRequest
-	1144, // 1902: forge.Forge.PatchExpectedMachines:input_type -> forge.PatchExpectedMachinesRequest
-	284,  // 1903: forge.Forge.AddExpectedPowerShelf:input_type -> forge.ExpectedPowerShelf
-	285,  // 1904: forge.Forge.DeleteExpectedPowerShelf:input_type -> forge.ExpectedPowerShelfRequest
-	284,  // 1905: forge.Forge.UpdateExpectedPowerShelf:input_type -> forge.ExpectedPowerShelf
-	1141, // 1906: forge.Forge.PatchExpectedPowerShelf:input_type -> forge.PatchExpectedPowerShelfRequest
-	285,  // 1907: forge.Forge.GetExpectedPowerShelf:input_type -> forge.ExpectedPowerShelfRequest
-	1396, // 1908: forge.Forge.GetAllExpectedPowerShelves:input_type -> google.protobuf.Empty
-	286,  // 1909: forge.Forge.ReplaceAllExpectedPowerShelves:input_type -> forge.ExpectedPowerShelfList
-	1396, // 1910: forge.Forge.DeleteAllExpectedPowerShelves:input_type -> google.protobuf.Empty
-	1396, // 1911: forge.Forge.GetAllExpectedPowerShelvesLinked:input_type -> google.protobuf.Empty
-	310,  // 1912: forge.Forge.AddExpectedSwitch:input_type -> forge.ExpectedSwitch
-	311,  // 1913: forge.Forge.DeleteExpectedSwitch:input_type -> forge.ExpectedSwitchRequest
-	310,  // 1914: forge.Forge.UpdateExpectedSwitch:input_type -> forge.ExpectedSwitch
-	1142, // 1915: forge.Forge.PatchExpectedSwitch:input_type -> forge.PatchExpectedSwitchRequest
-	311,  // 1916: forge.Forge.GetExpectedSwitch:input_type -> forge.ExpectedSwitchRequest
-	1396, // 1917: forge.Forge.GetAllExpectedSwitches:input_type -> google.protobuf.Empty
-	312,  // 1918: forge.Forge.ReplaceAllExpectedSwitches:input_type -> forge.ExpectedSwitchList
-	1396, // 1919: forge.Forge.DeleteAllExpectedSwitches:input_type -> google.protobuf.Empty
-	1396, // 1920: forge.Forge.GetAllExpectedSwitchesLinked:input_type -> google.protobuf.Empty
-	323,  // 1921: forge.Forge.AddExpectedRack:input_type -> forge.ExpectedRack
-	324,  // 1922: forge.Forge.DeleteExpectedRack:input_type -> forge.ExpectedRackRequest
-	323,  // 1923: forge.Forge.UpdateExpectedRack:input_type -> forge.ExpectedRack
-	324,  // 1924: forge.Forge.GetExpectedRack:input_type -> forge.ExpectedRackRequest
-	1396, // 1925: forge.Forge.GetAllExpectedRacks:input_type -> google.protobuf.Empty
-	325,  // 1926: forge.Forge.ReplaceAllExpectedRacks:input_type -> forge.ExpectedRackList
-	1396, // 1927: forge.Forge.DeleteAllExpectedRacks:input_type -> google.protobuf.Empty
-	1193, // 1928: forge.Forge.CreateNvLinkDomain:input_type -> forge.CreateNvLinkDomainRequest
-	1194, // 1929: forge.Forge.DeleteNvLinkDomain:input_type -> forge.NvLinkDomainRequest
-	1194, // 1930: forge.Forge.GetNvLinkDomain:input_type -> forge.NvLinkDomainRequest
-	1195, // 1931: forge.Forge.FindNvLinkDomainIds:input_type -> forge.NvLinkDomainSearchFilter
-	1197, // 1932: forge.Forge.FindNvLinkDomainsByIds:input_type -> forge.NvLinkDomainsByIdsRequest
-	315,  // 1933: forge.Forge.AddExpectedRackGroup:input_type -> forge.ExpectedRackGroup
-	318,  // 1934: forge.Forge.DeleteExpectedRackGroup:input_type -> forge.ExpectedRackGroupRequest
-	315,  // 1935: forge.Forge.UpdateExpectedRackGroup:input_type -> forge.ExpectedRackGroup
-	318,  // 1936: forge.Forge.GetExpectedRackGroup:input_type -> forge.ExpectedRackGroupRequest
-	1396, // 1937: forge.Forge.GetAllExpectedRackGroups:input_type -> google.protobuf.Empty
-	320,  // 1938: forge.Forge.FindExpectedRackGroupIds:input_type -> forge.ExpectedRackGroupSearchFilter
-	322,  // 1939: forge.Forge.FindExpectedRackGroupsByIds:input_type -> forge.ExpectedRackGroupsByIdsRequest
-	319,  // 1940: forge.Forge.ReplaceAllExpectedRackGroups:input_type -> forge.ExpectedRackGroupList
-	1396, // 1941: forge.Forge.DeleteAllExpectedRackGroups:input_type -> google.protobuf.Empty
-	193,  // 1942: forge.Forge.AttestQuote:input_type -> forge.AttestQuoteRequest
-	770,  // 1943: forge.Forge.CreateInstanceType:input_type -> forge.CreateInstanceTypeRequest
-	772,  // 1944: forge.Forge.FindInstanceTypeIds:input_type -> forge.FindInstanceTypeIdsRequest
-	774,  // 1945: forge.Forge.FindInstanceTypesByIds:input_type -> forge.FindInstanceTypesByIdsRequest
-	779,  // 1946: forge.Forge.UpdateInstanceType:input_type -> forge.UpdateInstanceTypeRequest
-	776,  // 1947: forge.Forge.DeleteInstanceType:input_type -> forge.DeleteInstanceTypeRequest
-	780,  // 1948: forge.Forge.AssociateMachinesWithInstanceType:input_type -> forge.AssociateMachinesWithInstanceTypeRequest
-	782,  // 1949: forge.Forge.RemoveMachineInstanceTypeAssociation:input_type -> forge.RemoveMachineInstanceTypeAssociationRequest
-	1419, // 1950: forge.Forge.CreateMeasurementBundle:input_type -> measured_boot.CreateMeasurementBundleRequest
-	1420, // 1951: forge.Forge.DeleteMeasurementBundle:input_type -> measured_boot.DeleteMeasurementBundleRequest
-	1421, // 1952: forge.Forge.RenameMeasurementBundle:input_type -> measured_boot.RenameMeasurementBundleRequest
-	1422, // 1953: forge.Forge.UpdateMeasurementBundle:input_type -> measured_boot.UpdateMeasurementBundleRequest
-	1423, // 1954: forge.Forge.ShowMeasurementBundle:input_type -> measured_boot.ShowMeasurementBundleRequest
-	1424, // 1955: forge.Forge.ShowMeasurementBundles:input_type -> measured_boot.ShowMeasurementBundlesRequest
-	1425, // 1956: forge.Forge.ListMeasurementBundles:input_type -> measured_boot.ListMeasurementBundlesRequest
-	1426, // 1957: forge.Forge.ListMeasurementBundleMachines:input_type -> measured_boot.ListMeasurementBundleMachinesRequest
-	1427, // 1958: forge.Forge.FindClosestBundleMatch:input_type -> measured_boot.FindClosestBundleMatchRequest
-	1428, // 1959: forge.Forge.DeleteMeasurementJournal:input_type -> measured_boot.DeleteMeasurementJournalRequest
-	1429, // 1960: forge.Forge.ShowMeasurementJournal:input_type -> measured_boot.ShowMeasurementJournalRequest
-	1430, // 1961: forge.Forge.ShowMeasurementJournals:input_type -> measured_boot.ShowMeasurementJournalsRequest
-	1431, // 1962: forge.Forge.ListMeasurementJournal:input_type -> measured_boot.ListMeasurementJournalRequest
-	1432, // 1963: forge.Forge.AttestCandidateMachine:input_type -> measured_boot.AttestCandidateMachineRequest
-	1433, // 1964: forge.Forge.ShowCandidateMachine:input_type -> measured_boot.ShowCandidateMachineRequest
-	1434, // 1965: forge.Forge.ShowCandidateMachines:input_type -> measured_boot.ShowCandidateMachinesRequest
-	1435, // 1966: forge.Forge.ListCandidateMachines:input_type -> measured_boot.ListCandidateMachinesRequest
-	1436, // 1967: forge.Forge.CreateMeasurementSystemProfile:input_type -> measured_boot.CreateMeasurementSystemProfileRequest
-	1437, // 1968: forge.Forge.DeleteMeasurementSystemProfile:input_type -> measured_boot.DeleteMeasurementSystemProfileRequest
-	1438, // 1969: forge.Forge.RenameMeasurementSystemProfile:input_type -> measured_boot.RenameMeasurementSystemProfileRequest
-	1439, // 1970: forge.Forge.ShowMeasurementSystemProfile:input_type -> measured_boot.ShowMeasurementSystemProfileRequest
-	1440, // 1971: forge.Forge.ShowMeasurementSystemProfiles:input_type -> measured_boot.ShowMeasurementSystemProfilesRequest
-	1441, // 1972: forge.Forge.ListMeasurementSystemProfiles:input_type -> measured_boot.ListMeasurementSystemProfilesRequest
-	1442, // 1973: forge.Forge.ListMeasurementSystemProfileBundles:input_type -> measured_boot.ListMeasurementSystemProfileBundlesRequest
-	1443, // 1974: forge.Forge.ListMeasurementSystemProfileMachines:input_type -> measured_boot.ListMeasurementSystemProfileMachinesRequest
-	1444, // 1975: forge.Forge.CreateMeasurementReport:input_type -> measured_boot.CreateMeasurementReportRequest
-	1445, // 1976: forge.Forge.DeleteMeasurementReport:input_type -> measured_boot.DeleteMeasurementReportRequest
-	1446, // 1977: forge.Forge.PromoteMeasurementReport:input_type -> measured_boot.PromoteMeasurementReportRequest
-	1447, // 1978: forge.Forge.RevokeMeasurementReport:input_type -> measured_boot.RevokeMeasurementReportRequest
-	1448, // 1979: forge.Forge.ShowMeasurementReportForId:input_type -> measured_boot.ShowMeasurementReportForIdRequest
-	1449, // 1980: forge.Forge.ShowMeasurementReportsForMachine:input_type -> measured_boot.ShowMeasurementReportsForMachineRequest
-	1450, // 1981: forge.Forge.ShowMeasurementReports:input_type -> measured_boot.ShowMeasurementReportsRequest
-	1451, // 1982: forge.Forge.ListMeasurementReport:input_type -> measured_boot.ListMeasurementReportRequest
-	1452, // 1983: forge.Forge.MatchMeasurementReport:input_type -> measured_boot.MatchMeasurementReportRequest
-	1453, // 1984: forge.Forge.ImportSiteMeasurements:input_type -> measured_boot.ImportSiteMeasurementsRequest
-	1454, // 1985: forge.Forge.ExportSiteMeasurements:input_type -> measured_boot.ExportSiteMeasurementsRequest
-	1455, // 1986: forge.Forge.AddMeasurementTrustedMachine:input_type -> measured_boot.AddMeasurementTrustedMachineRequest
-	1456, // 1987: forge.Forge.RemoveMeasurementTrustedMachine:input_type -> measured_boot.RemoveMeasurementTrustedMachineRequest
-	1457, // 1988: forge.Forge.AddMeasurementTrustedProfile:input_type -> measured_boot.AddMeasurementTrustedProfileRequest
-	1458, // 1989: forge.Forge.RemoveMeasurementTrustedProfile:input_type -> measured_boot.RemoveMeasurementTrustedProfileRequest
-	1459, // 1990: forge.Forge.ListMeasurementTrustedMachines:input_type -> measured_boot.ListMeasurementTrustedMachinesRequest
-	1460, // 1991: forge.Forge.ListMeasurementTrustedProfiles:input_type -> measured_boot.ListMeasurementTrustedProfilesRequest
-	1461, // 1992: forge.Forge.ListAttestationSummary:input_type -> measured_boot.ListAttestationSummaryRequest
-	801,  // 1993: forge.Forge.CreateNetworkSecurityGroup:input_type -> forge.CreateNetworkSecurityGroupRequest
-	803,  // 1994: forge.Forge.FindNetworkSecurityGroupIds:input_type -> forge.FindNetworkSecurityGroupIdsRequest
-	805,  // 1995: forge.Forge.FindNetworkSecurityGroupsByIds:input_type -> forge.FindNetworkSecurityGroupsByIdsRequest
-	808,  // 1996: forge.Forge.UpdateNetworkSecurityGroup:input_type -> forge.UpdateNetworkSecurityGroupRequest
-	809,  // 1997: forge.Forge.DeleteNetworkSecurityGroup:input_type -> forge.DeleteNetworkSecurityGroupRequest
-	815,  // 1998: forge.Forge.GetNetworkSecurityGroupPropagationStatus:input_type -> forge.GetNetworkSecurityGroupPropagationStatusRequest
-	818,  // 1999: forge.Forge.GetNetworkSecurityGroupAttachments:input_type -> forge.GetNetworkSecurityGroupAttachmentsRequest
-	1203, // 2000: forge.Forge.CreateDhcpOptionSet:input_type -> forge.CreateDhcpOptionSetRequest
-	1205, // 2001: forge.Forge.FindDhcpOptionSetIds:input_type -> forge.FindDhcpOptionSetIdsRequest
-	1207, // 2002: forge.Forge.FindDhcpOptionSetsByIds:input_type -> forge.FindDhcpOptionSetsByIdsRequest
-	1209, // 2003: forge.Forge.UpdateDhcpOptionSet:input_type -> forge.UpdateDhcpOptionSetRequest
-	1211, // 2004: forge.Forge.DeleteDhcpOptionSet:input_type -> forge.DeleteDhcpOptionSetRequest
-	667,  // 2005: forge.Forge.CreateOsImage:input_type -> forge.OsImageAttributes
-	671,  // 2006: forge.Forge.DeleteOsImage:input_type -> forge.DeleteOsImageRequest
-	669,  // 2007: forge.Forge.ListOsImage:input_type -> forge.ListOsImageRequest
-	1325, // 2008: forge.Forge.GetOsImage:input_type -> common.UUID
-	667,  // 2009: forge.Forge.UpdateOsImage:input_type -> forge.OsImageAttributes
-	673,  // 2010: forge.Forge.GetIpxeTemplate:input_type -> forge.GetIpxeTemplateRequest
-	674,  // 2011: forge.Forge.ListIpxeTemplates:input_type -> forge.ListIpxeTemplatesRequest
-	689,  // 2012: forge.Forge.RebootCompleted:input_type -> forge.MachineRebootCompletedRequest
-	694,  // 2013: forge.Forge.PersistValidationResult:input_type -> forge.MachineValidationResultPostRequest
-	696,  // 2014: forge.Forge.GetMachineValidationResults:input_type -> forge.MachineValidationGetRequest
-	691,  // 2015: forge.Forge.MachineValidationCompleted:input_type -> forge.MachineValidationCompletedRequest
-	699,  // 2016: forge.Forge.MachineSetAutoUpdate:input_type -> forge.MachineSetAutoUpdateRequest
-	701,  // 2017: forge.Forge.GetMachineValidationExternalConfig:input_type -> forge.GetMachineValidationExternalConfigRequest
-	704,  // 2018: forge.Forge.GetMachineValidationExternalConfigs:input_type -> forge.GetMachineValidationExternalConfigsRequest
-	706,  // 2019: forge.Forge.AddUpdateMachineValidationExternalConfig:input_type -> forge.AddUpdateMachineValidationExternalConfigRequest
-	727,  // 2020: forge.Forge.GetMachineValidationRuns:input_type -> forge.MachineValidationRunListGetRequest
-	728,  // 2021: forge.Forge.FindMachineValidationRunItemIds:input_type -> forge.MachineValidationRunItemSearchFilter
-	730,  // 2022: forge.Forge.FindMachineValidationRunItemsByIds:input_type -> forge.MachineValidationRunItemsByIdsRequest
-	733,  // 2023: forge.Forge.GetMachineValidationAttempt:input_type -> forge.MachineValidationAttemptGetRequest
-	734,  // 2024: forge.Forge.FindMachineValidationAttempts:input_type -> forge.MachineValidationAttemptSearchFilter
-	1146, // 2025: forge.Forge.AppendMachineValidationAttemptLog:input_type -> forge.MachineValidationAttemptLogAppendRequest
-	1148, // 2026: forge.Forge.GetMachineValidationAttemptLogs:input_type -> forge.MachineValidationAttemptLogGetRequest
-	737,  // 2027: forge.Forge.HeartbeatMachineValidationRun:input_type -> forge.MachineValidationHeartbeatRequest
-	707,  // 2028: forge.Forge.RemoveMachineValidationExternalConfig:input_type -> forge.RemoveMachineValidationExternalConfigRequest
-	742,  // 2029: forge.Forge.GetMachineValidationTests:input_type -> forge.MachineValidationTestsGetRequest
-	744,  // 2030: forge.Forge.AddMachineValidationTest:input_type -> forge.MachineValidationTestAddRequest
-	743,  // 2031: forge.Forge.UpdateMachineValidationTest:input_type -> forge.MachineValidationTestUpdateRequest
-	747,  // 2032: forge.Forge.MachineValidationTestVerfied:input_type -> forge.MachineValidationTestVerfiedRequest
-	754,  // 2033: forge.Forge.MachineValidationTestNextVersion:input_type -> forge.MachineValidationTestNextVersionRequest
-	755,  // 2034: forge.Forge.MachineValidationTestEnableDisableTest:input_type -> forge.MachineValidationTestEnableDisableTestRequest
-	751,  // 2035: forge.Forge.MachineValidationTestApproveFullHost:input_type -> forge.MachineValidationTestFullHostApprovalRequest
-	757,  // 2036: forge.Forge.UpdateMachineValidationRun:input_type -> forge.MachineValidationRunRequest
-	526,  // 2037: forge.Forge.AdminBmcReset:input_type -> forge.AdminBmcResetRequest
-	720,  // 2038: forge.Forge.AdminPowerControl:input_type -> forge.AdminPowerControlRequest
-	722,  // 2039: forge.Forge.AdminChassisReset:input_type -> forge.AdminChassisResetRequest
-	474,  // 2040: forge.Forge.DisableSecureBoot:input_type -> forge.BmcEndpointRequest
-	516,  // 2041: forge.Forge.Lockdown:input_type -> forge.LockdownRequest
-	518,  // 2042: forge.Forge.LockdownStatus:input_type -> forge.LockdownStatusRequest
-	520,  // 2043: forge.Forge.MachineSetup:input_type -> forge.MachineSetupRequest
-	522,  // 2044: forge.Forge.SetDpuFirstBootOrder:input_type -> forge.SetDpuFirstBootOrderRequest
-	931,  // 2045: forge.Forge.CreateBmcUser:input_type -> forge.CreateBmcUserRequest
-	933,  // 2046: forge.Forge.DeleteBmcUser:input_type -> forge.DeleteBmcUserRequest
-	935,  // 2047: forge.Forge.SetBmcRootPassword:input_type -> forge.SetBmcRootPasswordRequest
-	937,  // 2048: forge.Forge.ProbeBmcVendor:input_type -> forge.ProbeBmcVendorRequest
-	528,  // 2049: forge.Forge.EnableInfiniteBoot:input_type -> forge.EnableInfiniteBootRequest
-	530,  // 2050: forge.Forge.IsInfiniteBootEnabled:input_type -> forge.IsInfiniteBootEnabledRequest
-	708,  // 2051: forge.Forge.OnDemandMachineValidation:input_type -> forge.MachineValidationOnDemandRequest
-	716,  // 2052: forge.Forge.OnDemandRackMaintenance:input_type -> forge.RackMaintenanceOnDemandRequest
-	718,  // 2053: forge.Forge.TerminateRackMaintenance:input_type -> forge.RackMaintenanceTerminateRequest
-	189,  // 2054: forge.Forge.TpmAddCaCert:input_type -> forge.TpmCaCert
-	1396, // 2055: forge.Forge.TpmShowCaCerts:input_type -> google.protobuf.Empty
-	1396, // 2056: forge.Forge.TpmShowUnmatchedEkCerts:input_type -> google.protobuf.Empty
-	186,  // 2057: forge.Forge.TpmDeleteCaCert:input_type -> forge.TpmCaCertId
-	784,  // 2058: forge.Forge.RedfishBrowse:input_type -> forge.RedfishBrowseRequest
-	786,  // 2059: forge.Forge.RedfishListActions:input_type -> forge.RedfishListActionsRequest
-	791,  // 2060: forge.Forge.RedfishCreateAction:input_type -> forge.RedfishCreateActionRequest
-	793,  // 2061: forge.Forge.RedfishApproveAction:input_type -> forge.RedfishActionID
-	793,  // 2062: forge.Forge.RedfishApplyAction:input_type -> forge.RedfishActionID
-	793,  // 2063: forge.Forge.RedfishCancelAction:input_type -> forge.RedfishActionID
-	797,  // 2064: forge.Forge.UfmBrowse:input_type -> forge.UfmBrowseRequest
-	821,  // 2065: forge.Forge.GetDesiredFirmwareVersions:input_type -> forge.GetDesiredFirmwareVersionsRequest
-	941,  // 2066: forge.Forge.UpsertHostFirmwareConfig:input_type -> forge.UpsertHostFirmwareConfigRequest
-	942,  // 2067: forge.Forge.DeleteHostFirmwareConfig:input_type -> forge.DeleteHostFirmwareConfigRequest
-	1156, // 2068: forge.Forge.CreateNicFirmwareProfile:input_type -> forge.CreateNicFirmwareProfileRequest
-	1158, // 2069: forge.Forge.FindNicFirmwareProfileIds:input_type -> forge.FindNicFirmwareProfileIdsRequest
-	1160, // 2070: forge.Forge.FindNicFirmwareProfilesByIds:input_type -> forge.FindNicFirmwareProfilesByIdsRequest
-	1162, // 2071: forge.Forge.UpdateNicFirmwareProfile:input_type -> forge.UpdateNicFirmwareProfileRequest
-	1163, // 2072: forge.Forge.DeleteNicFirmwareProfile:input_type -> forge.DeleteNicFirmwareProfileRequest
-	1166, // 2073: forge.Forge.SetNicFirmwareSiteSelection:input_type -> forge.SetNicFirmwareSiteSelectionRequest
-	1168, // 2074: forge.Forge.FindNicFirmwareSiteSelectionIds:input_type -> forge.NicFirmwareSiteSelectionSearchFilter
-	1170, // 2075: forge.Forge.FindNicFirmwareSiteSelectionsByIds:input_type -> forge.FindNicFirmwareSiteSelectionsByIdsRequest
-	1175, // 2076: forge.Forge.SetMachineNicFirmwareConfig:input_type -> forge.SetMachineNicFirmwareConfigRequest
-	1177, // 2077: forge.Forge.GetTenantNicFirmwareConfig:input_type -> forge.GetTenantNicFirmwareConfigRequest
-	1179, // 2078: forge.Forge.SetTenantNicFirmwareConfig:input_type -> forge.SetTenantNicFirmwareConfigRequest
-	1181, // 2079: forge.Forge.GetDesiredNicFirmware:input_type -> forge.GetDesiredNicFirmwareRequest
-	837,  // 2080: forge.Forge.CreateSku:input_type -> forge.SkuList
-	1326, // 2081: forge.Forge.GenerateSkuFromMachine:input_type -> common.MachineId
-	1326, // 2082: forge.Forge.VerifySkuForMachine:input_type -> common.MachineId
-	835,  // 2083: forge.Forge.AssignSkuToMachine:input_type -> forge.SkuMachinePair
-	836,  // 2084: forge.Forge.RemoveSkuAssociation:input_type -> forge.RemoveSkuRequest
-	838,  // 2085: forge.Forge.DeleteSku:input_type -> forge.SkuIdList
-	1396, // 2086: forge.Forge.GetAllSkuIds:input_type -> google.protobuf.Empty
-	840,  // 2087: forge.Forge.FindSkusByIds:input_type -> forge.SkusByIdsRequest
-	850,  // 2088: forge.Forge.UpdateSkuMetadata:input_type -> forge.SkuUpdateMetadataRequest
-	834,  // 2089: forge.Forge.ReplaceSku:input_type -> forge.Sku
-	1223, // 2090: forge.Forge.ReplaceSkuComponents:input_type -> forge.ReplaceSkuComponentsRequest
-	487,  // 2091: forge.Forge.GetManagedHostQuarantineState:input_type -> forge.GetManagedHostQuarantineStateRequest
-	489,  // 2092: forge.Forge.SetManagedHostQuarantineState:input_type -> forge.SetManagedHostQuarantineStateRequest
-	491,  // 2093: forge.Forge.ClearManagedHostQuarantineState:input_type -> forge.ClearManagedHostQuarantineStateRequest
-	1326, // 2094: forge.Forge.ResetHostReprovisioning:input_type -> common.MachineId
-	477,  // 2095: forge.Forge.CopyBfbToDpuRshim:input_type -> forge.CopyBfbToDpuRshimRequest
-	1396, // 2096: forge.Forge.GetAllDpaInterfaceIds:input_type -> google.protobuf.Empty
-	845,  // 2097: forge.Forge.FindDpaInterfacesByIds:input_type -> forge.DpaInterfacesByIdsRequest
-	843,  // 2098: forge.Forge.CreateDpaInterface:input_type -> forge.DpaInterfaceCreationRequest
-	843,  // 2099: forge.Forge.EnsureDpaInterface:input_type -> forge.DpaInterfaceCreationRequest
-	848,  // 2100: forge.Forge.DeleteDpaInterface:input_type -> forge.DpaInterfaceDeletionRequest
-	851,  // 2101: forge.Forge.GetPowerOptions:input_type -> forge.PowerOptionRequest
-	852,  // 2102: forge.Forge.UpdatePowerOption:input_type -> forge.PowerOptionUpdateRequest
-	474,  // 2103: forge.Forge.AllowIngestionAndPowerOn:input_type -> forge.BmcEndpointRequest
-	474,  // 2104: forge.Forge.DetermineMachineIngestionState:input_type -> forge.BmcEndpointRequest
-	871,  // 2105: forge.Forge.FindRackIds:input_type -> forge.RackSearchFilter
-	873,  // 2106: forge.Forge.FindRacksByIds:input_type -> forge.RacksByIdsRequest
-	868,  // 2107: forge.Forge.GetRack:input_type -> forge.GetRackRequest
-	879,  // 2108: forge.Forge.DeleteRack:input_type -> forge.DeleteRackRequest
-	880,  // 2109: forge.Forge.AdminForceDeleteRack:input_type -> forge.AdminForceDeleteRackRequest
-	887,  // 2110: forge.Forge.GetRackProfile:input_type -> forge.GetRackProfileRequest
-	1396, // 2111: forge.Forge.ListRackProfiles:input_type -> google.protobuf.Empty
-	857,  // 2112: forge.Forge.CreateComputeAllocation:input_type -> forge.CreateComputeAllocationRequest
-	859,  // 2113: forge.Forge.FindComputeAllocationIds:input_type -> forge.FindComputeAllocationIdsRequest
-	861,  // 2114: forge.Forge.FindComputeAllocationsByIds:input_type -> forge.FindComputeAllocationsByIdsRequest
-	864,  // 2115: forge.Forge.UpdateComputeAllocation:input_type -> forge.UpdateComputeAllocationRequest
-	865,  // 2116: forge.Forge.DeleteComputeAllocation:input_type -> forge.DeleteComputeAllocationRequest
-	939,  // 2117: forge.Forge.SetFirmwareUpdateTimeWindow:input_type -> forge.SetFirmwareUpdateTimeWindowRequest
-	950,  // 2118: forge.Forge.ListHostFirmware:input_type -> forge.ListHostFirmwareRequest
-	1462, // 2119: forge.Forge.PublishMlxDeviceReport:input_type -> mlx_device.PublishMlxDeviceReportRequest
-	1463, // 2120: forge.Forge.PublishMlxObservationReport:input_type -> mlx_device.PublishMlxObservationReportRequest
-	953,  // 2121: forge.Forge.TrimTable:input_type -> forge.TrimTableRequest
-	1396, // 2122: forge.Forge.ListNvlinkNmxcEndpoints:input_type -> google.protobuf.Empty
-	955,  // 2123: forge.Forge.CreateNvlinkNmxcEndpoint:input_type -> forge.NvlinkNmxcEndpoint
-	955,  // 2124: forge.Forge.UpdateNvlinkNmxcEndpoint:input_type -> forge.NvlinkNmxcEndpoint
-	957,  // 2125: forge.Forge.DeleteNvlinkNmxcEndpoint:input_type -> forge.DeleteNvlinkNmxcEndpointRequest
-	958,  // 2126: forge.Forge.CreateRemediation:input_type -> forge.CreateRemediationRequest
-	963,  // 2127: forge.Forge.ApproveRemediation:input_type -> forge.ApproveRemediationRequest
-	964,  // 2128: forge.Forge.RevokeRemediation:input_type -> forge.RevokeRemediationRequest
-	965,  // 2129: forge.Forge.EnableRemediation:input_type -> forge.EnableRemediationRequest
-	966,  // 2130: forge.Forge.DisableRemediation:input_type -> forge.DisableRemediationRequest
-	1396, // 2131: forge.Forge.FindRemediationIds:input_type -> google.protobuf.Empty
-	960,  // 2132: forge.Forge.FindRemediationsByIds:input_type -> forge.RemediationIdList
-	967,  // 2133: forge.Forge.FindAppliedRemediationIds:input_type -> forge.FindAppliedRemediationIdsRequest
-	969,  // 2134: forge.Forge.FindAppliedRemediations:input_type -> forge.FindAppliedRemediationsRequest
-	972,  // 2135: forge.Forge.GetNextRemediationForMachine:input_type -> forge.GetNextRemediationForMachineRequest
-	974,  // 2136: forge.Forge.RemediationApplied:input_type -> forge.RemediationAppliedRequest
-	976,  // 2137: forge.Forge.SetPrimaryDpu:input_type -> forge.SetPrimaryDpuRequest
-	977,  // 2138: forge.Forge.SetPrimaryInterface:input_type -> forge.SetPrimaryInterfaceRequest
-	984,  // 2139: forge.Forge.CreateDpuExtensionService:input_type -> forge.CreateDpuExtensionServiceRequest
-	986,  // 2140: forge.Forge.UpdateDpuExtensionService:input_type -> forge.UpdateDpuExtensionServiceRequest
-	987,  // 2141: forge.Forge.DeleteDpuExtensionService:input_type -> forge.DeleteDpuExtensionServiceRequest
-	989,  // 2142: forge.Forge.FindDpuExtensionServiceIds:input_type -> forge.DpuExtensionServiceSearchFilter
-	991,  // 2143: forge.Forge.FindDpuExtensionServicesByIds:input_type -> forge.DpuExtensionServicesByIdsRequest
-	993,  // 2144: forge.Forge.GetDpuExtensionServiceVersionsInfo:input_type -> forge.GetDpuExtensionServiceVersionsInfoRequest
-	995,  // 2145: forge.Forge.FindInstancesByDpuExtensionService:input_type -> forge.FindInstancesByDpuExtensionServiceRequest
-	149,  // 2146: forge.Forge.TriggerMachineAttestation:input_type -> forge.SpdmMachineAttestationTriggerRequest
-	1325, // 2147: forge.Forge.WaiveAttestation:input_type -> common.UUID
-	1325, // 2148: forge.Forge.FailAttestation:input_type -> common.UUID
-	150,  // 2149: forge.Forge.ListAttestation:input_type -> forge.SpdmListAttestationRequest
-	1325, // 2150: forge.Forge.GetAttestation:input_type -> common.UUID
-	1185, // 2151: forge.Forge.ListMachineAttestationStatuses:input_type -> forge.ListMachineAttestationStatusesRequest
-	155,  // 2152: forge.Forge.CreateAttestationProfile:input_type -> forge.CreateAttestationProfileRequest
-	156,  // 2153: forge.Forge.UpdateAttestationProfile:input_type -> forge.UpdateAttestationProfileRequest
-	157,  // 2154: forge.Forge.DeleteAttestationProfile:input_type -> forge.DeleteAttestationProfileRequest
-	159,  // 2155: forge.Forge.GetAttestationProfile:input_type -> forge.GetAttestationProfileRequest
-	1396, // 2156: forge.Forge.ListAttestationProfiles:input_type -> google.protobuf.Empty
-	1396, // 2157: forge.Forge.GetAttestationCoverage:input_type -> google.protobuf.Empty
-	164,  // 2158: forge.Forge.SignMachineIdentity:input_type -> forge.MachineIdentityRequest
-	166,  // 2159: forge.Forge.GetTenantIdentityConfiguration:input_type -> forge.GetTenantIdentityConfigRequest
-	169,  // 2160: forge.Forge.SetTenantIdentityConfiguration:input_type -> forge.SetTenantIdentityConfigRequest
-	166,  // 2161: forge.Forge.DeleteTenantIdentityConfiguration:input_type -> forge.GetTenantIdentityConfigRequest
-	174,  // 2162: forge.Forge.GetTokenDelegation:input_type -> forge.GetTokenDelegationRequest
-	176,  // 2163: forge.Forge.SetTokenDelegation:input_type -> forge.TokenDelegationRequest
-	174,  // 2164: forge.Forge.DeleteTokenDelegation:input_type -> forge.GetTokenDelegationRequest
-	177,  // 2165: forge.Forge.ReencryptTenantIdentitySecrets:input_type -> forge.ReencryptTenantIdentitySecretsRequest
-	182,  // 2166: forge.Forge.GetJWKS:input_type -> forge.JwksRequest
-	183,  // 2167: forge.Forge.GetOpenIDConfiguration:input_type -> forge.OpenIdConfigRequest
-	1002, // 2168: forge.Forge.ScoutStream:input_type -> forge.ScoutStreamApiBoundMessage
-	1005, // 2169: forge.Forge.ScoutStreamShowConnections:input_type -> forge.ScoutStreamShowConnectionsRequest
-	1007, // 2170: forge.Forge.ScoutStreamDisconnect:input_type -> forge.ScoutStreamDisconnectRequest
-	1009, // 2171: forge.Forge.ScoutStreamPing:input_type -> forge.ScoutStreamAdminPingRequest
-	1464, // 2172: forge.Forge.MlxAdminProfileSync:input_type -> mlx_device.MlxAdminProfileSyncRequest
-	1465, // 2173: forge.Forge.MlxAdminProfileShow:input_type -> mlx_device.MlxAdminProfileShowRequest
-	1466, // 2174: forge.Forge.MlxAdminProfileCompare:input_type -> mlx_device.MlxAdminProfileCompareRequest
-	1467, // 2175: forge.Forge.MlxAdminProfileList:input_type -> mlx_device.MlxAdminProfileListRequest
-	1468, // 2176: forge.Forge.MlxAdminLockdownLock:input_type -> mlx_device.MlxAdminLockdownLockRequest
-	1469, // 2177: forge.Forge.MlxAdminLockdownUnlock:input_type -> mlx_device.MlxAdminLockdownUnlockRequest
-	1470, // 2178: forge.Forge.MlxAdminLockdownStatus:input_type -> mlx_device.MlxAdminLockdownStatusRequest
-	1471, // 2179: forge.Forge.MlxAdminShowDevice:input_type -> mlx_device.MlxAdminDeviceInfoRequest
-	1472, // 2180: forge.Forge.MlxAdminShowMachine:input_type -> mlx_device.MlxAdminDeviceReportRequest
-	1473, // 2181: forge.Forge.MlxAdminShowDeviceIdentities:input_type -> mlx_device.MlxAdminDeviceIdentitiesRequest
-	1474, // 2182: forge.Forge.MlxAdminRegistryList:input_type -> mlx_device.MlxAdminRegistryListRequest
-	1475, // 2183: forge.Forge.MlxAdminRegistryShow:input_type -> mlx_device.MlxAdminRegistryShowRequest
-	1476, // 2184: forge.Forge.MlxAdminConfigQuery:input_type -> mlx_device.MlxAdminConfigQueryRequest
-	1477, // 2185: forge.Forge.MlxAdminConfigSet:input_type -> mlx_device.MlxAdminConfigSetRequest
-	1478, // 2186: forge.Forge.MlxAdminConfigSync:input_type -> mlx_device.MlxAdminConfigSyncRequest
-	1479, // 2187: forge.Forge.MlxAdminConfigCompare:input_type -> mlx_device.MlxAdminConfigCompareRequest
-	915,  // 2188: forge.Forge.FindNVLinkPartitionIds:input_type -> forge.NVLinkPartitionSearchFilter
-	916,  // 2189: forge.Forge.FindNVLinkPartitionsByIds:input_type -> forge.NVLinkPartitionsByIdsRequest
-	221,  // 2190: forge.Forge.NVLinkPartitionsForTenant:input_type -> forge.TenantSearchQuery
-	926,  // 2191: forge.Forge.FindNVLinkLogicalPartitionIds:input_type -> forge.NVLinkLogicalPartitionSearchFilter
-	927,  // 2192: forge.Forge.FindNVLinkLogicalPartitionsByIds:input_type -> forge.NVLinkLogicalPartitionsByIdsRequest
-	923,  // 2193: forge.Forge.CreateNVLinkLogicalPartition:input_type -> forge.NVLinkLogicalPartitionCreationRequest
-	929,  // 2194: forge.Forge.UpdateNVLinkLogicalPartition:input_type -> forge.NVLinkLogicalPartitionUpdateRequest
-	924,  // 2195: forge.Forge.DeleteNVLinkLogicalPartition:input_type -> forge.NVLinkLogicalPartitionDeletionRequest
-	221,  // 2196: forge.Forge.NVLinkLogicalPartitionsForTenant:input_type -> forge.TenantSearchQuery
-	1023, // 2197: forge.Forge.GetMachinePositionInfo:input_type -> forge.MachinePositionQuery
-	909,  // 2198: forge.Forge.NmxcBrowse:input_type -> forge.NmxcBrowseRequest
-	1026, // 2199: forge.Forge.ModifyDPFState:input_type -> forge.ModifyDPFStateRequest
-	1028, // 2200: forge.Forge.GetDPFState:input_type -> forge.GetDPFStateRequest
-	1029, // 2201: forge.Forge.GetDPFHostSnapshot:input_type -> forge.GetDPFHostSnapshotRequest
-	1031, // 2202: forge.Forge.GetDPFServiceVersions:input_type -> forge.GetDPFServiceVersionsRequest
-	1037, // 2203: forge.Forge.FindPendingDPUServiceSyncIds:input_type -> forge.FindPendingDPUServiceSyncIdsRequest
-	1038, // 2204: forge.Forge.FindPendingDPUServiceSyncsByIds:input_type -> forge.FindPendingDPUServiceSyncsByIdsRequest
-	1039, // 2205: forge.Forge.ListDPUServiceSyncHistory:input_type -> forge.ListDPUServiceSyncHistoryRequest
-	1034, // 2206: forge.Forge.ReleaseDPUServiceSyncHold:input_type -> forge.ReleaseDPUServiceSyncHoldRequest
-	1057, // 2207: forge.Forge.ComponentPowerControl:input_type -> forge.ComponentPowerControlRequest
-	1049, // 2208: forge.Forge.GetComponentPowerDetails:input_type -> forge.GetComponentPowerDetailsRequest
-	1249, // 2209: forge.Forge.GetComponentFirmwareDetails:input_type -> forge.GetComponentFirmwareDetailsRequest
-	1061, // 2210: forge.Forge.ComponentReset:input_type -> forge.ComponentResetRequest
-	1063, // 2211: forge.Forge.GetComponentResetStatus:input_type -> forge.GetComponentResetStatusRequest
-	1059, // 2212: forge.Forge.ComponentConfigureSwitchCertificate:input_type -> forge.ComponentConfigureSwitchCertificateRequest
-	1046, // 2213: forge.Forge.GetComponentInventory:input_type -> forge.GetComponentInventoryRequest
-	1071, // 2214: forge.Forge.UpdateComponentFirmware:input_type -> forge.UpdateComponentFirmwareRequest
-	1073, // 2215: forge.Forge.GetComponentFirmwareStatus:input_type -> forge.GetComponentFirmwareStatusRequest
-	1075, // 2216: forge.Forge.ListComponentFirmwareVersions:input_type -> forge.ListComponentFirmwareVersionsRequest
-	1092, // 2217: forge.Forge.CreateOperatingSystem:input_type -> forge.CreateOperatingSystemRequest
-	1350, // 2218: forge.Forge.GetOperatingSystem:input_type -> common.OperatingSystemId
-	1095, // 2219: forge.Forge.UpdateOperatingSystem:input_type -> forge.UpdateOperatingSystemRequest
-	1096, // 2220: forge.Forge.DeleteOperatingSystem:input_type -> forge.DeleteOperatingSystemRequest
-	1098, // 2221: forge.Forge.FindOperatingSystemIds:input_type -> forge.OperatingSystemSearchFilter
-	1100, // 2222: forge.Forge.FindOperatingSystemsByIds:input_type -> forge.OperatingSystemsByIdsRequest
-	1102, // 2223: forge.Forge.GetOperatingSystemCachableIpxeTemplateArtifacts:input_type -> forge.GetOperatingSystemCachableIpxeTemplateArtifactsRequest
-	1105, // 2224: forge.Forge.UpdateOperatingSystemCachableIpxeTemplateArtifacts:input_type -> forge.UpdateOperatingSystemIpxeTemplateArtifactRequest
-	1106, // 2225: forge.Forge.ReWrapSecrets:input_type -> forge.ReWrapSecretsRequest
-	1234, // 2226: forge.Forge.FindRoutingProfileNames:input_type -> forge.RoutingProfileSearchFilter
-	1236, // 2227: forge.Forge.FindRoutingProfilesByNames:input_type -> forge.RoutingProfilesByNamesRequest
-	1480, // 2228: forge.Forge.FindExternalValidationHoldIds:input_type -> forge.ExternalValidationHoldSearchFilter
-	1481, // 2229: forge.Forge.FindExternalValidationHoldsByIds:input_type -> forge.ExternalValidationHoldsByIdsRequest
-	1482, // 2230: forge.Forge.StartExternalValidation:input_type -> forge.StartExternalValidationRequest
-	1483, // 2231: forge.Forge.CancelExternalValidation:input_type -> forge.CancelExternalValidationRequest
-	1484, // 2232: forge.Forge.CompleteExternalValidation:input_type -> forge.CompleteExternalValidationRequest
-	1485, // 2233: forge.Forge.RemoveExternalValidationHold:input_type -> forge.RemoveExternalValidationHoldRequest
-	205,  // 2234: forge.Forge.Version:output_type -> forge.BuildInfo
-	207,  // 2235: forge.Forge.GetRmsVersion:output_type -> forge.GetRmsVersionResponse
-	1242, // 2236: forge.Forge.GetRmsJobStatus:output_type -> forge.GetRmsJobStatusResponse
-	1486, // 2237: forge.Forge.StreamConsoleLogs:output_type -> console_log.ConsoleLogLine
-	1390, // 2238: forge.Forge.CreateDomain:output_type -> dns.Domain
-	1390, // 2239: forge.Forge.UpdateDomain:output_type -> dns.Domain
-	1487, // 2240: forge.Forge.DeleteDomain:output_type -> dns.DomainDeletionResult
-	1488, // 2241: forge.Forge.FindDomain:output_type -> dns.DomainList
-	1017, // 2242: forge.Forge.CreateDomainLegacy:output_type -> forge.DomainLegacy
-	1017, // 2243: forge.Forge.UpdateDomainLegacy:output_type -> forge.DomainLegacy
-	1020, // 2244: forge.Forge.DeleteDomainLegacy:output_type -> forge.DomainDeletionResultLegacy
-	1018, // 2245: forge.Forge.FindDomainLegacy:output_type -> forge.DomainListLegacy
-	229,  // 2246: forge.Forge.CreateVpc:output_type -> forge.Vpc
-	1275, // 2247: forge.Forge.CancelVpcCreation:output_type -> forge.CancelVpcCreationResponse
-	232,  // 2248: forge.Forge.UpdateVpc:output_type -> forge.VpcUpdateResult
-	1138, // 2249: forge.Forge.ChangeVpcRoutingProfile:output_type -> forge.VpcRoutingState
-	1136, // 2250: forge.Forge.ReleaseVpcInactiveVni:output_type -> forge.VpcReleaseInactiveVniResult
-	234,  // 2251: forge.Forge.UpdateVpcVirtualization:output_type -> forge.VpcUpdateVirtualizationResult
-	236,  // 2252: forge.Forge.DeleteVpc:output_type -> forge.VpcDeletionResult
-	219,  // 2253: forge.Forge.FindVpcIds:output_type -> forge.VpcIdList
-	237,  // 2254: forge.Forge.FindVpcsByIds:output_type -> forge.VpcList
-	1138, // 2255: forge.Forge.GetVpcRoutingState:output_type -> forge.VpcRoutingState
-	1080, // 2256: forge.Forge.CreateSpxPartition:output_type -> forge.SpxPartition
-	1083, // 2257: forge.Forge.DeleteSpxPartition:output_type -> forge.SpxPartitionDeletionResult
-	1081, // 2258: forge.Forge.FindSpxPartitionIds:output_type -> forge.SpxPartitionIdList
-	1085, // 2259: forge.Forge.FindSpxPartitionsByIds:output_type -> forge.SpxPartitionList
-	1220, // 2260: forge.Forge.GetMachineSpxMultiplane:output_type -> forge.MachineSpxMultiplane
-	1220, // 2261: forge.Forge.UpdateMachineSpxMultiplaneMaintenance:output_type -> forge.MachineSpxMultiplane
-	238,  // 2262: forge.Forge.CreateVpcPrefix:output_type -> forge.VpcPrefix
-	244,  // 2263: forge.Forge.SearchVpcPrefixes:output_type -> forge.VpcPrefixIdList
-	245,  // 2264: forge.Forge.GetVpcPrefixes:output_type -> forge.VpcPrefixList
-	238,  // 2265: forge.Forge.UpdateVpcPrefix:output_type -> forge.VpcPrefix
-	248,  // 2266: forge.Forge.DeleteVpcPrefix:output_type -> forge.VpcPrefixDeletionResult
-	1118, // 2267: forge.Forge.CreateSitePrefix:output_type -> forge.SitePrefix
-	1118, // 2268: forge.Forge.UpdateSitePrefix:output_type -> forge.SitePrefix
-	1125, // 2269: forge.Forge.DeleteSitePrefix:output_type -> forge.SitePrefixDeletionResult
-	1129, // 2270: forge.Forge.FindSitePrefixIds:output_type -> forge.SitePrefixIdList
-	1130, // 2271: forge.Forge.FindSitePrefixesByIds:output_type -> forge.SitePrefixList
-	250,  // 2272: forge.Forge.CreateVpcPeering:output_type -> forge.VpcPeering
-	251,  // 2273: forge.Forge.FindVpcPeeringIds:output_type -> forge.VpcPeeringIdList
-	252,  // 2274: forge.Forge.FindVpcPeeringsByIds:output_type -> forge.VpcPeeringList
-	257,  // 2275: forge.Forge.DeleteVpcPeering:output_type -> forge.VpcPeeringDeletionResult
-	338,  // 2276: forge.Forge.FindNetworkSegmentIds:output_type -> forge.NetworkSegmentIdList
-	460,  // 2277: forge.Forge.FindNetworkSegmentsByIds:output_type -> forge.NetworkSegmentList
-	330,  // 2278: forge.Forge.CreateNetworkSegment:output_type -> forge.NetworkSegment
-	330,  // 2279: forge.Forge.AddNetworkSegmentPrefix:output_type -> forge.NetworkSegment
-	330,  // 2280: forge.Forge.AttachNetworkSegmentToVpc:output_type -> forge.NetworkSegment
-	334,  // 2281: forge.Forge.DeleteNetworkSegment:output_type -> forge.NetworkSegmentDeletionResult
-	460,  // 2282: forge.Forge.NetworkSegmentsForVpc:output_type -> forge.NetworkSegmentList
-	268,  // 2283: forge.Forge.FindIBPartitionIds:output_type -> forge.IBPartitionIdList
-	261,  // 2284: forge.Forge.FindIBPartitionsByIds:output_type -> forge.IBPartitionList
-	260,  // 2285: forge.Forge.CreateIBPartition:output_type -> forge.IBPartition
-	260,  // 2286: forge.Forge.UpdateIBPartition:output_type -> forge.IBPartition
-	265,  // 2287: forge.Forge.DeleteIBPartition:output_type -> forge.IBPartitionDeletionResult
-	261,  // 2288: forge.Forge.IBPartitionsForTenant:output_type -> forge.IBPartitionList
-	272,  // 2289: forge.Forge.FindPowerShelves:output_type -> forge.PowerShelfList
-	1044, // 2290: forge.Forge.FindPowerShelfIds:output_type -> forge.PowerShelfIdList
-	272,  // 2291: forge.Forge.FindPowerShelvesByIds:output_type -> forge.PowerShelfList
-	275,  // 2292: forge.Forge.DecommissionPowerShelf:output_type -> forge.DecommissionPowerShelfResponse
-	277,  // 2293: forge.Forge.DeletePowerShelf:output_type -> forge.PowerShelfDeletionResult
-	1090, // 2294: forge.Forge.AdminForceDeletePowerShelf:output_type -> forge.AdminForceDeletePowerShelfResponse
-	1396, // 2295: forge.Forge.SetPowerShelfMaintenance:output_type -> google.protobuf.Empty
-	295,  // 2296: forge.Forge.FindSwitches:output_type -> forge.SwitchList
-	1043, // 2297: forge.Forge.FindSwitchIds:output_type -> forge.SwitchIdList
-	295,  // 2298: forge.Forge.FindSwitchesByIds:output_type -> forge.SwitchList
-	298,  // 2299: forge.Forge.DeleteSwitch:output_type -> forge.SwitchDeletionResult
-	300,  // 2300: forge.Forge.DecommissionSwitch:output_type -> forge.DecommissionSwitchResponse
-	1088, // 2301: forge.Forge.AdminForceDeleteSwitch:output_type -> forge.AdminForceDeleteSwitchResponse
-	327,  // 2302: forge.Forge.FindIBFabricIds:output_type -> forge.IBFabricIdList
-	382,  // 2303: forge.Forge.AllocateInstance:output_type -> forge.Instance
-	352,  // 2304: forge.Forge.AllocateInstances:output_type -> forge.BatchInstanceAllocationResponse
-	400,  // 2305: forge.Forge.ReleaseInstance:output_type -> forge.InstanceReleaseResult
-	403,  // 2306: forge.Forge.ReleaseInstances:output_type -> forge.BatchInstanceReleaseResponse
-	382,  // 2307: forge.Forge.UpdateInstanceOperatingSystem:output_type -> forge.Instance
-	382,  // 2308: forge.Forge.UpdateInstanceConfig:output_type -> forge.Instance
-	348,  // 2309: forge.Forge.FindInstanceIds:output_type -> forge.InstanceIdList
-	344,  // 2310: forge.Forge.FindInstancesByIds:output_type -> forge.InstanceList
-	344,  // 2311: forge.Forge.FindInstanceByMachineID:output_type -> forge.InstanceList
-	481,  // 2312: forge.Forge.GetManagedHostNetworkConfig:output_type -> forge.ManagedHostNetworkConfigResponse
-	1396, // 2313: forge.Forge.RecordDpuNetworkStatus:output_type -> google.protobuf.Empty
-	581,  // 2314: forge.Forge.ListMachineHealthReports:output_type -> forge.ListHealthReportResponse
-	1396, // 2315: forge.Forge.InsertMachineHealthReport:output_type -> google.protobuf.Empty
-	1396, // 2316: forge.Forge.RemoveMachineHealthReport:output_type -> google.protobuf.Empty
-	581,  // 2317: forge.Forge.ListRackHealthReports:output_type -> forge.ListHealthReportResponse
-	1396, // 2318: forge.Forge.InsertRackHealthReport:output_type -> google.protobuf.Empty
-	1396, // 2319: forge.Forge.RemoveRackHealthReport:output_type -> google.protobuf.Empty
-	581,  // 2320: forge.Forge.ListSwitchHealthReports:output_type -> forge.ListHealthReportResponse
-	1396, // 2321: forge.Forge.InsertSwitchHealthReport:output_type -> google.protobuf.Empty
-	1396, // 2322: forge.Forge.RemoveSwitchHealthReport:output_type -> google.protobuf.Empty
-	581,  // 2323: forge.Forge.ListPowerShelfHealthReports:output_type -> forge.ListHealthReportResponse
-	1396, // 2324: forge.Forge.InsertPowerShelfHealthReport:output_type -> google.protobuf.Empty
-	1396, // 2325: forge.Forge.RemovePowerShelfHealthReport:output_type -> google.protobuf.Empty
-	581,  // 2326: forge.Forge.ListNVLinkDomainHealthReports:output_type -> forge.ListHealthReportResponse
-	1396, // 2327: forge.Forge.InsertNVLinkDomainHealthReport:output_type -> google.protobuf.Empty
-	1396, // 2328: forge.Forge.RemoveNVLinkDomainHealthReport:output_type -> google.protobuf.Empty
-	581,  // 2329: forge.Forge.ListHealthReportOverrides:output_type -> forge.ListHealthReportResponse
-	1396, // 2330: forge.Forge.InsertHealthReportOverride:output_type -> google.protobuf.Empty
-	1396, // 2331: forge.Forge.RemoveHealthReportOverride:output_type -> google.protobuf.Empty
-	501,  // 2332: forge.Forge.DpuAgentUpgradeCheck:output_type -> forge.DpuAgentUpgradeCheckResponse
-	503,  // 2333: forge.Forge.DpuAgentUpgradePolicyAction:output_type -> forge.DpuAgentUpgradePolicyResponse
-	1489, // 2334: forge.Forge.LookupRecord:output_type -> dns.DnsResourceRecordLookupResponse
-	1490, // 2335: forge.Forge.GetAllDomains:output_type -> dns.GetAllDomainsResponse
-	1491, // 2336: forge.Forge.GetAllDomainMetadata:output_type -> dns.DomainMetadataResponse
-	343,  // 2337: forge.Forge.InvokeInstancePower:output_type -> forge.InstancePowerResult
-	545,  // 2338: forge.Forge.ForgeAgentControl:output_type -> forge.ForgeAgentControlResponse
-	552,  // 2339: forge.Forge.DiscoverMachine:output_type -> forge.MachineDiscoveryResult
-	551,  // 2340: forge.Forge.RenewMachineCertificate:output_type -> forge.MachineCertificateResult
-	553,  // 2341: forge.Forge.DiscoveryCompleted:output_type -> forge.MachineDiscoveryCompletedResponse
-	554,  // 2342: forge.Forge.CleanupMachineCompleted:output_type -> forge.MachineCleanupResult
-	556,  // 2343: forge.Forge.ReportForgeScoutError:output_type -> forge.ForgeScoutErrorReportResult
-	459,  // 2344: forge.Forge.DiscoverDhcp:output_type -> forge.DhcpRecord
-	458,  // 2345: forge.Forge.ExpireDhcpLease:output_type -> forge.ExpireDhcpLeaseResponse
-	422,  // 2346: forge.Forge.AssignStaticAddress:output_type -> forge.AssignStaticAddressResponse
-	424,  // 2347: forge.Forge.RemoveStaticAddress:output_type -> forge.RemoveStaticAddressResponse
-	427,  // 2348: forge.Forge.FindInterfaceAddresses:output_type -> forge.FindInterfaceAddressesResponse
-	417,  // 2349: forge.Forge.FindInterfaces:output_type -> forge.InterfaceList
-	1396, // 2350: forge.Forge.DeleteInterface:output_type -> google.protobuf.Empty
-	622,  // 2351: forge.Forge.FindIpAddress:output_type -> forge.FindIpAddressResponse
-	1391, // 2352: forge.Forge.FindMachineIds:output_type -> common.MachineIdList
-	418,  // 2353: forge.Forge.FindMachinesByIds:output_type -> forge.MachineList
-	1247, // 2354: forge.Forge.FindMachineStatesByIds:output_type -> forge.MachineStateList
-	1226, // 2355: forge.Forge.FindHostStatesByIds:output_type -> forge.HostStateList
-	407,  // 2356: forge.Forge.FindMachineStateHistories:output_type -> forge.MachineStateHistories
-	410,  // 2357: forge.Forge.FindMachineHealthHistories:output_type -> forge.HealthHistories
-	305,  // 2358: forge.Forge.FindPowerShelfStateHistories:output_type -> forge.StateHistories
-	410,  // 2359: forge.Forge.FindPowerShelfHealthHistories:output_type -> forge.HealthHistories
-	305,  // 2360: forge.Forge.FindRackStateHistories:output_type -> forge.StateHistories
-	410,  // 2361: forge.Forge.FindRackHealthHistories:output_type -> forge.HealthHistories
-	305,  // 2362: forge.Forge.FindSwitchStateHistories:output_type -> forge.StateHistories
-	410,  // 2363: forge.Forge.FindSwitchHealthHistories:output_type -> forge.HealthHistories
-	305,  // 2364: forge.Forge.FindNetworkSegmentStateHistories:output_type -> forge.StateHistories
-	305,  // 2365: forge.Forge.FindVpcPrefixStateHistories:output_type -> forge.StateHistories
-	305,  // 2366: forge.Forge.FindSitePrefixStateHistories:output_type -> forge.StateHistories
-	416,  // 2367: forge.Forge.FindTenantOrganizationIds:output_type -> forge.TenantOrganizationIdList
-	415,  // 2368: forge.Forge.FindTenantsByOrganizationIds:output_type -> forge.TenantList
-	648,  // 2369: forge.Forge.FindConnectedDevicesByDpuMachineIds:output_type -> forge.ConnectedDeviceList
-	652,  // 2370: forge.Forge.FindMachineIdsByBmcIps:output_type -> forge.MachineIdBmcIpPairs
-	651,  // 2371: forge.Forge.FindMacAddressByBmcIp:output_type -> forge.MacAddressBmcIp
-	649,  // 2372: forge.Forge.FindBmcIps:output_type -> forge.BmcIpList
-	624,  // 2373: forge.Forge.IdentifyUuid:output_type -> forge.IdentifyUuidResponse
-	627,  // 2374: forge.Forge.IdentifyMac:output_type -> forge.IdentifyMacResponse
-	629,  // 2375: forge.Forge.IdentifySerial:output_type -> forge.IdentifySerialResponse
-	541,  // 2376: forge.Forge.GetBMCMetaData:output_type -> forge.BMCMetaDataGetResponse
-	543,  // 2377: forge.Forge.UpdateMachineCredentials:output_type -> forge.MachineCredentialsUpdateResponse
-	558,  // 2378: forge.Forge.GetPxeInstructions:output_type -> forge.PxeInstructions
-	562,  // 2379: forge.Forge.GetCloudInitInstructions:output_type -> forge.CloudInitInstructions
-	210,  // 2380: forge.Forge.Echo:output_type -> forge.EchoResponse
-	591,  // 2381: forge.Forge.CreateTenant:output_type -> forge.CreateTenantResponse
-	595,  // 2382: forge.Forge.FindTenant:output_type -> forge.FindTenantResponse
-	593,  // 2383: forge.Forge.UpdateTenant:output_type -> forge.UpdateTenantResponse
-	601,  // 2384: forge.Forge.CreateTenantKeyset:output_type -> forge.CreateTenantKeysetResponse
-	608,  // 2385: forge.Forge.FindTenantKeysetIds:output_type -> forge.TenantKeysetIdList
-	602,  // 2386: forge.Forge.FindTenantKeysetsByIds:output_type -> forge.TenantKeySetList
-	604,  // 2387: forge.Forge.UpdateTenantKeyset:output_type -> forge.UpdateTenantKeysetResponse
-	606,  // 2388: forge.Forge.DeleteTenantKeyset:output_type -> forge.DeleteTenantKeysetResponse
-	611,  // 2389: forge.Forge.ValidateTenantPublicKey:output_type -> forge.ValidateTenantPublicKeyResponse
-	465,  // 2390: forge.Forge.GetBmcCredentials:output_type -> forge.GetBmcCredentialsResponse
-	465,  // 2391: forge.Forge.GetSwitchNvosCredentials:output_type -> forge.GetBmcCredentialsResponse
-	499,  // 2392: forge.Forge.GetAllManagedHostNetworkStatus:output_type -> forge.ManagedHostNetworkStatusResponse
-	1492, // 2393: forge.Forge.GetSiteExplorationReport:output_type -> site_explorer.SiteExplorationReport
-	1493, // 2394: forge.Forge.GetSiteExplorerLastRun:output_type -> site_explorer.SiteExplorerLastRunResponse
-	1396, // 2395: forge.Forge.ClearSiteExplorationError:output_type -> google.protobuf.Empty
-	739,  // 2396: forge.Forge.IsBmcInManagedHost:output_type -> forge.IsBmcInManagedHostResponse
-	741,  // 2397: forge.Forge.BmcCredentialStatus:output_type -> forge.BmcCredentialStatusResponse
-	740,  // 2398: forge.Forge.FindBmcDriverSelection:output_type -> forge.BmcDriverSelection
-	1392, // 2399: forge.Forge.Explore:output_type -> site_explorer.EndpointExplorationReport
-	1396, // 2400: forge.Forge.ReExploreEndpoint:output_type -> google.protobuf.Empty
-	1494, // 2401: forge.Forge.RefreshEndpointReport:output_type -> site_explorer.ExploredEndpoint
-	473,  // 2402: forge.Forge.DeleteExploredEndpoint:output_type -> forge.DeleteExploredEndpointResponse
-	1396, // 2403: forge.Forge.PauseExploredEndpointRemediation:output_type -> google.protobuf.Empty
-	1495, // 2404: forge.Forge.FindExploredEndpointIds:output_type -> site_explorer.ExploredEndpointIdList
-	1496, // 2405: forge.Forge.FindExploredEndpointsByIds:output_type -> site_explorer.ExploredEndpointList
-	1497, // 2406: forge.Forge.FindExploredManagedHostIds:output_type -> site_explorer.ExploredManagedHostIdList
-	1498, // 2407: forge.Forge.FindExploredManagedHostsByIds:output_type -> site_explorer.ExploredManagedHostList
-	1499, // 2408: forge.Forge.FindExploredMlxDeviceHostIds:output_type -> site_explorer.ExploredMlxDeviceHostIdList
-	1500, // 2409: forge.Forge.FindExploredMlxDevicesByIds:output_type -> site_explorer.ExploredMlxDeviceList
-	1396, // 2410: forge.Forge.UpdateMachineHardwareInfo:output_type -> google.protobuf.Empty
-	514,  // 2411: forge.Forge.AdminForceDeleteMachine:output_type -> forge.AdminForceDeleteMachineResponse
-	507,  // 2412: forge.Forge.AdminFindReservedAddressIds:output_type -> forge.AdminReservedAddressIdList
-	509,  // 2413: forge.Forge.AdminFindReservedAddressesByIds:output_type -> forge.AdminFindReservedAddressesResponse
-	511,  // 2414: forge.Forge.AdminReleaseReservedAddresses:output_type -> forge.AdminReleaseReservedAddressesResponse
-	513,  // 2415: forge.Forge.DecommissionManagedHost:output_type -> forge.DecommissionManagedHostResponse
-	613,  // 2416: forge.Forge.AdminListResourcePools:output_type -> forge.ResourcePools
-	1214, // 2417: forge.Forge.AdminInspectResourcePools:output_type -> forge.InspectResourcePoolsResponse
-	616,  // 2418: forge.Forge.AdminGrowResourcePool:output_type -> forge.GrowResourcePoolResponse
-	1396, // 2419: forge.Forge.UpdateMachineMetadata:output_type -> google.protobuf.Empty
-	1396, // 2420: forge.Forge.UpdateRackMetadata:output_type -> google.protobuf.Empty
-	1396, // 2421: forge.Forge.UpdateSwitchMetadata:output_type -> google.protobuf.Empty
-	1396, // 2422: forge.Forge.UpdatePowerShelfMetadata:output_type -> google.protobuf.Empty
-	1396, // 2423: forge.Forge.UpdateMachineNvLinkInfo:output_type -> google.protobuf.Empty
-	1396, // 2424: forge.Forge.SetMaintenance:output_type -> google.protobuf.Empty
-	1396, // 2425: forge.Forge.SetDynamicConfig:output_type -> google.protobuf.Empty
-	1396, // 2426: forge.Forge.TriggerDpuReprovisioning:output_type -> google.protobuf.Empty
-	632,  // 2427: forge.Forge.ListDpuWaitingForReprovisioning:output_type -> forge.DpuReprovisioningListResponse
-	1396, // 2428: forge.Forge.TriggerHostReprovisioning:output_type -> google.protobuf.Empty
-	638,  // 2429: forge.Forge.ListHostsWaitingForReprovisioning:output_type -> forge.HostReprovisioningListResponse
-	1396, // 2430: forge.Forge.TriggerManagedHostReset:output_type -> google.protobuf.Empty
-	1134, // 2431: forge.Forge.ListManagedHostsWaitingForReset:output_type -> forge.ManagedHostResetListResponse
-	1396, // 2432: forge.Forge.TriggerBmcCredentialRotation:output_type -> google.protobuf.Empty
-	1396, // 2433: forge.Forge.TriggerUefiCredentialRotation:output_type -> google.protobuf.Empty
-	1396, // 2434: forge.Forge.TriggerNicLockdownCredentialRotation:output_type -> google.protobuf.Empty
-	1396, // 2435: forge.Forge.MarkManualFirmwareUpgradeComplete:output_type -> google.protobuf.Empty
-	1396, // 2436: forge.Forge.ReportScoutFirmwareUpgradeStatus:output_type -> google.protobuf.Empty
-	644,  // 2437: forge.Forge.GetDpuInfoList:output_type -> forge.GetDpuInfoListResponse
-	646,  // 2438: forge.Forge.GetMachineBootOverride:output_type -> forge.MachineBootOverride
-	1396, // 2439: forge.Forge.SetMachineBootOverride:output_type -> google.protobuf.Empty
-	1396, // 2440: forge.Forge.ClearMachineBootOverride:output_type -> google.protobuf.Empty
-	1114, // 2441: forge.Forge.GetMachineBootInterfaces:output_type -> forge.GetMachineBootInterfacesResponse
-	657,  // 2442: forge.Forge.GetNetworkTopology:output_type -> forge.NetworkTopologyData
-	657,  // 2443: forge.Forge.FindNetworkDevicesByDeviceIds:output_type -> forge.NetworkTopologyData
-	197,  // 2444: forge.Forge.CreateCredential:output_type -> forge.CredentialCreationResult
-	198,  // 2445: forge.Forge.DeleteCredential:output_type -> forge.CredentialDeletionResult
-	200,  // 2446: forge.Forge.RotateCredential:output_type -> forge.RotateCredentialResult
-	203,  // 2447: forge.Forge.GetCredentialRotationStatus:output_type -> forge.CredentialRotationStatusResult
-	1116, // 2448: forge.Forge.GetContainerRegistryCredential:output_type -> forge.GetContainerRegistryCredentialResponse
-	1396, // 2449: forge.Forge.SetContainerRegistryCredential:output_type -> google.protobuf.Empty
-	659,  // 2450: forge.Forge.GetRouteServers:output_type -> forge.RouteServerEntries
-	1396, // 2451: forge.Forge.AddRouteServers:output_type -> google.protobuf.Empty
-	1396, // 2452: forge.Forge.RemoveRouteServers:output_type -> google.protobuf.Empty
-	1396, // 2453: forge.Forge.ReplaceRouteServers:output_type -> google.protobuf.Empty
-	1396, // 2454: forge.Forge.UpdateAgentReportedInventory:output_type -> google.protobuf.Empty
-	1396, // 2455: forge.Forge.ReportLldpNeighbors:output_type -> google.protobuf.Empty
-	395,  // 2456: forge.Forge.UpdateInstancePhoneHomeLastContact:output_type -> forge.InstancePhoneHomeLastContactResponse
-	662,  // 2457: forge.Forge.SetHostUefiPassword:output_type -> forge.SetHostUefiPasswordResponse
-	664,  // 2458: forge.Forge.ClearHostUefiPassword:output_type -> forge.ClearHostUefiPasswordResponse
-	666,  // 2459: forge.Forge.SetDpuUefiPassword:output_type -> forge.SetDpuUefiPasswordResponse
-	1396, // 2460: forge.Forge.AddExpectedMachine:output_type -> google.protobuf.Empty
-	1396, // 2461: forge.Forge.DeleteExpectedMachine:output_type -> google.protobuf.Empty
-	1396, // 2462: forge.Forge.UpdateExpectedMachine:output_type -> google.protobuf.Empty
-	1396, // 2463: forge.Forge.PatchExpectedMachine:output_type -> google.protobuf.Empty
-	678,  // 2464: forge.Forge.GetExpectedMachine:output_type -> forge.ExpectedMachine
-	680,  // 2465: forge.Forge.GetAllExpectedMachines:output_type -> forge.ExpectedMachineList
-	1396, // 2466: forge.Forge.ReplaceAllExpectedMachines:output_type -> google.protobuf.Empty
-	1396, // 2467: forge.Forge.DeleteAllExpectedMachines:output_type -> google.protobuf.Empty
-	681,  // 2468: forge.Forge.GetAllExpectedMachinesLinked:output_type -> forge.LinkedExpectedMachineList
-	683,  // 2469: forge.Forge.GetAllUnexpectedMachines:output_type -> forge.UnexpectedMachineList
-	687,  // 2470: forge.Forge.CreateExpectedMachines:output_type -> forge.BatchExpectedMachineOperationResponse
-	687,  // 2471: forge.Forge.UpdateExpectedMachines:output_type -> forge.BatchExpectedMachineOperationResponse
-	1396, // 2472: forge.Forge.PatchExpectedMachines:output_type -> google.protobuf.Empty
-	1396, // 2473: forge.Forge.AddExpectedPowerShelf:output_type -> google.protobuf.Empty
-	1396, // 2474: forge.Forge.DeleteExpectedPowerShelf:output_type -> google.protobuf.Empty
-	1396, // 2475: forge.Forge.UpdateExpectedPowerShelf:output_type -> google.protobuf.Empty
-	1396, // 2476: forge.Forge.PatchExpectedPowerShelf:output_type -> google.protobuf.Empty
-	284,  // 2477: forge.Forge.GetExpectedPowerShelf:output_type -> forge.ExpectedPowerShelf
-	286,  // 2478: forge.Forge.GetAllExpectedPowerShelves:output_type -> forge.ExpectedPowerShelfList
-	1396, // 2479: forge.Forge.ReplaceAllExpectedPowerShelves:output_type -> google.protobuf.Empty
-	1396, // 2480: forge.Forge.DeleteAllExpectedPowerShelves:output_type -> google.protobuf.Empty
-	287,  // 2481: forge.Forge.GetAllExpectedPowerShelvesLinked:output_type -> forge.LinkedExpectedPowerShelfList
-	1396, // 2482: forge.Forge.AddExpectedSwitch:output_type -> google.protobuf.Empty
-	1396, // 2483: forge.Forge.DeleteExpectedSwitch:output_type -> google.protobuf.Empty
-	1396, // 2484: forge.Forge.UpdateExpectedSwitch:output_type -> google.protobuf.Empty
-	1396, // 2485: forge.Forge.PatchExpectedSwitch:output_type -> google.protobuf.Empty
-	310,  // 2486: forge.Forge.GetExpectedSwitch:output_type -> forge.ExpectedSwitch
-	312,  // 2487: forge.Forge.GetAllExpectedSwitches:output_type -> forge.ExpectedSwitchList
-	1396, // 2488: forge.Forge.ReplaceAllExpectedSwitches:output_type -> google.protobuf.Empty
-	1396, // 2489: forge.Forge.DeleteAllExpectedSwitches:output_type -> google.protobuf.Empty
-	313,  // 2490: forge.Forge.GetAllExpectedSwitchesLinked:output_type -> forge.LinkedExpectedSwitchList
-	1396, // 2491: forge.Forge.AddExpectedRack:output_type -> google.protobuf.Empty
-	1396, // 2492: forge.Forge.DeleteExpectedRack:output_type -> google.protobuf.Empty
-	1396, // 2493: forge.Forge.UpdateExpectedRack:output_type -> google.protobuf.Empty
-	323,  // 2494: forge.Forge.GetExpectedRack:output_type -> forge.ExpectedRack
-	325,  // 2495: forge.Forge.GetAllExpectedRacks:output_type -> forge.ExpectedRackList
-	1396, // 2496: forge.Forge.ReplaceAllExpectedRacks:output_type -> google.protobuf.Empty
-	1396, // 2497: forge.Forge.DeleteAllExpectedRacks:output_type -> google.protobuf.Empty
-	1190, // 2498: forge.Forge.CreateNvLinkDomain:output_type -> forge.NvLinkDomain
-	1396, // 2499: forge.Forge.DeleteNvLinkDomain:output_type -> google.protobuf.Empty
-	1190, // 2500: forge.Forge.GetNvLinkDomain:output_type -> forge.NvLinkDomain
-	1196, // 2501: forge.Forge.FindNvLinkDomainIds:output_type -> forge.NvLinkDomainIdList
-	1198, // 2502: forge.Forge.FindNvLinkDomainsByIds:output_type -> forge.NvLinkDomainList
-	1396, // 2503: forge.Forge.AddExpectedRackGroup:output_type -> google.protobuf.Empty
-	1396, // 2504: forge.Forge.DeleteExpectedRackGroup:output_type -> google.protobuf.Empty
-	1396, // 2505: forge.Forge.UpdateExpectedRackGroup:output_type -> google.protobuf.Empty
-	315,  // 2506: forge.Forge.GetExpectedRackGroup:output_type -> forge.ExpectedRackGroup
-	319,  // 2507: forge.Forge.GetAllExpectedRackGroups:output_type -> forge.ExpectedRackGroupList
-	321,  // 2508: forge.Forge.FindExpectedRackGroupIds:output_type -> forge.ExpectedRackGroupIdList
-	319,  // 2509: forge.Forge.FindExpectedRackGroupsByIds:output_type -> forge.ExpectedRackGroupList
-	1396, // 2510: forge.Forge.ReplaceAllExpectedRackGroups:output_type -> google.protobuf.Empty
-	1396, // 2511: forge.Forge.DeleteAllExpectedRackGroups:output_type -> google.protobuf.Empty
-	194,  // 2512: forge.Forge.AttestQuote:output_type -> forge.AttestQuoteResponse
-	771,  // 2513: forge.Forge.CreateInstanceType:output_type -> forge.CreateInstanceTypeResponse
-	773,  // 2514: forge.Forge.FindInstanceTypeIds:output_type -> forge.FindInstanceTypeIdsResponse
-	775,  // 2515: forge.Forge.FindInstanceTypesByIds:output_type -> forge.FindInstanceTypesByIdsResponse
-	778,  // 2516: forge.Forge.UpdateInstanceType:output_type -> forge.UpdateInstanceTypeResponse
-	777,  // 2517: forge.Forge.DeleteInstanceType:output_type -> forge.DeleteInstanceTypeResponse
-	781,  // 2518: forge.Forge.AssociateMachinesWithInstanceType:output_type -> forge.AssociateMachinesWithInstanceTypeResponse
-	783,  // 2519: forge.Forge.RemoveMachineInstanceTypeAssociation:output_type -> forge.RemoveMachineInstanceTypeAssociationResponse
-	1501, // 2520: forge.Forge.CreateMeasurementBundle:output_type -> measured_boot.CreateMeasurementBundleResponse
-	1502, // 2521: forge.Forge.DeleteMeasurementBundle:output_type -> measured_boot.DeleteMeasurementBundleResponse
-	1503, // 2522: forge.Forge.RenameMeasurementBundle:output_type -> measured_boot.RenameMeasurementBundleResponse
-	1504, // 2523: forge.Forge.UpdateMeasurementBundle:output_type -> measured_boot.UpdateMeasurementBundleResponse
-	1505, // 2524: forge.Forge.ShowMeasurementBundle:output_type -> measured_boot.ShowMeasurementBundleResponse
-	1506, // 2525: forge.Forge.ShowMeasurementBundles:output_type -> measured_boot.ShowMeasurementBundlesResponse
-	1507, // 2526: forge.Forge.ListMeasurementBundles:output_type -> measured_boot.ListMeasurementBundlesResponse
-	1508, // 2527: forge.Forge.ListMeasurementBundleMachines:output_type -> measured_boot.ListMeasurementBundleMachinesResponse
-	1505, // 2528: forge.Forge.FindClosestBundleMatch:output_type -> measured_boot.ShowMeasurementBundleResponse
-	1509, // 2529: forge.Forge.DeleteMeasurementJournal:output_type -> measured_boot.DeleteMeasurementJournalResponse
-	1510, // 2530: forge.Forge.ShowMeasurementJournal:output_type -> measured_boot.ShowMeasurementJournalResponse
-	1511, // 2531: forge.Forge.ShowMeasurementJournals:output_type -> measured_boot.ShowMeasurementJournalsResponse
-	1512, // 2532: forge.Forge.ListMeasurementJournal:output_type -> measured_boot.ListMeasurementJournalResponse
-	1513, // 2533: forge.Forge.AttestCandidateMachine:output_type -> measured_boot.AttestCandidateMachineResponse
-	1514, // 2534: forge.Forge.ShowCandidateMachine:output_type -> measured_boot.ShowCandidateMachineResponse
-	1515, // 2535: forge.Forge.ShowCandidateMachines:output_type -> measured_boot.ShowCandidateMachinesResponse
-	1516, // 2536: forge.Forge.ListCandidateMachines:output_type -> measured_boot.ListCandidateMachinesResponse
-	1517, // 2537: forge.Forge.CreateMeasurementSystemProfile:output_type -> measured_boot.CreateMeasurementSystemProfileResponse
-	1518, // 2538: forge.Forge.DeleteMeasurementSystemProfile:output_type -> measured_boot.DeleteMeasurementSystemProfileResponse
-	1519, // 2539: forge.Forge.RenameMeasurementSystemProfile:output_type -> measured_boot.RenameMeasurementSystemProfileResponse
-	1520, // 2540: forge.Forge.ShowMeasurementSystemProfile:output_type -> measured_boot.ShowMeasurementSystemProfileResponse
-	1521, // 2541: forge.Forge.ShowMeasurementSystemProfiles:output_type -> measured_boot.ShowMeasurementSystemProfilesResponse
-	1522, // 2542: forge.Forge.ListMeasurementSystemProfiles:output_type -> measured_boot.ListMeasurementSystemProfilesResponse
-	1523, // 2543: forge.Forge.ListMeasurementSystemProfileBundles:output_type -> measured_boot.ListMeasurementSystemProfileBundlesResponse
-	1524, // 2544: forge.Forge.ListMeasurementSystemProfileMachines:output_type -> measured_boot.ListMeasurementSystemProfileMachinesResponse
-	1525, // 2545: forge.Forge.CreateMeasurementReport:output_type -> measured_boot.CreateMeasurementReportResponse
-	1526, // 2546: forge.Forge.DeleteMeasurementReport:output_type -> measured_boot.DeleteMeasurementReportResponse
-	1527, // 2547: forge.Forge.PromoteMeasurementReport:output_type -> measured_boot.PromoteMeasurementReportResponse
-	1528, // 2548: forge.Forge.RevokeMeasurementReport:output_type -> measured_boot.RevokeMeasurementReportResponse
-	1529, // 2549: forge.Forge.ShowMeasurementReportForId:output_type -> measured_boot.ShowMeasurementReportForIdResponse
-	1530, // 2550: forge.Forge.ShowMeasurementReportsForMachine:output_type -> measured_boot.ShowMeasurementReportsForMachineResponse
-	1531, // 2551: forge.Forge.ShowMeasurementReports:output_type -> measured_boot.ShowMeasurementReportsResponse
-	1532, // 2552: forge.Forge.ListMeasurementReport:output_type -> measured_boot.ListMeasurementReportResponse
-	1533, // 2553: forge.Forge.MatchMeasurementReport:output_type -> measured_boot.MatchMeasurementReportResponse
-	1534, // 2554: forge.Forge.ImportSiteMeasurements:output_type -> measured_boot.ImportSiteMeasurementsResponse
-	1535, // 2555: forge.Forge.ExportSiteMeasurements:output_type -> measured_boot.ExportSiteMeasurementsResponse
-	1536, // 2556: forge.Forge.AddMeasurementTrustedMachine:output_type -> measured_boot.AddMeasurementTrustedMachineResponse
-	1537, // 2557: forge.Forge.RemoveMeasurementTrustedMachine:output_type -> measured_boot.RemoveMeasurementTrustedMachineResponse
-	1538, // 2558: forge.Forge.AddMeasurementTrustedProfile:output_type -> measured_boot.AddMeasurementTrustedProfileResponse
-	1539, // 2559: forge.Forge.RemoveMeasurementTrustedProfile:output_type -> measured_boot.RemoveMeasurementTrustedProfileResponse
-	1540, // 2560: forge.Forge.ListMeasurementTrustedMachines:output_type -> measured_boot.ListMeasurementTrustedMachinesResponse
-	1541, // 2561: forge.Forge.ListMeasurementTrustedProfiles:output_type -> measured_boot.ListMeasurementTrustedProfilesResponse
-	1542, // 2562: forge.Forge.ListAttestationSummary:output_type -> measured_boot.ListAttestationSummaryResponse
-	802,  // 2563: forge.Forge.CreateNetworkSecurityGroup:output_type -> forge.CreateNetworkSecurityGroupResponse
-	804,  // 2564: forge.Forge.FindNetworkSecurityGroupIds:output_type -> forge.FindNetworkSecurityGroupIdsResponse
-	806,  // 2565: forge.Forge.FindNetworkSecurityGroupsByIds:output_type -> forge.FindNetworkSecurityGroupsByIdsResponse
-	807,  // 2566: forge.Forge.UpdateNetworkSecurityGroup:output_type -> forge.UpdateNetworkSecurityGroupResponse
-	810,  // 2567: forge.Forge.DeleteNetworkSecurityGroup:output_type -> forge.DeleteNetworkSecurityGroupResponse
-	813,  // 2568: forge.Forge.GetNetworkSecurityGroupPropagationStatus:output_type -> forge.GetNetworkSecurityGroupPropagationStatusResponse
-	820,  // 2569: forge.Forge.GetNetworkSecurityGroupAttachments:output_type -> forge.GetNetworkSecurityGroupAttachmentsResponse
-	1204, // 2570: forge.Forge.CreateDhcpOptionSet:output_type -> forge.CreateDhcpOptionSetResponse
-	1206, // 2571: forge.Forge.FindDhcpOptionSetIds:output_type -> forge.FindDhcpOptionSetIdsResponse
-	1208, // 2572: forge.Forge.FindDhcpOptionSetsByIds:output_type -> forge.FindDhcpOptionSetsByIdsResponse
-	1210, // 2573: forge.Forge.UpdateDhcpOptionSet:output_type -> forge.UpdateDhcpOptionSetResponse
-	1212, // 2574: forge.Forge.DeleteDhcpOptionSet:output_type -> forge.DeleteDhcpOptionSetResponse
-	668,  // 2575: forge.Forge.CreateOsImage:output_type -> forge.OsImage
-	672,  // 2576: forge.Forge.DeleteOsImage:output_type -> forge.DeleteOsImageResponse
-	670,  // 2577: forge.Forge.ListOsImage:output_type -> forge.ListOsImageResponse
-	668,  // 2578: forge.Forge.GetOsImage:output_type -> forge.OsImage
-	668,  // 2579: forge.Forge.UpdateOsImage:output_type -> forge.OsImage
-	355,  // 2580: forge.Forge.GetIpxeTemplate:output_type -> forge.IpxeTemplate
-	675,  // 2581: forge.Forge.ListIpxeTemplates:output_type -> forge.IpxeTemplateList
-	688,  // 2582: forge.Forge.RebootCompleted:output_type -> forge.MachineRebootCompletedResponse
-	1396, // 2583: forge.Forge.PersistValidationResult:output_type -> google.protobuf.Empty
-	695,  // 2584: forge.Forge.GetMachineValidationResults:output_type -> forge.MachineValidationResultList
-	692,  // 2585: forge.Forge.MachineValidationCompleted:output_type -> forge.MachineValidationCompletedResponse
-	700,  // 2586: forge.Forge.MachineSetAutoUpdate:output_type -> forge.MachineSetAutoUpdateResponse
-	703,  // 2587: forge.Forge.GetMachineValidationExternalConfig:output_type -> forge.GetMachineValidationExternalConfigResponse
-	705,  // 2588: forge.Forge.GetMachineValidationExternalConfigs:output_type -> forge.GetMachineValidationExternalConfigsResponse
-	1396, // 2589: forge.Forge.AddUpdateMachineValidationExternalConfig:output_type -> google.protobuf.Empty
-	726,  // 2590: forge.Forge.GetMachineValidationRuns:output_type -> forge.MachineValidationRunList
-	729,  // 2591: forge.Forge.FindMachineValidationRunItemIds:output_type -> forge.MachineValidationRunItemIdList
-	731,  // 2592: forge.Forge.FindMachineValidationRunItemsByIds:output_type -> forge.MachineValidationRunItemList
-	736,  // 2593: forge.Forge.GetMachineValidationAttempt:output_type -> forge.MachineValidationAttempt
-	735,  // 2594: forge.Forge.FindMachineValidationAttempts:output_type -> forge.MachineValidationAttemptList
-	1147, // 2595: forge.Forge.AppendMachineValidationAttemptLog:output_type -> forge.MachineValidationAttemptLogAppendResponse
-	1149, // 2596: forge.Forge.GetMachineValidationAttemptLogs:output_type -> forge.MachineValidationAttemptLogList
-	738,  // 2597: forge.Forge.HeartbeatMachineValidationRun:output_type -> forge.MachineValidationHeartbeatResponse
-	1396, // 2598: forge.Forge.RemoveMachineValidationExternalConfig:output_type -> google.protobuf.Empty
-	746,  // 2599: forge.Forge.GetMachineValidationTests:output_type -> forge.MachineValidationTestsGetResponse
-	745,  // 2600: forge.Forge.AddMachineValidationTest:output_type -> forge.MachineValidationTestAddUpdateResponse
-	745,  // 2601: forge.Forge.UpdateMachineValidationTest:output_type -> forge.MachineValidationTestAddUpdateResponse
-	748,  // 2602: forge.Forge.MachineValidationTestVerfied:output_type -> forge.MachineValidationTestVerfiedResponse
-	753,  // 2603: forge.Forge.MachineValidationTestNextVersion:output_type -> forge.MachineValidationTestNextVersionResponse
-	756,  // 2604: forge.Forge.MachineValidationTestEnableDisableTest:output_type -> forge.MachineValidationTestEnableDisableTestResponse
-	752,  // 2605: forge.Forge.MachineValidationTestApproveFullHost:output_type -> forge.MachineValidationTestFullHostApprovalResponse
-	758,  // 2606: forge.Forge.UpdateMachineValidationRun:output_type -> forge.MachineValidationRunResponse
-	527,  // 2607: forge.Forge.AdminBmcReset:output_type -> forge.AdminBmcResetResponse
-	721,  // 2608: forge.Forge.AdminPowerControl:output_type -> forge.AdminPowerControlResponse
-	723,  // 2609: forge.Forge.AdminChassisReset:output_type -> forge.AdminChassisResetResponse
-	515,  // 2610: forge.Forge.DisableSecureBoot:output_type -> forge.DisableSecureBootResponse
-	517,  // 2611: forge.Forge.Lockdown:output_type -> forge.LockdownResponse
-	1543, // 2612: forge.Forge.LockdownStatus:output_type -> site_explorer.LockdownStatus
-	521,  // 2613: forge.Forge.MachineSetup:output_type -> forge.MachineSetupResponse
-	523,  // 2614: forge.Forge.SetDpuFirstBootOrder:output_type -> forge.SetDpuFirstBootOrderResponse
-	932,  // 2615: forge.Forge.CreateBmcUser:output_type -> forge.CreateBmcUserResponse
-	934,  // 2616: forge.Forge.DeleteBmcUser:output_type -> forge.DeleteBmcUserResponse
-	936,  // 2617: forge.Forge.SetBmcRootPassword:output_type -> forge.SetBmcRootPasswordResponse
-	938,  // 2618: forge.Forge.ProbeBmcVendor:output_type -> forge.ProbeBmcVendorResponse
-	529,  // 2619: forge.Forge.EnableInfiniteBoot:output_type -> forge.EnableInfiniteBootResponse
-	531,  // 2620: forge.Forge.IsInfiniteBootEnabled:output_type -> forge.IsInfiniteBootEnabledResponse
-	709,  // 2621: forge.Forge.OnDemandMachineValidation:output_type -> forge.MachineValidationOnDemandResponse
-	717,  // 2622: forge.Forge.OnDemandRackMaintenance:output_type -> forge.RackMaintenanceOnDemandResponse
-	719,  // 2623: forge.Forge.TerminateRackMaintenance:output_type -> forge.RackMaintenanceTerminateResponse
-	185,  // 2624: forge.Forge.TpmAddCaCert:output_type -> forge.TpmCaAddedCaStatus
-	191,  // 2625: forge.Forge.TpmShowCaCerts:output_type -> forge.TpmCaCertDetailCollection
-	188,  // 2626: forge.Forge.TpmShowUnmatchedEkCerts:output_type -> forge.TpmEkCertStatusCollection
-	1396, // 2627: forge.Forge.TpmDeleteCaCert:output_type -> google.protobuf.Empty
-	785,  // 2628: forge.Forge.RedfishBrowse:output_type -> forge.RedfishBrowseResponse
-	787,  // 2629: forge.Forge.RedfishListActions:output_type -> forge.RedfishListActionsResponse
-	792,  // 2630: forge.Forge.RedfishCreateAction:output_type -> forge.RedfishCreateActionResponse
-	794,  // 2631: forge.Forge.RedfishApproveAction:output_type -> forge.RedfishApproveActionResponse
-	795,  // 2632: forge.Forge.RedfishApplyAction:output_type -> forge.RedfishApplyActionResponse
-	796,  // 2633: forge.Forge.RedfishCancelAction:output_type -> forge.RedfishCancelActionResponse
-	798,  // 2634: forge.Forge.UfmBrowse:output_type -> forge.UfmBrowseResponse
-	822,  // 2635: forge.Forge.GetDesiredFirmwareVersions:output_type -> forge.GetDesiredFirmwareVersionsResponse
-	949,  // 2636: forge.Forge.UpsertHostFirmwareConfig:output_type -> forge.HostFirmwareConfigResponse
-	1396, // 2637: forge.Forge.DeleteHostFirmwareConfig:output_type -> google.protobuf.Empty
-	1157, // 2638: forge.Forge.CreateNicFirmwareProfile:output_type -> forge.NicFirmwareProfileResponse
-	1159, // 2639: forge.Forge.FindNicFirmwareProfileIds:output_type -> forge.FindNicFirmwareProfileIdsResponse
-	1161, // 2640: forge.Forge.FindNicFirmwareProfilesByIds:output_type -> forge.FindNicFirmwareProfilesByIdsResponse
-	1157, // 2641: forge.Forge.UpdateNicFirmwareProfile:output_type -> forge.NicFirmwareProfileResponse
-	1396, // 2642: forge.Forge.DeleteNicFirmwareProfile:output_type -> google.protobuf.Empty
-	1167, // 2643: forge.Forge.SetNicFirmwareSiteSelection:output_type -> forge.NicFirmwareSiteSelectionResponse
-	1169, // 2644: forge.Forge.FindNicFirmwareSiteSelectionIds:output_type -> forge.FindNicFirmwareSiteSelectionIdsResponse
-	1171, // 2645: forge.Forge.FindNicFirmwareSiteSelectionsByIds:output_type -> forge.FindNicFirmwareSiteSelectionsByIdsResponse
-	1396, // 2646: forge.Forge.SetMachineNicFirmwareConfig:output_type -> google.protobuf.Empty
-	1178, // 2647: forge.Forge.GetTenantNicFirmwareConfig:output_type -> forge.GetTenantNicFirmwareConfigResponse
-	1180, // 2648: forge.Forge.SetTenantNicFirmwareConfig:output_type -> forge.SetTenantNicFirmwareConfigResponse
-	1184, // 2649: forge.Forge.GetDesiredNicFirmware:output_type -> forge.GetDesiredNicFirmwareResponse
-	838,  // 2650: forge.Forge.CreateSku:output_type -> forge.SkuIdList
-	834,  // 2651: forge.Forge.GenerateSkuFromMachine:output_type -> forge.Sku
-	1396, // 2652: forge.Forge.VerifySkuForMachine:output_type -> google.protobuf.Empty
-	1396, // 2653: forge.Forge.AssignSkuToMachine:output_type -> google.protobuf.Empty
-	1396, // 2654: forge.Forge.RemoveSkuAssociation:output_type -> google.protobuf.Empty
-	1396, // 2655: forge.Forge.DeleteSku:output_type -> google.protobuf.Empty
-	838,  // 2656: forge.Forge.GetAllSkuIds:output_type -> forge.SkuIdList
-	837,  // 2657: forge.Forge.FindSkusByIds:output_type -> forge.SkuList
-	1396, // 2658: forge.Forge.UpdateSkuMetadata:output_type -> google.protobuf.Empty
-	834,  // 2659: forge.Forge.ReplaceSku:output_type -> forge.Sku
-	834,  // 2660: forge.Forge.ReplaceSkuComponents:output_type -> forge.Sku
-	488,  // 2661: forge.Forge.GetManagedHostQuarantineState:output_type -> forge.GetManagedHostQuarantineStateResponse
-	490,  // 2662: forge.Forge.SetManagedHostQuarantineState:output_type -> forge.SetManagedHostQuarantineStateResponse
-	492,  // 2663: forge.Forge.ClearManagedHostQuarantineState:output_type -> forge.ClearManagedHostQuarantineStateResponse
-	1396, // 2664: forge.Forge.ResetHostReprovisioning:output_type -> google.protobuf.Empty
-	1396, // 2665: forge.Forge.CopyBfbToDpuRshim:output_type -> google.protobuf.Empty
-	844,  // 2666: forge.Forge.GetAllDpaInterfaceIds:output_type -> forge.DpaInterfaceIdList
-	846,  // 2667: forge.Forge.FindDpaInterfacesByIds:output_type -> forge.DpaInterfaceList
-	842,  // 2668: forge.Forge.CreateDpaInterface:output_type -> forge.DpaInterface
-	842,  // 2669: forge.Forge.EnsureDpaInterface:output_type -> forge.DpaInterface
-	849,  // 2670: forge.Forge.DeleteDpaInterface:output_type -> forge.DpaInterfaceDeletionResult
-	854,  // 2671: forge.Forge.GetPowerOptions:output_type -> forge.PowerOptionResponse
-	854,  // 2672: forge.Forge.UpdatePowerOption:output_type -> forge.PowerOptionResponse
-	1396, // 2673: forge.Forge.AllowIngestionAndPowerOn:output_type -> google.protobuf.Empty
-	184,  // 2674: forge.Forge.DetermineMachineIngestionState:output_type -> forge.MachineIngestionStateResponse
-	872,  // 2675: forge.Forge.FindRackIds:output_type -> forge.RackIdList
-	870,  // 2676: forge.Forge.FindRacksByIds:output_type -> forge.RackList
-	869,  // 2677: forge.Forge.GetRack:output_type -> forge.GetRackResponse
-	1396, // 2678: forge.Forge.DeleteRack:output_type -> google.protobuf.Empty
-	881,  // 2679: forge.Forge.AdminForceDeleteRack:output_type -> forge.AdminForceDeleteRackResponse
-	888,  // 2680: forge.Forge.GetRackProfile:output_type -> forge.GetRackProfileResponse
-	890,  // 2681: forge.Forge.ListRackProfiles:output_type -> forge.ListRackProfilesResponse
-	858,  // 2682: forge.Forge.CreateComputeAllocation:output_type -> forge.CreateComputeAllocationResponse
-	860,  // 2683: forge.Forge.FindComputeAllocationIds:output_type -> forge.FindComputeAllocationIdsResponse
-	862,  // 2684: forge.Forge.FindComputeAllocationsByIds:output_type -> forge.FindComputeAllocationsByIdsResponse
-	863,  // 2685: forge.Forge.UpdateComputeAllocation:output_type -> forge.UpdateComputeAllocationResponse
-	866,  // 2686: forge.Forge.DeleteComputeAllocation:output_type -> forge.DeleteComputeAllocationResponse
-	940,  // 2687: forge.Forge.SetFirmwareUpdateTimeWindow:output_type -> forge.SetFirmwareUpdateTimeWindowResponse
-	951,  // 2688: forge.Forge.ListHostFirmware:output_type -> forge.ListHostFirmwareResponse
-	1544, // 2689: forge.Forge.PublishMlxDeviceReport:output_type -> mlx_device.PublishMlxDeviceReportResponse
-	1545, // 2690: forge.Forge.PublishMlxObservationReport:output_type -> mlx_device.PublishMlxObservationReportResponse
-	954,  // 2691: forge.Forge.TrimTable:output_type -> forge.TrimTableResponse
-	956,  // 2692: forge.Forge.ListNvlinkNmxcEndpoints:output_type -> forge.NvlinkNmxcEndpointList
-	955,  // 2693: forge.Forge.CreateNvlinkNmxcEndpoint:output_type -> forge.NvlinkNmxcEndpoint
-	955,  // 2694: forge.Forge.UpdateNvlinkNmxcEndpoint:output_type -> forge.NvlinkNmxcEndpoint
-	1396, // 2695: forge.Forge.DeleteNvlinkNmxcEndpoint:output_type -> google.protobuf.Empty
-	959,  // 2696: forge.Forge.CreateRemediation:output_type -> forge.CreateRemediationResponse
-	1396, // 2697: forge.Forge.ApproveRemediation:output_type -> google.protobuf.Empty
-	1396, // 2698: forge.Forge.RevokeRemediation:output_type -> google.protobuf.Empty
-	1396, // 2699: forge.Forge.EnableRemediation:output_type -> google.protobuf.Empty
-	1396, // 2700: forge.Forge.DisableRemediation:output_type -> google.protobuf.Empty
-	960,  // 2701: forge.Forge.FindRemediationIds:output_type -> forge.RemediationIdList
-	961,  // 2702: forge.Forge.FindRemediationsByIds:output_type -> forge.RemediationList
-	968,  // 2703: forge.Forge.FindAppliedRemediationIds:output_type -> forge.AppliedRemediationIdList
-	971,  // 2704: forge.Forge.FindAppliedRemediations:output_type -> forge.AppliedRemediationList
-	973,  // 2705: forge.Forge.GetNextRemediationForMachine:output_type -> forge.GetNextRemediationForMachineResponse
-	1396, // 2706: forge.Forge.RemediationApplied:output_type -> google.protobuf.Empty
-	1396, // 2707: forge.Forge.SetPrimaryDpu:output_type -> google.protobuf.Empty
-	1396, // 2708: forge.Forge.SetPrimaryInterface:output_type -> google.protobuf.Empty
-	982,  // 2709: forge.Forge.CreateDpuExtensionService:output_type -> forge.DpuExtensionService
-	982,  // 2710: forge.Forge.UpdateDpuExtensionService:output_type -> forge.DpuExtensionService
-	988,  // 2711: forge.Forge.DeleteDpuExtensionService:output_type -> forge.DeleteDpuExtensionServiceResponse
-	990,  // 2712: forge.Forge.FindDpuExtensionServiceIds:output_type -> forge.DpuExtensionServiceIdList
-	992,  // 2713: forge.Forge.FindDpuExtensionServicesByIds:output_type -> forge.DpuExtensionServiceList
-	994,  // 2714: forge.Forge.GetDpuExtensionServiceVersionsInfo:output_type -> forge.DpuExtensionServiceVersionInfoList
-	996,  // 2715: forge.Forge.FindInstancesByDpuExtensionService:output_type -> forge.FindInstancesByDpuExtensionServiceResponse
-	146,  // 2716: forge.Forge.TriggerMachineAttestation:output_type -> forge.SpdmMachineAttestationTriggerResponse
-	1396, // 2717: forge.Forge.WaiveAttestation:output_type -> google.protobuf.Empty
-	1396, // 2718: forge.Forge.FailAttestation:output_type -> google.protobuf.Empty
-	151,  // 2719: forge.Forge.ListAttestation:output_type -> forge.SpdmListAttestationResponse
-	148,  // 2720: forge.Forge.GetAttestation:output_type -> forge.SpdmGetAttestationResponse
-	1189, // 2721: forge.Forge.ListMachineAttestationStatuses:output_type -> forge.ListMachineAttestationStatusesResponse
-	154,  // 2722: forge.Forge.CreateAttestationProfile:output_type -> forge.AttestationProfile
-	154,  // 2723: forge.Forge.UpdateAttestationProfile:output_type -> forge.AttestationProfile
-	158,  // 2724: forge.Forge.DeleteAttestationProfile:output_type -> forge.DeleteAttestationProfileResponse
-	154,  // 2725: forge.Forge.GetAttestationProfile:output_type -> forge.AttestationProfile
-	160,  // 2726: forge.Forge.ListAttestationProfiles:output_type -> forge.ListAttestationProfilesResponse
-	163,  // 2727: forge.Forge.GetAttestationCoverage:output_type -> forge.GetAttestationCoverageResponse
-	165,  // 2728: forge.Forge.SignMachineIdentity:output_type -> forge.MachineIdentityResponse
-	170,  // 2729: forge.Forge.GetTenantIdentityConfiguration:output_type -> forge.TenantIdentityConfigResponse
-	170,  // 2730: forge.Forge.SetTenantIdentityConfiguration:output_type -> forge.TenantIdentityConfigResponse
-	1396, // 2731: forge.Forge.DeleteTenantIdentityConfiguration:output_type -> google.protobuf.Empty
-	173,  // 2732: forge.Forge.GetTokenDelegation:output_type -> forge.TokenDelegationResponse
-	173,  // 2733: forge.Forge.SetTokenDelegation:output_type -> forge.TokenDelegationResponse
-	1396, // 2734: forge.Forge.DeleteTokenDelegation:output_type -> google.protobuf.Empty
-	179,  // 2735: forge.Forge.ReencryptTenantIdentitySecrets:output_type -> forge.ReencryptTenantIdentitySecretsResponse
-	180,  // 2736: forge.Forge.GetJWKS:output_type -> forge.Jwks
-	181,  // 2737: forge.Forge.GetOpenIDConfiguration:output_type -> forge.OpenIdConfiguration
-	1003, // 2738: forge.Forge.ScoutStream:output_type -> forge.ScoutStreamScoutBoundMessage
-	1006, // 2739: forge.Forge.ScoutStreamShowConnections:output_type -> forge.ScoutStreamShowConnectionsResponse
-	1008, // 2740: forge.Forge.ScoutStreamDisconnect:output_type -> forge.ScoutStreamDisconnectResponse
-	1010, // 2741: forge.Forge.ScoutStreamPing:output_type -> forge.ScoutStreamAdminPingResponse
-	1546, // 2742: forge.Forge.MlxAdminProfileSync:output_type -> mlx_device.MlxAdminProfileSyncResponse
-	1547, // 2743: forge.Forge.MlxAdminProfileShow:output_type -> mlx_device.MlxAdminProfileShowResponse
-	1548, // 2744: forge.Forge.MlxAdminProfileCompare:output_type -> mlx_device.MlxAdminProfileCompareResponse
-	1549, // 2745: forge.Forge.MlxAdminProfileList:output_type -> mlx_device.MlxAdminProfileListResponse
-	1550, // 2746: forge.Forge.MlxAdminLockdownLock:output_type -> mlx_device.MlxAdminLockdownLockResponse
-	1551, // 2747: forge.Forge.MlxAdminLockdownUnlock:output_type -> mlx_device.MlxAdminLockdownUnlockResponse
-	1552, // 2748: forge.Forge.MlxAdminLockdownStatus:output_type -> mlx_device.MlxAdminLockdownStatusResponse
-	1553, // 2749: forge.Forge.MlxAdminShowDevice:output_type -> mlx_device.MlxAdminDeviceInfoResponse
-	1554, // 2750: forge.Forge.MlxAdminShowMachine:output_type -> mlx_device.MlxAdminDeviceReportResponse
-	1555, // 2751: forge.Forge.MlxAdminShowDeviceIdentities:output_type -> mlx_device.MlxAdminDeviceIdentitiesResponse
-	1556, // 2752: forge.Forge.MlxAdminRegistryList:output_type -> mlx_device.MlxAdminRegistryListResponse
-	1557, // 2753: forge.Forge.MlxAdminRegistryShow:output_type -> mlx_device.MlxAdminRegistryShowResponse
-	1558, // 2754: forge.Forge.MlxAdminConfigQuery:output_type -> mlx_device.MlxAdminConfigQueryResponse
-	1559, // 2755: forge.Forge.MlxAdminConfigSet:output_type -> mlx_device.MlxAdminConfigSetResponse
-	1560, // 2756: forge.Forge.MlxAdminConfigSync:output_type -> mlx_device.MlxAdminConfigSyncResponse
-	1561, // 2757: forge.Forge.MlxAdminConfigCompare:output_type -> mlx_device.MlxAdminConfigCompareResponse
-	917,  // 2758: forge.Forge.FindNVLinkPartitionIds:output_type -> forge.NVLinkPartitionIdList
-	912,  // 2759: forge.Forge.FindNVLinkPartitionsByIds:output_type -> forge.NVLinkPartitionList
-	912,  // 2760: forge.Forge.NVLinkPartitionsForTenant:output_type -> forge.NVLinkPartitionList
-	928,  // 2761: forge.Forge.FindNVLinkLogicalPartitionIds:output_type -> forge.NVLinkLogicalPartitionIdList
-	922,  // 2762: forge.Forge.FindNVLinkLogicalPartitionsByIds:output_type -> forge.NVLinkLogicalPartitionList
-	921,  // 2763: forge.Forge.CreateNVLinkLogicalPartition:output_type -> forge.NVLinkLogicalPartition
-	930,  // 2764: forge.Forge.UpdateNVLinkLogicalPartition:output_type -> forge.NVLinkLogicalPartitionUpdateResult
-	925,  // 2765: forge.Forge.DeleteNVLinkLogicalPartition:output_type -> forge.NVLinkLogicalPartitionDeletionResult
-	922,  // 2766: forge.Forge.NVLinkLogicalPartitionsForTenant:output_type -> forge.NVLinkLogicalPartitionList
-	1024, // 2767: forge.Forge.GetMachinePositionInfo:output_type -> forge.MachinePositionInfoList
-	910,  // 2768: forge.Forge.NmxcBrowse:output_type -> forge.NmxcBrowseResponse
-	1396, // 2769: forge.Forge.ModifyDPFState:output_type -> google.protobuf.Empty
-	1027, // 2770: forge.Forge.GetDPFState:output_type -> forge.DPFStateResponse
-	1030, // 2771: forge.Forge.GetDPFHostSnapshot:output_type -> forge.DPFHostSnapshotResponse
-	1033, // 2772: forge.Forge.GetDPFServiceVersions:output_type -> forge.DPFServiceVersionsResponse
-	1391, // 2773: forge.Forge.FindPendingDPUServiceSyncIds:output_type -> common.MachineIdList
-	1041, // 2774: forge.Forge.FindPendingDPUServiceSyncsByIds:output_type -> forge.ListPendingDPUServiceSyncsResponse
-	1041, // 2775: forge.Forge.ListDPUServiceSyncHistory:output_type -> forge.ListPendingDPUServiceSyncsResponse
-	1036, // 2776: forge.Forge.ReleaseDPUServiceSyncHold:output_type -> forge.ReleaseDPUServiceSyncHoldResponse
-	1058, // 2777: forge.Forge.ComponentPowerControl:output_type -> forge.ComponentPowerControlResponse
-	1056, // 2778: forge.Forge.GetComponentPowerDetails:output_type -> forge.GetComponentPowerDetailsResponse
-	1250, // 2779: forge.Forge.GetComponentFirmwareDetails:output_type -> forge.GetComponentFirmwareDetailsResponse
-	1062, // 2780: forge.Forge.ComponentReset:output_type -> forge.ComponentResetResponse
-	1065, // 2781: forge.Forge.GetComponentResetStatus:output_type -> forge.GetComponentResetStatusResponse
-	1060, // 2782: forge.Forge.ComponentConfigureSwitchCertificate:output_type -> forge.ComponentConfigureSwitchCertificateResponse
-	1048, // 2783: forge.Forge.GetComponentInventory:output_type -> forge.GetComponentInventoryResponse
-	1072, // 2784: forge.Forge.UpdateComponentFirmware:output_type -> forge.UpdateComponentFirmwareResponse
-	1074, // 2785: forge.Forge.GetComponentFirmwareStatus:output_type -> forge.GetComponentFirmwareStatusResponse
-	1078, // 2786: forge.Forge.ListComponentFirmwareVersions:output_type -> forge.ListComponentFirmwareVersionsResponse
-	1091, // 2787: forge.Forge.CreateOperatingSystem:output_type -> forge.OperatingSystem
-	1091, // 2788: forge.Forge.GetOperatingSystem:output_type -> forge.OperatingSystem
-	1091, // 2789: forge.Forge.UpdateOperatingSystem:output_type -> forge.OperatingSystem
-	1097, // 2790: forge.Forge.DeleteOperatingSystem:output_type -> forge.DeleteOperatingSystemResponse
-	1099, // 2791: forge.Forge.FindOperatingSystemIds:output_type -> forge.OperatingSystemIdList
-	1101, // 2792: forge.Forge.FindOperatingSystemsByIds:output_type -> forge.OperatingSystemList
-	1103, // 2793: forge.Forge.GetOperatingSystemCachableIpxeTemplateArtifacts:output_type -> forge.IpxeTemplateArtifactList
-	1103, // 2794: forge.Forge.UpdateOperatingSystemCachableIpxeTemplateArtifacts:output_type -> forge.IpxeTemplateArtifactList
-	1107, // 2795: forge.Forge.ReWrapSecrets:output_type -> forge.ReWrapSecretsResponse
-	1235, // 2796: forge.Forge.FindRoutingProfileNames:output_type -> forge.RoutingProfileNameList
-	1239, // 2797: forge.Forge.FindRoutingProfilesByNames:output_type -> forge.NamedRoutingProfileList
-	1562, // 2798: forge.Forge.FindExternalValidationHoldIds:output_type -> forge.ExternalValidationHoldIdList
-	1563, // 2799: forge.Forge.FindExternalValidationHoldsByIds:output_type -> forge.ExternalValidationHoldList
-	1564, // 2800: forge.Forge.StartExternalValidation:output_type -> forge.StartExternalValidationResponse
-	1565, // 2801: forge.Forge.CancelExternalValidation:output_type -> forge.ExternalValidationAttempt
-	1565, // 2802: forge.Forge.CompleteExternalValidation:output_type -> forge.ExternalValidationAttempt
-	1396, // 2803: forge.Forge.RemoveExternalValidationHold:output_type -> google.protobuf.Empty
-	2234, // [2234:2804] is the sub-list for method output_type
-	1664, // [1664:2234] is the sub-list for method input_type
-	1664, // [1664:1664] is the sub-list for extension type_name
-	1664, // [1664:1664] is the sub-list for extension extendee
-	0,    // [0:1664] is the sub-list for field type_name
+	429,  // 458: forge.Machine.bmc_info:type_name -> forge.BmcInfo
+	443,  // 459: forge.Machine.inventory:type_name -> forge.MachineComponentInventory
+	347,  // 460: forge.Machine.metadata:type_name -> forge.Metadata
+	1340, // 461: forge.Machine.rack_id:type_name -> common.RackId
+	294,  // 462: forge.Machine.placement_in_rack:type_name -> forge.PlacementInRack
+	433,  // 463: forge.Machine.config:type_name -> forge.MachineConfig
+	434,  // 464: forge.Machine.status:type_name -> forge.MachineStatus
+	430,  // 465: forge.Machine.bmc:type_name -> forge.BmcEndpoint
+	31,   // 466: forge.InstanceNetworkRestrictions.network_segment_membership_type:type_name -> forge.InstanceNetworkSegmentMembershipType
+	1346, // 467: forge.InstanceNetworkRestrictions.network_segment_ids:type_name -> common.NetworkSegmentId
+	30,   // 468: forge.InstanceNetworkRestrictions.vpc_binding:type_name -> forge.HostVpcBindingType
+	1330, // 469: forge.InstanceNetworkRestrictions.bound_vpc_ids:type_name -> common.VpcId
+	1327, // 470: forge.MachineMetadataUpdateRequest.machine_id:type_name -> common.MachineId
+	347,  // 471: forge.MachineMetadataUpdateRequest.metadata:type_name -> forge.Metadata
+	1340, // 472: forge.RackMetadataUpdateRequest.rack_id:type_name -> common.RackId
+	347,  // 473: forge.RackMetadataUpdateRequest.metadata:type_name -> forge.Metadata
+	1342, // 474: forge.SwitchMetadataUpdateRequest.switch_id:type_name -> common.SwitchId
+	347,  // 475: forge.SwitchMetadataUpdateRequest.metadata:type_name -> forge.Metadata
+	1339, // 476: forge.PowerShelfMetadataUpdateRequest.power_shelf_id:type_name -> common.PowerShelfId
+	347,  // 477: forge.PowerShelfMetadataUpdateRequest.metadata:type_name -> forge.Metadata
+	1327, // 478: forge.DpuAgentInventoryReport.machine_id:type_name -> common.MachineId
+	443,  // 479: forge.DpuAgentInventoryReport.inventory:type_name -> forge.MachineComponentInventory
+	444,  // 480: forge.MachineComponentInventory.components:type_name -> forge.MachineInventorySoftwareComponent
+	32,   // 481: forge.LldpReport.result:type_name -> forge.LldpReportResult
+	447,  // 482: forge.LldpReport.interfaces:type_name -> forge.InterfaceLldp
+	1327, // 483: forge.LldpNeighborReport.machine_id:type_name -> common.MachineId
+	445,  // 484: forge.LldpNeighborReport.report:type_name -> forge.LldpReport
+	1356, // 485: forge.InterfaceLldp.lldp:type_name -> machine_discovery.LldpSwitchData
+	51,   // 486: forge.HealthSourceOrigin.mode:type_name -> forge.HealthReportApplyMode
+	33,   // 487: forge.ControllerStateReason.outcome:type_name -> forge.ControllerStateOutcome
+	450,  // 488: forge.ControllerStateReason.source_ref:type_name -> forge.ControllerStateSourceReference
+	1357, // 489: forge.StateSla.sla:type_name -> google.protobuf.Duration
+	15,   // 490: forge.InstanceTenantStatus.state:type_name -> forge.TenantState
+	1328, // 491: forge.MachineEvent.time:type_name -> google.protobuf.Timestamp
+	1354, // 492: forge.MachineInterface.id:type_name -> common.MachineInterfaceId
+	1327, // 493: forge.MachineInterface.attached_dpu_machine_id:type_name -> common.MachineId
+	1327, // 494: forge.MachineInterface.machine_id:type_name -> common.MachineId
+	1346, // 495: forge.MachineInterface.segment_id:type_name -> common.NetworkSegmentId
+	1345, // 496: forge.MachineInterface.domain_id:type_name -> common.DomainId
+	1328, // 497: forge.MachineInterface.created:type_name -> google.protobuf.Timestamp
+	1328, // 498: forge.MachineInterface.last_dhcp:type_name -> google.protobuf.Timestamp
+	1339, // 499: forge.MachineInterface.power_shelf_id:type_name -> common.PowerShelfId
+	1342, // 500: forge.MachineInterface.switch_id:type_name -> common.SwitchId
+	36,   // 501: forge.MachineInterface.association_type:type_name -> forge.InterfaceAssociationType
+	37,   // 502: forge.MachineInterface.interface_type:type_name -> forge.InterfaceType
+	456,  // 503: forge.InfinibandStatusObservation.ib_interfaces:type_name -> forge.MachineIbInterface
+	1328, // 504: forge.InfinibandStatusObservation.observed_at:type_name -> google.protobuf.Timestamp
+	1329, // 505: forge.MachineIbInterface.associated_pkeys:type_name -> common.StringList
+	1329, // 506: forge.MachineIbInterface.associated_partition_ids:type_name -> common.StringList
+	38,   // 507: forge.DhcpDiscovery.address_family:type_name -> forge.AddressFamily
+	39,   // 508: forge.DhcpDiscovery.message_kind:type_name -> forge.MessageKind
+	40,   // 509: forge.ExpireDhcpLeaseResponse.status:type_name -> forge.ExpireDhcpLeaseStatus
+	1327, // 510: forge.DhcpRecord.machine_id:type_name -> common.MachineId
+	1354, // 511: forge.DhcpRecord.machine_interface_id:type_name -> common.MachineInterfaceId
+	1346, // 512: forge.DhcpRecord.segment_id:type_name -> common.NetworkSegmentId
+	1345, // 513: forge.DhcpRecord.subdomain_id:type_name -> common.DomainId
+	1328, // 514: forge.DhcpRecord.last_invalidation_time:type_name -> google.protobuf.Timestamp
+	331,  // 515: forge.NetworkSegmentList.network_segments:type_name -> forge.NetworkSegment
+	41,   // 516: forge.SSHKeyValidationResponse.role:type_name -> forge.UserRoles
+	1342, // 517: forge.GetSwitchNvosCredentialsRequest.switch_id:type_name -> common.SwitchId
+	467,  // 518: forge.GetBmcCredentialsResponse.credentials:type_name -> forge.BmcCredentials
+	979,  // 519: forge.BmcCredentials.username_password:type_name -> forge.UsernamePassword
+	980,  // 520: forge.BmcCredentials.session_token:type_name -> forge.SessionToken
+	475,  // 521: forge.SshRequest.endpoint_request:type_name -> forge.BmcEndpointRequest
+	477,  // 522: forge.CopyBfbToDpuRshimRequest.ssh_request:type_name -> forge.SshRequest
+	1327, // 523: forge.UpdateMachineHardwareInfoRequest.machine_id:type_name -> common.MachineId
+	480,  // 524: forge.UpdateMachineHardwareInfoRequest.info:type_name -> forge.MachineHardwareInfo
+	42,   // 525: forge.UpdateMachineHardwareInfoRequest.update_type:type_name -> forge.MachineHardwareInfoUpdateType
+	1358, // 526: forge.MachineHardwareInfo.gpus:type_name -> machine_discovery.Gpu
+	1327, // 527: forge.ManagedHostNetworkConfigRequest.dpu_machine_id:type_name -> common.MachineId
+	494,  // 528: forge.ManagedHostNetworkConfigResponse.managed_host_config:type_name -> forge.ManagedHostNetworkConfig
+	495,  // 529: forge.ManagedHostNetworkConfigResponse.admin_interface:type_name -> forge.FlatInterfaceConfig
+	495,  // 530: forge.ManagedHostNetworkConfigResponse.tenant_interfaces:type_name -> forge.FlatInterfaceConfig
+	1348, // 531: forge.ManagedHostNetworkConfigResponse.instance_id:type_name -> common.InstanceId
+	12,   // 532: forge.ManagedHostNetworkConfigResponse.network_virtualization_type:type_name -> forge.VpcVirtualizationType
+	44,   // 533: forge.ManagedHostNetworkConfigResponse.vpc_isolation_behavior:type_name -> forge.VpcIsolationBehaviorType
+	1329, // 534: forge.ManagedHostNetworkConfigResponse.site_fabric_null_routes:type_name -> common.StringList
+	383,  // 535: forge.ManagedHostNetworkConfigResponse.instance:type_name -> forge.Instance
+	1331, // 536: forge.ManagedHostNetworkConfigResponse.common_internal_route_target:type_name -> common.RouteTarget
+	1331, // 537: forge.ManagedHostNetworkConfigResponse.additional_route_target_imports:type_name -> common.RouteTarget
+	818,  // 538: forge.ManagedHostNetworkConfigResponse.network_security_policy_overrides:type_name -> forge.ResolvedNetworkSecurityGroupRule
+	486,  // 539: forge.ManagedHostNetworkConfigResponse.dpu_extension_services:type_name -> forge.ManagedHostDpuExtensionServiceConfig
+	1017, // 540: forge.ManagedHostNetworkConfigResponse.routing_profile:type_name -> forge.RoutingProfile
+	898,  // 541: forge.ManagedHostNetworkConfigResponse.astra_config:type_name -> forge.AstraConfig
+	483,  // 542: forge.ManagedHostNetworkConfigResponse.service_interfaces:type_name -> forge.ManagedHostServiceInterfaceConfig
+	484,  // 543: forge.ManagedHostNetworkConfigResponse.service_vpc_slot_inventory:type_name -> forge.ServiceVpcSlotInventory
+	1326, // 544: forge.ManagedHostServiceInterfaceConfig.attachment_id:type_name -> common.UUID
+	1330, // 545: forge.ManagedHostServiceInterfaceConfig.vpc_id:type_name -> common.VpcId
+	1017, // 546: forge.ManagedHostServiceInterfaceConfig.vpc_routing_profile:type_name -> forge.RoutingProfile
+	496,  // 547: forge.ManagedHostServiceInterfaceConfig.interface_routing_profile:type_name -> forge.FlatInterfaceRoutingProfile
+	498,  // 548: forge.ManagedHostServiceInterfaceConfig.network_security_group:type_name -> forge.FlatInterfaceNetworkSecurityGroupConfig
+	1326, // 549: forge.ManagedHostServiceInterfaceConfig.internal_uuid:type_name -> common.UUID
+	485,  // 550: forge.ServiceVpcSlotInventory.slots:type_name -> forge.ServiceVpcSlot
+	84,   // 551: forge.ManagedHostDpuExtensionServiceConfig.service_type:type_name -> forge.DpuExtensionServiceType
+	981,  // 552: forge.ManagedHostDpuExtensionServiceConfig.credential:type_name -> forge.DpuExtensionServiceCredential
+	1002, // 553: forge.ManagedHostDpuExtensionServiceConfig.observability:type_name -> forge.DpuExtensionServiceObservability
+	43,   // 554: forge.ManagedHostQuarantineState.mode:type_name -> forge.ManagedHostQuarantineMode
+	1327, // 555: forge.GetManagedHostQuarantineStateRequest.machine_id:type_name -> common.MachineId
+	487,  // 556: forge.GetManagedHostQuarantineStateResponse.quarantine_state:type_name -> forge.ManagedHostQuarantineState
+	1327, // 557: forge.SetManagedHostQuarantineStateRequest.machine_id:type_name -> common.MachineId
+	487,  // 558: forge.SetManagedHostQuarantineStateRequest.quarantine_state:type_name -> forge.ManagedHostQuarantineState
+	487,  // 559: forge.SetManagedHostQuarantineStateResponse.prior_quarantine_state:type_name -> forge.ManagedHostQuarantineState
+	1327, // 560: forge.ClearManagedHostQuarantineStateRequest.machine_id:type_name -> common.MachineId
+	487,  // 561: forge.ClearManagedHostQuarantineStateResponse.prior_quarantine_state:type_name -> forge.ManagedHostQuarantineState
+	487,  // 562: forge.ManagedHostNetworkConfig.quarantine_state:type_name -> forge.ManagedHostQuarantineState
+	50,   // 563: forge.FlatInterfaceConfig.function_type:type_name -> forge.InterfaceFunctionType
+	497,  // 564: forge.FlatInterfaceConfig.ipv6_interface_config:type_name -> forge.FlatInterfaceIpv6Config
+	1017, // 565: forge.FlatInterfaceConfig.vpc_routing_profile:type_name -> forge.RoutingProfile
+	496,  // 566: forge.FlatInterfaceConfig.interface_routing_profile:type_name -> forge.FlatInterfaceRoutingProfile
+	1132, // 567: forge.FlatInterfaceConfig.addresses:type_name -> forge.InterfaceAddressConfig
+	498,  // 568: forge.FlatInterfaceConfig.network_security_group:type_name -> forge.FlatInterfaceNetworkSecurityGroupConfig
+	1326, // 569: forge.FlatInterfaceConfig.internal_uuid:type_name -> common.UUID
+	1200, // 570: forge.FlatInterfaceConfig.tenant_dhcp_options:type_name -> forge.DhcpOptions
+	1016, // 571: forge.FlatInterfaceRoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
+	68,   // 572: forge.FlatInterfaceNetworkSecurityGroupConfig.source:type_name -> forge.NetworkSecurityGroupSource
+	818,  // 573: forge.FlatInterfaceNetworkSecurityGroupConfig.rules:type_name -> forge.ResolvedNetworkSecurityGroupRule
+	564,  // 574: forge.ManagedHostNetworkStatusResponse.all:type_name -> forge.DpuNetworkStatus
+	1328, // 575: forge.DpuAgentUpgradeCheckRequest.binary_mtime:type_name -> google.protobuf.Timestamp
+	45,   // 576: forge.DpuAgentUpgradePolicyRequest.new_policy:type_name -> forge.AgentUpgradePolicy
+	45,   // 577: forge.DpuAgentUpgradePolicyResponse.active_policy:type_name -> forge.AgentUpgradePolicy
+	506,  // 578: forge.AdminFindReservedAddressesResponse.reserved_addresses:type_name -> forge.ReservedAddress
+	1327, // 579: forge.DecommissionManagedHostRequest.machine_id:type_name -> common.MachineId
+	475,  // 580: forge.LockdownRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	1327, // 581: forge.LockdownRequest.machine_id:type_name -> common.MachineId
+	46,   // 582: forge.LockdownRequest.action:type_name -> forge.LockdownAction
+	475,  // 583: forge.LockdownStatusRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	1327, // 584: forge.LockdownStatusRequest.machine_id:type_name -> common.MachineId
+	475,  // 585: forge.MachineSetupStatusRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 586: forge.MachineSetupRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 587: forge.SetDpuFirstBootOrderRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 588: forge.AdminRebootRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 589: forge.AdminBmcResetRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	1359, // 590: forge.AdminBmcResetRequest.device_id:type_name -> common.DeviceId
+	129,  // 591: forge.AdminBmcResetRequest.reset_type:type_name -> forge.AdminBmcResetRequest.ResetType
+	475,  // 592: forge.EnableInfiniteBootRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 593: forge.IsInfiniteBootEnabledRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	1327, // 594: forge.BMCMetaDataGetRequest.machine_id:type_name -> common.MachineId
+	41,   // 595: forge.BMCMetaDataGetRequest.role:type_name -> forge.UserRoles
+	47,   // 596: forge.BMCMetaDataGetRequest.request_type:type_name -> forge.BMCRequestType
+	475,  // 597: forge.BMCMetaDataGetRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	535,  // 598: forge.ConsoleEscapeSequence.pair:type_name -> forge.ConsoleEscapePair
+	536,  // 599: forge.SshShellConsoleSpec.fallback:type_name -> forge.ConsoleFallback
+	534,  // 600: forge.SshShellConsoleSpec.escape_filter:type_name -> forge.ConsoleEscapeSequence
+	534,  // 601: forge.IpmiSolConsoleSpec.escape_filter:type_name -> forge.ConsoleEscapeSequence
+	537,  // 602: forge.ConsoleSpec.ssh_shell:type_name -> forge.SshShellConsoleSpec
+	538,  // 603: forge.ConsoleSpec.ssh_direct:type_name -> forge.SshDirectConsoleSpec
+	539,  // 604: forge.ConsoleSpec.ipmi_sol:type_name -> forge.IpmiSolConsoleSpec
+	540,  // 605: forge.ConsoleSpec.none:type_name -> forge.NoConsoleSpec
+	541,  // 606: forge.BMCMetaDataGetResponse.console_spec:type_name -> forge.ConsoleSpec
+	1327, // 607: forge.MachineCredentialsUpdateRequest.machine_id:type_name -> common.MachineId
+	1286, // 608: forge.MachineCredentialsUpdateRequest.credentials:type_name -> forge.MachineCredentialsUpdateRequest.Credentials
+	1327, // 609: forge.ForgeAgentControlRequest.machine_id:type_name -> common.MachineId
+	131,  // 610: forge.ForgeAgentControlResponse.legacy_action:type_name -> forge.ForgeAgentControlResponse.LegacyAction
+	1287, // 611: forge.ForgeAgentControlResponse.data:type_name -> forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo
+	1288, // 612: forge.ForgeAgentControlResponse.noop:type_name -> forge.ForgeAgentControlResponse.Noop
+	1289, // 613: forge.ForgeAgentControlResponse.reset:type_name -> forge.ForgeAgentControlResponse.Reset
+	1290, // 614: forge.ForgeAgentControlResponse.discovery:type_name -> forge.ForgeAgentControlResponse.Discovery
+	1291, // 615: forge.ForgeAgentControlResponse.rebuild:type_name -> forge.ForgeAgentControlResponse.Rebuild
+	1292, // 616: forge.ForgeAgentControlResponse.retry:type_name -> forge.ForgeAgentControlResponse.Retry
+	1293, // 617: forge.ForgeAgentControlResponse.measure:type_name -> forge.ForgeAgentControlResponse.Measure
+	1294, // 618: forge.ForgeAgentControlResponse.log_error:type_name -> forge.ForgeAgentControlResponse.LogError
+	1295, // 619: forge.ForgeAgentControlResponse.machine_validation:type_name -> forge.ForgeAgentControlResponse.MachineValidation
+	1297, // 620: forge.ForgeAgentControlResponse.mlx_action:type_name -> forge.ForgeAgentControlResponse.MlxAction
+	1310, // 621: forge.ForgeAgentControlResponse.firmware_upgrade:type_name -> forge.ForgeAgentControlResponse.FirmwareUpgrade
+	1309, // 622: forge.ForgeAgentControlResponse.mlx_device_info_report:type_name -> forge.ForgeAgentControlResponse.MlxDeviceInfoReport
+	1290, // 623: forge.ForgeAgentControlResponse.rediscovery:type_name -> forge.ForgeAgentControlResponse.Discovery
+	1354, // 624: forge.MachineDiscoveryInfo.machine_interface_id:type_name -> common.MachineInterfaceId
+	1355, // 625: forge.MachineDiscoveryInfo.info:type_name -> machine_discovery.DiscoveryInfo
+	48,   // 626: forge.MachineDiscoveryInfo.discovery_reporter:type_name -> forge.MachineDiscoveryReporter
+	1327, // 627: forge.MachineDiscoveryCompletedRequest.machine_id:type_name -> common.MachineId
+	1327, // 628: forge.MachineCleanupInfo.machine_id:type_name -> common.MachineId
+	1312, // 629: forge.MachineCleanupInfo.nvme:type_name -> forge.MachineCleanupInfo.CleanupStepResult
+	1312, // 630: forge.MachineCleanupInfo.ram:type_name -> forge.MachineCleanupInfo.CleanupStepResult
+	1312, // 631: forge.MachineCleanupInfo.mem_overwrite:type_name -> forge.MachineCleanupInfo.CleanupStepResult
+	1312, // 632: forge.MachineCleanupInfo.ib:type_name -> forge.MachineCleanupInfo.CleanupStepResult
+	1312, // 633: forge.MachineCleanupInfo.hdd:type_name -> forge.MachineCleanupInfo.CleanupStepResult
+	132,  // 634: forge.MachineCleanupInfo.result:type_name -> forge.MachineCleanupInfo.CleanupResult
+	550,  // 635: forge.MachineCertificateResult.machine_certificate:type_name -> forge.MachineCertificate
+	1327, // 636: forge.MachineDiscoveryResult.machine_id:type_name -> common.MachineId
+	550,  // 637: forge.MachineDiscoveryResult.machine_certificate:type_name -> forge.MachineCertificate
+	193,  // 638: forge.MachineDiscoveryResult.attest_key_challenge:type_name -> forge.AttestKeyBindChallenge
+	1354, // 639: forge.MachineDiscoveryResult.machine_interface_id:type_name -> common.MachineInterfaceId
+	1327, // 640: forge.ForgeScoutErrorReport.machine_id:type_name -> common.MachineId
+	1354, // 641: forge.ForgeScoutErrorReport.machine_interface_id:type_name -> common.MachineInterfaceId
+	35,   // 642: forge.PxeInstructionRequest.arch:type_name -> forge.MachineArchitecture
+	1354, // 643: forge.PxeInstructionRequest.interface_id:type_name -> common.MachineInterfaceId
+	454,  // 644: forge.CloudInitDiscoveryInstructions.machine_interface:type_name -> forge.MachineInterface
+	1023, // 645: forge.CloudInitDiscoveryInstructions.domain:type_name -> forge.PxeDomain
+	49,   // 646: forge.CloudInitDiscoveryInstructions.bootstrap_ca_source:type_name -> forge.BootstrapCaSource
+	111,  // 647: forge.CloudInitDiscoveryInstructions.dpu_nvconfig_profile:type_name -> forge.DpuNvConfigProfile
+	560,  // 648: forge.CloudInitInstructions.discovery_instructions:type_name -> forge.CloudInitDiscoveryInstructions
+	561,  // 649: forge.CloudInitInstructions.metadata:type_name -> forge.CloudInitMetaData
+	1327, // 650: forge.DpuNetworkStatus.dpu_machine_id:type_name -> common.MachineId
+	1328, // 651: forge.DpuNetworkStatus.observed_at:type_name -> google.protobuf.Timestamp
+	587,  // 652: forge.DpuNetworkStatus.interfaces:type_name -> forge.InstanceInterfaceStatusObservation
+	1348, // 653: forge.DpuNetworkStatus.instance_id:type_name -> common.InstanceId
+	1338, // 654: forge.DpuNetworkStatus.dpu_health:type_name -> health.HealthReport
+	588,  // 655: forge.DpuNetworkStatus.fabric_interfaces:type_name -> forge.FabricInterfaceData
+	567,  // 656: forge.DpuNetworkStatus.last_dhcp_requests:type_name -> forge.LastDhcpRequest
+	568,  // 657: forge.DpuNetworkStatus.dpu_extension_services:type_name -> forge.DpuExtensionServiceStatusObservation
+	903,  // 658: forge.DpuNetworkStatus.astra_config_status:type_name -> forge.AstraConfigStatus
+	445,  // 659: forge.DpuNetworkStatus.lldp:type_name -> forge.LldpReport
+	565,  // 660: forge.DpuNetworkStatus.service_vpc_network_observation:type_name -> forge.ServiceVpcNetworkStatusObservation
+	566,  // 661: forge.ServiceVpcNetworkStatusObservation.interfaces:type_name -> forge.ServiceVpcInterfaceStatusObservation
+	1326, // 662: forge.ServiceVpcInterfaceStatusObservation.internal_uuid:type_name -> common.UUID
+	812,  // 663: forge.ServiceVpcInterfaceStatusObservation.network_security_group:type_name -> forge.NetworkSecurityGroupStatus
+	1354, // 664: forge.LastDhcpRequest.host_interface_id:type_name -> common.MachineInterfaceId
+	84,   // 665: forge.DpuExtensionServiceStatusObservation.service_type:type_name -> forge.DpuExtensionServiceType
+	88,   // 666: forge.DpuExtensionServiceStatusObservation.state:type_name -> forge.DpuExtensionServiceDeploymentStatus
+	569,  // 667: forge.DpuExtensionServiceStatusObservation.components:type_name -> forge.DpuExtensionServiceComponent
+	1338, // 668: forge.OptionalHealthReport.report:type_name -> health.HealthReport
+	1338, // 669: forge.HealthReportEntry.report:type_name -> health.HealthReport
+	51,   // 670: forge.HealthReportEntry.mode:type_name -> forge.HealthReportApplyMode
+	1327, // 671: forge.InsertMachineHealthReportRequest.machine_id:type_name -> common.MachineId
+	571,  // 672: forge.InsertMachineHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
+	1340, // 673: forge.InsertRackHealthReportRequest.rack_id:type_name -> common.RackId
+	571,  // 674: forge.InsertRackHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
+	1340, // 675: forge.RemoveRackHealthReportRequest.rack_id:type_name -> common.RackId
+	1340, // 676: forge.ListRackHealthReportsRequest.rack_id:type_name -> common.RackId
+	1342, // 677: forge.InsertSwitchHealthReportRequest.switch_id:type_name -> common.SwitchId
+	571,  // 678: forge.InsertSwitchHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
+	1342, // 679: forge.RemoveSwitchHealthReportRequest.switch_id:type_name -> common.SwitchId
+	1342, // 680: forge.ListSwitchHealthReportsRequest.switch_id:type_name -> common.SwitchId
+	1339, // 681: forge.InsertPowerShelfHealthReportRequest.power_shelf_id:type_name -> common.PowerShelfId
+	571,  // 682: forge.InsertPowerShelfHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
+	1339, // 683: forge.RemovePowerShelfHealthReportRequest.power_shelf_id:type_name -> common.PowerShelfId
+	1339, // 684: forge.ListPowerShelfHealthReportsRequest.power_shelf_id:type_name -> common.PowerShelfId
+	571,  // 685: forge.ListHealthReportResponse.health_report_entries:type_name -> forge.HealthReportEntry
+	1327, // 686: forge.RemoveMachineHealthReportRequest.machine_id:type_name -> common.MachineId
+	1341, // 687: forge.ListNVLinkDomainHealthReportsRequest.domain_id:type_name -> common.NVLinkDomainId
+	1341, // 688: forge.InsertNVLinkDomainHealthReportRequest.domain_id:type_name -> common.NVLinkDomainId
+	571,  // 689: forge.InsertNVLinkDomainHealthReportRequest.health_report_entry:type_name -> forge.HealthReportEntry
+	1341, // 690: forge.RemoveNVLinkDomainHealthReportRequest.domain_id:type_name -> common.NVLinkDomainId
+	50,   // 691: forge.InstanceInterfaceStatusObservation.function_type:type_name -> forge.InterfaceFunctionType
+	812,  // 692: forge.InstanceInterfaceStatusObservation.network_security_group:type_name -> forge.NetworkSecurityGroupStatus
+	1326, // 693: forge.InstanceInterfaceStatusObservation.internal_uuid:type_name -> common.UUID
+	589,  // 694: forge.FabricInterfaceData.link_data:type_name -> forge.LinkData
+	347,  // 695: forge.Tenant.metadata:type_name -> forge.Metadata
+	347,  // 696: forge.CreateTenantRequest.metadata:type_name -> forge.Metadata
+	590,  // 697: forge.CreateTenantResponse.tenant:type_name -> forge.Tenant
+	347,  // 698: forge.UpdateTenantRequest.metadata:type_name -> forge.Metadata
+	590,  // 699: forge.UpdateTenantResponse.tenant:type_name -> forge.Tenant
+	590,  // 700: forge.FindTenantResponse.tenant:type_name -> forge.Tenant
+	598,  // 701: forge.TenantKeysetContent.public_keys:type_name -> forge.TenantPublicKey
+	597,  // 702: forge.TenantKeyset.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
+	599,  // 703: forge.TenantKeyset.keyset_content:type_name -> forge.TenantKeysetContent
+	597,  // 704: forge.CreateTenantKeysetRequest.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
+	599,  // 705: forge.CreateTenantKeysetRequest.keyset_content:type_name -> forge.TenantKeysetContent
+	600,  // 706: forge.CreateTenantKeysetResponse.keyset:type_name -> forge.TenantKeyset
+	600,  // 707: forge.TenantKeySetList.keyset:type_name -> forge.TenantKeyset
+	597,  // 708: forge.UpdateTenantKeysetRequest.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
+	599,  // 709: forge.UpdateTenantKeysetRequest.keyset_content:type_name -> forge.TenantKeysetContent
+	597,  // 710: forge.DeleteTenantKeysetRequest.keyset_identifier:type_name -> forge.TenantKeysetIdentifier
+	597,  // 711: forge.TenantKeysetIdList.keyset_ids:type_name -> forge.TenantKeysetIdentifier
+	597,  // 712: forge.TenantKeysetsByIdsRequest.keyset_ids:type_name -> forge.TenantKeysetIdentifier
+	615,  // 713: forge.ResourcePools.pools:type_name -> forge.ResourcePool
+	53,   // 714: forge.MaintenanceRequest.operation:type_name -> forge.MaintenanceOperation
+	1327, // 715: forge.MaintenanceRequest.host_id:type_name -> common.MachineId
+	54,   // 716: forge.SetDynamicConfigRequest.setting:type_name -> forge.ConfigSetting
+	646,  // 717: forge.FindIpAddressResponse.matches:type_name -> forge.IpAddressMatch
+	1326, // 718: forge.IdentifyUuidRequest.uuid:type_name -> common.UUID
+	1326, // 719: forge.IdentifyUuidResponse.uuid:type_name -> common.UUID
+	55,   // 720: forge.IdentifyUuidResponse.object_type:type_name -> forge.UuidType
+	56,   // 721: forge.IdentifyMacResponse.object_type:type_name -> forge.MacOwner
+	1327, // 722: forge.IdentifySerialResponse.machine_id:type_name -> common.MachineId
+	1327, // 723: forge.DpuReprovisioningRequest.dpu_id:type_name -> common.MachineId
+	133,  // 724: forge.DpuReprovisioningRequest.mode:type_name -> forge.DpuReprovisioningRequest.Mode
+	57,   // 725: forge.DpuReprovisioningRequest.initiator:type_name -> forge.UpdateInitiator
+	1327, // 726: forge.DpuReprovisioningRequest.machine_id:type_name -> common.MachineId
+	1313, // 727: forge.DpuReprovisioningListResponse.dpus:type_name -> forge.DpuReprovisioningListResponse.DpuReprovisioningListItem
+	1327, // 728: forge.HostReprovisioningRequest.machine_id:type_name -> common.MachineId
+	134,  // 729: forge.HostReprovisioningRequest.mode:type_name -> forge.HostReprovisioningRequest.Mode
+	57,   // 730: forge.HostReprovisioningRequest.initiator:type_name -> forge.UpdateInitiator
+	135,  // 731: forge.BmcCredentialRotationRequest.mode:type_name -> forge.BmcCredentialRotationRequest.Mode
+	1359, // 732: forge.BmcCredentialRotationRequest.device_id:type_name -> common.DeviceId
+	136,  // 733: forge.UefiCredentialRotationRequest.mode:type_name -> forge.UefiCredentialRotationRequest.Mode
+	1327, // 734: forge.UefiCredentialRotationRequest.machine_id:type_name -> common.MachineId
+	137,  // 735: forge.NicLockdownCredentialRotationRequest.mode:type_name -> forge.NicLockdownCredentialRotationRequest.Mode
+	1327, // 736: forge.NicLockdownCredentialRotationRequest.machine_id:type_name -> common.MachineId
+	1314, // 737: forge.HostReprovisioningListResponse.hosts:type_name -> forge.HostReprovisioningListResponse.HostReprovisioningListItem
+	640,  // 738: forge.DpuInfoStatusObservation.os_operational_state:type_name -> forge.DpuOsOperationalState
+	641,  // 739: forge.DpuInfoStatusObservation.representors:type_name -> forge.DpuRepresentorStatus
+	1328, // 740: forge.DpuInfoStatusObservation.last_heartbeat:type_name -> google.protobuf.Timestamp
+	642,  // 741: forge.DpuInfo.observed_status:type_name -> forge.DpuInfoStatusObservation
+	643,  // 742: forge.GetDpuInfoListResponse.dpu_list:type_name -> forge.DpuInfo
+	58,   // 743: forge.IpAddressMatch.ip_type:type_name -> forge.IpType
+	1354, // 744: forge.MachineBootOverride.machine_interface_id:type_name -> common.MachineInterfaceId
+	1327, // 745: forge.ConnectedDevice.id:type_name -> common.MachineId
+	648,  // 746: forge.ConnectedDeviceList.connected_devices:type_name -> forge.ConnectedDevice
+	654,  // 747: forge.MachineIdBmcIpPairs.pairs:type_name -> forge.MachineIdBmcIp
+	1327, // 748: forge.MachineIdBmcIp.machine_id:type_name -> common.MachineId
+	648,  // 749: forge.NetworkDevice.devices:type_name -> forge.ConnectedDevice
+	655,  // 750: forge.NetworkTopologyData.network_devices:type_name -> forge.NetworkDevice
+	59,   // 751: forge.RouteServers.source_type:type_name -> forge.RouteServerSourceType
+	661,  // 752: forge.RouteServerEntries.route_servers:type_name -> forge.RouteServer
+	59,   // 753: forge.RouteServer.source_type:type_name -> forge.RouteServerSourceType
+	1327, // 754: forge.SetHostUefiPasswordRequest.host_id:type_name -> common.MachineId
+	1327, // 755: forge.ClearHostUefiPasswordRequest.host_id:type_name -> common.MachineId
+	1327, // 756: forge.SetDpuUefiPasswordRequest.dpu_id:type_name -> common.MachineId
+	1326, // 757: forge.OsImageAttributes.id:type_name -> common.UUID
+	668,  // 758: forge.OsImage.attributes:type_name -> forge.OsImageAttributes
+	60,   // 759: forge.OsImage.status:type_name -> forge.OsImageStatus
+	669,  // 760: forge.ListOsImageResponse.images:type_name -> forge.OsImage
+	1326, // 761: forge.DeleteOsImageRequest.id:type_name -> common.UUID
+	1350, // 762: forge.GetIpxeTemplateRequest.id:type_name -> common.IpxeTemplateId
+	356,  // 763: forge.IpxeTemplateList.templates:type_name -> forge.IpxeTemplate
+	19,   // 764: forge.ExpectedHostNic.network_segment_type:type_name -> forge.NetworkSegmentType
+	105,  // 765: forge.ExpectedHostNic.role:type_name -> forge.ExpectedInterfaceRole
+	106,  // 766: forge.ExpectedHostNic.ip_allocation:type_name -> forge.ExpectedInterfaceIpAllocation
+	347,  // 767: forge.ExpectedMachine.metadata:type_name -> forge.Metadata
+	1326, // 768: forge.ExpectedMachine.id:type_name -> common.UUID
+	677,  // 769: forge.ExpectedMachine.host_nics:type_name -> forge.ExpectedHostNic
+	1340, // 770: forge.ExpectedMachine.rack_id:type_name -> common.RackId
+	61,   // 771: forge.ExpectedMachine.dpu_mode:type_name -> forge.DpuMode
+	678,  // 772: forge.ExpectedMachine.host_lifecycle_profile:type_name -> forge.HostLifecycleProfile
+	62,   // 773: forge.ExpectedMachine.bmc_ip_allocation:type_name -> forge.BmcIpAllocationType
+	1326, // 774: forge.ExpectedMachineRequest.id:type_name -> common.UUID
+	679,  // 775: forge.ExpectedMachineList.expected_machines:type_name -> forge.ExpectedMachine
+	683,  // 776: forge.LinkedExpectedMachineList.expected_machines:type_name -> forge.LinkedExpectedMachine
+	1327, // 777: forge.LinkedExpectedMachine.machine_id:type_name -> common.MachineId
+	1326, // 778: forge.LinkedExpectedMachine.expected_machine_id:type_name -> common.UUID
+	685,  // 779: forge.UnexpectedMachineList.unexpected_machines:type_name -> forge.UnexpectedMachine
+	1327, // 780: forge.UnexpectedMachine.machine_id:type_name -> common.MachineId
+	681,  // 781: forge.BatchExpectedMachineOperationRequest.expected_machines:type_name -> forge.ExpectedMachineList
+	1326, // 782: forge.ExpectedMachineOperationResult.id:type_name -> common.UUID
+	679,  // 783: forge.ExpectedMachineOperationResult.expected_machine:type_name -> forge.ExpectedMachine
+	687,  // 784: forge.BatchExpectedMachineOperationResponse.results:type_name -> forge.ExpectedMachineOperationResult
+	1327, // 785: forge.MachineRebootCompletedRequest.machine_id:type_name -> common.MachineId
+	1327, // 786: forge.ScoutFirmwareUpgradeStatusRequest.machine_id:type_name -> common.MachineId
+	1327, // 787: forge.MachineValidationCompletedRequest.machine_id:type_name -> common.MachineId
+	1360, // 788: forge.MachineValidationCompletedRequest.validation_id:type_name -> common.MachineValidationId
+	1328, // 789: forge.MachineValidationResult.start_time:type_name -> google.protobuf.Timestamp
+	1328, // 790: forge.MachineValidationResult.end_time:type_name -> google.protobuf.Timestamp
+	1360, // 791: forge.MachineValidationResult.validation_id:type_name -> common.MachineValidationId
+	694,  // 792: forge.MachineValidationResultPostRequest.result:type_name -> forge.MachineValidationResult
+	694,  // 793: forge.MachineValidationResultList.results:type_name -> forge.MachineValidationResult
+	1327, // 794: forge.MachineValidationGetRequest.machine_id:type_name -> common.MachineId
+	1360, // 795: forge.MachineValidationGetRequest.validation_id:type_name -> common.MachineValidationId
+	63,   // 796: forge.MachineValidationStatus.started:type_name -> forge.MachineValidationStarted
+	64,   // 797: forge.MachineValidationStatus.in_progress:type_name -> forge.MachineValidationInProgress
+	65,   // 798: forge.MachineValidationStatus.completed:type_name -> forge.MachineValidationCompleted
+	1360, // 799: forge.MachineValidationRun.validation_id:type_name -> common.MachineValidationId
+	1327, // 800: forge.MachineValidationRun.machine_id:type_name -> common.MachineId
+	1328, // 801: forge.MachineValidationRun.start_time:type_name -> google.protobuf.Timestamp
+	1328, // 802: forge.MachineValidationRun.end_time:type_name -> google.protobuf.Timestamp
+	698,  // 803: forge.MachineValidationRun.status:type_name -> forge.MachineValidationStatus
+	1357, // 804: forge.MachineValidationRun.duration_to_complete:type_name -> google.protobuf.Duration
+	1328, // 805: forge.MachineValidationRun.last_heartbeat_at:type_name -> google.protobuf.Timestamp
+	1327, // 806: forge.MachineSetAutoUpdateRequest.machine_id:type_name -> common.MachineId
+	138,  // 807: forge.MachineSetAutoUpdateRequest.action:type_name -> forge.MachineSetAutoUpdateRequest.SetAutoupdateAction
+	1328, // 808: forge.MachineValidationExternalConfig.timestamp:type_name -> google.protobuf.Timestamp
+	703,  // 809: forge.GetMachineValidationExternalConfigResponse.config:type_name -> forge.MachineValidationExternalConfig
+	703,  // 810: forge.GetMachineValidationExternalConfigsResponse.configs:type_name -> forge.MachineValidationExternalConfig
+	1327, // 811: forge.MachineValidationOnDemandRequest.machine_id:type_name -> common.MachineId
+	139,  // 812: forge.MachineValidationOnDemandRequest.action:type_name -> forge.MachineValidationOnDemandRequest.Action
+	1360, // 813: forge.MachineValidationOnDemandResponse.validation_id:type_name -> common.MachineValidationId
+	699,  // 814: forge.MachineValidationOnDemandResponse.run:type_name -> forge.MachineValidationRun
+	711,  // 815: forge.MaintenanceActivityConfig.firmware_upgrade:type_name -> forge.FirmwareUpgradeActivity
+	713,  // 816: forge.MaintenanceActivityConfig.configure_nmx_cluster:type_name -> forge.ConfigureNmxClusterActivity
+	714,  // 817: forge.MaintenanceActivityConfig.power_sequence:type_name -> forge.PowerSequenceActivity
+	712,  // 818: forge.MaintenanceActivityConfig.nvos_update:type_name -> forge.NvosUpdateActivity
+	715,  // 819: forge.RackMaintenanceScope.activities:type_name -> forge.MaintenanceActivityConfig
+	1340, // 820: forge.RackMaintenanceOnDemandRequest.rack_id:type_name -> common.RackId
+	716,  // 821: forge.RackMaintenanceOnDemandRequest.scope:type_name -> forge.RackMaintenanceScope
+	1340, // 822: forge.RackMaintenanceTerminateRequest.rack_id:type_name -> common.RackId
+	475,  // 823: forge.AdminPowerControlRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	140,  // 824: forge.AdminPowerControlRequest.action:type_name -> forge.AdminPowerControlRequest.SystemPowerControl
+	1327, // 825: forge.AdminChassisResetRequest.machine_id:type_name -> common.MachineId
+	140,  // 826: forge.AdminChassisResetRequest.action:type_name -> forge.AdminPowerControlRequest.SystemPowerControl
+	1327, // 827: forge.GetRedfishJobStateRequest.machine_id:type_name -> common.MachineId
+	141,  // 828: forge.GetRedfishJobStateResponse.job_state:type_name -> forge.GetRedfishJobStateResponse.RedfishJobState
+	699,  // 829: forge.MachineValidationRunList.runs:type_name -> forge.MachineValidationRun
+	1327, // 830: forge.MachineValidationRunListGetRequest.machine_id:type_name -> common.MachineId
+	1360, // 831: forge.MachineValidationRunItemSearchFilter.validation_id:type_name -> common.MachineValidationId
+	1326, // 832: forge.MachineValidationRunItemIdList.run_item_ids:type_name -> common.UUID
+	1326, // 833: forge.MachineValidationRunItemsByIdsRequest.run_item_ids:type_name -> common.UUID
+	733,  // 834: forge.MachineValidationRunItemList.run_items:type_name -> forge.MachineValidationRunItem
+	1326, // 835: forge.MachineValidationRunItem.run_item_id:type_name -> common.UUID
+	1360, // 836: forge.MachineValidationRunItem.validation_id:type_name -> common.MachineValidationId
+	1357, // 837: forge.MachineValidationRunItem.timeout:type_name -> google.protobuf.Duration
+	1328, // 838: forge.MachineValidationRunItem.started_at:type_name -> google.protobuf.Timestamp
+	1328, // 839: forge.MachineValidationRunItem.ended_at:type_name -> google.protobuf.Timestamp
+	1328, // 840: forge.MachineValidationRunItem.last_heartbeat_at:type_name -> google.protobuf.Timestamp
+	1326, // 841: forge.MachineValidationRunItem.current_attempt_id:type_name -> common.UUID
+	751,  // 842: forge.MachineValidationRunItem.plugin:type_name -> forge.MachineValidationPlugin
+	1326, // 843: forge.MachineValidationAttemptGetRequest.attempt_id:type_name -> common.UUID
+	1326, // 844: forge.MachineValidationAttemptSearchFilter.run_item_id:type_name -> common.UUID
+	737,  // 845: forge.MachineValidationAttemptList.attempts:type_name -> forge.MachineValidationAttempt
+	1326, // 846: forge.MachineValidationAttempt.attempt_id:type_name -> common.UUID
+	1326, // 847: forge.MachineValidationAttempt.run_item_id:type_name -> common.UUID
+	1328, // 848: forge.MachineValidationAttempt.started_at:type_name -> google.protobuf.Timestamp
+	1328, // 849: forge.MachineValidationAttempt.ended_at:type_name -> google.protobuf.Timestamp
+	1328, // 850: forge.MachineValidationAttempt.last_heartbeat_at:type_name -> google.protobuf.Timestamp
+	1360, // 851: forge.MachineValidationHeartbeatRequest.validation_id:type_name -> common.MachineValidationId
+	1326, // 852: forge.MachineValidationHeartbeatRequest.run_item_id:type_name -> common.UUID
+	1326, // 853: forge.MachineValidationHeartbeatRequest.attempt_id:type_name -> common.UUID
+	1315, // 854: forge.MachineValidationTestUpdateRequest.payload:type_name -> forge.MachineValidationTestUpdateRequest.Payload
+	751,  // 855: forge.MachineValidationTestAddRequest.plugin:type_name -> forge.MachineValidationPlugin
+	750,  // 856: forge.MachineValidationTestsGetResponse.tests:type_name -> forge.MachineValidationTest
+	751,  // 857: forge.MachineValidationTest.plugin:type_name -> forge.MachineValidationPlugin
+	1360, // 858: forge.MachineValidationRunRequest.validation_id:type_name -> common.MachineValidationId
+	1357, // 859: forge.MachineValidationRunRequest.duration_to_complete:type_name -> google.protobuf.Duration
+	750,  // 860: forge.MachineValidationRunRequest.selected_tests:type_name -> forge.MachineValidationTest
+	66,   // 861: forge.MachineCapabilityAttributesGpu.device_type:type_name -> forge.MachineCapabilityDeviceType
+	66,   // 862: forge.MachineCapabilityAttributesNetwork.device_type:type_name -> forge.MachineCapabilityDeviceType
+	760,  // 863: forge.MachineCapabilitiesSet.cpu:type_name -> forge.MachineCapabilityAttributesCpu
+	761,  // 864: forge.MachineCapabilitiesSet.gpu:type_name -> forge.MachineCapabilityAttributesGpu
+	762,  // 865: forge.MachineCapabilitiesSet.memory:type_name -> forge.MachineCapabilityAttributesMemory
+	763,  // 866: forge.MachineCapabilitiesSet.storage:type_name -> forge.MachineCapabilityAttributesStorage
+	764,  // 867: forge.MachineCapabilitiesSet.network:type_name -> forge.MachineCapabilityAttributesNetwork
+	765,  // 868: forge.MachineCapabilitiesSet.infiniband:type_name -> forge.MachineCapabilityAttributesInfiniband
+	766,  // 869: forge.MachineCapabilitiesSet.dpu:type_name -> forge.MachineCapabilityAttributesDpu
+	770,  // 870: forge.InstanceTypeAttributes.desired_capabilities:type_name -> forge.InstanceTypeMachineCapabilityFilterAttributes
+	768,  // 871: forge.InstanceType.attributes:type_name -> forge.InstanceTypeAttributes
+	347,  // 872: forge.InstanceType.metadata:type_name -> forge.Metadata
+	868,  // 873: forge.InstanceType.allocation_stats:type_name -> forge.InstanceTypeAllocationStats
+	67,   // 874: forge.InstanceTypeMachineCapabilityFilterAttributes.capability_type:type_name -> forge.MachineCapabilityType
+	1361, // 875: forge.InstanceTypeMachineCapabilityFilterAttributes.inactive_devices:type_name -> common.Uint32List
+	66,   // 876: forge.InstanceTypeMachineCapabilityFilterAttributes.device_type:type_name -> forge.MachineCapabilityDeviceType
+	347,  // 877: forge.CreateInstanceTypeRequest.metadata:type_name -> forge.Metadata
+	768,  // 878: forge.CreateInstanceTypeRequest.instance_type_attributes:type_name -> forge.InstanceTypeAttributes
+	769,  // 879: forge.CreateInstanceTypeResponse.instance_type:type_name -> forge.InstanceType
+	769,  // 880: forge.FindInstanceTypesByIdsResponse.instance_types:type_name -> forge.InstanceType
+	769,  // 881: forge.UpdateInstanceTypeResponse.instance_type:type_name -> forge.InstanceType
+	347,  // 882: forge.UpdateInstanceTypeRequest.metadata:type_name -> forge.Metadata
+	768,  // 883: forge.UpdateInstanceTypeRequest.instance_type_attributes:type_name -> forge.InstanceTypeAttributes
+	1316, // 884: forge.RedfishBrowseResponse.headers:type_name -> forge.RedfishBrowseResponse.HeadersEntry
+	789,  // 885: forge.RedfishListActionsResponse.actions:type_name -> forge.RedfishAction
+	1328, // 886: forge.RedfishAction.approver_dates:type_name -> google.protobuf.Timestamp
+	1328, // 887: forge.RedfishAction.applied_at:type_name -> google.protobuf.Timestamp
+	790,  // 888: forge.RedfishAction.results:type_name -> forge.OptionalRedfishActionResult
+	791,  // 889: forge.OptionalRedfishActionResult.result:type_name -> forge.RedfishActionResult
+	1317, // 890: forge.RedfishActionResult.headers:type_name -> forge.RedfishActionResult.HeadersEntry
+	1328, // 891: forge.RedfishActionResult.completed_at:type_name -> google.protobuf.Timestamp
+	1318, // 892: forge.UfmBrowseResponse.headers:type_name -> forge.UfmBrowseResponse.HeadersEntry
+	817,  // 893: forge.NetworkSecurityGroupAttributes.rules:type_name -> forge.NetworkSecurityGroupRuleAttributes
+	347,  // 894: forge.NetworkSecurityGroup.metadata:type_name -> forge.Metadata
+	800,  // 895: forge.NetworkSecurityGroup.attributes:type_name -> forge.NetworkSecurityGroupAttributes
+	347,  // 896: forge.CreateNetworkSecurityGroupRequest.metadata:type_name -> forge.Metadata
+	800,  // 897: forge.CreateNetworkSecurityGroupRequest.network_security_group_attributes:type_name -> forge.NetworkSecurityGroupAttributes
+	801,  // 898: forge.CreateNetworkSecurityGroupResponse.network_security_group:type_name -> forge.NetworkSecurityGroup
+	801,  // 899: forge.FindNetworkSecurityGroupsByIdsResponse.network_security_groups:type_name -> forge.NetworkSecurityGroup
+	801,  // 900: forge.UpdateNetworkSecurityGroupResponse.network_security_group:type_name -> forge.NetworkSecurityGroup
+	347,  // 901: forge.UpdateNetworkSecurityGroupRequest.metadata:type_name -> forge.Metadata
+	800,  // 902: forge.UpdateNetworkSecurityGroupRequest.network_security_group_attributes:type_name -> forge.NetworkSecurityGroupAttributes
+	68,   // 903: forge.NetworkSecurityGroupStatus.source:type_name -> forge.NetworkSecurityGroupSource
+	69,   // 904: forge.NetworkSecurityGroupPropagationObjectStatus.status:type_name -> forge.NetworkSecurityGroupPropagationStatus
+	813,  // 905: forge.GetNetworkSecurityGroupPropagationStatusResponse.vpcs:type_name -> forge.NetworkSecurityGroupPropagationObjectStatus
+	813,  // 906: forge.GetNetworkSecurityGroupPropagationStatusResponse.instances:type_name -> forge.NetworkSecurityGroupPropagationObjectStatus
+	815,  // 907: forge.GetNetworkSecurityGroupPropagationStatusRequest.network_security_group_ids:type_name -> forge.NetworkSecurityGroupIdList
+	70,   // 908: forge.NetworkSecurityGroupRuleAttributes.direction:type_name -> forge.NetworkSecurityGroupRuleDirection
+	71,   // 909: forge.NetworkSecurityGroupRuleAttributes.protocol:type_name -> forge.NetworkSecurityGroupRuleProtocol
+	72,   // 910: forge.NetworkSecurityGroupRuleAttributes.action:type_name -> forge.NetworkSecurityGroupRuleAction
+	817,  // 911: forge.ResolvedNetworkSecurityGroupRule.rule:type_name -> forge.NetworkSecurityGroupRuleAttributes
+	820,  // 912: forge.GetNetworkSecurityGroupAttachmentsResponse.attachments:type_name -> forge.NetworkSecurityGroupAttachments
+	824,  // 913: forge.GetDesiredFirmwareVersionsResponse.entries:type_name -> forge.DesiredFirmwareVersionEntry
+	1319, // 914: forge.DesiredFirmwareVersionEntry.component_versions:type_name -> forge.DesiredFirmwareVersionEntry.ComponentVersionsEntry
+	825,  // 915: forge.SkuComponents.chassis:type_name -> forge.SkuComponentChassis
+	826,  // 916: forge.SkuComponents.cpus:type_name -> forge.SkuComponentCpu
+	827,  // 917: forge.SkuComponents.gpus:type_name -> forge.SkuComponentGpu
+	828,  // 918: forge.SkuComponents.ethernet_devices:type_name -> forge.SkuComponentEthernetDevices
+	829,  // 919: forge.SkuComponents.infiniband_devices:type_name -> forge.SkuComponentInfinibandDevices
+	830,  // 920: forge.SkuComponents.storage:type_name -> forge.SkuComponentStorage
+	832,  // 921: forge.SkuComponents.memory:type_name -> forge.SkuComponentMemory
+	833,  // 922: forge.SkuComponents.tpm:type_name -> forge.SkuComponentTpm
+	1328, // 923: forge.Sku.created:type_name -> google.protobuf.Timestamp
+	834,  // 924: forge.Sku.components:type_name -> forge.SkuComponents
+	1327, // 925: forge.Sku.associated_machine_ids:type_name -> common.MachineId
+	1328, // 926: forge.Sku.updated:type_name -> google.protobuf.Timestamp
+	1327, // 927: forge.SkuMachinePair.machine_id:type_name -> common.MachineId
+	1327, // 928: forge.RemoveSkuRequest.machine_id:type_name -> common.MachineId
+	835,  // 929: forge.SkuList.skus:type_name -> forge.Sku
+	1328, // 930: forge.SkuStatus.verify_request_time:type_name -> google.protobuf.Timestamp
+	1328, // 931: forge.SkuStatus.last_match_attempt:type_name -> google.protobuf.Timestamp
+	1328, // 932: forge.SkuStatus.last_generate_attempt:type_name -> google.protobuf.Timestamp
+	1362, // 933: forge.DpaInterface.id:type_name -> common.DpaInterfaceId
+	1327, // 934: forge.DpaInterface.machine_id:type_name -> common.MachineId
+	1328, // 935: forge.DpaInterface.created:type_name -> google.protobuf.Timestamp
+	1328, // 936: forge.DpaInterface.updated:type_name -> google.protobuf.Timestamp
+	1328, // 937: forge.DpaInterface.deleted:type_name -> google.protobuf.Timestamp
+	302,  // 938: forge.DpaInterface.history:type_name -> forge.StateHistoryRecord
+	1328, // 939: forge.DpaInterface.last_hb_time:type_name -> google.protobuf.Timestamp
+	73,   // 940: forge.DpaInterface.interface_type:type_name -> forge.DpaInterfaceType
+	1327, // 941: forge.DpaInterfaceCreationRequest.machine_id:type_name -> common.MachineId
+	73,   // 942: forge.DpaInterfaceCreationRequest.interface_type:type_name -> forge.DpaInterfaceType
+	1362, // 943: forge.DpaInterfaceIdList.ids:type_name -> common.DpaInterfaceId
+	1362, // 944: forge.DpaInterfacesByIdsRequest.ids:type_name -> common.DpaInterfaceId
+	843,  // 945: forge.DpaInterfaceList.interfaces:type_name -> forge.DpaInterface
+	1362, // 946: forge.DpaNetworkObservationSetRequest.id:type_name -> common.DpaInterfaceId
+	1362, // 947: forge.DpaInterfaceDeletionRequest.id:type_name -> common.DpaInterfaceId
+	1327, // 948: forge.PowerOptionRequest.machine_id:type_name -> common.MachineId
+	1327, // 949: forge.PowerOptionUpdateRequest.machine_id:type_name -> common.MachineId
+	74,   // 950: forge.PowerOptionUpdateRequest.power_state:type_name -> forge.PowerState
+	74,   // 951: forge.PowerOptions.desired_state:type_name -> forge.PowerState
+	1328, // 952: forge.PowerOptions.desired_state_updated_at:type_name -> google.protobuf.Timestamp
+	74,   // 953: forge.PowerOptions.actual_state:type_name -> forge.PowerState
+	1328, // 954: forge.PowerOptions.actual_state_updated_at:type_name -> google.protobuf.Timestamp
+	1327, // 955: forge.PowerOptions.host_id:type_name -> common.MachineId
+	1328, // 956: forge.PowerOptions.next_power_state_fetch_at:type_name -> google.protobuf.Timestamp
+	1328, // 957: forge.PowerOptions.tried_triggering_on_at:type_name -> google.protobuf.Timestamp
+	1328, // 958: forge.PowerOptions.wait_until_time_before_performing_next_power_action:type_name -> google.protobuf.Timestamp
+	854,  // 959: forge.PowerOptionResponse.response:type_name -> forge.PowerOptions
+	1363, // 960: forge.ComputeAllocation.id:type_name -> common.ComputeAllocationId
+	856,  // 961: forge.ComputeAllocation.attributes:type_name -> forge.ComputeAllocationAttributes
+	347,  // 962: forge.ComputeAllocation.metadata:type_name -> forge.Metadata
+	1363, // 963: forge.CreateComputeAllocationRequest.id:type_name -> common.ComputeAllocationId
+	347,  // 964: forge.CreateComputeAllocationRequest.metadata:type_name -> forge.Metadata
+	856,  // 965: forge.CreateComputeAllocationRequest.attributes:type_name -> forge.ComputeAllocationAttributes
+	857,  // 966: forge.CreateComputeAllocationResponse.allocation:type_name -> forge.ComputeAllocation
+	1363, // 967: forge.FindComputeAllocationIdsResponse.ids:type_name -> common.ComputeAllocationId
+	1363, // 968: forge.FindComputeAllocationsByIdsRequest.ids:type_name -> common.ComputeAllocationId
+	857,  // 969: forge.FindComputeAllocationsByIdsResponse.allocations:type_name -> forge.ComputeAllocation
+	857,  // 970: forge.UpdateComputeAllocationResponse.allocation:type_name -> forge.ComputeAllocation
+	1363, // 971: forge.UpdateComputeAllocationRequest.id:type_name -> common.ComputeAllocationId
+	347,  // 972: forge.UpdateComputeAllocationRequest.metadata:type_name -> forge.Metadata
+	856,  // 973: forge.UpdateComputeAllocationRequest.attributes:type_name -> forge.ComputeAllocationAttributes
+	1363, // 974: forge.DeleteComputeAllocationRequest.id:type_name -> common.ComputeAllocationId
+	875,  // 975: forge.GetRackResponse.rack:type_name -> forge.Rack
+	875,  // 976: forge.RackList.racks:type_name -> forge.Rack
+	346,  // 977: forge.RackSearchFilter.label:type_name -> forge.Label
+	17,   // 978: forge.RackSearchFilter.deleted:type_name -> forge.DeletedFilter
+	1340, // 979: forge.RackIdList.rack_ids:type_name -> common.RackId
+	1340, // 980: forge.RacksByIdsRequest.rack_ids:type_name -> common.RackId
+	1340, // 981: forge.Rack.id:type_name -> common.RackId
+	1328, // 982: forge.Rack.created:type_name -> google.protobuf.Timestamp
+	1328, // 983: forge.Rack.updated:type_name -> google.protobuf.Timestamp
+	1328, // 984: forge.Rack.deleted:type_name -> google.protobuf.Timestamp
+	347,  // 985: forge.Rack.metadata:type_name -> forge.Metadata
+	876,  // 986: forge.Rack.config:type_name -> forge.RackConfig
+	877,  // 987: forge.Rack.status:type_name -> forge.RackStatus
+	1343, // 988: forge.Rack.rack_group_id:type_name -> common.RackGroupId
+	1338, // 989: forge.RackStatus.health:type_name -> health.HealthReport
+	448,  // 990: forge.RackStatus.health_sources:type_name -> forge.HealthSourceOrigin
+	145,  // 991: forge.RackStatus.lifecycle:type_name -> forge.LifecycleStatus
+	1340, // 992: forge.RackStateHistoriesRequest.rack_ids:type_name -> common.RackId
+	1340, // 993: forge.RackHealthHistoriesRequest.rack_ids:type_name -> common.RackId
+	1328, // 994: forge.RackHealthHistoriesRequest.start_time:type_name -> google.protobuf.Timestamp
+	1328, // 995: forge.RackHealthHistoriesRequest.end_time:type_name -> google.protobuf.Timestamp
+	1340, // 996: forge.AdminForceDeleteRackRequest.rack_id:type_name -> common.RackId
+	883,  // 997: forge.RackCapabilitiesSet.compute:type_name -> forge.RackCapabilityCompute
+	884,  // 998: forge.RackCapabilitiesSet.switch:type_name -> forge.RackCapabilitySwitch
+	885,  // 999: forge.RackCapabilitiesSet.power_shelf:type_name -> forge.RackCapabilityPowerShelf
+	1364, // 1000: forge.RackProfile.rack_hardware_type:type_name -> common.RackHardwareType
+	75,   // 1001: forge.RackProfile.rack_hardware_topology:type_name -> forge.RackHardwareTopology
+	77,   // 1002: forge.RackProfile.rack_hardware_class:type_name -> forge.RackHardwareClass
+	886,  // 1003: forge.RackProfile.capabilities:type_name -> forge.RackCapabilitiesSet
+	76,   // 1004: forge.RackProfile.product_family:type_name -> forge.RackProductFamily
+	1340, // 1005: forge.GetRackProfileRequest.rack_id:type_name -> common.RackId
+	1340, // 1006: forge.GetRackProfileResponse.rack_id:type_name -> common.RackId
+	1344, // 1007: forge.GetRackProfileResponse.rack_profile_id:type_name -> common.RackProfileId
+	887,  // 1008: forge.GetRackProfileResponse.profile:type_name -> forge.RackProfile
+	1344, // 1009: forge.ConfiguredRackProfile.rack_profile_id:type_name -> common.RackProfileId
+	887,  // 1010: forge.ConfiguredRackProfile.profile:type_name -> forge.RackProfile
+	890,  // 1011: forge.ListRackProfilesResponse.rack_profiles:type_name -> forge.ConfiguredRackProfile
+	78,   // 1012: forge.RackManagerForgeRequest.cmd:type_name -> forge.RackManagerForgeCmd
+	1341, // 1013: forge.MachineNVLinkInfo.domain_uuid:type_name -> common.NVLinkDomainId
+	907,  // 1014: forge.MachineNVLinkInfo.gpus:type_name -> forge.NVLinkGpu
+	1327, // 1015: forge.UpdateMachineNvLinkInfoRequest.machine_id:type_name -> common.MachineId
+	894,  // 1016: forge.UpdateMachineNvLinkInfoRequest.nvlink_info:type_name -> forge.MachineNVLinkInfo
+	897,  // 1017: forge.MachineSpxStatusObservation.attachment_status:type_name -> forge.MachineSpxAttachmentStatusObservation
+	1328, // 1018: forge.MachineSpxStatusObservation.observed_at:type_name -> google.protobuf.Timestamp
+	1353, // 1019: forge.MachineSpxAttachmentStatusObservation.partition_id:type_name -> common.SpxPartitionId
+	23,   // 1020: forge.MachineSpxAttachmentStatusObservation.attachment_type:type_name -> forge.SpxAttachmentType
+	1328, // 1021: forge.MachineSpxAttachmentStatusObservation.observed_at:type_name -> google.protobuf.Timestamp
+	902,  // 1022: forge.AstraConfig.astra_attachments:type_name -> forge.AstraAttachment
+	899,  // 1023: forge.AstraConfig.multiplane_interfaces:type_name -> forge.AstraMultiplaneInterface
+	23,   // 1024: forge.AstraAttachment.attachment_type:type_name -> forge.SpxAttachmentType
+	900,  // 1025: forge.AstraAttachment.attachment_vf:type_name -> forge.AstraAttachmentVf
+	901,  // 1026: forge.AstraAttachment.attachment_ovs:type_name -> forge.AstraAttachmentOvs
+	905,  // 1027: forge.AstraConfigStatus.astra_attachments_status:type_name -> forge.AstraAttachmentStatus
+	904,  // 1028: forge.AstraConfigStatus.multiplane_interfaces_status:type_name -> forge.AstraMultiplaneInterfaceStatus
+	1328, // 1029: forge.AstraMultiplaneInterfaceStatus.observed_at:type_name -> google.protobuf.Timestamp
+	23,   // 1030: forge.AstraAttachmentStatus.attachment_type:type_name -> forge.SpxAttachmentType
+	906,  // 1031: forge.AstraAttachmentStatus.status:type_name -> forge.AstraStatus
+	900,  // 1032: forge.AstraAttachmentStatus.attachment_vf:type_name -> forge.AstraAttachmentVf
+	901,  // 1033: forge.AstraAttachmentStatus.attachment_ovs:type_name -> forge.AstraAttachmentOvs
+	79,   // 1034: forge.AstraStatus.phase:type_name -> forge.AstraPhase
+	909,  // 1035: forge.MachineNVLinkStatusObservation.gpu_status:type_name -> forge.MachineNVLinkGpuStatusObservation
+	1365, // 1036: forge.MachineNVLinkGpuStatusObservation.partition_id:type_name -> common.NVLinkPartitionId
+	1333, // 1037: forge.MachineNVLinkGpuStatusObservation.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	1341, // 1038: forge.MachineNVLinkGpuStatusObservation.domain_id:type_name -> common.NVLinkDomainId
+	80,   // 1039: forge.NmxcBrowseRequest.operation:type_name -> forge.NmxcBrowseOperation
+	1340, // 1040: forge.NmxcBrowseRequest.rack_id:type_name -> common.RackId
+	1320, // 1041: forge.NmxcBrowseResponse.headers:type_name -> forge.NmxcBrowseResponse.HeadersEntry
+	1365, // 1042: forge.NVLinkPartition.id:type_name -> common.NVLinkPartitionId
+	1341, // 1043: forge.NVLinkPartition.domain_uuid:type_name -> common.NVLinkDomainId
+	1333, // 1044: forge.NVLinkPartition.logical_partition_id:type_name -> common.NVLinkLogicalPartitionId
+	912,  // 1045: forge.NVLinkPartitionList.partitions:type_name -> forge.NVLinkPartition
+	1326, // 1046: forge.NVLinkPartitionQuery.id:type_name -> common.UUID
+	914,  // 1047: forge.NVLinkPartitionQuery.search_config:type_name -> forge.NVLinkPartitionSearchConfig
+	1365, // 1048: forge.NVLinkPartitionsByIdsRequest.partition_ids:type_name -> common.NVLinkPartitionId
+	1365, // 1049: forge.NVLinkPartitionIdList.partition_ids:type_name -> common.NVLinkPartitionId
+	347,  // 1050: forge.NVLinkLogicalPartitionConfig.metadata:type_name -> forge.Metadata
+	15,   // 1051: forge.NVLinkLogicalPartitionStatus.state:type_name -> forge.TenantState
+	1333, // 1052: forge.NVLinkLogicalPartition.id:type_name -> common.NVLinkLogicalPartitionId
+	920,  // 1053: forge.NVLinkLogicalPartition.config:type_name -> forge.NVLinkLogicalPartitionConfig
+	921,  // 1054: forge.NVLinkLogicalPartition.status:type_name -> forge.NVLinkLogicalPartitionStatus
+	1328, // 1055: forge.NVLinkLogicalPartition.created:type_name -> google.protobuf.Timestamp
+	922,  // 1056: forge.NVLinkLogicalPartitionList.partitions:type_name -> forge.NVLinkLogicalPartition
+	920,  // 1057: forge.NVLinkLogicalPartitionCreationRequest.config:type_name -> forge.NVLinkLogicalPartitionConfig
+	1333, // 1058: forge.NVLinkLogicalPartitionCreationRequest.id:type_name -> common.NVLinkLogicalPartitionId
+	1333, // 1059: forge.NVLinkLogicalPartitionDeletionRequest.id:type_name -> common.NVLinkLogicalPartitionId
+	1333, // 1060: forge.NVLinkLogicalPartitionsByIdsRequest.partition_ids:type_name -> common.NVLinkLogicalPartitionId
+	1333, // 1061: forge.NVLinkLogicalPartitionIdList.partition_ids:type_name -> common.NVLinkLogicalPartitionId
+	1333, // 1062: forge.NVLinkLogicalPartitionUpdateRequest.id:type_name -> common.NVLinkLogicalPartitionId
+	920,  // 1063: forge.NVLinkLogicalPartitionUpdateRequest.config:type_name -> forge.NVLinkLogicalPartitionConfig
+	475,  // 1064: forge.CreateBmcUserRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 1065: forge.DeleteBmcUserRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 1066: forge.SetBmcRootPasswordRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	475,  // 1067: forge.ProbeBmcVendorRequest.bmc_endpoint_request:type_name -> forge.BmcEndpointRequest
+	1327, // 1068: forge.SetFirmwareUpdateTimeWindowRequest.machine_ids:type_name -> common.MachineId
+	1328, // 1069: forge.SetFirmwareUpdateTimeWindowRequest.start_timestamp:type_name -> google.protobuf.Timestamp
+	1328, // 1070: forge.SetFirmwareUpdateTimeWindowRequest.end_timestamp:type_name -> google.protobuf.Timestamp
+	945,  // 1071: forge.UpsertHostFirmwareConfigRequest.components:type_name -> forge.UpsertHostFirmwareComponentConfig
+	81,   // 1072: forge.UpsertHostFirmwareConfigRequest.ordering:type_name -> forge.HostFirmwareComponentType
+	944,  // 1073: forge.UpsertHostFirmwareConfigRequest.component_ordering:type_name -> forge.HostFirmwareComponentRef
+	81,   // 1074: forge.HostFirmwareComponentRef.type:type_name -> forge.HostFirmwareComponentType
+	81,   // 1075: forge.UpsertHostFirmwareComponentConfig.type:type_name -> forge.HostFirmwareComponentType
+	947,  // 1076: forge.UpsertHostFirmwareComponentConfig.firmware:type_name -> forge.HostFirmwareVersionConfig
+	81,   // 1077: forge.HostFirmwareComponentConfigResponse.type:type_name -> forge.HostFirmwareComponentType
+	947,  // 1078: forge.HostFirmwareComponentConfigResponse.firmware:type_name -> forge.HostFirmwareVersionConfig
+	949,  // 1079: forge.HostFirmwareVersionConfig.artifacts:type_name -> forge.HostFirmwareArtifact
+	948,  // 1080: forge.HostFirmwareVersionConfig.upgrade_script:type_name -> forge.HostFirmwareUpgradeScript
+	946,  // 1081: forge.HostFirmwareConfigResponse.components:type_name -> forge.HostFirmwareComponentConfigResponse
+	81,   // 1082: forge.HostFirmwareConfigResponse.ordering:type_name -> forge.HostFirmwareComponentType
+	1328, // 1083: forge.HostFirmwareConfigResponse.created_at:type_name -> google.protobuf.Timestamp
+	1328, // 1084: forge.HostFirmwareConfigResponse.updated_at:type_name -> google.protobuf.Timestamp
+	944,  // 1085: forge.HostFirmwareConfigResponse.component_ordering:type_name -> forge.HostFirmwareComponentRef
+	953,  // 1086: forge.ListHostFirmwareResponse.available:type_name -> forge.AvailableHostFirmware
+	82,   // 1087: forge.TrimTableRequest.target:type_name -> forge.TrimTableTarget
+	956,  // 1088: forge.NvlinkNmxcEndpointList.entries:type_name -> forge.NvlinkNmxcEndpoint
+	347,  // 1089: forge.CreateRemediationRequest.metadata:type_name -> forge.Metadata
+	1366, // 1090: forge.CreateRemediationResponse.remediation_id:type_name -> common.RemediationId
+	1366, // 1091: forge.RemediationIdList.remediation_ids:type_name -> common.RemediationId
+	963,  // 1092: forge.RemediationList.remediations:type_name -> forge.Remediation
+	1366, // 1093: forge.Remediation.id:type_name -> common.RemediationId
+	347,  // 1094: forge.Remediation.metadata:type_name -> forge.Metadata
+	1328, // 1095: forge.Remediation.creation_time:type_name -> google.protobuf.Timestamp
+	1366, // 1096: forge.ApproveRemediationRequest.remediation_id:type_name -> common.RemediationId
+	1366, // 1097: forge.RevokeRemediationRequest.remediation_id:type_name -> common.RemediationId
+	1366, // 1098: forge.EnableRemediationRequest.remediation_id:type_name -> common.RemediationId
+	1366, // 1099: forge.DisableRemediationRequest.remediation_id:type_name -> common.RemediationId
+	1366, // 1100: forge.FindAppliedRemediationIdsRequest.remediation_id:type_name -> common.RemediationId
+	1327, // 1101: forge.FindAppliedRemediationIdsRequest.dpu_machine_id:type_name -> common.MachineId
+	1366, // 1102: forge.AppliedRemediationIdList.remediation_ids:type_name -> common.RemediationId
+	1327, // 1103: forge.AppliedRemediationIdList.dpu_machine_ids:type_name -> common.MachineId
+	1366, // 1104: forge.FindAppliedRemediationsRequest.remediation_id:type_name -> common.RemediationId
+	1327, // 1105: forge.FindAppliedRemediationsRequest.dpu_machine_id:type_name -> common.MachineId
+	1366, // 1106: forge.AppliedRemediation.remediation_id:type_name -> common.RemediationId
+	1327, // 1107: forge.AppliedRemediation.dpu_machine_id:type_name -> common.MachineId
+	1328, // 1108: forge.AppliedRemediation.applied_time:type_name -> google.protobuf.Timestamp
+	347,  // 1109: forge.AppliedRemediation.metadata:type_name -> forge.Metadata
+	971,  // 1110: forge.AppliedRemediationList.applied_remediations:type_name -> forge.AppliedRemediation
+	1327, // 1111: forge.GetNextRemediationForMachineRequest.dpu_machine_id:type_name -> common.MachineId
+	1366, // 1112: forge.GetNextRemediationForMachineResponse.remediation_id:type_name -> common.RemediationId
+	1366, // 1113: forge.RemediationAppliedRequest.remediation_id:type_name -> common.RemediationId
+	1327, // 1114: forge.RemediationAppliedRequest.dpu_machine_id:type_name -> common.MachineId
+	976,  // 1115: forge.RemediationAppliedRequest.status:type_name -> forge.RemediationApplicationStatus
+	347,  // 1116: forge.RemediationApplicationStatus.metadata:type_name -> forge.Metadata
+	1327, // 1117: forge.SetPrimaryDpuRequest.host_machine_id:type_name -> common.MachineId
+	1327, // 1118: forge.SetPrimaryDpuRequest.dpu_machine_id:type_name -> common.MachineId
+	1327, // 1119: forge.SetPrimaryInterfaceRequest.host_machine_id:type_name -> common.MachineId
+	1354, // 1120: forge.SetPrimaryInterfaceRequest.interface_id:type_name -> common.MachineInterfaceId
+	979,  // 1121: forge.DpuExtensionServiceCredential.username_password:type_name -> forge.UsernamePassword
+	1002, // 1122: forge.DpuExtensionServiceVersionInfo.observability:type_name -> forge.DpuExtensionServiceObservability
+	84,   // 1123: forge.DpuExtensionService.service_type:type_name -> forge.DpuExtensionServiceType
+	982,  // 1124: forge.DpuExtensionService.latest_version_info:type_name -> forge.DpuExtensionServiceVersionInfo
+	145,  // 1125: forge.DpuExtensionService.lifecycle_status:type_name -> forge.LifecycleStatus
+	83,   // 1126: forge.DpuExtensionService.dpu_target:type_name -> forge.DpuExtensionServiceDpuTarget
+	984,  // 1127: forge.DpuExtensionService.service_vpc_interfaces:type_name -> forge.ServiceVpcInterfaceRequirement
+	85,   // 1128: forge.DpuExtensionService.deployment_type:type_name -> forge.DpuExtensionServiceDeploymentType
+	87,   // 1129: forge.ServiceVpcInterfaceRequirement.address_family:type_name -> forge.ServiceVpcAddressFamily
+	84,   // 1130: forge.CreateDpuExtensionServiceRequest.service_type:type_name -> forge.DpuExtensionServiceType
+	981,  // 1131: forge.CreateDpuExtensionServiceRequest.credential:type_name -> forge.DpuExtensionServiceCredential
+	1002, // 1132: forge.CreateDpuExtensionServiceRequest.observability:type_name -> forge.DpuExtensionServiceObservability
+	83,   // 1133: forge.CreateDpuExtensionServiceRequest.dpu_target:type_name -> forge.DpuExtensionServiceDpuTarget
+	984,  // 1134: forge.CreateDpuExtensionServiceRequest.service_vpc_interfaces:type_name -> forge.ServiceVpcInterfaceRequirement
+	85,   // 1135: forge.CreateDpuExtensionServiceRequest.deployment_type:type_name -> forge.DpuExtensionServiceDeploymentType
+	984,  // 1136: forge.ServiceVpcInterfaceRequirements.interfaces:type_name -> forge.ServiceVpcInterfaceRequirement
+	981,  // 1137: forge.UpdateDpuExtensionServiceRequest.credential:type_name -> forge.DpuExtensionServiceCredential
+	1002, // 1138: forge.UpdateDpuExtensionServiceRequest.observability:type_name -> forge.DpuExtensionServiceObservability
+	986,  // 1139: forge.UpdateDpuExtensionServiceRequest.service_vpc_interfaces:type_name -> forge.ServiceVpcInterfaceRequirements
+	84,   // 1140: forge.DpuExtensionServiceSearchFilter.service_type:type_name -> forge.DpuExtensionServiceType
+	983,  // 1141: forge.DpuExtensionServiceList.services:type_name -> forge.DpuExtensionService
+	982,  // 1142: forge.DpuExtensionServiceVersionInfoList.version_infos:type_name -> forge.DpuExtensionServiceVersionInfo
+	998,  // 1143: forge.FindInstancesByDpuExtensionServiceResponse.instances:type_name -> forge.InstanceDpuExtensionServiceInfo
+	1326, // 1144: forge.InstanceDpuExtensionServiceInfo.attachment_id:type_name -> common.UUID
+	1330, // 1145: forge.InstanceDpuExtensionServiceInfo.service_vpc_ids:type_name -> common.VpcId
+	999,  // 1146: forge.DpuExtensionServiceObservabilityConfig.prometheus:type_name -> forge.DpuExtensionServiceObservabilityConfigPrometheus
+	1000, // 1147: forge.DpuExtensionServiceObservabilityConfig.logging:type_name -> forge.DpuExtensionServiceObservabilityConfigLogging
+	1001, // 1148: forge.DpuExtensionServiceObservability.configs:type_name -> forge.DpuExtensionServiceObservabilityConfig
+	1326, // 1149: forge.ScoutStreamApiBoundMessage.flow_uuid:type_name -> common.UUID
+	1005, // 1150: forge.ScoutStreamApiBoundMessage.init:type_name -> forge.ScoutStreamInitRequest
+	1367, // 1151: forge.ScoutStreamApiBoundMessage.mlx_device_lockdown_response:type_name -> mlx_device.MlxDeviceLockdownResponse
+	1368, // 1152: forge.ScoutStreamApiBoundMessage.mlx_device_profile_sync_response:type_name -> mlx_device.MlxDeviceProfileSyncResponse
+	1369, // 1153: forge.ScoutStreamApiBoundMessage.mlx_device_profile_compare_response:type_name -> mlx_device.MlxDeviceProfileCompareResponse
+	1370, // 1154: forge.ScoutStreamApiBoundMessage.mlx_device_info_device_response:type_name -> mlx_device.MlxDeviceInfoDeviceResponse
+	1371, // 1155: forge.ScoutStreamApiBoundMessage.mlx_device_info_report_response:type_name -> mlx_device.MlxDeviceInfoReportResponse
+	1372, // 1156: forge.ScoutStreamApiBoundMessage.mlx_device_registry_list_response:type_name -> mlx_device.MlxDeviceRegistryListResponse
+	1373, // 1157: forge.ScoutStreamApiBoundMessage.mlx_device_registry_show_response:type_name -> mlx_device.MlxDeviceRegistryShowResponse
+	1374, // 1158: forge.ScoutStreamApiBoundMessage.mlx_device_config_query_response:type_name -> mlx_device.MlxDeviceConfigQueryResponse
+	1375, // 1159: forge.ScoutStreamApiBoundMessage.mlx_device_config_set_response:type_name -> mlx_device.MlxDeviceConfigSetResponse
+	1376, // 1160: forge.ScoutStreamApiBoundMessage.mlx_device_config_sync_response:type_name -> mlx_device.MlxDeviceConfigSyncResponse
+	1377, // 1161: forge.ScoutStreamApiBoundMessage.mlx_device_config_compare_response:type_name -> mlx_device.MlxDeviceConfigCompareResponse
+	1013, // 1162: forge.ScoutStreamApiBoundMessage.scout_stream_agent_ping_response:type_name -> forge.ScoutStreamAgentPingResponse
+	1326, // 1163: forge.ScoutStreamScoutBoundMessage.flow_uuid:type_name -> common.UUID
+	1378, // 1164: forge.ScoutStreamScoutBoundMessage.mlx_device_lockdown_lock_request:type_name -> mlx_device.MlxDeviceLockdownLockRequest
+	1379, // 1165: forge.ScoutStreamScoutBoundMessage.mlx_device_lockdown_unlock_request:type_name -> mlx_device.MlxDeviceLockdownUnlockRequest
+	1380, // 1166: forge.ScoutStreamScoutBoundMessage.mlx_device_lockdown_status_request:type_name -> mlx_device.MlxDeviceLockdownStatusRequest
+	1381, // 1167: forge.ScoutStreamScoutBoundMessage.mlx_device_profile_sync_request:type_name -> mlx_device.MlxDeviceProfileSyncRequest
+	1382, // 1168: forge.ScoutStreamScoutBoundMessage.mlx_device_profile_compare_request:type_name -> mlx_device.MlxDeviceProfileCompareRequest
+	1383, // 1169: forge.ScoutStreamScoutBoundMessage.mlx_device_info_device_request:type_name -> mlx_device.MlxDeviceInfoDeviceRequest
+	1384, // 1170: forge.ScoutStreamScoutBoundMessage.mlx_device_info_report_request:type_name -> mlx_device.MlxDeviceInfoReportRequest
+	1385, // 1171: forge.ScoutStreamScoutBoundMessage.mlx_device_registry_list_request:type_name -> mlx_device.MlxDeviceRegistryListRequest
+	1386, // 1172: forge.ScoutStreamScoutBoundMessage.mlx_device_registry_show_request:type_name -> mlx_device.MlxDeviceRegistryShowRequest
+	1387, // 1173: forge.ScoutStreamScoutBoundMessage.mlx_device_config_query_request:type_name -> mlx_device.MlxDeviceConfigQueryRequest
+	1388, // 1174: forge.ScoutStreamScoutBoundMessage.mlx_device_config_set_request:type_name -> mlx_device.MlxDeviceConfigSetRequest
+	1389, // 1175: forge.ScoutStreamScoutBoundMessage.mlx_device_config_sync_request:type_name -> mlx_device.MlxDeviceConfigSyncRequest
+	1390, // 1176: forge.ScoutStreamScoutBoundMessage.mlx_device_config_compare_request:type_name -> mlx_device.MlxDeviceConfigCompareRequest
+	1012, // 1177: forge.ScoutStreamScoutBoundMessage.scout_stream_agent_ping_request:type_name -> forge.ScoutStreamAgentPingRequest
+	1327, // 1178: forge.ScoutStreamInitRequest.machine_id:type_name -> common.MachineId
+	1014, // 1179: forge.ScoutStreamShowConnectionsResponse.scout_stream_connections:type_name -> forge.ScoutStreamConnectionInfo
+	1327, // 1180: forge.ScoutStreamDisconnectRequest.machine_id:type_name -> common.MachineId
+	1327, // 1181: forge.ScoutStreamDisconnectResponse.machine_id:type_name -> common.MachineId
+	1327, // 1182: forge.ScoutStreamAdminPingRequest.machine_id:type_name -> common.MachineId
+	1015, // 1183: forge.ScoutStreamAgentPingResponse.error:type_name -> forge.ScoutStreamError
+	1327, // 1184: forge.ScoutStreamConnectionInfo.machine_id:type_name -> common.MachineId
+	89,   // 1185: forge.ScoutStreamError.status:type_name -> forge.ScoutStreamErrorStatus
+	1331, // 1186: forge.RoutingProfile.route_target_imports:type_name -> common.RouteTarget
+	1331, // 1187: forge.RoutingProfile.route_targets_on_exports:type_name -> common.RouteTarget
+	1016, // 1188: forge.RoutingProfile.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntry
+	1016, // 1189: forge.RoutingProfile.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntry
+	224,  // 1190: forge.RoutingProfile.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTarget
+	1345, // 1191: forge.DomainLegacy.id:type_name -> common.DomainId
+	1328, // 1192: forge.DomainLegacy.created:type_name -> google.protobuf.Timestamp
+	1328, // 1193: forge.DomainLegacy.updated:type_name -> google.protobuf.Timestamp
+	1328, // 1194: forge.DomainLegacy.deleted:type_name -> google.protobuf.Timestamp
+	1018, // 1195: forge.DomainListLegacy.domains:type_name -> forge.DomainLegacy
+	1345, // 1196: forge.DomainDeletionLegacy.id:type_name -> common.DomainId
+	1345, // 1197: forge.DomainSearchQueryLegacy.id:type_name -> common.DomainId
+	1391, // 1198: forge.PxeDomain.new_domain:type_name -> dns.Domain
+	1018, // 1199: forge.PxeDomain.legacy_domain:type_name -> forge.DomainLegacy
+	1327, // 1200: forge.MachinePositionQuery.machine_ids:type_name -> common.MachineId
+	1026, // 1201: forge.MachinePositionInfoList.machine_position_info:type_name -> forge.MachinePositionInfo
+	1327, // 1202: forge.MachinePositionInfo.machine_id:type_name -> common.MachineId
+	1342, // 1203: forge.MachinePositionInfo.switch_id:type_name -> common.SwitchId
+	1339, // 1204: forge.MachinePositionInfo.power_shelf_id:type_name -> common.PowerShelfId
+	1327, // 1205: forge.ModifyDPFStateRequest.machine_id:type_name -> common.MachineId
+	1321, // 1206: forge.DPFStateResponse.dpf_states:type_name -> forge.DPFStateResponse.DPFState
+	1327, // 1207: forge.GetDPFStateRequest.machine_ids:type_name -> common.MachineId
+	1327, // 1208: forge.GetDPFHostSnapshotRequest.host_machine_id:type_name -> common.MachineId
+	1033, // 1209: forge.DPFServiceVersionsResponse.services:type_name -> forge.DPFServiceVersion
+	1392, // 1210: forge.ReleaseDPUServiceSyncHoldRequest.machine_ids:type_name -> common.MachineIdList
+	349,  // 1211: forge.ReleaseDPUServiceSyncHoldRequest.instance_ids:type_name -> forge.InstanceIdList
+	1327, // 1212: forge.DPUServiceSyncReleaseResult.machine_id:type_name -> common.MachineId
+	90,   // 1213: forge.DPUServiceSyncReleaseResult.status:type_name -> forge.DPUServiceSyncReleaseStatus
+	1036, // 1214: forge.ReleaseDPUServiceSyncHoldResponse.results:type_name -> forge.DPUServiceSyncReleaseResult
+	1327, // 1215: forge.FindPendingDPUServiceSyncsByIdsRequest.machine_ids:type_name -> common.MachineId
+	1327, // 1216: forge.ListDPUServiceSyncHistoryRequest.machine_id:type_name -> common.MachineId
+	1327, // 1217: forge.PendingDPUServiceSync.machine_id:type_name -> common.MachineId
+	1328, // 1218: forge.PendingDPUServiceSync.requested_at:type_name -> google.protobuf.Timestamp
+	1348, // 1219: forge.PendingDPUServiceSync.instance_id:type_name -> common.InstanceId
+	1328, // 1220: forge.PendingDPUServiceSync.completed_at:type_name -> google.protobuf.Timestamp
+	57,   // 1221: forge.PendingDPUServiceSync.completed_by:type_name -> forge.UpdateInitiator
+	1041, // 1222: forge.ListPendingDPUServiceSyncsResponse.pending:type_name -> forge.PendingDPUServiceSync
+	91,   // 1223: forge.ComponentResult.status:type_name -> forge.ComponentManagerStatusCode
+	1342, // 1224: forge.SwitchIdList.ids:type_name -> common.SwitchId
+	1339, // 1225: forge.PowerShelfIdList.ids:type_name -> common.PowerShelfId
+	1392, // 1226: forge.GetComponentInventoryRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1227: forge.GetComponentInventoryRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1228: forge.GetComponentInventoryRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	1046, // 1229: forge.GetComponentInventoryRequest.compute_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1230: forge.GetComponentInventoryRequest.switch_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1231: forge.GetComponentInventoryRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
+	1043, // 1232: forge.ComponentInventoryEntry.result:type_name -> forge.ComponentResult
+	1393, // 1233: forge.ComponentInventoryEntry.report:type_name -> site_explorer.EndpointExplorationReport
+	1048, // 1234: forge.GetComponentInventoryResponse.entries:type_name -> forge.ComponentInventoryEntry
+	1392, // 1235: forge.GetComponentPowerDetailsRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1236: forge.GetComponentPowerDetailsRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1237: forge.GetComponentPowerDetailsRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	94,   // 1238: forge.ComponentPowerError.code:type_name -> forge.ComponentPowerErrorCode
+	92,   // 1239: forge.ComponentPowerObservation.state:type_name -> forge.ComponentPowerState
+	1051, // 1240: forge.ComponentPowerObservation.error:type_name -> forge.ComponentPowerError
+	93,   // 1241: forge.ComponentPowerObservation.source:type_name -> forge.ComponentPowerSource
+	1328, // 1242: forge.ComponentPowerObservation.observed_at:type_name -> google.protobuf.Timestamp
+	95,   // 1243: forge.ComponentPowerPolicy.status:type_name -> forge.ComponentPowerPolicyStatus
+	74,   // 1244: forge.ComponentPowerPolicy.state:type_name -> forge.PowerState
+	93,   // 1245: forge.ComponentPowerPolicy.source:type_name -> forge.ComponentPowerSource
+	1328, // 1246: forge.ComponentPowerPolicy.updated_at:type_name -> google.protobuf.Timestamp
+	96,   // 1247: forge.ComponentPowerAction.status:type_name -> forge.ComponentPowerActionStatus
+	97,   // 1248: forge.ComponentPowerAction.operation:type_name -> forge.ComponentPowerActionOperation
+	1328, // 1249: forge.ComponentPowerAction.requested_at:type_name -> google.protobuf.Timestamp
+	1054, // 1250: forge.ComponentPowerActionDetails.actions:type_name -> forge.ComponentPowerAction
+	1051, // 1251: forge.ComponentPowerActionDetails.error:type_name -> forge.ComponentPowerError
+	1052, // 1252: forge.ComponentPowerDetails.actual:type_name -> forge.ComponentPowerObservation
+	1053, // 1253: forge.ComponentPowerDetails.desired:type_name -> forge.ComponentPowerPolicy
+	1055, // 1254: forge.ComponentPowerDetails.actions:type_name -> forge.ComponentPowerActionDetails
+	1056, // 1255: forge.GetComponentPowerDetailsResponse.entries:type_name -> forge.ComponentPowerDetails
+	1392, // 1256: forge.ComponentPowerControlRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1257: forge.ComponentPowerControlRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1258: forge.ComponentPowerControlRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	1046, // 1259: forge.ComponentPowerControlRequest.compute_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1260: forge.ComponentPowerControlRequest.switch_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1261: forge.ComponentPowerControlRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
+	1394, // 1262: forge.ComponentPowerControlRequest.action:type_name -> common.SystemPowerControl
+	1241, // 1263: forge.ComponentPowerControlRequest.credential_overrides:type_name -> forge.ComponentCredentialOverrides
+	1043, // 1264: forge.ComponentPowerControlResponse.results:type_name -> forge.ComponentResult
+	1044, // 1265: forge.ComponentConfigureSwitchCertificateRequest.switch_ids:type_name -> forge.SwitchIdList
+	1043, // 1266: forge.ComponentConfigureSwitchCertificateResponse.results:type_name -> forge.ComponentResult
+	1392, // 1267: forge.ComponentResetRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1268: forge.ComponentResetRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1269: forge.ComponentResetRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	1046, // 1270: forge.ComponentResetRequest.compute_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1271: forge.ComponentResetRequest.switch_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1272: forge.ComponentResetRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
+	98,   // 1273: forge.ComponentResetRequest.action:type_name -> forge.ComponentResetAction
+	1043, // 1274: forge.ComponentResetResponse.results:type_name -> forge.ComponentResult
+	1392, // 1275: forge.GetComponentResetStatusRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1276: forge.GetComponentResetStatusRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1277: forge.GetComponentResetStatusRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	1046, // 1278: forge.GetComponentResetStatusRequest.compute_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1279: forge.GetComponentResetStatusRequest.switch_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1280: forge.GetComponentResetStatusRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
+	98,   // 1281: forge.GetComponentResetStatusRequest.action:type_name -> forge.ComponentResetAction
+	1043, // 1282: forge.ComponentResetStatus.result:type_name -> forge.ComponentResult
+	98,   // 1283: forge.ComponentResetStatus.action:type_name -> forge.ComponentResetAction
+	99,   // 1284: forge.ComponentResetStatus.state:type_name -> forge.ComponentResetState
+	1065, // 1285: forge.GetComponentResetStatusResponse.statuses:type_name -> forge.ComponentResetStatus
+	1043, // 1286: forge.FirmwareUpdateStatus.result:type_name -> forge.ComponentResult
+	100,  // 1287: forge.FirmwareUpdateStatus.state:type_name -> forge.FirmwareUpdateState
+	1328, // 1288: forge.FirmwareUpdateStatus.updated_at:type_name -> google.protobuf.Timestamp
+	1392, // 1289: forge.UpdateComputeTrayFirmwareTarget.machine_ids:type_name -> common.MachineIdList
+	103,  // 1290: forge.UpdateComputeTrayFirmwareTarget.components:type_name -> forge.ComputeTrayComponent
+	1046, // 1291: forge.UpdateComputeTrayFirmwareTarget.bmc_macs:type_name -> forge.MacAddressList
+	1044, // 1292: forge.UpdateSwitchFirmwareTarget.switch_ids:type_name -> forge.SwitchIdList
+	101,  // 1293: forge.UpdateSwitchFirmwareTarget.components:type_name -> forge.NvSwitchComponent
+	1046, // 1294: forge.UpdateSwitchFirmwareTarget.bmc_macs:type_name -> forge.MacAddressList
+	1045, // 1295: forge.UpdatePowerShelfFirmwareTarget.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	102,  // 1296: forge.UpdatePowerShelfFirmwareTarget.components:type_name -> forge.PowerShelfComponent
+	1046, // 1297: forge.UpdatePowerShelfFirmwareTarget.pmc_macs:type_name -> forge.MacAddressList
+	873,  // 1298: forge.UpdateFirmwareObjectTarget.rack_ids:type_name -> forge.RackIdList
+	1068, // 1299: forge.UpdateComponentFirmwareRequest.compute_trays:type_name -> forge.UpdateComputeTrayFirmwareTarget
+	1069, // 1300: forge.UpdateComponentFirmwareRequest.switches:type_name -> forge.UpdateSwitchFirmwareTarget
+	1070, // 1301: forge.UpdateComponentFirmwareRequest.power_shelves:type_name -> forge.UpdatePowerShelfFirmwareTarget
+	1071, // 1302: forge.UpdateComponentFirmwareRequest.racks:type_name -> forge.UpdateFirmwareObjectTarget
+	1241, // 1303: forge.UpdateComponentFirmwareRequest.credential_overrides:type_name -> forge.ComponentCredentialOverrides
+	1043, // 1304: forge.UpdateComponentFirmwareResponse.results:type_name -> forge.ComponentResult
+	1392, // 1305: forge.GetComponentFirmwareStatusRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1306: forge.GetComponentFirmwareStatusRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1307: forge.GetComponentFirmwareStatusRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	873,  // 1308: forge.GetComponentFirmwareStatusRequest.rack_ids:type_name -> forge.RackIdList
+	1046, // 1309: forge.GetComponentFirmwareStatusRequest.compute_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1310: forge.GetComponentFirmwareStatusRequest.switch_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1311: forge.GetComponentFirmwareStatusRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
+	1241, // 1312: forge.GetComponentFirmwareStatusRequest.credential_overrides:type_name -> forge.ComponentCredentialOverrides
+	1067, // 1313: forge.GetComponentFirmwareStatusResponse.statuses:type_name -> forge.FirmwareUpdateStatus
+	1392, // 1314: forge.ListComponentFirmwareVersionsRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1315: forge.ListComponentFirmwareVersionsRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1316: forge.ListComponentFirmwareVersionsRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	873,  // 1317: forge.ListComponentFirmwareVersionsRequest.rack_ids:type_name -> forge.RackIdList
+	1046, // 1318: forge.ListComponentFirmwareVersionsRequest.compute_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1319: forge.ListComponentFirmwareVersionsRequest.switch_bmc_macs:type_name -> forge.MacAddressList
+	1046, // 1320: forge.ListComponentFirmwareVersionsRequest.power_shelf_pmc_macs:type_name -> forge.MacAddressList
+	103,  // 1321: forge.ComputeTrayFirmwareVersions.component:type_name -> forge.ComputeTrayComponent
+	1043, // 1322: forge.DeviceFirmwareVersions.result:type_name -> forge.ComponentResult
+	1077, // 1323: forge.DeviceFirmwareVersions.compute_fw_versions:type_name -> forge.ComputeTrayFirmwareVersions
+	1078, // 1324: forge.ListComponentFirmwareVersionsResponse.devices:type_name -> forge.DeviceFirmwareVersions
+	347,  // 1325: forge.SpxPartitionCreationRequest.metadata:type_name -> forge.Metadata
+	1353, // 1326: forge.SpxPartitionCreationRequest.id:type_name -> common.SpxPartitionId
+	347,  // 1327: forge.SpxPartition.metadata:type_name -> forge.Metadata
+	1353, // 1328: forge.SpxPartition.id:type_name -> common.SpxPartitionId
+	1353, // 1329: forge.SpxPartitionIdList.spx_partition_ids:type_name -> common.SpxPartitionId
+	1353, // 1330: forge.SpxPartitionDeletionRequest.id:type_name -> common.SpxPartitionId
+	346,  // 1331: forge.SpxPartitionSearchFilter.label:type_name -> forge.Label
+	1081, // 1332: forge.SpxPartitionList.spx_partitions:type_name -> forge.SpxPartition
+	1353, // 1333: forge.SpxPartitionsByIdsRequest.spx_partition_ids:type_name -> common.SpxPartitionId
+	1342, // 1334: forge.AdminForceDeleteSwitchRequest.switch_id:type_name -> common.SwitchId
+	1339, // 1335: forge.AdminForceDeletePowerShelfRequest.power_shelf_id:type_name -> common.PowerShelfId
+	1351, // 1336: forge.OperatingSystem.id:type_name -> common.OperatingSystemId
+	104,  // 1337: forge.OperatingSystem.type:type_name -> forge.OperatingSystemType
+	15,   // 1338: forge.OperatingSystem.status:type_name -> forge.TenantState
+	1350, // 1339: forge.OperatingSystem.ipxe_template_id:type_name -> common.IpxeTemplateId
+	354,  // 1340: forge.OperatingSystem.ipxe_template_parameters:type_name -> forge.IpxeTemplateParameter
+	355,  // 1341: forge.OperatingSystem.ipxe_template_artifacts:type_name -> forge.IpxeTemplateArtifact
+	1351, // 1342: forge.CreateOperatingSystemRequest.id:type_name -> common.OperatingSystemId
+	1350, // 1343: forge.CreateOperatingSystemRequest.ipxe_template_id:type_name -> common.IpxeTemplateId
+	354,  // 1344: forge.CreateOperatingSystemRequest.ipxe_template_parameters:type_name -> forge.IpxeTemplateParameter
+	355,  // 1345: forge.CreateOperatingSystemRequest.ipxe_template_artifacts:type_name -> forge.IpxeTemplateArtifact
+	354,  // 1346: forge.IpxeTemplateParameters.items:type_name -> forge.IpxeTemplateParameter
+	355,  // 1347: forge.IpxeTemplateArtifacts.items:type_name -> forge.IpxeTemplateArtifact
+	1351, // 1348: forge.UpdateOperatingSystemRequest.id:type_name -> common.OperatingSystemId
+	1350, // 1349: forge.UpdateOperatingSystemRequest.ipxe_template_id:type_name -> common.IpxeTemplateId
+	1094, // 1350: forge.UpdateOperatingSystemRequest.ipxe_template_parameters:type_name -> forge.IpxeTemplateParameters
+	1095, // 1351: forge.UpdateOperatingSystemRequest.ipxe_template_artifacts:type_name -> forge.IpxeTemplateArtifacts
+	1351, // 1352: forge.DeleteOperatingSystemRequest.id:type_name -> common.OperatingSystemId
+	1351, // 1353: forge.OperatingSystemIdList.ids:type_name -> common.OperatingSystemId
+	1351, // 1354: forge.OperatingSystemsByIdsRequest.ids:type_name -> common.OperatingSystemId
+	1092, // 1355: forge.OperatingSystemList.operating_systems:type_name -> forge.OperatingSystem
+	1351, // 1356: forge.GetOperatingSystemCachableIpxeTemplateArtifactsRequest.id:type_name -> common.OperatingSystemId
+	355,  // 1357: forge.IpxeTemplateArtifactList.artifacts:type_name -> forge.IpxeTemplateArtifact
+	1351, // 1358: forge.UpdateOperatingSystemIpxeTemplateArtifactRequest.id:type_name -> common.OperatingSystemId
+	1105, // 1359: forge.UpdateOperatingSystemIpxeTemplateArtifactRequest.updates:type_name -> forge.IpxeTemplateArtifactUpdateRequest
+	1327, // 1360: forge.GetMachineBootInterfacesRequest.machine_id:type_name -> common.MachineId
+	1354, // 1361: forge.MachineInterfaceBootInterface.interface_id:type_name -> common.MachineInterfaceId
+	1328, // 1362: forge.RetainedBootInterface.recorded_at:type_name -> google.protobuf.Timestamp
+	1327, // 1363: forge.GetMachineBootInterfacesResponse.machine_id:type_name -> common.MachineId
+	1111, // 1364: forge.GetMachineBootInterfacesResponse.machine_interfaces:type_name -> forge.MachineInterfaceBootInterface
+	1112, // 1365: forge.GetMachineBootInterfacesResponse.predicted_interfaces:type_name -> forge.PredictedBootInterface
+	1113, // 1366: forge.GetMachineBootInterfacesResponse.explored_endpoints:type_name -> forge.ExploredBootInterface
+	1114, // 1367: forge.GetMachineBootInterfacesResponse.retained_interfaces:type_name -> forge.RetainedBootInterface
+	1110, // 1368: forge.GetMachineBootInterfacesResponse.default_boot_interface:type_name -> forge.MachineBootInterface
+	1110, // 1369: forge.GetMachineBootInterfacesResponse.predicted_boot_interface:type_name -> forge.MachineBootInterface
+	1322, // 1370: forge.GetMachineBootInterfacesResponse.reconciliation:type_name -> forge.GetMachineBootInterfacesResponse.Reconciliation
+	1335, // 1371: forge.SitePrefix.id:type_name -> common.SitePrefixId
+	1120, // 1372: forge.SitePrefix.config:type_name -> forge.SitePrefixConfig
+	1121, // 1373: forge.SitePrefix.status:type_name -> forge.SitePrefixStatus
+	347,  // 1374: forge.SitePrefix.metadata:type_name -> forge.Metadata
+	1328, // 1375: forge.SitePrefix.created_at:type_name -> google.protobuf.Timestamp
+	1328, // 1376: forge.SitePrefix.updated_at:type_name -> google.protobuf.Timestamp
+	109,  // 1377: forge.SitePrefixConfig.routing_scope:type_name -> forge.SitePrefixRoutingScope
+	108,  // 1378: forge.SitePrefixStatus.authority:type_name -> forge.SitePrefixAuthority
+	110,  // 1379: forge.SitePrefixStatus.lifecycle_state:type_name -> forge.SitePrefixLifecycleState
+	1122, // 1380: forge.SitePrefixStatus.quota:type_name -> forge.SitePrefixQuotaUsage
+	1335, // 1381: forge.SitePrefixCreationRequest.id:type_name -> common.SitePrefixId
+	347,  // 1382: forge.SitePrefixCreationRequest.metadata:type_name -> forge.Metadata
+	1335, // 1383: forge.SitePrefixUpdateRequest.id:type_name -> common.SitePrefixId
+	347,  // 1384: forge.SitePrefixUpdateRequest.metadata:type_name -> forge.Metadata
+	1335, // 1385: forge.SitePrefixDeletionRequest.id:type_name -> common.SitePrefixId
+	1119, // 1386: forge.SitePrefixDeletionResult.site_prefix:type_name -> forge.SitePrefix
+	1335, // 1387: forge.SitePrefixStateHistoriesRequest.site_prefix_ids:type_name -> common.SitePrefixId
+	108,  // 1388: forge.SitePrefixSearchFilter.authority:type_name -> forge.SitePrefixAuthority
+	109,  // 1389: forge.SitePrefixSearchFilter.routing_scope:type_name -> forge.SitePrefixRoutingScope
+	110,  // 1390: forge.SitePrefixSearchFilter.lifecycle_state:type_name -> forge.SitePrefixLifecycleState
+	13,   // 1391: forge.SitePrefixSearchFilter.prefix_match_type:type_name -> forge.PrefixMatchType
+	1335, // 1392: forge.SitePrefixesByIdsRequest.site_prefix_ids:type_name -> common.SitePrefixId
+	1335, // 1393: forge.SitePrefixIdList.site_prefix_ids:type_name -> common.SitePrefixId
+	1119, // 1394: forge.SitePrefixList.site_prefixes:type_name -> forge.SitePrefix
+	38,   // 1395: forge.InterfaceAddressConfig.address_family:type_name -> forge.AddressFamily
+	1327, // 1396: forge.ManagedHostResetRequest.machine_id:type_name -> common.MachineId
+	143,  // 1397: forge.ManagedHostResetRequest.mode:type_name -> forge.ManagedHostResetRequest.Mode
+	57,   // 1398: forge.ManagedHostResetRequest.initiator:type_name -> forge.UpdateInitiator
+	1323, // 1399: forge.ManagedHostResetListResponse.hosts:type_name -> forge.ManagedHostResetListResponse.ManagedHostResetListItem
+	1330, // 1400: forge.VpcReleaseInactiveVniRequest.id:type_name -> common.VpcId
+	230,  // 1401: forge.VpcReleaseInactiveVniResult.vpc:type_name -> forge.Vpc
+	1330, // 1402: forge.VpcRoutingStateRequest.id:type_name -> common.VpcId
+	1330, // 1403: forge.VpcRoutingState.id:type_name -> common.VpcId
+	1140, // 1404: forge.VpcRoutingState.retained_allocation:type_name -> forge.VpcRetainedVniAllocation
+	1330, // 1405: forge.VpcChangeRoutingProfileRequest.id:type_name -> common.VpcId
+	285,  // 1406: forge.PatchExpectedPowerShelfRequest.expected_power_shelf:type_name -> forge.ExpectedPowerShelf
+	1395, // 1407: forge.PatchExpectedPowerShelfRequest.update_mask:type_name -> google.protobuf.FieldMask
+	311,  // 1408: forge.PatchExpectedSwitchRequest.expected_switch:type_name -> forge.ExpectedSwitch
+	1395, // 1409: forge.PatchExpectedSwitchRequest.update_mask:type_name -> google.protobuf.FieldMask
+	679,  // 1410: forge.PatchExpectedMachineRequest.expected_machine:type_name -> forge.ExpectedMachine
+	1395, // 1411: forge.PatchExpectedMachineRequest.update_mask:type_name -> google.protobuf.FieldMask
+	1144, // 1412: forge.PatchExpectedMachinesRequest.patches:type_name -> forge.PatchExpectedMachineRequest
+	1326, // 1413: forge.MachineValidationAttemptLogChunk.attempt_id:type_name -> common.UUID
+	112,  // 1414: forge.MachineValidationAttemptLogChunk.stream:type_name -> forge.MachineValidationAttemptLogStream
+	1328, // 1415: forge.MachineValidationAttemptLogChunk.created_at:type_name -> google.protobuf.Timestamp
+	1326, // 1416: forge.MachineValidationAttemptLogAppendRequest.attempt_id:type_name -> common.UUID
+	112,  // 1417: forge.MachineValidationAttemptLogAppendRequest.stream:type_name -> forge.MachineValidationAttemptLogStream
+	1326, // 1418: forge.MachineValidationAttemptLogGetRequest.attempt_id:type_name -> common.UUID
+	1146, // 1419: forge.MachineValidationAttemptLogList.chunks:type_name -> forge.MachineValidationAttemptLogChunk
+	38,   // 1420: forge.IpAddress.address_family:type_name -> forge.AddressFamily
+	1151, // 1421: forge.SwitchNvosPortInfo.addresses:type_name -> forge.IpAddress
+	1154, // 1422: forge.NicFirmwareProfile.config:type_name -> forge.NicFirmwareProfileConfig
+	1155, // 1423: forge.NicFirmwareProfileConfig.entries:type_name -> forge.NicFirmwareProfileEntry
+	1396, // 1424: forge.NicFirmwareProfileEntry.firmware:type_name -> mlx_device.FirmwareSpec
+	1156, // 1425: forge.NicFirmwareProfileEntry.image:type_name -> forge.NicFirmwareArtifact
+	1156, // 1426: forge.NicFirmwareProfileEntry.device_config:type_name -> forge.NicFirmwareArtifact
+	113,  // 1427: forge.NicFirmwareProfileEntry.approach:type_name -> forge.NicFirmwareApproach
+	1154, // 1428: forge.CreateNicFirmwareProfileRequest.config:type_name -> forge.NicFirmwareProfileConfig
+	1153, // 1429: forge.NicFirmwareProfileResponse.profile:type_name -> forge.NicFirmwareProfile
+	1165, // 1430: forge.FindNicFirmwareProfileIdsRequest.hardware:type_name -> forge.NicFirmwareHardware
+	1153, // 1431: forge.FindNicFirmwareProfilesByIdsResponse.profiles:type_name -> forge.NicFirmwareProfile
+	1154, // 1432: forge.UpdateNicFirmwareProfileRequest.config:type_name -> forge.NicFirmwareProfileConfig
+	1165, // 1433: forge.NicFirmwareSiteSelection.hardware:type_name -> forge.NicFirmwareHardware
+	1165, // 1434: forge.SetNicFirmwareSiteSelectionRequest.hardware:type_name -> forge.NicFirmwareHardware
+	1397, // 1435: forge.SetNicFirmwareSiteSelectionRequest.clear:type_name -> google.protobuf.Empty
+	1166, // 1436: forge.NicFirmwareSiteSelectionResponse.site_selection:type_name -> forge.NicFirmwareSiteSelection
+	1165, // 1437: forge.FindNicFirmwareSiteSelectionIdsResponse.hardware:type_name -> forge.NicFirmwareHardware
+	1165, // 1438: forge.FindNicFirmwareSiteSelectionsByIdsRequest.hardware:type_name -> forge.NicFirmwareHardware
+	1166, // 1439: forge.FindNicFirmwareSiteSelectionsByIdsResponse.site_selections:type_name -> forge.NicFirmwareSiteSelection
+	1173, // 1440: forge.NicFirmwareCardSelection.selector:type_name -> forge.NicFirmwareCardSelector
+	1174, // 1441: forge.NicFirmwareCardSelections.selections:type_name -> forge.NicFirmwareCardSelection
+	1327, // 1442: forge.SetMachineNicFirmwareConfigRequest.machine_id:type_name -> common.MachineId
+	1397, // 1443: forge.SetMachineNicFirmwareConfigRequest.clear:type_name -> google.protobuf.Empty
+	1175, // 1444: forge.SetMachineNicFirmwareConfigRequest.card_selections:type_name -> forge.NicFirmwareCardSelections
+	1177, // 1445: forge.GetTenantNicFirmwareConfigResponse.firmware_config:type_name -> forge.TenantNicFirmwareConfig
+	1397, // 1446: forge.SetTenantNicFirmwareConfigRequest.clear:type_name -> google.protobuf.Empty
+	1177, // 1447: forge.SetTenantNicFirmwareConfigResponse.firmware_config:type_name -> forge.TenantNicFirmwareConfig
+	1327, // 1448: forge.GetDesiredNicFirmwareRequest.machine_id:type_name -> common.MachineId
+	114,  // 1449: forge.NicFirmwareResolution.scope:type_name -> forge.NicFirmwareSelectionScope
+	1155, // 1450: forge.NicFirmwareResolution.entry:type_name -> forge.NicFirmwareProfileEntry
+	1398, // 1451: forge.NicFirmwareDeviceTarget.identity:type_name -> mlx_device.MlxDeviceIdentity
+	1183, // 1452: forge.NicFirmwareDeviceTarget.firmware:type_name -> forge.NicFirmwareResolution
+	1328, // 1453: forge.GetDesiredNicFirmwareResponse.observed_at:type_name -> google.protobuf.Timestamp
+	1184, // 1454: forge.GetDesiredNicFirmwareResponse.targets:type_name -> forge.NicFirmwareDeviceTarget
+	1187, // 1455: forge.ListMachineAttestationStatusesRequest.fleet:type_name -> forge.SpdmMachineAttestationFleetRequest
+	1188, // 1456: forge.ListMachineAttestationStatusesRequest.machine:type_name -> forge.SpdmMachineAttestationMachineRequest
+	0,    // 1457: forge.SpdmMachineAttestationFleetRequest.attestation_status:type_name -> forge.SpdmAttestationStatus
+	29,   // 1458: forge.SpdmMachineAttestationFleetRequest.machine_type:type_name -> forge.MachineType
+	1327, // 1459: forge.SpdmMachineAttestationMachineRequest.machine_id:type_name -> common.MachineId
+	1327, // 1460: forge.SpdmMachineAttestationStatus.machine_id:type_name -> common.MachineId
+	0,    // 1461: forge.SpdmMachineAttestationStatus.attestation_status:type_name -> forge.SpdmAttestationStatus
+	115,  // 1462: forge.SpdmMachineAttestationStatus.attester_selection_status:type_name -> forge.SpdmAttesterSelectionStatus
+	1189, // 1463: forge.ListMachineAttestationStatusesResponse.statuses:type_name -> forge.SpdmMachineAttestationStatus
+	1326, // 1464: forge.NvLinkDomain.id:type_name -> common.UUID
+	1343, // 1465: forge.NvLinkDomain.rack_group_id:type_name -> common.RackGroupId
+	1193, // 1466: forge.NvLinkDomain.members:type_name -> forge.NvLinkDomainMember
+	1192, // 1467: forge.NvLinkDomain.status:type_name -> forge.NvLinkDomainStatus
+	1328, // 1468: forge.NvLinkDomain.deleted:type_name -> google.protobuf.Timestamp
+	145,  // 1469: forge.NvLinkDomainStatus.lifecycle:type_name -> forge.LifecycleStatus
+	1343, // 1470: forge.CreateNvLinkDomainRequest.rack_group_id:type_name -> common.RackGroupId
+	1193, // 1471: forge.CreateNvLinkDomainRequest.members:type_name -> forge.NvLinkDomainMember
+	1326, // 1472: forge.NvLinkDomainRequest.id:type_name -> common.UUID
+	1343, // 1473: forge.NvLinkDomainSearchFilter.rack_group_id:type_name -> common.RackGroupId
+	1326, // 1474: forge.NvLinkDomainIdList.ids:type_name -> common.UUID
+	1326, // 1475: forge.NvLinkDomainsByIdsRequest.ids:type_name -> common.UUID
+	1191, // 1476: forge.NvLinkDomainList.domains:type_name -> forge.NvLinkDomain
+	1201, // 1477: forge.DhcpOptions.v4:type_name -> forge.DhcpOptionsV4
+	1202, // 1478: forge.DhcpOptions.v6:type_name -> forge.DhcpOptionsV6
+	1352, // 1479: forge.DhcpOptionSet.id:type_name -> common.DhcpOptionSetId
+	347,  // 1480: forge.DhcpOptionSet.metadata:type_name -> forge.Metadata
+	1200, // 1481: forge.DhcpOptionSet.options:type_name -> forge.DhcpOptions
+	1352, // 1482: forge.CreateDhcpOptionSetRequest.id:type_name -> common.DhcpOptionSetId
+	347,  // 1483: forge.CreateDhcpOptionSetRequest.metadata:type_name -> forge.Metadata
+	1200, // 1484: forge.CreateDhcpOptionSetRequest.options:type_name -> forge.DhcpOptions
+	1203, // 1485: forge.CreateDhcpOptionSetResponse.dhcp_option_set:type_name -> forge.DhcpOptionSet
+	1352, // 1486: forge.FindDhcpOptionSetIdsResponse.ids:type_name -> common.DhcpOptionSetId
+	1352, // 1487: forge.FindDhcpOptionSetsByIdsRequest.ids:type_name -> common.DhcpOptionSetId
+	1203, // 1488: forge.FindDhcpOptionSetsByIdsResponse.dhcp_option_sets:type_name -> forge.DhcpOptionSet
+	1352, // 1489: forge.UpdateDhcpOptionSetRequest.id:type_name -> common.DhcpOptionSetId
+	347,  // 1490: forge.UpdateDhcpOptionSetRequest.metadata:type_name -> forge.Metadata
+	1200, // 1491: forge.UpdateDhcpOptionSetRequest.options:type_name -> forge.DhcpOptions
+	1203, // 1492: forge.UpdateDhcpOptionSetResponse.dhcp_option_set:type_name -> forge.DhcpOptionSet
+	1352, // 1493: forge.DeleteDhcpOptionSetRequest.id:type_name -> common.DhcpOptionSetId
+	1216, // 1494: forge.InspectResourcePoolsResponse.pools:type_name -> forge.ResourcePoolInspection
+	116,  // 1495: forge.ResourcePoolInspection.backend_kind:type_name -> forge.ResourcePoolBackendKind
+	1217, // 1496: forge.ResourcePoolInspection.stats:type_name -> forge.ResourcePoolStats
+	117,  // 1497: forge.ResourcePoolInspection.stats_status:type_name -> forge.ResourcePoolStatsStatus
+	1328, // 1498: forge.ResourcePoolInspection.observed_at:type_name -> google.protobuf.Timestamp
+	1327, // 1499: forge.MachineSpxMultiplaneRequest.machine_id:type_name -> common.MachineId
+	1327, // 1500: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.machine_id:type_name -> common.MachineId
+	1397, // 1501: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.all_rails:type_name -> google.protobuf.Empty
+	1220, // 1502: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.rail_range:type_name -> forge.SpxMultiplaneRange
+	1397, // 1503: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.all_planes:type_name -> google.protobuf.Empty
+	1220, // 1504: forge.MachineSpxMultiplaneMaintenanceUpdateRequest.plane_range:type_name -> forge.SpxMultiplaneRange
+	1327, // 1505: forge.MachineSpxMultiplane.machine_id:type_name -> common.MachineId
+	1222, // 1506: forge.MachineSpxMultiplane.interfaces:type_name -> forge.MachineSpxMultiplaneInterface
+	1223, // 1507: forge.MachineSpxMultiplane.dpu_statuses:type_name -> forge.MachineSpxMultiplaneDpuStatus
+	1327, // 1508: forge.MachineSpxMultiplaneDpuStatus.dpu_machine_id:type_name -> common.MachineId
+	904,  // 1509: forge.MachineSpxMultiplaneDpuStatus.interfaces:type_name -> forge.AstraMultiplaneInterfaceStatus
+	834,  // 1510: forge.ReplaceSkuComponentsRequest.components:type_name -> forge.SkuComponents
+	1327, // 1511: forge.HostStatesByIdsRequest.host_ids:type_name -> common.MachineId
+	1228, // 1512: forge.HostStateList.hosts:type_name -> forge.HostState
+	1328, // 1513: forge.HostStateList.read_at:type_name -> google.protobuf.Timestamp
+	1327, // 1514: forge.HostState.id:type_name -> common.MachineId
+	449,  // 1515: forge.HostState.state_reason:type_name -> forge.ControllerStateReason
+	1340, // 1516: forge.HostState.rack_id:type_name -> common.RackId
+	1341, // 1517: forge.HostState.nvlink_domain_id:type_name -> common.NVLinkDomainId
+	1327, // 1518: forge.HostState.dpu_ids:type_name -> common.MachineId
+	1399, // 1519: forge.HostState.health_alerts:type_name -> health.HealthProbeAlert
+	487,  // 1520: forge.HostState.quarantine:type_name -> forge.ManagedHostQuarantineState
+	1229, // 1521: forge.HostState.allocation:type_name -> forge.HostAllocation
+	1230, // 1522: forge.HostState.explored:type_name -> forge.HostExploredFirmware
+	1231, // 1523: forge.HostState.update:type_name -> forge.HostUpdateEligibility
+	1328, // 1524: forge.HostState.firmware_update_window_start:type_name -> google.protobuf.Timestamp
+	1328, // 1525: forge.HostState.firmware_update_window_end:type_name -> google.protobuf.Timestamp
+	1328, // 1526: forge.HostExploredFirmware.report_at:type_name -> google.protobuf.Timestamp
+	1232, // 1527: forge.HostExploredFirmware.firmware_inventory:type_name -> forge.HostFirmwareInventory
+	1233, // 1528: forge.HostFirmwareInventory.components:type_name -> forge.HostFirmwareComponentInventory
+	1234, // 1529: forge.HostFirmwareComponentInventory.entries:type_name -> forge.HostFirmwareInventoryEntry
+	1239, // 1530: forge.NamedRoutingProfile.config:type_name -> forge.NamedRoutingProfileConfig
+	1332, // 1531: forge.NamedRoutingProfileConfig.route_target_imports:type_name -> common.RouteTargets
+	1332, // 1532: forge.NamedRoutingProfileConfig.route_targets_on_exports:type_name -> common.RouteTargets
+	223,  // 1533: forge.NamedRoutingProfileConfig.accepted_leaks_from_underlay:type_name -> forge.PrefixFilterPolicyEntries
+	223,  // 1534: forge.NamedRoutingProfileConfig.allowed_anycast_prefixes:type_name -> forge.PrefixFilterPolicyEntries
+	225,  // 1535: forge.NamedRoutingProfileConfig.route_targets_on_exports_by_prefix:type_name -> forge.PrefixRouteTargets
+	1238, // 1536: forge.NamedRoutingProfileList.profiles:type_name -> forge.NamedRoutingProfile
+	979,  // 1537: forge.ComponentCredentialOverrides.bmc:type_name -> forge.UsernamePassword
+	979,  // 1538: forge.ComponentCredentialOverrides.nvos:type_name -> forge.UsernamePassword
+	1244, // 1539: forge.GetRmsJobStatusResponse.job_states:type_name -> forge.RmsJobStatus
+	118,  // 1540: forge.RmsJobStatus.execution_state:type_name -> forge.RmsJobExecutionState
+	119,  // 1541: forge.RmsJobStatus.error_code:type_name -> forge.RmsJobError
+	1328, // 1542: forge.RmsJobStatus.created_at:type_name -> google.protobuf.Timestamp
+	1328, // 1543: forge.RmsJobStatus.updated_at:type_name -> google.protobuf.Timestamp
+	1346, // 1544: forge.AddNetworkSegmentPrefixRequest.network_segment_id:type_name -> common.NetworkSegmentId
+	1327, // 1545: forge.MachineStatesByIdsRequest.machine_ids:type_name -> common.MachineId
+	1327, // 1546: forge.MachineStateSummary.id:type_name -> common.MachineId
+	1247, // 1547: forge.MachineStateList.machines:type_name -> forge.MachineStateSummary
+	1328, // 1548: forge.PowerShelfRackReprovisioningSkip.requested_at:type_name -> google.protobuf.Timestamp
+	1392, // 1549: forge.GetComponentFirmwareDetailsRequest.machine_ids:type_name -> common.MachineIdList
+	1044, // 1550: forge.GetComponentFirmwareDetailsRequest.switch_ids:type_name -> forge.SwitchIdList
+	1045, // 1551: forge.GetComponentFirmwareDetailsRequest.power_shelf_ids:type_name -> forge.PowerShelfIdList
+	1252, // 1552: forge.GetComponentFirmwareDetailsResponse.entries:type_name -> forge.ComponentFirmwareDetails
+	1254, // 1553: forge.ComponentFirmwareDetails.actual:type_name -> forge.ComponentFirmwareInstalled
+	1258, // 1554: forge.ComponentFirmwareDetails.desired:type_name -> forge.ComponentFirmwareExpected
+	1263, // 1555: forge.ComponentFirmwareDetails.actions:type_name -> forge.ComponentFirmwareActions
+	121,  // 1556: forge.ComponentFirmwareError.code:type_name -> forge.ComponentFirmwareErrorCode
+	120,  // 1557: forge.ComponentFirmwareInstalled.source:type_name -> forge.ComponentFirmwareSource
+	1328, // 1558: forge.ComponentFirmwareInstalled.observed_at:type_name -> google.protobuf.Timestamp
+	1255, // 1559: forge.ComponentFirmwareInstalled.inventory:type_name -> forge.ComponentFirmwareInventory
+	1253, // 1560: forge.ComponentFirmwareInstalled.error:type_name -> forge.ComponentFirmwareError
+	1256, // 1561: forge.ComponentFirmwareInventory.entries:type_name -> forge.ComponentFirmwareInventoryEntry
+	1257, // 1562: forge.ComponentFirmwareInventoryEntry.component:type_name -> forge.ComponentFirmwareInstalledComponent
+	1253, // 1563: forge.ComponentFirmwareInventoryEntry.error:type_name -> forge.ComponentFirmwareError
+	120,  // 1564: forge.ComponentFirmwareExpected.source:type_name -> forge.ComponentFirmwareSource
+	1328, // 1565: forge.ComponentFirmwareExpected.observed_at:type_name -> google.protobuf.Timestamp
+	1259, // 1566: forge.ComponentFirmwareExpected.host:type_name -> forge.ComponentHostFirmwareExpectations
+	1261, // 1567: forge.ComponentFirmwareExpected.comparisons:type_name -> forge.ComponentFirmwareComparisons
+	1253, // 1568: forge.ComponentFirmwareExpected.error:type_name -> forge.ComponentFirmwareError
+	1260, // 1569: forge.ComponentHostFirmwareExpectations.entries:type_name -> forge.ComponentHostFirmwareExpectation
+	944,  // 1570: forge.ComponentHostFirmwareExpectation.component_ref:type_name -> forge.HostFirmwareComponentRef
+	1262, // 1571: forge.ComponentFirmwareComparisons.entries:type_name -> forge.ComponentFirmwareComparison
+	122,  // 1572: forge.ComponentFirmwareComparison.status:type_name -> forge.ComponentFirmwareComparisonStatus
+	1264, // 1573: forge.ComponentFirmwareActions.stored:type_name -> forge.ComponentStoredFirmwareActions
+	1271, // 1574: forge.ComponentFirmwareActions.backend:type_name -> forge.ComponentFirmwareBackendWork
+	1269, // 1575: forge.ComponentStoredFirmwareActions.current:type_name -> forge.ComponentCurrentFirmwareWork
+	1270, // 1576: forge.ComponentStoredFirmwareActions.outstanding_requests:type_name -> forge.ComponentFirmwareRequest
+	1253, // 1577: forge.ComponentStoredFirmwareActions.error:type_name -> forge.ComponentFirmwareError
+	1253, // 1578: forge.ComponentStoredFirmwareActions.rack_context_error:type_name -> forge.ComponentFirmwareError
+	1266, // 1579: forge.ComponentFirmwareWorkTarget.host:type_name -> forge.ComponentHostFirmwareTarget
+	1267, // 1580: forge.ComponentFirmwareWorkTarget.firmware_object:type_name -> forge.ComponentFirmwareObjectTarget
+	1268, // 1581: forge.ComponentFirmwareWorkTarget.nvos:type_name -> forge.ComponentNvosFirmwareTarget
+	944,  // 1582: forge.ComponentHostFirmwareTarget.component_ref:type_name -> forge.HostFirmwareComponentRef
+	1265, // 1583: forge.ComponentCurrentFirmwareWork.target:type_name -> forge.ComponentFirmwareWorkTarget
+	1328, // 1584: forge.ComponentCurrentFirmwareWork.started_at:type_name -> google.protobuf.Timestamp
+	123,  // 1585: forge.ComponentFirmwareRequest.source:type_name -> forge.ComponentFirmwareRequestSource
+	1265, // 1586: forge.ComponentFirmwareRequest.target:type_name -> forge.ComponentFirmwareWorkTarget
+	1328, // 1587: forge.ComponentFirmwareRequest.requested_at:type_name -> google.protobuf.Timestamp
+	120,  // 1588: forge.ComponentFirmwareBackendWork.source:type_name -> forge.ComponentFirmwareSource
+	1328, // 1589: forge.ComponentFirmwareBackendWork.observed_at:type_name -> google.protobuf.Timestamp
+	1272, // 1590: forge.ComponentFirmwareBackendWork.active_jobs:type_name -> forge.ComponentFirmwareActiveJob
+	1273, // 1591: forge.ComponentFirmwareBackendWork.unresolved_references:type_name -> forge.ComponentFirmwareUnresolvedReference
+	1274, // 1592: forge.ComponentFirmwareBackendWork.local_stage:type_name -> forge.ComponentFirmwareLocalStage
+	1253, // 1593: forge.ComponentFirmwareBackendWork.error:type_name -> forge.ComponentFirmwareError
+	124,  // 1594: forge.ComponentFirmwareActiveJob.kind:type_name -> forge.ComponentFirmwareJobKind
+	125,  // 1595: forge.ComponentFirmwareActiveJob.state:type_name -> forge.ComponentFirmwareActiveJobState
+	124,  // 1596: forge.ComponentFirmwareUnresolvedReference.kind:type_name -> forge.ComponentFirmwareJobKind
+	1253, // 1597: forge.ComponentFirmwareUnresolvedReference.error:type_name -> forge.ComponentFirmwareError
+	126,  // 1598: forge.ComponentFirmwareLocalStage.state:type_name -> forge.ComponentFirmwareLocalStageState
+	1330, // 1599: forge.CancelVpcCreationRequest.id:type_name -> common.VpcId
+	230,  // 1600: forge.CancelVpcCreationResponse.created_vpc:type_name -> forge.Vpc
+	1397, // 1601: forge.CancelVpcCreationResponse.cancelled:type_name -> google.protobuf.Empty
+	1326, // 1602: forge.NicFirmwareDispatchStatus.token:type_name -> common.UUID
+	1328, // 1603: forge.NicFirmwareDispatchStatus.started_at:type_name -> google.protobuf.Timestamp
+	1328, // 1604: forge.NicFirmwareDispatchStatus.settled_at:type_name -> google.protobuf.Timestamp
+	1324, // 1605: forge.NicFirmwareDispatchStatus.mlx_admin:type_name -> forge.NicFirmwareDispatchStatus.MlxAdmin
+	1325, // 1606: forge.NicFirmwareDispatchStatus.instance_reboot:type_name -> forge.NicFirmwareDispatchStatus.InstanceReboot
+	1281, // 1607: forge.DNSMessage.DNSResponse.rrs:type_name -> forge.DNSMessage.DNSResponse.DNSRR
+	303,  // 1608: forge.StateHistories.HistoriesEntry.value:type_name -> forge.StateHistoryRecords
+	409,  // 1609: forge.MachineStateHistories.HistoriesEntry.value:type_name -> forge.MachineStateHistoryRecords
+	412,  // 1610: forge.HealthHistories.HistoriesEntry.value:type_name -> forge.HealthHistoryRecords
+	130,  // 1611: forge.MachineCredentialsUpdateRequest.Credentials.credential_purpose:type_name -> forge.MachineCredentialsUpdateRequest.CredentialPurpose
+	1311, // 1612: forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo.pair:type_name -> forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfo.KeyValuePair
+	1360, // 1613: forge.ForgeAgentControlResponse.MachineValidation.validation_id:type_name -> common.MachineValidationId
+	1296, // 1614: forge.ForgeAgentControlResponse.MachineValidation.filter:type_name -> forge.ForgeAgentControlResponse.MachineValidationFilter
+	1329, // 1615: forge.ForgeAgentControlResponse.MachineValidationFilter.contexts:type_name -> common.StringList
+	1298, // 1616: forge.ForgeAgentControlResponse.MlxAction.device_actions:type_name -> forge.ForgeAgentControlResponse.MlxDeviceAction
+	1299, // 1617: forge.ForgeAgentControlResponse.MlxDeviceAction.noop:type_name -> forge.ForgeAgentControlResponse.MlxDeviceNoop
+	1300, // 1618: forge.ForgeAgentControlResponse.MlxDeviceAction.lock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLock
+	1301, // 1619: forge.ForgeAgentControlResponse.MlxDeviceAction.unlock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceUnlock
+	1303, // 1620: forge.ForgeAgentControlResponse.MlxDeviceAction.apply_profile:type_name -> forge.ForgeAgentControlResponse.MlxDeviceApplyProfile
+	1304, // 1621: forge.ForgeAgentControlResponse.MlxDeviceAction.apply_firmware:type_name -> forge.ForgeAgentControlResponse.MlxDeviceApplyFirmware
+	1305, // 1622: forge.ForgeAgentControlResponse.MlxDeviceAction.apply_firmware_operation:type_name -> forge.ForgeAgentControlResponse.MlxDeviceApplyFirmwareOperation
+	1306, // 1623: forge.ForgeAgentControlResponse.MlxDeviceAction.update_firmware:type_name -> forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware
+	1307, // 1624: forge.ForgeAgentControlResponse.MlxDeviceAction.observe_firmware_update:type_name -> forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate
+	1308, // 1625: forge.ForgeAgentControlResponse.MlxDeviceAction.lockdown:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLockdown
+	1400, // 1626: forge.ForgeAgentControlResponse.MlxDeviceApplyProfile.serialized_profile:type_name -> mlx_device.SerializableMlxConfigProfile
+	1401, // 1627: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmware.profile:type_name -> mlx_device.FirmwareFlasherProfile
+	1401, // 1628: forge.ForgeAgentControlResponse.MlxDeviceApplyFirmwareOperation.profile:type_name -> mlx_device.FirmwareFlasherProfile
+	1401, // 1629: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.profile:type_name -> mlx_device.FirmwareFlasherProfile
+	1402, // 1630: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.expected_digests:type_name -> mlx_device.FirmwareArtifactDigests
+	1403, // 1631: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.expected_device:type_name -> mlx_device.MlxDeviceSelector
+	1404, // 1632: forge.ForgeAgentControlResponse.MlxDeviceUpdateFirmware.delivery_mode:type_name -> mlx_device.FirmwareDeliveryMode
+	1401, // 1633: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.profile:type_name -> mlx_device.FirmwareFlasherProfile
+	1402, // 1634: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.expected_digests:type_name -> mlx_device.FirmwareArtifactDigests
+	1403, // 1635: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.expected_device:type_name -> mlx_device.MlxDeviceSelector
+	1404, // 1636: forge.ForgeAgentControlResponse.MlxDeviceObserveFirmwareUpdate.delivery_mode:type_name -> mlx_device.FirmwareDeliveryMode
+	1403, // 1637: forge.ForgeAgentControlResponse.MlxDeviceLockdown.expected_device:type_name -> mlx_device.MlxDeviceSelector
+	1302, // 1638: forge.ForgeAgentControlResponse.MlxDeviceLockdown.status:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLockStatus
+	1300, // 1639: forge.ForgeAgentControlResponse.MlxDeviceLockdown.lock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceLock
+	1301, // 1640: forge.ForgeAgentControlResponse.MlxDeviceLockdown.unlock:type_name -> forge.ForgeAgentControlResponse.MlxDeviceUnlock
+	1405, // 1641: forge.ForgeAgentControlResponse.FirmwareUpgrade.task:type_name -> scout_firmware_upgrade.ScoutFirmwareUpgradeTask
+	132,  // 1642: forge.MachineCleanupInfo.CleanupStepResult.result:type_name -> forge.MachineCleanupInfo.CleanupResult
+	1327, // 1643: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem.id:type_name -> common.MachineId
+	1328, // 1644: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem.requested_at:type_name -> google.protobuf.Timestamp
+	1328, // 1645: forge.DpuReprovisioningListResponse.DpuReprovisioningListItem.initiated_at:type_name -> google.protobuf.Timestamp
+	1327, // 1646: forge.HostReprovisioningListResponse.HostReprovisioningListItem.id:type_name -> common.MachineId
+	1328, // 1647: forge.HostReprovisioningListResponse.HostReprovisioningListItem.requested_at:type_name -> google.protobuf.Timestamp
+	1328, // 1648: forge.HostReprovisioningListResponse.HostReprovisioningListItem.initiated_at:type_name -> google.protobuf.Timestamp
+	751,  // 1649: forge.MachineValidationTestUpdateRequest.Payload.plugin:type_name -> forge.MachineValidationPlugin
+	1327, // 1650: forge.DPFStateResponse.DPFState.machine_id:type_name -> common.MachineId
+	1110, // 1651: forge.GetMachineBootInterfacesResponse.Reconciliation.desired_boot_interface:type_name -> forge.MachineBootInterface
+	1328, // 1652: forge.GetMachineBootInterfacesResponse.Reconciliation.observed_at:type_name -> google.protobuf.Timestamp
+	142,  // 1653: forge.GetMachineBootInterfacesResponse.Reconciliation.reconciliation_state:type_name -> forge.GetMachineBootInterfacesResponse.Reconciliation.State
+	107,  // 1654: forge.GetMachineBootInterfacesResponse.Reconciliation.selection_source:type_name -> forge.BootInterfaceSelectionSource
+	1328, // 1655: forge.GetMachineBootInterfacesResponse.Reconciliation.selection_updated_at:type_name -> google.protobuf.Timestamp
+	1327, // 1656: forge.ManagedHostResetListResponse.ManagedHostResetListItem.id:type_name -> common.MachineId
+	1328, // 1657: forge.ManagedHostResetListResponse.ManagedHostResetListItem.requested_at:type_name -> google.protobuf.Timestamp
+	1328, // 1658: forge.ManagedHostResetListResponse.ManagedHostResetListItem.started_at:type_name -> google.protobuf.Timestamp
+	1327, // 1659: forge.NicFirmwareDispatchStatus.MlxAdmin.machine_id:type_name -> common.MachineId
+	144,  // 1660: forge.NicFirmwareDispatchStatus.MlxAdmin.command:type_name -> forge.NicFirmwareDispatchStatus.MlxAdmin.Command
+	1327, // 1661: forge.NicFirmwareDispatchStatus.InstanceReboot.machine_id:type_name -> common.MachineId
+	1348, // 1662: forge.NicFirmwareDispatchStatus.InstanceReboot.instance_id:type_name -> common.InstanceId
+	430,  // 1663: forge.NicFirmwareDispatchStatus.InstanceReboot.bmc:type_name -> forge.BmcEndpoint
+	1328, // 1664: forge.NicFirmwareDispatchStatus.InstanceReboot.last_attempt_at:type_name -> google.protobuf.Timestamp
+	1328, // 1665: forge.NicFirmwareDispatchStatus.InstanceReboot.reconcile_after:type_name -> google.protobuf.Timestamp
+	205,  // 1666: forge.Forge.Version:input_type -> forge.VersionRequest
+	207,  // 1667: forge.Forge.GetRmsVersion:input_type -> forge.GetRmsVersionRequest
+	1242, // 1668: forge.Forge.GetRmsJobStatus:input_type -> forge.GetRmsJobStatusRequest
+	1406, // 1669: forge.Forge.StreamConsoleLogs:input_type -> console_log.StreamConsoleLogsRequest
+	1407, // 1670: forge.Forge.CreateDomain:input_type -> dns.CreateDomainRequest
+	1408, // 1671: forge.Forge.UpdateDomain:input_type -> dns.UpdateDomainRequest
+	1409, // 1672: forge.Forge.DeleteDomain:input_type -> dns.DomainDeletionRequest
+	1410, // 1673: forge.Forge.FindDomain:input_type -> dns.DomainSearchQuery
+	1018, // 1674: forge.Forge.CreateDomainLegacy:input_type -> forge.DomainLegacy
+	1018, // 1675: forge.Forge.UpdateDomainLegacy:input_type -> forge.DomainLegacy
+	1020, // 1676: forge.Forge.DeleteDomainLegacy:input_type -> forge.DomainDeletionLegacy
+	1022, // 1677: forge.Forge.FindDomainLegacy:input_type -> forge.DomainSearchQueryLegacy
+	231,  // 1678: forge.Forge.CreateVpc:input_type -> forge.VpcCreationRequest
+	1275, // 1679: forge.Forge.CancelVpcCreation:input_type -> forge.CancelVpcCreationRequest
+	232,  // 1680: forge.Forge.UpdateVpc:input_type -> forge.VpcUpdateRequest
+	1141, // 1681: forge.Forge.ChangeVpcRoutingProfile:input_type -> forge.VpcChangeRoutingProfileRequest
+	1136, // 1682: forge.Forge.ReleaseVpcInactiveVni:input_type -> forge.VpcReleaseInactiveVniRequest
+	234,  // 1683: forge.Forge.UpdateVpcVirtualization:input_type -> forge.VpcUpdateVirtualizationRequest
+	236,  // 1684: forge.Forge.DeleteVpc:input_type -> forge.VpcDeletionRequest
+	219,  // 1685: forge.Forge.FindVpcIds:input_type -> forge.VpcSearchFilter
+	221,  // 1686: forge.Forge.FindVpcsByIds:input_type -> forge.VpcsByIdsRequest
+	1138, // 1687: forge.Forge.GetVpcRoutingState:input_type -> forge.VpcRoutingStateRequest
+	1080, // 1688: forge.Forge.CreateSpxPartition:input_type -> forge.SpxPartitionCreationRequest
+	1083, // 1689: forge.Forge.DeleteSpxPartition:input_type -> forge.SpxPartitionDeletionRequest
+	1085, // 1690: forge.Forge.FindSpxPartitionIds:input_type -> forge.SpxPartitionSearchFilter
+	1087, // 1691: forge.Forge.FindSpxPartitionsByIds:input_type -> forge.SpxPartitionsByIdsRequest
+	1218, // 1692: forge.Forge.GetMachineSpxMultiplane:input_type -> forge.MachineSpxMultiplaneRequest
+	1219, // 1693: forge.Forge.UpdateMachineSpxMultiplaneMaintenance:input_type -> forge.MachineSpxMultiplaneMaintenanceUpdateRequest
+	242,  // 1694: forge.Forge.CreateVpcPrefix:input_type -> forge.VpcPrefixCreationRequest
+	243,  // 1695: forge.Forge.SearchVpcPrefixes:input_type -> forge.VpcPrefixSearchQuery
+	244,  // 1696: forge.Forge.GetVpcPrefixes:input_type -> forge.VpcPrefixGetRequest
+	247,  // 1697: forge.Forge.UpdateVpcPrefix:input_type -> forge.VpcPrefixUpdateRequest
+	248,  // 1698: forge.Forge.DeleteVpcPrefix:input_type -> forge.VpcPrefixDeletionRequest
+	1123, // 1699: forge.Forge.CreateSitePrefix:input_type -> forge.SitePrefixCreationRequest
+	1124, // 1700: forge.Forge.UpdateSitePrefix:input_type -> forge.SitePrefixUpdateRequest
+	1125, // 1701: forge.Forge.DeleteSitePrefix:input_type -> forge.SitePrefixDeletionRequest
+	1128, // 1702: forge.Forge.FindSitePrefixIds:input_type -> forge.SitePrefixSearchFilter
+	1129, // 1703: forge.Forge.FindSitePrefixesByIds:input_type -> forge.SitePrefixesByIdsRequest
+	254,  // 1704: forge.Forge.CreateVpcPeering:input_type -> forge.VpcPeeringCreationRequest
+	255,  // 1705: forge.Forge.FindVpcPeeringIds:input_type -> forge.VpcPeeringSearchFilter
+	256,  // 1706: forge.Forge.FindVpcPeeringsByIds:input_type -> forge.VpcPeeringsByIdsRequest
+	257,  // 1707: forge.Forge.DeleteVpcPeering:input_type -> forge.VpcPeeringDeletionRequest
+	338,  // 1708: forge.Forge.FindNetworkSegmentIds:input_type -> forge.NetworkSegmentSearchFilter
+	340,  // 1709: forge.Forge.FindNetworkSegmentsByIds:input_type -> forge.NetworkSegmentsByIdsRequest
+	332,  // 1710: forge.Forge.CreateNetworkSegment:input_type -> forge.NetworkSegmentCreationRequest
+	1245, // 1711: forge.Forge.AddNetworkSegmentPrefix:input_type -> forge.AddNetworkSegmentPrefixRequest
+	334,  // 1712: forge.Forge.AttachNetworkSegmentToVpc:input_type -> forge.AttachNetworkSegmentToVpcRequest
+	333,  // 1713: forge.Forge.DeleteNetworkSegment:input_type -> forge.NetworkSegmentDeletionRequest
+	218,  // 1714: forge.Forge.NetworkSegmentsForVpc:input_type -> forge.VpcSearchQuery
+	267,  // 1715: forge.Forge.FindIBPartitionIds:input_type -> forge.IBPartitionSearchFilter
+	268,  // 1716: forge.Forge.FindIBPartitionsByIds:input_type -> forge.IBPartitionsByIdsRequest
+	263,  // 1717: forge.Forge.CreateIBPartition:input_type -> forge.IBPartitionCreationRequest
+	264,  // 1718: forge.Forge.UpdateIBPartition:input_type -> forge.IBPartitionUpdateRequest
+	265,  // 1719: forge.Forge.DeleteIBPartition:input_type -> forge.IBPartitionDeletionRequest
+	222,  // 1720: forge.Forge.IBPartitionsForTenant:input_type -> forge.TenantSearchQuery
+	282,  // 1721: forge.Forge.FindPowerShelves:input_type -> forge.PowerShelfQuery
+	283,  // 1722: forge.Forge.FindPowerShelfIds:input_type -> forge.PowerShelfSearchFilter
+	284,  // 1723: forge.Forge.FindPowerShelvesByIds:input_type -> forge.PowerShelvesByIdsRequest
+	275,  // 1724: forge.Forge.DecommissionPowerShelf:input_type -> forge.DecommissionPowerShelfRequest
+	277,  // 1725: forge.Forge.DeletePowerShelf:input_type -> forge.PowerShelfDeletionRequest
+	1090, // 1726: forge.Forge.AdminForceDeletePowerShelf:input_type -> forge.AdminForceDeletePowerShelfRequest
+	279,  // 1727: forge.Forge.SetPowerShelfMaintenance:input_type -> forge.PowerShelfMaintenanceRequest
+	307,  // 1728: forge.Forge.FindSwitches:input_type -> forge.SwitchQuery
+	308,  // 1729: forge.Forge.FindSwitchIds:input_type -> forge.SwitchSearchFilter
+	309,  // 1730: forge.Forge.FindSwitchesByIds:input_type -> forge.SwitchesByIdsRequest
+	298,  // 1731: forge.Forge.DeleteSwitch:input_type -> forge.SwitchDeletionRequest
+	300,  // 1732: forge.Forge.DecommissionSwitch:input_type -> forge.DecommissionSwitchRequest
+	1088, // 1733: forge.Forge.AdminForceDeleteSwitch:input_type -> forge.AdminForceDeleteSwitchRequest
+	327,  // 1734: forge.Forge.FindIBFabricIds:input_type -> forge.IBFabricSearchFilter
+	351,  // 1735: forge.Forge.AllocateInstance:input_type -> forge.InstanceAllocationRequest
+	352,  // 1736: forge.Forge.AllocateInstances:input_type -> forge.BatchInstanceAllocationRequest
+	400,  // 1737: forge.Forge.ReleaseInstance:input_type -> forge.InstanceReleaseRequest
+	402,  // 1738: forge.Forge.ReleaseInstances:input_type -> forge.BatchInstanceReleaseRequest
+	372,  // 1739: forge.Forge.UpdateInstanceOperatingSystem:input_type -> forge.InstanceOperatingSystemUpdateRequest
+	373,  // 1740: forge.Forge.UpdateInstanceConfig:input_type -> forge.InstanceConfigUpdateRequest
+	348,  // 1741: forge.Forge.FindInstanceIds:input_type -> forge.InstanceSearchFilter
+	350,  // 1742: forge.Forge.FindInstancesByIds:input_type -> forge.InstancesByIdsRequest
+	1327, // 1743: forge.Forge.FindInstanceByMachineID:input_type -> common.MachineId
+	481,  // 1744: forge.Forge.GetManagedHostNetworkConfig:input_type -> forge.ManagedHostNetworkConfigRequest
+	564,  // 1745: forge.Forge.RecordDpuNetworkStatus:input_type -> forge.DpuNetworkStatus
+	1327, // 1746: forge.Forge.ListMachineHealthReports:input_type -> common.MachineId
+	572,  // 1747: forge.Forge.InsertMachineHealthReport:input_type -> forge.InsertMachineHealthReportRequest
+	583,  // 1748: forge.Forge.RemoveMachineHealthReport:input_type -> forge.RemoveMachineHealthReportRequest
+	575,  // 1749: forge.Forge.ListRackHealthReports:input_type -> forge.ListRackHealthReportsRequest
+	573,  // 1750: forge.Forge.InsertRackHealthReport:input_type -> forge.InsertRackHealthReportRequest
+	574,  // 1751: forge.Forge.RemoveRackHealthReport:input_type -> forge.RemoveRackHealthReportRequest
+	578,  // 1752: forge.Forge.ListSwitchHealthReports:input_type -> forge.ListSwitchHealthReportsRequest
+	576,  // 1753: forge.Forge.InsertSwitchHealthReport:input_type -> forge.InsertSwitchHealthReportRequest
+	577,  // 1754: forge.Forge.RemoveSwitchHealthReport:input_type -> forge.RemoveSwitchHealthReportRequest
+	581,  // 1755: forge.Forge.ListPowerShelfHealthReports:input_type -> forge.ListPowerShelfHealthReportsRequest
+	579,  // 1756: forge.Forge.InsertPowerShelfHealthReport:input_type -> forge.InsertPowerShelfHealthReportRequest
+	580,  // 1757: forge.Forge.RemovePowerShelfHealthReport:input_type -> forge.RemovePowerShelfHealthReportRequest
+	584,  // 1758: forge.Forge.ListNVLinkDomainHealthReports:input_type -> forge.ListNVLinkDomainHealthReportsRequest
+	585,  // 1759: forge.Forge.InsertNVLinkDomainHealthReport:input_type -> forge.InsertNVLinkDomainHealthReportRequest
+	586,  // 1760: forge.Forge.RemoveNVLinkDomainHealthReport:input_type -> forge.RemoveNVLinkDomainHealthReportRequest
+	1327, // 1761: forge.Forge.ListHealthReportOverrides:input_type -> common.MachineId
+	572,  // 1762: forge.Forge.InsertHealthReportOverride:input_type -> forge.InsertMachineHealthReportRequest
+	583,  // 1763: forge.Forge.RemoveHealthReportOverride:input_type -> forge.RemoveMachineHealthReportRequest
+	501,  // 1764: forge.Forge.DpuAgentUpgradeCheck:input_type -> forge.DpuAgentUpgradeCheckRequest
+	503,  // 1765: forge.Forge.DpuAgentUpgradePolicyAction:input_type -> forge.DpuAgentUpgradePolicyRequest
+	1411, // 1766: forge.Forge.LookupRecord:input_type -> dns.DnsResourceRecordLookupRequest
+	1412, // 1767: forge.Forge.GetAllDomains:input_type -> dns.GetAllDomainsRequest
+	1413, // 1768: forge.Forge.GetAllDomainMetadata:input_type -> dns.DomainMetadataRequest
+	343,  // 1769: forge.Forge.InvokeInstancePower:input_type -> forge.InstancePowerRequest
+	545,  // 1770: forge.Forge.ForgeAgentControl:input_type -> forge.ForgeAgentControlRequest
+	547,  // 1771: forge.Forge.DiscoverMachine:input_type -> forge.MachineDiscoveryInfo
+	551,  // 1772: forge.Forge.RenewMachineCertificate:input_type -> forge.MachineCertificateRenewRequest
+	548,  // 1773: forge.Forge.DiscoveryCompleted:input_type -> forge.MachineDiscoveryCompletedRequest
+	549,  // 1774: forge.Forge.CleanupMachineCompleted:input_type -> forge.MachineCleanupInfo
+	556,  // 1775: forge.Forge.ReportForgeScoutError:input_type -> forge.ForgeScoutErrorReport
+	457,  // 1776: forge.Forge.DiscoverDhcp:input_type -> forge.DhcpDiscovery
+	458,  // 1777: forge.Forge.ExpireDhcpLease:input_type -> forge.ExpireDhcpLeaseRequest
+	422,  // 1778: forge.Forge.AssignStaticAddress:input_type -> forge.AssignStaticAddressRequest
+	424,  // 1779: forge.Forge.RemoveStaticAddress:input_type -> forge.RemoveStaticAddressRequest
+	426,  // 1780: forge.Forge.FindInterfaceAddresses:input_type -> forge.FindInterfaceAddressesRequest
+	421,  // 1781: forge.Forge.FindInterfaces:input_type -> forge.InterfaceSearchQuery
+	420,  // 1782: forge.Forge.DeleteInterface:input_type -> forge.InterfaceDeleteQuery
+	622,  // 1783: forge.Forge.FindIpAddress:input_type -> forge.FindIpAddressRequest
+	406,  // 1784: forge.Forge.FindMachineIds:input_type -> forge.MachineSearchConfig
+	405,  // 1785: forge.Forge.FindMachinesByIds:input_type -> forge.MachinesByIdsRequest
+	1246, // 1786: forge.Forge.FindMachineStatesByIds:input_type -> forge.MachineStatesByIdsRequest
+	1226, // 1787: forge.Forge.FindHostStatesByIds:input_type -> forge.HostStatesByIdsRequest
+	407,  // 1788: forge.Forge.FindMachineStateHistories:input_type -> forge.MachineStateHistoriesRequest
+	410,  // 1789: forge.Forge.FindMachineHealthHistories:input_type -> forge.MachineHealthHistoriesRequest
+	280,  // 1790: forge.Forge.FindPowerShelfStateHistories:input_type -> forge.PowerShelfStateHistoriesRequest
+	281,  // 1791: forge.Forge.FindPowerShelfHealthHistories:input_type -> forge.PowerShelfHealthHistoriesRequest
+	878,  // 1792: forge.Forge.FindRackStateHistories:input_type -> forge.RackStateHistoriesRequest
+	879,  // 1793: forge.Forge.FindRackHealthHistories:input_type -> forge.RackHealthHistoriesRequest
+	304,  // 1794: forge.Forge.FindSwitchStateHistories:input_type -> forge.SwitchStateHistoriesRequest
+	305,  // 1795: forge.Forge.FindSwitchHealthHistories:input_type -> forge.SwitchHealthHistoriesRequest
+	336,  // 1796: forge.Forge.FindNetworkSegmentStateHistories:input_type -> forge.NetworkSegmentStateHistoriesRequest
+	250,  // 1797: forge.Forge.FindVpcPrefixStateHistories:input_type -> forge.VpcPrefixStateHistoriesRequest
+	1127, // 1798: forge.Forge.FindSitePrefixStateHistories:input_type -> forge.SitePrefixStateHistoriesRequest
+	415,  // 1799: forge.Forge.FindTenantOrganizationIds:input_type -> forge.TenantSearchFilter
+	414,  // 1800: forge.Forge.FindTenantsByOrganizationIds:input_type -> forge.TenantByOrganizationIdsRequest
+	1392, // 1801: forge.Forge.FindConnectedDevicesByDpuMachineIds:input_type -> common.MachineIdList
+	650,  // 1802: forge.Forge.FindMachineIdsByBmcIps:input_type -> forge.BmcIpList
+	651,  // 1803: forge.Forge.FindMacAddressByBmcIp:input_type -> forge.BmcIp
+	626,  // 1804: forge.Forge.FindBmcIps:input_type -> forge.FindBmcIpsRequest
+	624,  // 1805: forge.Forge.IdentifyUuid:input_type -> forge.IdentifyUuidRequest
+	627,  // 1806: forge.Forge.IdentifyMac:input_type -> forge.IdentifyMacRequest
+	629,  // 1807: forge.Forge.IdentifySerial:input_type -> forge.IdentifySerialRequest
+	533,  // 1808: forge.Forge.GetBMCMetaData:input_type -> forge.BMCMetaDataGetRequest
+	543,  // 1809: forge.Forge.UpdateMachineCredentials:input_type -> forge.MachineCredentialsUpdateRequest
+	558,  // 1810: forge.Forge.GetPxeInstructions:input_type -> forge.PxeInstructionRequest
+	562,  // 1811: forge.Forge.GetCloudInitInstructions:input_type -> forge.CloudInitInstructionsRequest
+	210,  // 1812: forge.Forge.Echo:input_type -> forge.EchoRequest
+	591,  // 1813: forge.Forge.CreateTenant:input_type -> forge.CreateTenantRequest
+	595,  // 1814: forge.Forge.FindTenant:input_type -> forge.FindTenantRequest
+	593,  // 1815: forge.Forge.UpdateTenant:input_type -> forge.UpdateTenantRequest
+	601,  // 1816: forge.Forge.CreateTenantKeyset:input_type -> forge.CreateTenantKeysetRequest
+	608,  // 1817: forge.Forge.FindTenantKeysetIds:input_type -> forge.TenantKeysetSearchFilter
+	610,  // 1818: forge.Forge.FindTenantKeysetsByIds:input_type -> forge.TenantKeysetsByIdsRequest
+	604,  // 1819: forge.Forge.UpdateTenantKeyset:input_type -> forge.UpdateTenantKeysetRequest
+	606,  // 1820: forge.Forge.DeleteTenantKeyset:input_type -> forge.DeleteTenantKeysetRequest
+	611,  // 1821: forge.Forge.ValidateTenantPublicKey:input_type -> forge.ValidateTenantPublicKeyRequest
+	464,  // 1822: forge.Forge.GetBmcCredentials:input_type -> forge.GetBmcCredentialsRequest
+	465,  // 1823: forge.Forge.GetSwitchNvosCredentials:input_type -> forge.GetSwitchNvosCredentialsRequest
+	499,  // 1824: forge.Forge.GetAllManagedHostNetworkStatus:input_type -> forge.ManagedHostNetworkStatusRequest
+	468,  // 1825: forge.Forge.GetSiteExplorationReport:input_type -> forge.GetSiteExplorationRequest
+	1397, // 1826: forge.Forge.GetSiteExplorerLastRun:input_type -> google.protobuf.Empty
+	469,  // 1827: forge.Forge.ClearSiteExplorationError:input_type -> forge.ClearSiteExplorationErrorRequest
+	475,  // 1828: forge.Forge.IsBmcInManagedHost:input_type -> forge.BmcEndpointRequest
+	475,  // 1829: forge.Forge.BmcCredentialStatus:input_type -> forge.BmcEndpointRequest
+	475,  // 1830: forge.Forge.FindBmcDriverSelection:input_type -> forge.BmcEndpointRequest
+	475,  // 1831: forge.Forge.Explore:input_type -> forge.BmcEndpointRequest
+	470,  // 1832: forge.Forge.ReExploreEndpoint:input_type -> forge.ReExploreEndpointRequest
+	471,  // 1833: forge.Forge.RefreshEndpointReport:input_type -> forge.RefreshEndpointReportRequest
+	472,  // 1834: forge.Forge.DeleteExploredEndpoint:input_type -> forge.DeleteExploredEndpointRequest
+	473,  // 1835: forge.Forge.PauseExploredEndpointRemediation:input_type -> forge.PauseExploredEndpointRemediationRequest
+	1414, // 1836: forge.Forge.FindExploredEndpointIds:input_type -> site_explorer.ExploredEndpointSearchFilter
+	1415, // 1837: forge.Forge.FindExploredEndpointsByIds:input_type -> site_explorer.ExploredEndpointsByIdsRequest
+	1416, // 1838: forge.Forge.FindExploredManagedHostIds:input_type -> site_explorer.ExploredManagedHostSearchFilter
+	1417, // 1839: forge.Forge.FindExploredManagedHostsByIds:input_type -> site_explorer.ExploredManagedHostsByIdsRequest
+	1418, // 1840: forge.Forge.FindExploredMlxDeviceHostIds:input_type -> site_explorer.ExploredMlxDeviceHostSearchFilter
+	1419, // 1841: forge.Forge.FindExploredMlxDevicesByIds:input_type -> site_explorer.ExploredMlxDevicesByIdsRequest
+	479,  // 1842: forge.Forge.UpdateMachineHardwareInfo:input_type -> forge.UpdateMachineHardwareInfoRequest
+	505,  // 1843: forge.Forge.AdminForceDeleteMachine:input_type -> forge.AdminForceDeleteMachineRequest
+	507,  // 1844: forge.Forge.AdminFindReservedAddressIds:input_type -> forge.AdminFindReservedAddressesRequest
+	509,  // 1845: forge.Forge.AdminFindReservedAddressesByIds:input_type -> forge.AdminReservedAddressesByIdsRequest
+	511,  // 1846: forge.Forge.AdminReleaseReservedAddresses:input_type -> forge.AdminReleaseReservedAddressesRequest
+	513,  // 1847: forge.Forge.DecommissionManagedHost:input_type -> forge.DecommissionManagedHostRequest
+	613,  // 1848: forge.Forge.AdminListResourcePools:input_type -> forge.ListResourcePoolsRequest
+	1214, // 1849: forge.Forge.AdminInspectResourcePools:input_type -> forge.InspectResourcePoolsRequest
+	616,  // 1850: forge.Forge.AdminGrowResourcePool:input_type -> forge.GrowResourcePoolRequest
+	438,  // 1851: forge.Forge.UpdateMachineMetadata:input_type -> forge.MachineMetadataUpdateRequest
+	439,  // 1852: forge.Forge.UpdateRackMetadata:input_type -> forge.RackMetadataUpdateRequest
+	440,  // 1853: forge.Forge.UpdateSwitchMetadata:input_type -> forge.SwitchMetadataUpdateRequest
+	441,  // 1854: forge.Forge.UpdatePowerShelfMetadata:input_type -> forge.PowerShelfMetadataUpdateRequest
+	895,  // 1855: forge.Forge.UpdateMachineNvLinkInfo:input_type -> forge.UpdateMachineNvLinkInfoRequest
+	620,  // 1856: forge.Forge.SetMaintenance:input_type -> forge.MaintenanceRequest
+	621,  // 1857: forge.Forge.SetDynamicConfig:input_type -> forge.SetDynamicConfigRequest
+	631,  // 1858: forge.Forge.TriggerDpuReprovisioning:input_type -> forge.DpuReprovisioningRequest
+	632,  // 1859: forge.Forge.ListDpuWaitingForReprovisioning:input_type -> forge.DpuReprovisioningListRequest
+	634,  // 1860: forge.Forge.TriggerHostReprovisioning:input_type -> forge.HostReprovisioningRequest
+	638,  // 1861: forge.Forge.ListHostsWaitingForReprovisioning:input_type -> forge.HostReprovisioningListRequest
+	1133, // 1862: forge.Forge.TriggerManagedHostReset:input_type -> forge.ManagedHostResetRequest
+	1134, // 1863: forge.Forge.ListManagedHostsWaitingForReset:input_type -> forge.ManagedHostResetListRequest
+	635,  // 1864: forge.Forge.TriggerBmcCredentialRotation:input_type -> forge.BmcCredentialRotationRequest
+	636,  // 1865: forge.Forge.TriggerUefiCredentialRotation:input_type -> forge.UefiCredentialRotationRequest
+	637,  // 1866: forge.Forge.TriggerNicLockdownCredentialRotation:input_type -> forge.NicLockdownCredentialRotationRequest
+	1327, // 1867: forge.Forge.MarkManualFirmwareUpgradeComplete:input_type -> common.MachineId
+	691,  // 1868: forge.Forge.ReportScoutFirmwareUpgradeStatus:input_type -> forge.ScoutFirmwareUpgradeStatusRequest
+	644,  // 1869: forge.Forge.GetDpuInfoList:input_type -> forge.GetDpuInfoListRequest
+	1354, // 1870: forge.Forge.GetMachineBootOverride:input_type -> common.MachineInterfaceId
+	647,  // 1871: forge.Forge.SetMachineBootOverride:input_type -> forge.MachineBootOverride
+	1354, // 1872: forge.Forge.ClearMachineBootOverride:input_type -> common.MachineInterfaceId
+	1109, // 1873: forge.Forge.GetMachineBootInterfaces:input_type -> forge.GetMachineBootInterfacesRequest
+	656,  // 1874: forge.Forge.GetNetworkTopology:input_type -> forge.NetworkTopologyRequest
+	657,  // 1875: forge.Forge.FindNetworkDevicesByDeviceIds:input_type -> forge.NetworkDeviceIdList
+	196,  // 1876: forge.Forge.CreateCredential:input_type -> forge.CredentialCreationRequest
+	197,  // 1877: forge.Forge.DeleteCredential:input_type -> forge.CredentialDeletionRequest
+	200,  // 1878: forge.Forge.RotateCredential:input_type -> forge.RotateCredentialRequest
+	202,  // 1879: forge.Forge.GetCredentialRotationStatus:input_type -> forge.CredentialRotationStatusRequest
+	1116, // 1880: forge.Forge.GetContainerRegistryCredential:input_type -> forge.GetContainerRegistryCredentialRequest
+	1118, // 1881: forge.Forge.SetContainerRegistryCredential:input_type -> forge.SetContainerRegistryCredentialRequest
+	1397, // 1882: forge.Forge.GetRouteServers:input_type -> google.protobuf.Empty
+	659,  // 1883: forge.Forge.AddRouteServers:input_type -> forge.RouteServers
+	659,  // 1884: forge.Forge.RemoveRouteServers:input_type -> forge.RouteServers
+	659,  // 1885: forge.Forge.ReplaceRouteServers:input_type -> forge.RouteServers
+	442,  // 1886: forge.Forge.UpdateAgentReportedInventory:input_type -> forge.DpuAgentInventoryReport
+	446,  // 1887: forge.Forge.ReportLldpNeighbors:input_type -> forge.LldpNeighborReport
+	395,  // 1888: forge.Forge.UpdateInstancePhoneHomeLastContact:input_type -> forge.InstancePhoneHomeLastContactRequest
+	662,  // 1889: forge.Forge.SetHostUefiPassword:input_type -> forge.SetHostUefiPasswordRequest
+	664,  // 1890: forge.Forge.ClearHostUefiPassword:input_type -> forge.ClearHostUefiPasswordRequest
+	666,  // 1891: forge.Forge.SetDpuUefiPassword:input_type -> forge.SetDpuUefiPasswordRequest
+	679,  // 1892: forge.Forge.AddExpectedMachine:input_type -> forge.ExpectedMachine
+	680,  // 1893: forge.Forge.DeleteExpectedMachine:input_type -> forge.ExpectedMachineRequest
+	679,  // 1894: forge.Forge.UpdateExpectedMachine:input_type -> forge.ExpectedMachine
+	1144, // 1895: forge.Forge.PatchExpectedMachine:input_type -> forge.PatchExpectedMachineRequest
+	680,  // 1896: forge.Forge.GetExpectedMachine:input_type -> forge.ExpectedMachineRequest
+	1397, // 1897: forge.Forge.GetAllExpectedMachines:input_type -> google.protobuf.Empty
+	681,  // 1898: forge.Forge.ReplaceAllExpectedMachines:input_type -> forge.ExpectedMachineList
+	1397, // 1899: forge.Forge.DeleteAllExpectedMachines:input_type -> google.protobuf.Empty
+	1397, // 1900: forge.Forge.GetAllExpectedMachinesLinked:input_type -> google.protobuf.Empty
+	1397, // 1901: forge.Forge.GetAllUnexpectedMachines:input_type -> google.protobuf.Empty
+	686,  // 1902: forge.Forge.CreateExpectedMachines:input_type -> forge.BatchExpectedMachineOperationRequest
+	686,  // 1903: forge.Forge.UpdateExpectedMachines:input_type -> forge.BatchExpectedMachineOperationRequest
+	1145, // 1904: forge.Forge.PatchExpectedMachines:input_type -> forge.PatchExpectedMachinesRequest
+	285,  // 1905: forge.Forge.AddExpectedPowerShelf:input_type -> forge.ExpectedPowerShelf
+	286,  // 1906: forge.Forge.DeleteExpectedPowerShelf:input_type -> forge.ExpectedPowerShelfRequest
+	285,  // 1907: forge.Forge.UpdateExpectedPowerShelf:input_type -> forge.ExpectedPowerShelf
+	1142, // 1908: forge.Forge.PatchExpectedPowerShelf:input_type -> forge.PatchExpectedPowerShelfRequest
+	286,  // 1909: forge.Forge.GetExpectedPowerShelf:input_type -> forge.ExpectedPowerShelfRequest
+	1397, // 1910: forge.Forge.GetAllExpectedPowerShelves:input_type -> google.protobuf.Empty
+	287,  // 1911: forge.Forge.ReplaceAllExpectedPowerShelves:input_type -> forge.ExpectedPowerShelfList
+	1397, // 1912: forge.Forge.DeleteAllExpectedPowerShelves:input_type -> google.protobuf.Empty
+	1397, // 1913: forge.Forge.GetAllExpectedPowerShelvesLinked:input_type -> google.protobuf.Empty
+	311,  // 1914: forge.Forge.AddExpectedSwitch:input_type -> forge.ExpectedSwitch
+	312,  // 1915: forge.Forge.DeleteExpectedSwitch:input_type -> forge.ExpectedSwitchRequest
+	311,  // 1916: forge.Forge.UpdateExpectedSwitch:input_type -> forge.ExpectedSwitch
+	1143, // 1917: forge.Forge.PatchExpectedSwitch:input_type -> forge.PatchExpectedSwitchRequest
+	312,  // 1918: forge.Forge.GetExpectedSwitch:input_type -> forge.ExpectedSwitchRequest
+	1397, // 1919: forge.Forge.GetAllExpectedSwitches:input_type -> google.protobuf.Empty
+	313,  // 1920: forge.Forge.ReplaceAllExpectedSwitches:input_type -> forge.ExpectedSwitchList
+	1397, // 1921: forge.Forge.DeleteAllExpectedSwitches:input_type -> google.protobuf.Empty
+	1397, // 1922: forge.Forge.GetAllExpectedSwitchesLinked:input_type -> google.protobuf.Empty
+	324,  // 1923: forge.Forge.AddExpectedRack:input_type -> forge.ExpectedRack
+	325,  // 1924: forge.Forge.DeleteExpectedRack:input_type -> forge.ExpectedRackRequest
+	324,  // 1925: forge.Forge.UpdateExpectedRack:input_type -> forge.ExpectedRack
+	325,  // 1926: forge.Forge.GetExpectedRack:input_type -> forge.ExpectedRackRequest
+	1397, // 1927: forge.Forge.GetAllExpectedRacks:input_type -> google.protobuf.Empty
+	326,  // 1928: forge.Forge.ReplaceAllExpectedRacks:input_type -> forge.ExpectedRackList
+	1397, // 1929: forge.Forge.DeleteAllExpectedRacks:input_type -> google.protobuf.Empty
+	1194, // 1930: forge.Forge.CreateNvLinkDomain:input_type -> forge.CreateNvLinkDomainRequest
+	1195, // 1931: forge.Forge.DeleteNvLinkDomain:input_type -> forge.NvLinkDomainRequest
+	1195, // 1932: forge.Forge.GetNvLinkDomain:input_type -> forge.NvLinkDomainRequest
+	1196, // 1933: forge.Forge.FindNvLinkDomainIds:input_type -> forge.NvLinkDomainSearchFilter
+	1198, // 1934: forge.Forge.FindNvLinkDomainsByIds:input_type -> forge.NvLinkDomainsByIdsRequest
+	316,  // 1935: forge.Forge.AddExpectedRackGroup:input_type -> forge.ExpectedRackGroup
+	319,  // 1936: forge.Forge.DeleteExpectedRackGroup:input_type -> forge.ExpectedRackGroupRequest
+	316,  // 1937: forge.Forge.UpdateExpectedRackGroup:input_type -> forge.ExpectedRackGroup
+	319,  // 1938: forge.Forge.GetExpectedRackGroup:input_type -> forge.ExpectedRackGroupRequest
+	1397, // 1939: forge.Forge.GetAllExpectedRackGroups:input_type -> google.protobuf.Empty
+	321,  // 1940: forge.Forge.FindExpectedRackGroupIds:input_type -> forge.ExpectedRackGroupSearchFilter
+	323,  // 1941: forge.Forge.FindExpectedRackGroupsByIds:input_type -> forge.ExpectedRackGroupsByIdsRequest
+	320,  // 1942: forge.Forge.ReplaceAllExpectedRackGroups:input_type -> forge.ExpectedRackGroupList
+	1397, // 1943: forge.Forge.DeleteAllExpectedRackGroups:input_type -> google.protobuf.Empty
+	194,  // 1944: forge.Forge.AttestQuote:input_type -> forge.AttestQuoteRequest
+	771,  // 1945: forge.Forge.CreateInstanceType:input_type -> forge.CreateInstanceTypeRequest
+	773,  // 1946: forge.Forge.FindInstanceTypeIds:input_type -> forge.FindInstanceTypeIdsRequest
+	775,  // 1947: forge.Forge.FindInstanceTypesByIds:input_type -> forge.FindInstanceTypesByIdsRequest
+	780,  // 1948: forge.Forge.UpdateInstanceType:input_type -> forge.UpdateInstanceTypeRequest
+	777,  // 1949: forge.Forge.DeleteInstanceType:input_type -> forge.DeleteInstanceTypeRequest
+	781,  // 1950: forge.Forge.AssociateMachinesWithInstanceType:input_type -> forge.AssociateMachinesWithInstanceTypeRequest
+	783,  // 1951: forge.Forge.RemoveMachineInstanceTypeAssociation:input_type -> forge.RemoveMachineInstanceTypeAssociationRequest
+	1420, // 1952: forge.Forge.CreateMeasurementBundle:input_type -> measured_boot.CreateMeasurementBundleRequest
+	1421, // 1953: forge.Forge.DeleteMeasurementBundle:input_type -> measured_boot.DeleteMeasurementBundleRequest
+	1422, // 1954: forge.Forge.RenameMeasurementBundle:input_type -> measured_boot.RenameMeasurementBundleRequest
+	1423, // 1955: forge.Forge.UpdateMeasurementBundle:input_type -> measured_boot.UpdateMeasurementBundleRequest
+	1424, // 1956: forge.Forge.ShowMeasurementBundle:input_type -> measured_boot.ShowMeasurementBundleRequest
+	1425, // 1957: forge.Forge.ShowMeasurementBundles:input_type -> measured_boot.ShowMeasurementBundlesRequest
+	1426, // 1958: forge.Forge.ListMeasurementBundles:input_type -> measured_boot.ListMeasurementBundlesRequest
+	1427, // 1959: forge.Forge.ListMeasurementBundleMachines:input_type -> measured_boot.ListMeasurementBundleMachinesRequest
+	1428, // 1960: forge.Forge.FindClosestBundleMatch:input_type -> measured_boot.FindClosestBundleMatchRequest
+	1429, // 1961: forge.Forge.DeleteMeasurementJournal:input_type -> measured_boot.DeleteMeasurementJournalRequest
+	1430, // 1962: forge.Forge.ShowMeasurementJournal:input_type -> measured_boot.ShowMeasurementJournalRequest
+	1431, // 1963: forge.Forge.ShowMeasurementJournals:input_type -> measured_boot.ShowMeasurementJournalsRequest
+	1432, // 1964: forge.Forge.ListMeasurementJournal:input_type -> measured_boot.ListMeasurementJournalRequest
+	1433, // 1965: forge.Forge.AttestCandidateMachine:input_type -> measured_boot.AttestCandidateMachineRequest
+	1434, // 1966: forge.Forge.ShowCandidateMachine:input_type -> measured_boot.ShowCandidateMachineRequest
+	1435, // 1967: forge.Forge.ShowCandidateMachines:input_type -> measured_boot.ShowCandidateMachinesRequest
+	1436, // 1968: forge.Forge.ListCandidateMachines:input_type -> measured_boot.ListCandidateMachinesRequest
+	1437, // 1969: forge.Forge.CreateMeasurementSystemProfile:input_type -> measured_boot.CreateMeasurementSystemProfileRequest
+	1438, // 1970: forge.Forge.DeleteMeasurementSystemProfile:input_type -> measured_boot.DeleteMeasurementSystemProfileRequest
+	1439, // 1971: forge.Forge.RenameMeasurementSystemProfile:input_type -> measured_boot.RenameMeasurementSystemProfileRequest
+	1440, // 1972: forge.Forge.ShowMeasurementSystemProfile:input_type -> measured_boot.ShowMeasurementSystemProfileRequest
+	1441, // 1973: forge.Forge.ShowMeasurementSystemProfiles:input_type -> measured_boot.ShowMeasurementSystemProfilesRequest
+	1442, // 1974: forge.Forge.ListMeasurementSystemProfiles:input_type -> measured_boot.ListMeasurementSystemProfilesRequest
+	1443, // 1975: forge.Forge.ListMeasurementSystemProfileBundles:input_type -> measured_boot.ListMeasurementSystemProfileBundlesRequest
+	1444, // 1976: forge.Forge.ListMeasurementSystemProfileMachines:input_type -> measured_boot.ListMeasurementSystemProfileMachinesRequest
+	1445, // 1977: forge.Forge.CreateMeasurementReport:input_type -> measured_boot.CreateMeasurementReportRequest
+	1446, // 1978: forge.Forge.DeleteMeasurementReport:input_type -> measured_boot.DeleteMeasurementReportRequest
+	1447, // 1979: forge.Forge.PromoteMeasurementReport:input_type -> measured_boot.PromoteMeasurementReportRequest
+	1448, // 1980: forge.Forge.RevokeMeasurementReport:input_type -> measured_boot.RevokeMeasurementReportRequest
+	1449, // 1981: forge.Forge.ShowMeasurementReportForId:input_type -> measured_boot.ShowMeasurementReportForIdRequest
+	1450, // 1982: forge.Forge.ShowMeasurementReportsForMachine:input_type -> measured_boot.ShowMeasurementReportsForMachineRequest
+	1451, // 1983: forge.Forge.ShowMeasurementReports:input_type -> measured_boot.ShowMeasurementReportsRequest
+	1452, // 1984: forge.Forge.ListMeasurementReport:input_type -> measured_boot.ListMeasurementReportRequest
+	1453, // 1985: forge.Forge.MatchMeasurementReport:input_type -> measured_boot.MatchMeasurementReportRequest
+	1454, // 1986: forge.Forge.ImportSiteMeasurements:input_type -> measured_boot.ImportSiteMeasurementsRequest
+	1455, // 1987: forge.Forge.ExportSiteMeasurements:input_type -> measured_boot.ExportSiteMeasurementsRequest
+	1456, // 1988: forge.Forge.AddMeasurementTrustedMachine:input_type -> measured_boot.AddMeasurementTrustedMachineRequest
+	1457, // 1989: forge.Forge.RemoveMeasurementTrustedMachine:input_type -> measured_boot.RemoveMeasurementTrustedMachineRequest
+	1458, // 1990: forge.Forge.AddMeasurementTrustedProfile:input_type -> measured_boot.AddMeasurementTrustedProfileRequest
+	1459, // 1991: forge.Forge.RemoveMeasurementTrustedProfile:input_type -> measured_boot.RemoveMeasurementTrustedProfileRequest
+	1460, // 1992: forge.Forge.ListMeasurementTrustedMachines:input_type -> measured_boot.ListMeasurementTrustedMachinesRequest
+	1461, // 1993: forge.Forge.ListMeasurementTrustedProfiles:input_type -> measured_boot.ListMeasurementTrustedProfilesRequest
+	1462, // 1994: forge.Forge.ListAttestationSummary:input_type -> measured_boot.ListAttestationSummaryRequest
+	802,  // 1995: forge.Forge.CreateNetworkSecurityGroup:input_type -> forge.CreateNetworkSecurityGroupRequest
+	804,  // 1996: forge.Forge.FindNetworkSecurityGroupIds:input_type -> forge.FindNetworkSecurityGroupIdsRequest
+	806,  // 1997: forge.Forge.FindNetworkSecurityGroupsByIds:input_type -> forge.FindNetworkSecurityGroupsByIdsRequest
+	809,  // 1998: forge.Forge.UpdateNetworkSecurityGroup:input_type -> forge.UpdateNetworkSecurityGroupRequest
+	810,  // 1999: forge.Forge.DeleteNetworkSecurityGroup:input_type -> forge.DeleteNetworkSecurityGroupRequest
+	816,  // 2000: forge.Forge.GetNetworkSecurityGroupPropagationStatus:input_type -> forge.GetNetworkSecurityGroupPropagationStatusRequest
+	819,  // 2001: forge.Forge.GetNetworkSecurityGroupAttachments:input_type -> forge.GetNetworkSecurityGroupAttachmentsRequest
+	1204, // 2002: forge.Forge.CreateDhcpOptionSet:input_type -> forge.CreateDhcpOptionSetRequest
+	1206, // 2003: forge.Forge.FindDhcpOptionSetIds:input_type -> forge.FindDhcpOptionSetIdsRequest
+	1208, // 2004: forge.Forge.FindDhcpOptionSetsByIds:input_type -> forge.FindDhcpOptionSetsByIdsRequest
+	1210, // 2005: forge.Forge.UpdateDhcpOptionSet:input_type -> forge.UpdateDhcpOptionSetRequest
+	1212, // 2006: forge.Forge.DeleteDhcpOptionSet:input_type -> forge.DeleteDhcpOptionSetRequest
+	668,  // 2007: forge.Forge.CreateOsImage:input_type -> forge.OsImageAttributes
+	672,  // 2008: forge.Forge.DeleteOsImage:input_type -> forge.DeleteOsImageRequest
+	670,  // 2009: forge.Forge.ListOsImage:input_type -> forge.ListOsImageRequest
+	1326, // 2010: forge.Forge.GetOsImage:input_type -> common.UUID
+	668,  // 2011: forge.Forge.UpdateOsImage:input_type -> forge.OsImageAttributes
+	674,  // 2012: forge.Forge.GetIpxeTemplate:input_type -> forge.GetIpxeTemplateRequest
+	675,  // 2013: forge.Forge.ListIpxeTemplates:input_type -> forge.ListIpxeTemplatesRequest
+	690,  // 2014: forge.Forge.RebootCompleted:input_type -> forge.MachineRebootCompletedRequest
+	695,  // 2015: forge.Forge.PersistValidationResult:input_type -> forge.MachineValidationResultPostRequest
+	697,  // 2016: forge.Forge.GetMachineValidationResults:input_type -> forge.MachineValidationGetRequest
+	692,  // 2017: forge.Forge.MachineValidationCompleted:input_type -> forge.MachineValidationCompletedRequest
+	700,  // 2018: forge.Forge.MachineSetAutoUpdate:input_type -> forge.MachineSetAutoUpdateRequest
+	702,  // 2019: forge.Forge.GetMachineValidationExternalConfig:input_type -> forge.GetMachineValidationExternalConfigRequest
+	705,  // 2020: forge.Forge.GetMachineValidationExternalConfigs:input_type -> forge.GetMachineValidationExternalConfigsRequest
+	707,  // 2021: forge.Forge.AddUpdateMachineValidationExternalConfig:input_type -> forge.AddUpdateMachineValidationExternalConfigRequest
+	728,  // 2022: forge.Forge.GetMachineValidationRuns:input_type -> forge.MachineValidationRunListGetRequest
+	729,  // 2023: forge.Forge.FindMachineValidationRunItemIds:input_type -> forge.MachineValidationRunItemSearchFilter
+	731,  // 2024: forge.Forge.FindMachineValidationRunItemsByIds:input_type -> forge.MachineValidationRunItemsByIdsRequest
+	734,  // 2025: forge.Forge.GetMachineValidationAttempt:input_type -> forge.MachineValidationAttemptGetRequest
+	735,  // 2026: forge.Forge.FindMachineValidationAttempts:input_type -> forge.MachineValidationAttemptSearchFilter
+	1147, // 2027: forge.Forge.AppendMachineValidationAttemptLog:input_type -> forge.MachineValidationAttemptLogAppendRequest
+	1149, // 2028: forge.Forge.GetMachineValidationAttemptLogs:input_type -> forge.MachineValidationAttemptLogGetRequest
+	738,  // 2029: forge.Forge.HeartbeatMachineValidationRun:input_type -> forge.MachineValidationHeartbeatRequest
+	708,  // 2030: forge.Forge.RemoveMachineValidationExternalConfig:input_type -> forge.RemoveMachineValidationExternalConfigRequest
+	743,  // 2031: forge.Forge.GetMachineValidationTests:input_type -> forge.MachineValidationTestsGetRequest
+	745,  // 2032: forge.Forge.AddMachineValidationTest:input_type -> forge.MachineValidationTestAddRequest
+	744,  // 2033: forge.Forge.UpdateMachineValidationTest:input_type -> forge.MachineValidationTestUpdateRequest
+	748,  // 2034: forge.Forge.MachineValidationTestVerfied:input_type -> forge.MachineValidationTestVerfiedRequest
+	755,  // 2035: forge.Forge.MachineValidationTestNextVersion:input_type -> forge.MachineValidationTestNextVersionRequest
+	756,  // 2036: forge.Forge.MachineValidationTestEnableDisableTest:input_type -> forge.MachineValidationTestEnableDisableTestRequest
+	752,  // 2037: forge.Forge.MachineValidationTestApproveFullHost:input_type -> forge.MachineValidationTestFullHostApprovalRequest
+	758,  // 2038: forge.Forge.UpdateMachineValidationRun:input_type -> forge.MachineValidationRunRequest
+	527,  // 2039: forge.Forge.AdminBmcReset:input_type -> forge.AdminBmcResetRequest
+	721,  // 2040: forge.Forge.AdminPowerControl:input_type -> forge.AdminPowerControlRequest
+	723,  // 2041: forge.Forge.AdminChassisReset:input_type -> forge.AdminChassisResetRequest
+	475,  // 2042: forge.Forge.DisableSecureBoot:input_type -> forge.BmcEndpointRequest
+	517,  // 2043: forge.Forge.Lockdown:input_type -> forge.LockdownRequest
+	519,  // 2044: forge.Forge.LockdownStatus:input_type -> forge.LockdownStatusRequest
+	521,  // 2045: forge.Forge.MachineSetup:input_type -> forge.MachineSetupRequest
+	523,  // 2046: forge.Forge.SetDpuFirstBootOrder:input_type -> forge.SetDpuFirstBootOrderRequest
+	932,  // 2047: forge.Forge.CreateBmcUser:input_type -> forge.CreateBmcUserRequest
+	934,  // 2048: forge.Forge.DeleteBmcUser:input_type -> forge.DeleteBmcUserRequest
+	936,  // 2049: forge.Forge.SetBmcRootPassword:input_type -> forge.SetBmcRootPasswordRequest
+	938,  // 2050: forge.Forge.ProbeBmcVendor:input_type -> forge.ProbeBmcVendorRequest
+	529,  // 2051: forge.Forge.EnableInfiniteBoot:input_type -> forge.EnableInfiniteBootRequest
+	531,  // 2052: forge.Forge.IsInfiniteBootEnabled:input_type -> forge.IsInfiniteBootEnabledRequest
+	709,  // 2053: forge.Forge.OnDemandMachineValidation:input_type -> forge.MachineValidationOnDemandRequest
+	717,  // 2054: forge.Forge.OnDemandRackMaintenance:input_type -> forge.RackMaintenanceOnDemandRequest
+	719,  // 2055: forge.Forge.TerminateRackMaintenance:input_type -> forge.RackMaintenanceTerminateRequest
+	190,  // 2056: forge.Forge.TpmAddCaCert:input_type -> forge.TpmCaCert
+	1397, // 2057: forge.Forge.TpmShowCaCerts:input_type -> google.protobuf.Empty
+	1397, // 2058: forge.Forge.TpmShowUnmatchedEkCerts:input_type -> google.protobuf.Empty
+	187,  // 2059: forge.Forge.TpmDeleteCaCert:input_type -> forge.TpmCaCertId
+	785,  // 2060: forge.Forge.RedfishBrowse:input_type -> forge.RedfishBrowseRequest
+	787,  // 2061: forge.Forge.RedfishListActions:input_type -> forge.RedfishListActionsRequest
+	792,  // 2062: forge.Forge.RedfishCreateAction:input_type -> forge.RedfishCreateActionRequest
+	794,  // 2063: forge.Forge.RedfishApproveAction:input_type -> forge.RedfishActionID
+	794,  // 2064: forge.Forge.RedfishApplyAction:input_type -> forge.RedfishActionID
+	794,  // 2065: forge.Forge.RedfishCancelAction:input_type -> forge.RedfishActionID
+	798,  // 2066: forge.Forge.UfmBrowse:input_type -> forge.UfmBrowseRequest
+	822,  // 2067: forge.Forge.GetDesiredFirmwareVersions:input_type -> forge.GetDesiredFirmwareVersionsRequest
+	942,  // 2068: forge.Forge.UpsertHostFirmwareConfig:input_type -> forge.UpsertHostFirmwareConfigRequest
+	943,  // 2069: forge.Forge.DeleteHostFirmwareConfig:input_type -> forge.DeleteHostFirmwareConfigRequest
+	1157, // 2070: forge.Forge.CreateNicFirmwareProfile:input_type -> forge.CreateNicFirmwareProfileRequest
+	1159, // 2071: forge.Forge.FindNicFirmwareProfileIds:input_type -> forge.FindNicFirmwareProfileIdsRequest
+	1161, // 2072: forge.Forge.FindNicFirmwareProfilesByIds:input_type -> forge.FindNicFirmwareProfilesByIdsRequest
+	1163, // 2073: forge.Forge.UpdateNicFirmwareProfile:input_type -> forge.UpdateNicFirmwareProfileRequest
+	1164, // 2074: forge.Forge.DeleteNicFirmwareProfile:input_type -> forge.DeleteNicFirmwareProfileRequest
+	1167, // 2075: forge.Forge.SetNicFirmwareSiteSelection:input_type -> forge.SetNicFirmwareSiteSelectionRequest
+	1169, // 2076: forge.Forge.FindNicFirmwareSiteSelectionIds:input_type -> forge.NicFirmwareSiteSelectionSearchFilter
+	1171, // 2077: forge.Forge.FindNicFirmwareSiteSelectionsByIds:input_type -> forge.FindNicFirmwareSiteSelectionsByIdsRequest
+	1176, // 2078: forge.Forge.SetMachineNicFirmwareConfig:input_type -> forge.SetMachineNicFirmwareConfigRequest
+	1178, // 2079: forge.Forge.GetTenantNicFirmwareConfig:input_type -> forge.GetTenantNicFirmwareConfigRequest
+	1180, // 2080: forge.Forge.SetTenantNicFirmwareConfig:input_type -> forge.SetTenantNicFirmwareConfigRequest
+	1182, // 2081: forge.Forge.GetDesiredNicFirmware:input_type -> forge.GetDesiredNicFirmwareRequest
+	838,  // 2082: forge.Forge.CreateSku:input_type -> forge.SkuList
+	1327, // 2083: forge.Forge.GenerateSkuFromMachine:input_type -> common.MachineId
+	1327, // 2084: forge.Forge.VerifySkuForMachine:input_type -> common.MachineId
+	836,  // 2085: forge.Forge.AssignSkuToMachine:input_type -> forge.SkuMachinePair
+	837,  // 2086: forge.Forge.RemoveSkuAssociation:input_type -> forge.RemoveSkuRequest
+	839,  // 2087: forge.Forge.DeleteSku:input_type -> forge.SkuIdList
+	1397, // 2088: forge.Forge.GetAllSkuIds:input_type -> google.protobuf.Empty
+	841,  // 2089: forge.Forge.FindSkusByIds:input_type -> forge.SkusByIdsRequest
+	851,  // 2090: forge.Forge.UpdateSkuMetadata:input_type -> forge.SkuUpdateMetadataRequest
+	835,  // 2091: forge.Forge.ReplaceSku:input_type -> forge.Sku
+	1224, // 2092: forge.Forge.ReplaceSkuComponents:input_type -> forge.ReplaceSkuComponentsRequest
+	488,  // 2093: forge.Forge.GetManagedHostQuarantineState:input_type -> forge.GetManagedHostQuarantineStateRequest
+	490,  // 2094: forge.Forge.SetManagedHostQuarantineState:input_type -> forge.SetManagedHostQuarantineStateRequest
+	492,  // 2095: forge.Forge.ClearManagedHostQuarantineState:input_type -> forge.ClearManagedHostQuarantineStateRequest
+	1327, // 2096: forge.Forge.ResetHostReprovisioning:input_type -> common.MachineId
+	478,  // 2097: forge.Forge.CopyBfbToDpuRshim:input_type -> forge.CopyBfbToDpuRshimRequest
+	1397, // 2098: forge.Forge.GetAllDpaInterfaceIds:input_type -> google.protobuf.Empty
+	846,  // 2099: forge.Forge.FindDpaInterfacesByIds:input_type -> forge.DpaInterfacesByIdsRequest
+	844,  // 2100: forge.Forge.CreateDpaInterface:input_type -> forge.DpaInterfaceCreationRequest
+	844,  // 2101: forge.Forge.EnsureDpaInterface:input_type -> forge.DpaInterfaceCreationRequest
+	849,  // 2102: forge.Forge.DeleteDpaInterface:input_type -> forge.DpaInterfaceDeletionRequest
+	852,  // 2103: forge.Forge.GetPowerOptions:input_type -> forge.PowerOptionRequest
+	853,  // 2104: forge.Forge.UpdatePowerOption:input_type -> forge.PowerOptionUpdateRequest
+	475,  // 2105: forge.Forge.AllowIngestionAndPowerOn:input_type -> forge.BmcEndpointRequest
+	475,  // 2106: forge.Forge.DetermineMachineIngestionState:input_type -> forge.BmcEndpointRequest
+	872,  // 2107: forge.Forge.FindRackIds:input_type -> forge.RackSearchFilter
+	874,  // 2108: forge.Forge.FindRacksByIds:input_type -> forge.RacksByIdsRequest
+	869,  // 2109: forge.Forge.GetRack:input_type -> forge.GetRackRequest
+	880,  // 2110: forge.Forge.DeleteRack:input_type -> forge.DeleteRackRequest
+	881,  // 2111: forge.Forge.AdminForceDeleteRack:input_type -> forge.AdminForceDeleteRackRequest
+	888,  // 2112: forge.Forge.GetRackProfile:input_type -> forge.GetRackProfileRequest
+	1397, // 2113: forge.Forge.ListRackProfiles:input_type -> google.protobuf.Empty
+	858,  // 2114: forge.Forge.CreateComputeAllocation:input_type -> forge.CreateComputeAllocationRequest
+	860,  // 2115: forge.Forge.FindComputeAllocationIds:input_type -> forge.FindComputeAllocationIdsRequest
+	862,  // 2116: forge.Forge.FindComputeAllocationsByIds:input_type -> forge.FindComputeAllocationsByIdsRequest
+	865,  // 2117: forge.Forge.UpdateComputeAllocation:input_type -> forge.UpdateComputeAllocationRequest
+	866,  // 2118: forge.Forge.DeleteComputeAllocation:input_type -> forge.DeleteComputeAllocationRequest
+	940,  // 2119: forge.Forge.SetFirmwareUpdateTimeWindow:input_type -> forge.SetFirmwareUpdateTimeWindowRequest
+	951,  // 2120: forge.Forge.ListHostFirmware:input_type -> forge.ListHostFirmwareRequest
+	1463, // 2121: forge.Forge.PublishMlxDeviceReport:input_type -> mlx_device.PublishMlxDeviceReportRequest
+	1464, // 2122: forge.Forge.PublishMlxObservationReport:input_type -> mlx_device.PublishMlxObservationReportRequest
+	954,  // 2123: forge.Forge.TrimTable:input_type -> forge.TrimTableRequest
+	1397, // 2124: forge.Forge.ListNvlinkNmxcEndpoints:input_type -> google.protobuf.Empty
+	956,  // 2125: forge.Forge.CreateNvlinkNmxcEndpoint:input_type -> forge.NvlinkNmxcEndpoint
+	956,  // 2126: forge.Forge.UpdateNvlinkNmxcEndpoint:input_type -> forge.NvlinkNmxcEndpoint
+	958,  // 2127: forge.Forge.DeleteNvlinkNmxcEndpoint:input_type -> forge.DeleteNvlinkNmxcEndpointRequest
+	959,  // 2128: forge.Forge.CreateRemediation:input_type -> forge.CreateRemediationRequest
+	964,  // 2129: forge.Forge.ApproveRemediation:input_type -> forge.ApproveRemediationRequest
+	965,  // 2130: forge.Forge.RevokeRemediation:input_type -> forge.RevokeRemediationRequest
+	966,  // 2131: forge.Forge.EnableRemediation:input_type -> forge.EnableRemediationRequest
+	967,  // 2132: forge.Forge.DisableRemediation:input_type -> forge.DisableRemediationRequest
+	1397, // 2133: forge.Forge.FindRemediationIds:input_type -> google.protobuf.Empty
+	961,  // 2134: forge.Forge.FindRemediationsByIds:input_type -> forge.RemediationIdList
+	968,  // 2135: forge.Forge.FindAppliedRemediationIds:input_type -> forge.FindAppliedRemediationIdsRequest
+	970,  // 2136: forge.Forge.FindAppliedRemediations:input_type -> forge.FindAppliedRemediationsRequest
+	973,  // 2137: forge.Forge.GetNextRemediationForMachine:input_type -> forge.GetNextRemediationForMachineRequest
+	975,  // 2138: forge.Forge.RemediationApplied:input_type -> forge.RemediationAppliedRequest
+	977,  // 2139: forge.Forge.SetPrimaryDpu:input_type -> forge.SetPrimaryDpuRequest
+	978,  // 2140: forge.Forge.SetPrimaryInterface:input_type -> forge.SetPrimaryInterfaceRequest
+	985,  // 2141: forge.Forge.CreateDpuExtensionService:input_type -> forge.CreateDpuExtensionServiceRequest
+	987,  // 2142: forge.Forge.UpdateDpuExtensionService:input_type -> forge.UpdateDpuExtensionServiceRequest
+	988,  // 2143: forge.Forge.DeleteDpuExtensionService:input_type -> forge.DeleteDpuExtensionServiceRequest
+	990,  // 2144: forge.Forge.FindDpuExtensionServiceIds:input_type -> forge.DpuExtensionServiceSearchFilter
+	992,  // 2145: forge.Forge.FindDpuExtensionServicesByIds:input_type -> forge.DpuExtensionServicesByIdsRequest
+	994,  // 2146: forge.Forge.GetDpuExtensionServiceVersionsInfo:input_type -> forge.GetDpuExtensionServiceVersionsInfoRequest
+	996,  // 2147: forge.Forge.FindInstancesByDpuExtensionService:input_type -> forge.FindInstancesByDpuExtensionServiceRequest
+	150,  // 2148: forge.Forge.TriggerMachineAttestation:input_type -> forge.SpdmMachineAttestationTriggerRequest
+	1326, // 2149: forge.Forge.WaiveAttestation:input_type -> common.UUID
+	1326, // 2150: forge.Forge.FailAttestation:input_type -> common.UUID
+	151,  // 2151: forge.Forge.ListAttestation:input_type -> forge.SpdmListAttestationRequest
+	1326, // 2152: forge.Forge.GetAttestation:input_type -> common.UUID
+	1186, // 2153: forge.Forge.ListMachineAttestationStatuses:input_type -> forge.ListMachineAttestationStatusesRequest
+	156,  // 2154: forge.Forge.CreateAttestationProfile:input_type -> forge.CreateAttestationProfileRequest
+	157,  // 2155: forge.Forge.UpdateAttestationProfile:input_type -> forge.UpdateAttestationProfileRequest
+	158,  // 2156: forge.Forge.DeleteAttestationProfile:input_type -> forge.DeleteAttestationProfileRequest
+	160,  // 2157: forge.Forge.GetAttestationProfile:input_type -> forge.GetAttestationProfileRequest
+	1397, // 2158: forge.Forge.ListAttestationProfiles:input_type -> google.protobuf.Empty
+	1397, // 2159: forge.Forge.GetAttestationCoverage:input_type -> google.protobuf.Empty
+	165,  // 2160: forge.Forge.SignMachineIdentity:input_type -> forge.MachineIdentityRequest
+	167,  // 2161: forge.Forge.GetTenantIdentityConfiguration:input_type -> forge.GetTenantIdentityConfigRequest
+	170,  // 2162: forge.Forge.SetTenantIdentityConfiguration:input_type -> forge.SetTenantIdentityConfigRequest
+	167,  // 2163: forge.Forge.DeleteTenantIdentityConfiguration:input_type -> forge.GetTenantIdentityConfigRequest
+	175,  // 2164: forge.Forge.GetTokenDelegation:input_type -> forge.GetTokenDelegationRequest
+	177,  // 2165: forge.Forge.SetTokenDelegation:input_type -> forge.TokenDelegationRequest
+	175,  // 2166: forge.Forge.DeleteTokenDelegation:input_type -> forge.GetTokenDelegationRequest
+	178,  // 2167: forge.Forge.ReencryptTenantIdentitySecrets:input_type -> forge.ReencryptTenantIdentitySecretsRequest
+	183,  // 2168: forge.Forge.GetJWKS:input_type -> forge.JwksRequest
+	184,  // 2169: forge.Forge.GetOpenIDConfiguration:input_type -> forge.OpenIdConfigRequest
+	1003, // 2170: forge.Forge.ScoutStream:input_type -> forge.ScoutStreamApiBoundMessage
+	1006, // 2171: forge.Forge.ScoutStreamShowConnections:input_type -> forge.ScoutStreamShowConnectionsRequest
+	1008, // 2172: forge.Forge.ScoutStreamDisconnect:input_type -> forge.ScoutStreamDisconnectRequest
+	1010, // 2173: forge.Forge.ScoutStreamPing:input_type -> forge.ScoutStreamAdminPingRequest
+	1465, // 2174: forge.Forge.MlxAdminProfileSync:input_type -> mlx_device.MlxAdminProfileSyncRequest
+	1466, // 2175: forge.Forge.MlxAdminProfileShow:input_type -> mlx_device.MlxAdminProfileShowRequest
+	1467, // 2176: forge.Forge.MlxAdminProfileCompare:input_type -> mlx_device.MlxAdminProfileCompareRequest
+	1468, // 2177: forge.Forge.MlxAdminProfileList:input_type -> mlx_device.MlxAdminProfileListRequest
+	1469, // 2178: forge.Forge.MlxAdminLockdownLock:input_type -> mlx_device.MlxAdminLockdownLockRequest
+	1470, // 2179: forge.Forge.MlxAdminLockdownUnlock:input_type -> mlx_device.MlxAdminLockdownUnlockRequest
+	1471, // 2180: forge.Forge.MlxAdminLockdownStatus:input_type -> mlx_device.MlxAdminLockdownStatusRequest
+	1472, // 2181: forge.Forge.MlxAdminShowDevice:input_type -> mlx_device.MlxAdminDeviceInfoRequest
+	1473, // 2182: forge.Forge.MlxAdminShowMachine:input_type -> mlx_device.MlxAdminDeviceReportRequest
+	1474, // 2183: forge.Forge.MlxAdminShowDeviceIdentities:input_type -> mlx_device.MlxAdminDeviceIdentitiesRequest
+	1475, // 2184: forge.Forge.MlxAdminRegistryList:input_type -> mlx_device.MlxAdminRegistryListRequest
+	1476, // 2185: forge.Forge.MlxAdminRegistryShow:input_type -> mlx_device.MlxAdminRegistryShowRequest
+	1477, // 2186: forge.Forge.MlxAdminConfigQuery:input_type -> mlx_device.MlxAdminConfigQueryRequest
+	1478, // 2187: forge.Forge.MlxAdminConfigSet:input_type -> mlx_device.MlxAdminConfigSetRequest
+	1479, // 2188: forge.Forge.MlxAdminConfigSync:input_type -> mlx_device.MlxAdminConfigSyncRequest
+	1480, // 2189: forge.Forge.MlxAdminConfigCompare:input_type -> mlx_device.MlxAdminConfigCompareRequest
+	916,  // 2190: forge.Forge.FindNVLinkPartitionIds:input_type -> forge.NVLinkPartitionSearchFilter
+	917,  // 2191: forge.Forge.FindNVLinkPartitionsByIds:input_type -> forge.NVLinkPartitionsByIdsRequest
+	222,  // 2192: forge.Forge.NVLinkPartitionsForTenant:input_type -> forge.TenantSearchQuery
+	927,  // 2193: forge.Forge.FindNVLinkLogicalPartitionIds:input_type -> forge.NVLinkLogicalPartitionSearchFilter
+	928,  // 2194: forge.Forge.FindNVLinkLogicalPartitionsByIds:input_type -> forge.NVLinkLogicalPartitionsByIdsRequest
+	924,  // 2195: forge.Forge.CreateNVLinkLogicalPartition:input_type -> forge.NVLinkLogicalPartitionCreationRequest
+	930,  // 2196: forge.Forge.UpdateNVLinkLogicalPartition:input_type -> forge.NVLinkLogicalPartitionUpdateRequest
+	925,  // 2197: forge.Forge.DeleteNVLinkLogicalPartition:input_type -> forge.NVLinkLogicalPartitionDeletionRequest
+	222,  // 2198: forge.Forge.NVLinkLogicalPartitionsForTenant:input_type -> forge.TenantSearchQuery
+	1024, // 2199: forge.Forge.GetMachinePositionInfo:input_type -> forge.MachinePositionQuery
+	910,  // 2200: forge.Forge.NmxcBrowse:input_type -> forge.NmxcBrowseRequest
+	1027, // 2201: forge.Forge.ModifyDPFState:input_type -> forge.ModifyDPFStateRequest
+	1029, // 2202: forge.Forge.GetDPFState:input_type -> forge.GetDPFStateRequest
+	1030, // 2203: forge.Forge.GetDPFHostSnapshot:input_type -> forge.GetDPFHostSnapshotRequest
+	1032, // 2204: forge.Forge.GetDPFServiceVersions:input_type -> forge.GetDPFServiceVersionsRequest
+	1038, // 2205: forge.Forge.FindPendingDPUServiceSyncIds:input_type -> forge.FindPendingDPUServiceSyncIdsRequest
+	1039, // 2206: forge.Forge.FindPendingDPUServiceSyncsByIds:input_type -> forge.FindPendingDPUServiceSyncsByIdsRequest
+	1040, // 2207: forge.Forge.ListDPUServiceSyncHistory:input_type -> forge.ListDPUServiceSyncHistoryRequest
+	1035, // 2208: forge.Forge.ReleaseDPUServiceSyncHold:input_type -> forge.ReleaseDPUServiceSyncHoldRequest
+	1058, // 2209: forge.Forge.ComponentPowerControl:input_type -> forge.ComponentPowerControlRequest
+	1050, // 2210: forge.Forge.GetComponentPowerDetails:input_type -> forge.GetComponentPowerDetailsRequest
+	1250, // 2211: forge.Forge.GetComponentFirmwareDetails:input_type -> forge.GetComponentFirmwareDetailsRequest
+	1062, // 2212: forge.Forge.ComponentReset:input_type -> forge.ComponentResetRequest
+	1064, // 2213: forge.Forge.GetComponentResetStatus:input_type -> forge.GetComponentResetStatusRequest
+	1060, // 2214: forge.Forge.ComponentConfigureSwitchCertificate:input_type -> forge.ComponentConfigureSwitchCertificateRequest
+	1047, // 2215: forge.Forge.GetComponentInventory:input_type -> forge.GetComponentInventoryRequest
+	1072, // 2216: forge.Forge.UpdateComponentFirmware:input_type -> forge.UpdateComponentFirmwareRequest
+	1074, // 2217: forge.Forge.GetComponentFirmwareStatus:input_type -> forge.GetComponentFirmwareStatusRequest
+	1076, // 2218: forge.Forge.ListComponentFirmwareVersions:input_type -> forge.ListComponentFirmwareVersionsRequest
+	1093, // 2219: forge.Forge.CreateOperatingSystem:input_type -> forge.CreateOperatingSystemRequest
+	1351, // 2220: forge.Forge.GetOperatingSystem:input_type -> common.OperatingSystemId
+	1096, // 2221: forge.Forge.UpdateOperatingSystem:input_type -> forge.UpdateOperatingSystemRequest
+	1097, // 2222: forge.Forge.DeleteOperatingSystem:input_type -> forge.DeleteOperatingSystemRequest
+	1099, // 2223: forge.Forge.FindOperatingSystemIds:input_type -> forge.OperatingSystemSearchFilter
+	1101, // 2224: forge.Forge.FindOperatingSystemsByIds:input_type -> forge.OperatingSystemsByIdsRequest
+	1103, // 2225: forge.Forge.GetOperatingSystemCachableIpxeTemplateArtifacts:input_type -> forge.GetOperatingSystemCachableIpxeTemplateArtifactsRequest
+	1106, // 2226: forge.Forge.UpdateOperatingSystemCachableIpxeTemplateArtifacts:input_type -> forge.UpdateOperatingSystemIpxeTemplateArtifactRequest
+	1107, // 2227: forge.Forge.ReWrapSecrets:input_type -> forge.ReWrapSecretsRequest
+	1235, // 2228: forge.Forge.FindRoutingProfileNames:input_type -> forge.RoutingProfileSearchFilter
+	1237, // 2229: forge.Forge.FindRoutingProfilesByNames:input_type -> forge.RoutingProfilesByNamesRequest
+	1481, // 2230: forge.Forge.FindExternalValidationHoldIds:input_type -> forge.ExternalValidationHoldSearchFilter
+	1482, // 2231: forge.Forge.FindExternalValidationHoldsByIds:input_type -> forge.ExternalValidationHoldsByIdsRequest
+	1483, // 2232: forge.Forge.StartExternalValidation:input_type -> forge.StartExternalValidationRequest
+	1484, // 2233: forge.Forge.CancelExternalValidation:input_type -> forge.CancelExternalValidationRequest
+	1485, // 2234: forge.Forge.CompleteExternalValidation:input_type -> forge.CompleteExternalValidationRequest
+	1486, // 2235: forge.Forge.RemoveExternalValidationHold:input_type -> forge.RemoveExternalValidationHoldRequest
+	206,  // 2236: forge.Forge.Version:output_type -> forge.BuildInfo
+	208,  // 2237: forge.Forge.GetRmsVersion:output_type -> forge.GetRmsVersionResponse
+	1243, // 2238: forge.Forge.GetRmsJobStatus:output_type -> forge.GetRmsJobStatusResponse
+	1487, // 2239: forge.Forge.StreamConsoleLogs:output_type -> console_log.ConsoleLogLine
+	1391, // 2240: forge.Forge.CreateDomain:output_type -> dns.Domain
+	1391, // 2241: forge.Forge.UpdateDomain:output_type -> dns.Domain
+	1488, // 2242: forge.Forge.DeleteDomain:output_type -> dns.DomainDeletionResult
+	1489, // 2243: forge.Forge.FindDomain:output_type -> dns.DomainList
+	1018, // 2244: forge.Forge.CreateDomainLegacy:output_type -> forge.DomainLegacy
+	1018, // 2245: forge.Forge.UpdateDomainLegacy:output_type -> forge.DomainLegacy
+	1021, // 2246: forge.Forge.DeleteDomainLegacy:output_type -> forge.DomainDeletionResultLegacy
+	1019, // 2247: forge.Forge.FindDomainLegacy:output_type -> forge.DomainListLegacy
+	230,  // 2248: forge.Forge.CreateVpc:output_type -> forge.Vpc
+	1276, // 2249: forge.Forge.CancelVpcCreation:output_type -> forge.CancelVpcCreationResponse
+	233,  // 2250: forge.Forge.UpdateVpc:output_type -> forge.VpcUpdateResult
+	1139, // 2251: forge.Forge.ChangeVpcRoutingProfile:output_type -> forge.VpcRoutingState
+	1137, // 2252: forge.Forge.ReleaseVpcInactiveVni:output_type -> forge.VpcReleaseInactiveVniResult
+	235,  // 2253: forge.Forge.UpdateVpcVirtualization:output_type -> forge.VpcUpdateVirtualizationResult
+	237,  // 2254: forge.Forge.DeleteVpc:output_type -> forge.VpcDeletionResult
+	220,  // 2255: forge.Forge.FindVpcIds:output_type -> forge.VpcIdList
+	238,  // 2256: forge.Forge.FindVpcsByIds:output_type -> forge.VpcList
+	1139, // 2257: forge.Forge.GetVpcRoutingState:output_type -> forge.VpcRoutingState
+	1081, // 2258: forge.Forge.CreateSpxPartition:output_type -> forge.SpxPartition
+	1084, // 2259: forge.Forge.DeleteSpxPartition:output_type -> forge.SpxPartitionDeletionResult
+	1082, // 2260: forge.Forge.FindSpxPartitionIds:output_type -> forge.SpxPartitionIdList
+	1086, // 2261: forge.Forge.FindSpxPartitionsByIds:output_type -> forge.SpxPartitionList
+	1221, // 2262: forge.Forge.GetMachineSpxMultiplane:output_type -> forge.MachineSpxMultiplane
+	1221, // 2263: forge.Forge.UpdateMachineSpxMultiplaneMaintenance:output_type -> forge.MachineSpxMultiplane
+	239,  // 2264: forge.Forge.CreateVpcPrefix:output_type -> forge.VpcPrefix
+	245,  // 2265: forge.Forge.SearchVpcPrefixes:output_type -> forge.VpcPrefixIdList
+	246,  // 2266: forge.Forge.GetVpcPrefixes:output_type -> forge.VpcPrefixList
+	239,  // 2267: forge.Forge.UpdateVpcPrefix:output_type -> forge.VpcPrefix
+	249,  // 2268: forge.Forge.DeleteVpcPrefix:output_type -> forge.VpcPrefixDeletionResult
+	1119, // 2269: forge.Forge.CreateSitePrefix:output_type -> forge.SitePrefix
+	1119, // 2270: forge.Forge.UpdateSitePrefix:output_type -> forge.SitePrefix
+	1126, // 2271: forge.Forge.DeleteSitePrefix:output_type -> forge.SitePrefixDeletionResult
+	1130, // 2272: forge.Forge.FindSitePrefixIds:output_type -> forge.SitePrefixIdList
+	1131, // 2273: forge.Forge.FindSitePrefixesByIds:output_type -> forge.SitePrefixList
+	251,  // 2274: forge.Forge.CreateVpcPeering:output_type -> forge.VpcPeering
+	252,  // 2275: forge.Forge.FindVpcPeeringIds:output_type -> forge.VpcPeeringIdList
+	253,  // 2276: forge.Forge.FindVpcPeeringsByIds:output_type -> forge.VpcPeeringList
+	258,  // 2277: forge.Forge.DeleteVpcPeering:output_type -> forge.VpcPeeringDeletionResult
+	339,  // 2278: forge.Forge.FindNetworkSegmentIds:output_type -> forge.NetworkSegmentIdList
+	461,  // 2279: forge.Forge.FindNetworkSegmentsByIds:output_type -> forge.NetworkSegmentList
+	331,  // 2280: forge.Forge.CreateNetworkSegment:output_type -> forge.NetworkSegment
+	331,  // 2281: forge.Forge.AddNetworkSegmentPrefix:output_type -> forge.NetworkSegment
+	331,  // 2282: forge.Forge.AttachNetworkSegmentToVpc:output_type -> forge.NetworkSegment
+	335,  // 2283: forge.Forge.DeleteNetworkSegment:output_type -> forge.NetworkSegmentDeletionResult
+	461,  // 2284: forge.Forge.NetworkSegmentsForVpc:output_type -> forge.NetworkSegmentList
+	269,  // 2285: forge.Forge.FindIBPartitionIds:output_type -> forge.IBPartitionIdList
+	262,  // 2286: forge.Forge.FindIBPartitionsByIds:output_type -> forge.IBPartitionList
+	261,  // 2287: forge.Forge.CreateIBPartition:output_type -> forge.IBPartition
+	261,  // 2288: forge.Forge.UpdateIBPartition:output_type -> forge.IBPartition
+	266,  // 2289: forge.Forge.DeleteIBPartition:output_type -> forge.IBPartitionDeletionResult
+	262,  // 2290: forge.Forge.IBPartitionsForTenant:output_type -> forge.IBPartitionList
+	273,  // 2291: forge.Forge.FindPowerShelves:output_type -> forge.PowerShelfList
+	1045, // 2292: forge.Forge.FindPowerShelfIds:output_type -> forge.PowerShelfIdList
+	273,  // 2293: forge.Forge.FindPowerShelvesByIds:output_type -> forge.PowerShelfList
+	276,  // 2294: forge.Forge.DecommissionPowerShelf:output_type -> forge.DecommissionPowerShelfResponse
+	278,  // 2295: forge.Forge.DeletePowerShelf:output_type -> forge.PowerShelfDeletionResult
+	1091, // 2296: forge.Forge.AdminForceDeletePowerShelf:output_type -> forge.AdminForceDeletePowerShelfResponse
+	1397, // 2297: forge.Forge.SetPowerShelfMaintenance:output_type -> google.protobuf.Empty
+	296,  // 2298: forge.Forge.FindSwitches:output_type -> forge.SwitchList
+	1044, // 2299: forge.Forge.FindSwitchIds:output_type -> forge.SwitchIdList
+	296,  // 2300: forge.Forge.FindSwitchesByIds:output_type -> forge.SwitchList
+	299,  // 2301: forge.Forge.DeleteSwitch:output_type -> forge.SwitchDeletionResult
+	301,  // 2302: forge.Forge.DecommissionSwitch:output_type -> forge.DecommissionSwitchResponse
+	1089, // 2303: forge.Forge.AdminForceDeleteSwitch:output_type -> forge.AdminForceDeleteSwitchResponse
+	328,  // 2304: forge.Forge.FindIBFabricIds:output_type -> forge.IBFabricIdList
+	383,  // 2305: forge.Forge.AllocateInstance:output_type -> forge.Instance
+	353,  // 2306: forge.Forge.AllocateInstances:output_type -> forge.BatchInstanceAllocationResponse
+	401,  // 2307: forge.Forge.ReleaseInstance:output_type -> forge.InstanceReleaseResult
+	404,  // 2308: forge.Forge.ReleaseInstances:output_type -> forge.BatchInstanceReleaseResponse
+	383,  // 2309: forge.Forge.UpdateInstanceOperatingSystem:output_type -> forge.Instance
+	383,  // 2310: forge.Forge.UpdateInstanceConfig:output_type -> forge.Instance
+	349,  // 2311: forge.Forge.FindInstanceIds:output_type -> forge.InstanceIdList
+	345,  // 2312: forge.Forge.FindInstancesByIds:output_type -> forge.InstanceList
+	345,  // 2313: forge.Forge.FindInstanceByMachineID:output_type -> forge.InstanceList
+	482,  // 2314: forge.Forge.GetManagedHostNetworkConfig:output_type -> forge.ManagedHostNetworkConfigResponse
+	1397, // 2315: forge.Forge.RecordDpuNetworkStatus:output_type -> google.protobuf.Empty
+	582,  // 2316: forge.Forge.ListMachineHealthReports:output_type -> forge.ListHealthReportResponse
+	1397, // 2317: forge.Forge.InsertMachineHealthReport:output_type -> google.protobuf.Empty
+	1397, // 2318: forge.Forge.RemoveMachineHealthReport:output_type -> google.protobuf.Empty
+	582,  // 2319: forge.Forge.ListRackHealthReports:output_type -> forge.ListHealthReportResponse
+	1397, // 2320: forge.Forge.InsertRackHealthReport:output_type -> google.protobuf.Empty
+	1397, // 2321: forge.Forge.RemoveRackHealthReport:output_type -> google.protobuf.Empty
+	582,  // 2322: forge.Forge.ListSwitchHealthReports:output_type -> forge.ListHealthReportResponse
+	1397, // 2323: forge.Forge.InsertSwitchHealthReport:output_type -> google.protobuf.Empty
+	1397, // 2324: forge.Forge.RemoveSwitchHealthReport:output_type -> google.protobuf.Empty
+	582,  // 2325: forge.Forge.ListPowerShelfHealthReports:output_type -> forge.ListHealthReportResponse
+	1397, // 2326: forge.Forge.InsertPowerShelfHealthReport:output_type -> google.protobuf.Empty
+	1397, // 2327: forge.Forge.RemovePowerShelfHealthReport:output_type -> google.protobuf.Empty
+	582,  // 2328: forge.Forge.ListNVLinkDomainHealthReports:output_type -> forge.ListHealthReportResponse
+	1397, // 2329: forge.Forge.InsertNVLinkDomainHealthReport:output_type -> google.protobuf.Empty
+	1397, // 2330: forge.Forge.RemoveNVLinkDomainHealthReport:output_type -> google.protobuf.Empty
+	582,  // 2331: forge.Forge.ListHealthReportOverrides:output_type -> forge.ListHealthReportResponse
+	1397, // 2332: forge.Forge.InsertHealthReportOverride:output_type -> google.protobuf.Empty
+	1397, // 2333: forge.Forge.RemoveHealthReportOverride:output_type -> google.protobuf.Empty
+	502,  // 2334: forge.Forge.DpuAgentUpgradeCheck:output_type -> forge.DpuAgentUpgradeCheckResponse
+	504,  // 2335: forge.Forge.DpuAgentUpgradePolicyAction:output_type -> forge.DpuAgentUpgradePolicyResponse
+	1490, // 2336: forge.Forge.LookupRecord:output_type -> dns.DnsResourceRecordLookupResponse
+	1491, // 2337: forge.Forge.GetAllDomains:output_type -> dns.GetAllDomainsResponse
+	1492, // 2338: forge.Forge.GetAllDomainMetadata:output_type -> dns.DomainMetadataResponse
+	344,  // 2339: forge.Forge.InvokeInstancePower:output_type -> forge.InstancePowerResult
+	546,  // 2340: forge.Forge.ForgeAgentControl:output_type -> forge.ForgeAgentControlResponse
+	553,  // 2341: forge.Forge.DiscoverMachine:output_type -> forge.MachineDiscoveryResult
+	552,  // 2342: forge.Forge.RenewMachineCertificate:output_type -> forge.MachineCertificateResult
+	554,  // 2343: forge.Forge.DiscoveryCompleted:output_type -> forge.MachineDiscoveryCompletedResponse
+	555,  // 2344: forge.Forge.CleanupMachineCompleted:output_type -> forge.MachineCleanupResult
+	557,  // 2345: forge.Forge.ReportForgeScoutError:output_type -> forge.ForgeScoutErrorReportResult
+	460,  // 2346: forge.Forge.DiscoverDhcp:output_type -> forge.DhcpRecord
+	459,  // 2347: forge.Forge.ExpireDhcpLease:output_type -> forge.ExpireDhcpLeaseResponse
+	423,  // 2348: forge.Forge.AssignStaticAddress:output_type -> forge.AssignStaticAddressResponse
+	425,  // 2349: forge.Forge.RemoveStaticAddress:output_type -> forge.RemoveStaticAddressResponse
+	428,  // 2350: forge.Forge.FindInterfaceAddresses:output_type -> forge.FindInterfaceAddressesResponse
+	418,  // 2351: forge.Forge.FindInterfaces:output_type -> forge.InterfaceList
+	1397, // 2352: forge.Forge.DeleteInterface:output_type -> google.protobuf.Empty
+	623,  // 2353: forge.Forge.FindIpAddress:output_type -> forge.FindIpAddressResponse
+	1392, // 2354: forge.Forge.FindMachineIds:output_type -> common.MachineIdList
+	419,  // 2355: forge.Forge.FindMachinesByIds:output_type -> forge.MachineList
+	1248, // 2356: forge.Forge.FindMachineStatesByIds:output_type -> forge.MachineStateList
+	1227, // 2357: forge.Forge.FindHostStatesByIds:output_type -> forge.HostStateList
+	408,  // 2358: forge.Forge.FindMachineStateHistories:output_type -> forge.MachineStateHistories
+	411,  // 2359: forge.Forge.FindMachineHealthHistories:output_type -> forge.HealthHistories
+	306,  // 2360: forge.Forge.FindPowerShelfStateHistories:output_type -> forge.StateHistories
+	411,  // 2361: forge.Forge.FindPowerShelfHealthHistories:output_type -> forge.HealthHistories
+	306,  // 2362: forge.Forge.FindRackStateHistories:output_type -> forge.StateHistories
+	411,  // 2363: forge.Forge.FindRackHealthHistories:output_type -> forge.HealthHistories
+	306,  // 2364: forge.Forge.FindSwitchStateHistories:output_type -> forge.StateHistories
+	411,  // 2365: forge.Forge.FindSwitchHealthHistories:output_type -> forge.HealthHistories
+	306,  // 2366: forge.Forge.FindNetworkSegmentStateHistories:output_type -> forge.StateHistories
+	306,  // 2367: forge.Forge.FindVpcPrefixStateHistories:output_type -> forge.StateHistories
+	306,  // 2368: forge.Forge.FindSitePrefixStateHistories:output_type -> forge.StateHistories
+	417,  // 2369: forge.Forge.FindTenantOrganizationIds:output_type -> forge.TenantOrganizationIdList
+	416,  // 2370: forge.Forge.FindTenantsByOrganizationIds:output_type -> forge.TenantList
+	649,  // 2371: forge.Forge.FindConnectedDevicesByDpuMachineIds:output_type -> forge.ConnectedDeviceList
+	653,  // 2372: forge.Forge.FindMachineIdsByBmcIps:output_type -> forge.MachineIdBmcIpPairs
+	652,  // 2373: forge.Forge.FindMacAddressByBmcIp:output_type -> forge.MacAddressBmcIp
+	650,  // 2374: forge.Forge.FindBmcIps:output_type -> forge.BmcIpList
+	625,  // 2375: forge.Forge.IdentifyUuid:output_type -> forge.IdentifyUuidResponse
+	628,  // 2376: forge.Forge.IdentifyMac:output_type -> forge.IdentifyMacResponse
+	630,  // 2377: forge.Forge.IdentifySerial:output_type -> forge.IdentifySerialResponse
+	542,  // 2378: forge.Forge.GetBMCMetaData:output_type -> forge.BMCMetaDataGetResponse
+	544,  // 2379: forge.Forge.UpdateMachineCredentials:output_type -> forge.MachineCredentialsUpdateResponse
+	559,  // 2380: forge.Forge.GetPxeInstructions:output_type -> forge.PxeInstructions
+	563,  // 2381: forge.Forge.GetCloudInitInstructions:output_type -> forge.CloudInitInstructions
+	211,  // 2382: forge.Forge.Echo:output_type -> forge.EchoResponse
+	592,  // 2383: forge.Forge.CreateTenant:output_type -> forge.CreateTenantResponse
+	596,  // 2384: forge.Forge.FindTenant:output_type -> forge.FindTenantResponse
+	594,  // 2385: forge.Forge.UpdateTenant:output_type -> forge.UpdateTenantResponse
+	602,  // 2386: forge.Forge.CreateTenantKeyset:output_type -> forge.CreateTenantKeysetResponse
+	609,  // 2387: forge.Forge.FindTenantKeysetIds:output_type -> forge.TenantKeysetIdList
+	603,  // 2388: forge.Forge.FindTenantKeysetsByIds:output_type -> forge.TenantKeySetList
+	605,  // 2389: forge.Forge.UpdateTenantKeyset:output_type -> forge.UpdateTenantKeysetResponse
+	607,  // 2390: forge.Forge.DeleteTenantKeyset:output_type -> forge.DeleteTenantKeysetResponse
+	612,  // 2391: forge.Forge.ValidateTenantPublicKey:output_type -> forge.ValidateTenantPublicKeyResponse
+	466,  // 2392: forge.Forge.GetBmcCredentials:output_type -> forge.GetBmcCredentialsResponse
+	466,  // 2393: forge.Forge.GetSwitchNvosCredentials:output_type -> forge.GetBmcCredentialsResponse
+	500,  // 2394: forge.Forge.GetAllManagedHostNetworkStatus:output_type -> forge.ManagedHostNetworkStatusResponse
+	1493, // 2395: forge.Forge.GetSiteExplorationReport:output_type -> site_explorer.SiteExplorationReport
+	1494, // 2396: forge.Forge.GetSiteExplorerLastRun:output_type -> site_explorer.SiteExplorerLastRunResponse
+	1397, // 2397: forge.Forge.ClearSiteExplorationError:output_type -> google.protobuf.Empty
+	740,  // 2398: forge.Forge.IsBmcInManagedHost:output_type -> forge.IsBmcInManagedHostResponse
+	742,  // 2399: forge.Forge.BmcCredentialStatus:output_type -> forge.BmcCredentialStatusResponse
+	741,  // 2400: forge.Forge.FindBmcDriverSelection:output_type -> forge.BmcDriverSelection
+	1393, // 2401: forge.Forge.Explore:output_type -> site_explorer.EndpointExplorationReport
+	1397, // 2402: forge.Forge.ReExploreEndpoint:output_type -> google.protobuf.Empty
+	1495, // 2403: forge.Forge.RefreshEndpointReport:output_type -> site_explorer.ExploredEndpoint
+	474,  // 2404: forge.Forge.DeleteExploredEndpoint:output_type -> forge.DeleteExploredEndpointResponse
+	1397, // 2405: forge.Forge.PauseExploredEndpointRemediation:output_type -> google.protobuf.Empty
+	1496, // 2406: forge.Forge.FindExploredEndpointIds:output_type -> site_explorer.ExploredEndpointIdList
+	1497, // 2407: forge.Forge.FindExploredEndpointsByIds:output_type -> site_explorer.ExploredEndpointList
+	1498, // 2408: forge.Forge.FindExploredManagedHostIds:output_type -> site_explorer.ExploredManagedHostIdList
+	1499, // 2409: forge.Forge.FindExploredManagedHostsByIds:output_type -> site_explorer.ExploredManagedHostList
+	1500, // 2410: forge.Forge.FindExploredMlxDeviceHostIds:output_type -> site_explorer.ExploredMlxDeviceHostIdList
+	1501, // 2411: forge.Forge.FindExploredMlxDevicesByIds:output_type -> site_explorer.ExploredMlxDeviceList
+	1397, // 2412: forge.Forge.UpdateMachineHardwareInfo:output_type -> google.protobuf.Empty
+	515,  // 2413: forge.Forge.AdminForceDeleteMachine:output_type -> forge.AdminForceDeleteMachineResponse
+	508,  // 2414: forge.Forge.AdminFindReservedAddressIds:output_type -> forge.AdminReservedAddressIdList
+	510,  // 2415: forge.Forge.AdminFindReservedAddressesByIds:output_type -> forge.AdminFindReservedAddressesResponse
+	512,  // 2416: forge.Forge.AdminReleaseReservedAddresses:output_type -> forge.AdminReleaseReservedAddressesResponse
+	514,  // 2417: forge.Forge.DecommissionManagedHost:output_type -> forge.DecommissionManagedHostResponse
+	614,  // 2418: forge.Forge.AdminListResourcePools:output_type -> forge.ResourcePools
+	1215, // 2419: forge.Forge.AdminInspectResourcePools:output_type -> forge.InspectResourcePoolsResponse
+	617,  // 2420: forge.Forge.AdminGrowResourcePool:output_type -> forge.GrowResourcePoolResponse
+	1397, // 2421: forge.Forge.UpdateMachineMetadata:output_type -> google.protobuf.Empty
+	1397, // 2422: forge.Forge.UpdateRackMetadata:output_type -> google.protobuf.Empty
+	1397, // 2423: forge.Forge.UpdateSwitchMetadata:output_type -> google.protobuf.Empty
+	1397, // 2424: forge.Forge.UpdatePowerShelfMetadata:output_type -> google.protobuf.Empty
+	1397, // 2425: forge.Forge.UpdateMachineNvLinkInfo:output_type -> google.protobuf.Empty
+	1397, // 2426: forge.Forge.SetMaintenance:output_type -> google.protobuf.Empty
+	1397, // 2427: forge.Forge.SetDynamicConfig:output_type -> google.protobuf.Empty
+	1397, // 2428: forge.Forge.TriggerDpuReprovisioning:output_type -> google.protobuf.Empty
+	633,  // 2429: forge.Forge.ListDpuWaitingForReprovisioning:output_type -> forge.DpuReprovisioningListResponse
+	1397, // 2430: forge.Forge.TriggerHostReprovisioning:output_type -> google.protobuf.Empty
+	639,  // 2431: forge.Forge.ListHostsWaitingForReprovisioning:output_type -> forge.HostReprovisioningListResponse
+	1397, // 2432: forge.Forge.TriggerManagedHostReset:output_type -> google.protobuf.Empty
+	1135, // 2433: forge.Forge.ListManagedHostsWaitingForReset:output_type -> forge.ManagedHostResetListResponse
+	1397, // 2434: forge.Forge.TriggerBmcCredentialRotation:output_type -> google.protobuf.Empty
+	1397, // 2435: forge.Forge.TriggerUefiCredentialRotation:output_type -> google.protobuf.Empty
+	1397, // 2436: forge.Forge.TriggerNicLockdownCredentialRotation:output_type -> google.protobuf.Empty
+	1397, // 2437: forge.Forge.MarkManualFirmwareUpgradeComplete:output_type -> google.protobuf.Empty
+	1397, // 2438: forge.Forge.ReportScoutFirmwareUpgradeStatus:output_type -> google.protobuf.Empty
+	645,  // 2439: forge.Forge.GetDpuInfoList:output_type -> forge.GetDpuInfoListResponse
+	647,  // 2440: forge.Forge.GetMachineBootOverride:output_type -> forge.MachineBootOverride
+	1397, // 2441: forge.Forge.SetMachineBootOverride:output_type -> google.protobuf.Empty
+	1397, // 2442: forge.Forge.ClearMachineBootOverride:output_type -> google.protobuf.Empty
+	1115, // 2443: forge.Forge.GetMachineBootInterfaces:output_type -> forge.GetMachineBootInterfacesResponse
+	658,  // 2444: forge.Forge.GetNetworkTopology:output_type -> forge.NetworkTopologyData
+	658,  // 2445: forge.Forge.FindNetworkDevicesByDeviceIds:output_type -> forge.NetworkTopologyData
+	198,  // 2446: forge.Forge.CreateCredential:output_type -> forge.CredentialCreationResult
+	199,  // 2447: forge.Forge.DeleteCredential:output_type -> forge.CredentialDeletionResult
+	201,  // 2448: forge.Forge.RotateCredential:output_type -> forge.RotateCredentialResult
+	204,  // 2449: forge.Forge.GetCredentialRotationStatus:output_type -> forge.CredentialRotationStatusResult
+	1117, // 2450: forge.Forge.GetContainerRegistryCredential:output_type -> forge.GetContainerRegistryCredentialResponse
+	1397, // 2451: forge.Forge.SetContainerRegistryCredential:output_type -> google.protobuf.Empty
+	660,  // 2452: forge.Forge.GetRouteServers:output_type -> forge.RouteServerEntries
+	1397, // 2453: forge.Forge.AddRouteServers:output_type -> google.protobuf.Empty
+	1397, // 2454: forge.Forge.RemoveRouteServers:output_type -> google.protobuf.Empty
+	1397, // 2455: forge.Forge.ReplaceRouteServers:output_type -> google.protobuf.Empty
+	1397, // 2456: forge.Forge.UpdateAgentReportedInventory:output_type -> google.protobuf.Empty
+	1397, // 2457: forge.Forge.ReportLldpNeighbors:output_type -> google.protobuf.Empty
+	396,  // 2458: forge.Forge.UpdateInstancePhoneHomeLastContact:output_type -> forge.InstancePhoneHomeLastContactResponse
+	663,  // 2459: forge.Forge.SetHostUefiPassword:output_type -> forge.SetHostUefiPasswordResponse
+	665,  // 2460: forge.Forge.ClearHostUefiPassword:output_type -> forge.ClearHostUefiPasswordResponse
+	667,  // 2461: forge.Forge.SetDpuUefiPassword:output_type -> forge.SetDpuUefiPasswordResponse
+	1397, // 2462: forge.Forge.AddExpectedMachine:output_type -> google.protobuf.Empty
+	1397, // 2463: forge.Forge.DeleteExpectedMachine:output_type -> google.protobuf.Empty
+	1397, // 2464: forge.Forge.UpdateExpectedMachine:output_type -> google.protobuf.Empty
+	1397, // 2465: forge.Forge.PatchExpectedMachine:output_type -> google.protobuf.Empty
+	679,  // 2466: forge.Forge.GetExpectedMachine:output_type -> forge.ExpectedMachine
+	681,  // 2467: forge.Forge.GetAllExpectedMachines:output_type -> forge.ExpectedMachineList
+	1397, // 2468: forge.Forge.ReplaceAllExpectedMachines:output_type -> google.protobuf.Empty
+	1397, // 2469: forge.Forge.DeleteAllExpectedMachines:output_type -> google.protobuf.Empty
+	682,  // 2470: forge.Forge.GetAllExpectedMachinesLinked:output_type -> forge.LinkedExpectedMachineList
+	684,  // 2471: forge.Forge.GetAllUnexpectedMachines:output_type -> forge.UnexpectedMachineList
+	688,  // 2472: forge.Forge.CreateExpectedMachines:output_type -> forge.BatchExpectedMachineOperationResponse
+	688,  // 2473: forge.Forge.UpdateExpectedMachines:output_type -> forge.BatchExpectedMachineOperationResponse
+	1397, // 2474: forge.Forge.PatchExpectedMachines:output_type -> google.protobuf.Empty
+	1397, // 2475: forge.Forge.AddExpectedPowerShelf:output_type -> google.protobuf.Empty
+	1397, // 2476: forge.Forge.DeleteExpectedPowerShelf:output_type -> google.protobuf.Empty
+	1397, // 2477: forge.Forge.UpdateExpectedPowerShelf:output_type -> google.protobuf.Empty
+	1397, // 2478: forge.Forge.PatchExpectedPowerShelf:output_type -> google.protobuf.Empty
+	285,  // 2479: forge.Forge.GetExpectedPowerShelf:output_type -> forge.ExpectedPowerShelf
+	287,  // 2480: forge.Forge.GetAllExpectedPowerShelves:output_type -> forge.ExpectedPowerShelfList
+	1397, // 2481: forge.Forge.ReplaceAllExpectedPowerShelves:output_type -> google.protobuf.Empty
+	1397, // 2482: forge.Forge.DeleteAllExpectedPowerShelves:output_type -> google.protobuf.Empty
+	288,  // 2483: forge.Forge.GetAllExpectedPowerShelvesLinked:output_type -> forge.LinkedExpectedPowerShelfList
+	1397, // 2484: forge.Forge.AddExpectedSwitch:output_type -> google.protobuf.Empty
+	1397, // 2485: forge.Forge.DeleteExpectedSwitch:output_type -> google.protobuf.Empty
+	1397, // 2486: forge.Forge.UpdateExpectedSwitch:output_type -> google.protobuf.Empty
+	1397, // 2487: forge.Forge.PatchExpectedSwitch:output_type -> google.protobuf.Empty
+	311,  // 2488: forge.Forge.GetExpectedSwitch:output_type -> forge.ExpectedSwitch
+	313,  // 2489: forge.Forge.GetAllExpectedSwitches:output_type -> forge.ExpectedSwitchList
+	1397, // 2490: forge.Forge.ReplaceAllExpectedSwitches:output_type -> google.protobuf.Empty
+	1397, // 2491: forge.Forge.DeleteAllExpectedSwitches:output_type -> google.protobuf.Empty
+	314,  // 2492: forge.Forge.GetAllExpectedSwitchesLinked:output_type -> forge.LinkedExpectedSwitchList
+	1397, // 2493: forge.Forge.AddExpectedRack:output_type -> google.protobuf.Empty
+	1397, // 2494: forge.Forge.DeleteExpectedRack:output_type -> google.protobuf.Empty
+	1397, // 2495: forge.Forge.UpdateExpectedRack:output_type -> google.protobuf.Empty
+	324,  // 2496: forge.Forge.GetExpectedRack:output_type -> forge.ExpectedRack
+	326,  // 2497: forge.Forge.GetAllExpectedRacks:output_type -> forge.ExpectedRackList
+	1397, // 2498: forge.Forge.ReplaceAllExpectedRacks:output_type -> google.protobuf.Empty
+	1397, // 2499: forge.Forge.DeleteAllExpectedRacks:output_type -> google.protobuf.Empty
+	1191, // 2500: forge.Forge.CreateNvLinkDomain:output_type -> forge.NvLinkDomain
+	1397, // 2501: forge.Forge.DeleteNvLinkDomain:output_type -> google.protobuf.Empty
+	1191, // 2502: forge.Forge.GetNvLinkDomain:output_type -> forge.NvLinkDomain
+	1197, // 2503: forge.Forge.FindNvLinkDomainIds:output_type -> forge.NvLinkDomainIdList
+	1199, // 2504: forge.Forge.FindNvLinkDomainsByIds:output_type -> forge.NvLinkDomainList
+	1397, // 2505: forge.Forge.AddExpectedRackGroup:output_type -> google.protobuf.Empty
+	1397, // 2506: forge.Forge.DeleteExpectedRackGroup:output_type -> google.protobuf.Empty
+	1397, // 2507: forge.Forge.UpdateExpectedRackGroup:output_type -> google.protobuf.Empty
+	316,  // 2508: forge.Forge.GetExpectedRackGroup:output_type -> forge.ExpectedRackGroup
+	320,  // 2509: forge.Forge.GetAllExpectedRackGroups:output_type -> forge.ExpectedRackGroupList
+	322,  // 2510: forge.Forge.FindExpectedRackGroupIds:output_type -> forge.ExpectedRackGroupIdList
+	320,  // 2511: forge.Forge.FindExpectedRackGroupsByIds:output_type -> forge.ExpectedRackGroupList
+	1397, // 2512: forge.Forge.ReplaceAllExpectedRackGroups:output_type -> google.protobuf.Empty
+	1397, // 2513: forge.Forge.DeleteAllExpectedRackGroups:output_type -> google.protobuf.Empty
+	195,  // 2514: forge.Forge.AttestQuote:output_type -> forge.AttestQuoteResponse
+	772,  // 2515: forge.Forge.CreateInstanceType:output_type -> forge.CreateInstanceTypeResponse
+	774,  // 2516: forge.Forge.FindInstanceTypeIds:output_type -> forge.FindInstanceTypeIdsResponse
+	776,  // 2517: forge.Forge.FindInstanceTypesByIds:output_type -> forge.FindInstanceTypesByIdsResponse
+	779,  // 2518: forge.Forge.UpdateInstanceType:output_type -> forge.UpdateInstanceTypeResponse
+	778,  // 2519: forge.Forge.DeleteInstanceType:output_type -> forge.DeleteInstanceTypeResponse
+	782,  // 2520: forge.Forge.AssociateMachinesWithInstanceType:output_type -> forge.AssociateMachinesWithInstanceTypeResponse
+	784,  // 2521: forge.Forge.RemoveMachineInstanceTypeAssociation:output_type -> forge.RemoveMachineInstanceTypeAssociationResponse
+	1502, // 2522: forge.Forge.CreateMeasurementBundle:output_type -> measured_boot.CreateMeasurementBundleResponse
+	1503, // 2523: forge.Forge.DeleteMeasurementBundle:output_type -> measured_boot.DeleteMeasurementBundleResponse
+	1504, // 2524: forge.Forge.RenameMeasurementBundle:output_type -> measured_boot.RenameMeasurementBundleResponse
+	1505, // 2525: forge.Forge.UpdateMeasurementBundle:output_type -> measured_boot.UpdateMeasurementBundleResponse
+	1506, // 2526: forge.Forge.ShowMeasurementBundle:output_type -> measured_boot.ShowMeasurementBundleResponse
+	1507, // 2527: forge.Forge.ShowMeasurementBundles:output_type -> measured_boot.ShowMeasurementBundlesResponse
+	1508, // 2528: forge.Forge.ListMeasurementBundles:output_type -> measured_boot.ListMeasurementBundlesResponse
+	1509, // 2529: forge.Forge.ListMeasurementBundleMachines:output_type -> measured_boot.ListMeasurementBundleMachinesResponse
+	1506, // 2530: forge.Forge.FindClosestBundleMatch:output_type -> measured_boot.ShowMeasurementBundleResponse
+	1510, // 2531: forge.Forge.DeleteMeasurementJournal:output_type -> measured_boot.DeleteMeasurementJournalResponse
+	1511, // 2532: forge.Forge.ShowMeasurementJournal:output_type -> measured_boot.ShowMeasurementJournalResponse
+	1512, // 2533: forge.Forge.ShowMeasurementJournals:output_type -> measured_boot.ShowMeasurementJournalsResponse
+	1513, // 2534: forge.Forge.ListMeasurementJournal:output_type -> measured_boot.ListMeasurementJournalResponse
+	1514, // 2535: forge.Forge.AttestCandidateMachine:output_type -> measured_boot.AttestCandidateMachineResponse
+	1515, // 2536: forge.Forge.ShowCandidateMachine:output_type -> measured_boot.ShowCandidateMachineResponse
+	1516, // 2537: forge.Forge.ShowCandidateMachines:output_type -> measured_boot.ShowCandidateMachinesResponse
+	1517, // 2538: forge.Forge.ListCandidateMachines:output_type -> measured_boot.ListCandidateMachinesResponse
+	1518, // 2539: forge.Forge.CreateMeasurementSystemProfile:output_type -> measured_boot.CreateMeasurementSystemProfileResponse
+	1519, // 2540: forge.Forge.DeleteMeasurementSystemProfile:output_type -> measured_boot.DeleteMeasurementSystemProfileResponse
+	1520, // 2541: forge.Forge.RenameMeasurementSystemProfile:output_type -> measured_boot.RenameMeasurementSystemProfileResponse
+	1521, // 2542: forge.Forge.ShowMeasurementSystemProfile:output_type -> measured_boot.ShowMeasurementSystemProfileResponse
+	1522, // 2543: forge.Forge.ShowMeasurementSystemProfiles:output_type -> measured_boot.ShowMeasurementSystemProfilesResponse
+	1523, // 2544: forge.Forge.ListMeasurementSystemProfiles:output_type -> measured_boot.ListMeasurementSystemProfilesResponse
+	1524, // 2545: forge.Forge.ListMeasurementSystemProfileBundles:output_type -> measured_boot.ListMeasurementSystemProfileBundlesResponse
+	1525, // 2546: forge.Forge.ListMeasurementSystemProfileMachines:output_type -> measured_boot.ListMeasurementSystemProfileMachinesResponse
+	1526, // 2547: forge.Forge.CreateMeasurementReport:output_type -> measured_boot.CreateMeasurementReportResponse
+	1527, // 2548: forge.Forge.DeleteMeasurementReport:output_type -> measured_boot.DeleteMeasurementReportResponse
+	1528, // 2549: forge.Forge.PromoteMeasurementReport:output_type -> measured_boot.PromoteMeasurementReportResponse
+	1529, // 2550: forge.Forge.RevokeMeasurementReport:output_type -> measured_boot.RevokeMeasurementReportResponse
+	1530, // 2551: forge.Forge.ShowMeasurementReportForId:output_type -> measured_boot.ShowMeasurementReportForIdResponse
+	1531, // 2552: forge.Forge.ShowMeasurementReportsForMachine:output_type -> measured_boot.ShowMeasurementReportsForMachineResponse
+	1532, // 2553: forge.Forge.ShowMeasurementReports:output_type -> measured_boot.ShowMeasurementReportsResponse
+	1533, // 2554: forge.Forge.ListMeasurementReport:output_type -> measured_boot.ListMeasurementReportResponse
+	1534, // 2555: forge.Forge.MatchMeasurementReport:output_type -> measured_boot.MatchMeasurementReportResponse
+	1535, // 2556: forge.Forge.ImportSiteMeasurements:output_type -> measured_boot.ImportSiteMeasurementsResponse
+	1536, // 2557: forge.Forge.ExportSiteMeasurements:output_type -> measured_boot.ExportSiteMeasurementsResponse
+	1537, // 2558: forge.Forge.AddMeasurementTrustedMachine:output_type -> measured_boot.AddMeasurementTrustedMachineResponse
+	1538, // 2559: forge.Forge.RemoveMeasurementTrustedMachine:output_type -> measured_boot.RemoveMeasurementTrustedMachineResponse
+	1539, // 2560: forge.Forge.AddMeasurementTrustedProfile:output_type -> measured_boot.AddMeasurementTrustedProfileResponse
+	1540, // 2561: forge.Forge.RemoveMeasurementTrustedProfile:output_type -> measured_boot.RemoveMeasurementTrustedProfileResponse
+	1541, // 2562: forge.Forge.ListMeasurementTrustedMachines:output_type -> measured_boot.ListMeasurementTrustedMachinesResponse
+	1542, // 2563: forge.Forge.ListMeasurementTrustedProfiles:output_type -> measured_boot.ListMeasurementTrustedProfilesResponse
+	1543, // 2564: forge.Forge.ListAttestationSummary:output_type -> measured_boot.ListAttestationSummaryResponse
+	803,  // 2565: forge.Forge.CreateNetworkSecurityGroup:output_type -> forge.CreateNetworkSecurityGroupResponse
+	805,  // 2566: forge.Forge.FindNetworkSecurityGroupIds:output_type -> forge.FindNetworkSecurityGroupIdsResponse
+	807,  // 2567: forge.Forge.FindNetworkSecurityGroupsByIds:output_type -> forge.FindNetworkSecurityGroupsByIdsResponse
+	808,  // 2568: forge.Forge.UpdateNetworkSecurityGroup:output_type -> forge.UpdateNetworkSecurityGroupResponse
+	811,  // 2569: forge.Forge.DeleteNetworkSecurityGroup:output_type -> forge.DeleteNetworkSecurityGroupResponse
+	814,  // 2570: forge.Forge.GetNetworkSecurityGroupPropagationStatus:output_type -> forge.GetNetworkSecurityGroupPropagationStatusResponse
+	821,  // 2571: forge.Forge.GetNetworkSecurityGroupAttachments:output_type -> forge.GetNetworkSecurityGroupAttachmentsResponse
+	1205, // 2572: forge.Forge.CreateDhcpOptionSet:output_type -> forge.CreateDhcpOptionSetResponse
+	1207, // 2573: forge.Forge.FindDhcpOptionSetIds:output_type -> forge.FindDhcpOptionSetIdsResponse
+	1209, // 2574: forge.Forge.FindDhcpOptionSetsByIds:output_type -> forge.FindDhcpOptionSetsByIdsResponse
+	1211, // 2575: forge.Forge.UpdateDhcpOptionSet:output_type -> forge.UpdateDhcpOptionSetResponse
+	1213, // 2576: forge.Forge.DeleteDhcpOptionSet:output_type -> forge.DeleteDhcpOptionSetResponse
+	669,  // 2577: forge.Forge.CreateOsImage:output_type -> forge.OsImage
+	673,  // 2578: forge.Forge.DeleteOsImage:output_type -> forge.DeleteOsImageResponse
+	671,  // 2579: forge.Forge.ListOsImage:output_type -> forge.ListOsImageResponse
+	669,  // 2580: forge.Forge.GetOsImage:output_type -> forge.OsImage
+	669,  // 2581: forge.Forge.UpdateOsImage:output_type -> forge.OsImage
+	356,  // 2582: forge.Forge.GetIpxeTemplate:output_type -> forge.IpxeTemplate
+	676,  // 2583: forge.Forge.ListIpxeTemplates:output_type -> forge.IpxeTemplateList
+	689,  // 2584: forge.Forge.RebootCompleted:output_type -> forge.MachineRebootCompletedResponse
+	1397, // 2585: forge.Forge.PersistValidationResult:output_type -> google.protobuf.Empty
+	696,  // 2586: forge.Forge.GetMachineValidationResults:output_type -> forge.MachineValidationResultList
+	693,  // 2587: forge.Forge.MachineValidationCompleted:output_type -> forge.MachineValidationCompletedResponse
+	701,  // 2588: forge.Forge.MachineSetAutoUpdate:output_type -> forge.MachineSetAutoUpdateResponse
+	704,  // 2589: forge.Forge.GetMachineValidationExternalConfig:output_type -> forge.GetMachineValidationExternalConfigResponse
+	706,  // 2590: forge.Forge.GetMachineValidationExternalConfigs:output_type -> forge.GetMachineValidationExternalConfigsResponse
+	1397, // 2591: forge.Forge.AddUpdateMachineValidationExternalConfig:output_type -> google.protobuf.Empty
+	727,  // 2592: forge.Forge.GetMachineValidationRuns:output_type -> forge.MachineValidationRunList
+	730,  // 2593: forge.Forge.FindMachineValidationRunItemIds:output_type -> forge.MachineValidationRunItemIdList
+	732,  // 2594: forge.Forge.FindMachineValidationRunItemsByIds:output_type -> forge.MachineValidationRunItemList
+	737,  // 2595: forge.Forge.GetMachineValidationAttempt:output_type -> forge.MachineValidationAttempt
+	736,  // 2596: forge.Forge.FindMachineValidationAttempts:output_type -> forge.MachineValidationAttemptList
+	1148, // 2597: forge.Forge.AppendMachineValidationAttemptLog:output_type -> forge.MachineValidationAttemptLogAppendResponse
+	1150, // 2598: forge.Forge.GetMachineValidationAttemptLogs:output_type -> forge.MachineValidationAttemptLogList
+	739,  // 2599: forge.Forge.HeartbeatMachineValidationRun:output_type -> forge.MachineValidationHeartbeatResponse
+	1397, // 2600: forge.Forge.RemoveMachineValidationExternalConfig:output_type -> google.protobuf.Empty
+	747,  // 2601: forge.Forge.GetMachineValidationTests:output_type -> forge.MachineValidationTestsGetResponse
+	746,  // 2602: forge.Forge.AddMachineValidationTest:output_type -> forge.MachineValidationTestAddUpdateResponse
+	746,  // 2603: forge.Forge.UpdateMachineValidationTest:output_type -> forge.MachineValidationTestAddUpdateResponse
+	749,  // 2604: forge.Forge.MachineValidationTestVerfied:output_type -> forge.MachineValidationTestVerfiedResponse
+	754,  // 2605: forge.Forge.MachineValidationTestNextVersion:output_type -> forge.MachineValidationTestNextVersionResponse
+	757,  // 2606: forge.Forge.MachineValidationTestEnableDisableTest:output_type -> forge.MachineValidationTestEnableDisableTestResponse
+	753,  // 2607: forge.Forge.MachineValidationTestApproveFullHost:output_type -> forge.MachineValidationTestFullHostApprovalResponse
+	759,  // 2608: forge.Forge.UpdateMachineValidationRun:output_type -> forge.MachineValidationRunResponse
+	528,  // 2609: forge.Forge.AdminBmcReset:output_type -> forge.AdminBmcResetResponse
+	722,  // 2610: forge.Forge.AdminPowerControl:output_type -> forge.AdminPowerControlResponse
+	724,  // 2611: forge.Forge.AdminChassisReset:output_type -> forge.AdminChassisResetResponse
+	516,  // 2612: forge.Forge.DisableSecureBoot:output_type -> forge.DisableSecureBootResponse
+	518,  // 2613: forge.Forge.Lockdown:output_type -> forge.LockdownResponse
+	1544, // 2614: forge.Forge.LockdownStatus:output_type -> site_explorer.LockdownStatus
+	522,  // 2615: forge.Forge.MachineSetup:output_type -> forge.MachineSetupResponse
+	524,  // 2616: forge.Forge.SetDpuFirstBootOrder:output_type -> forge.SetDpuFirstBootOrderResponse
+	933,  // 2617: forge.Forge.CreateBmcUser:output_type -> forge.CreateBmcUserResponse
+	935,  // 2618: forge.Forge.DeleteBmcUser:output_type -> forge.DeleteBmcUserResponse
+	937,  // 2619: forge.Forge.SetBmcRootPassword:output_type -> forge.SetBmcRootPasswordResponse
+	939,  // 2620: forge.Forge.ProbeBmcVendor:output_type -> forge.ProbeBmcVendorResponse
+	530,  // 2621: forge.Forge.EnableInfiniteBoot:output_type -> forge.EnableInfiniteBootResponse
+	532,  // 2622: forge.Forge.IsInfiniteBootEnabled:output_type -> forge.IsInfiniteBootEnabledResponse
+	710,  // 2623: forge.Forge.OnDemandMachineValidation:output_type -> forge.MachineValidationOnDemandResponse
+	718,  // 2624: forge.Forge.OnDemandRackMaintenance:output_type -> forge.RackMaintenanceOnDemandResponse
+	720,  // 2625: forge.Forge.TerminateRackMaintenance:output_type -> forge.RackMaintenanceTerminateResponse
+	186,  // 2626: forge.Forge.TpmAddCaCert:output_type -> forge.TpmCaAddedCaStatus
+	192,  // 2627: forge.Forge.TpmShowCaCerts:output_type -> forge.TpmCaCertDetailCollection
+	189,  // 2628: forge.Forge.TpmShowUnmatchedEkCerts:output_type -> forge.TpmEkCertStatusCollection
+	1397, // 2629: forge.Forge.TpmDeleteCaCert:output_type -> google.protobuf.Empty
+	786,  // 2630: forge.Forge.RedfishBrowse:output_type -> forge.RedfishBrowseResponse
+	788,  // 2631: forge.Forge.RedfishListActions:output_type -> forge.RedfishListActionsResponse
+	793,  // 2632: forge.Forge.RedfishCreateAction:output_type -> forge.RedfishCreateActionResponse
+	795,  // 2633: forge.Forge.RedfishApproveAction:output_type -> forge.RedfishApproveActionResponse
+	796,  // 2634: forge.Forge.RedfishApplyAction:output_type -> forge.RedfishApplyActionResponse
+	797,  // 2635: forge.Forge.RedfishCancelAction:output_type -> forge.RedfishCancelActionResponse
+	799,  // 2636: forge.Forge.UfmBrowse:output_type -> forge.UfmBrowseResponse
+	823,  // 2637: forge.Forge.GetDesiredFirmwareVersions:output_type -> forge.GetDesiredFirmwareVersionsResponse
+	950,  // 2638: forge.Forge.UpsertHostFirmwareConfig:output_type -> forge.HostFirmwareConfigResponse
+	1397, // 2639: forge.Forge.DeleteHostFirmwareConfig:output_type -> google.protobuf.Empty
+	1158, // 2640: forge.Forge.CreateNicFirmwareProfile:output_type -> forge.NicFirmwareProfileResponse
+	1160, // 2641: forge.Forge.FindNicFirmwareProfileIds:output_type -> forge.FindNicFirmwareProfileIdsResponse
+	1162, // 2642: forge.Forge.FindNicFirmwareProfilesByIds:output_type -> forge.FindNicFirmwareProfilesByIdsResponse
+	1158, // 2643: forge.Forge.UpdateNicFirmwareProfile:output_type -> forge.NicFirmwareProfileResponse
+	1397, // 2644: forge.Forge.DeleteNicFirmwareProfile:output_type -> google.protobuf.Empty
+	1168, // 2645: forge.Forge.SetNicFirmwareSiteSelection:output_type -> forge.NicFirmwareSiteSelectionResponse
+	1170, // 2646: forge.Forge.FindNicFirmwareSiteSelectionIds:output_type -> forge.FindNicFirmwareSiteSelectionIdsResponse
+	1172, // 2647: forge.Forge.FindNicFirmwareSiteSelectionsByIds:output_type -> forge.FindNicFirmwareSiteSelectionsByIdsResponse
+	1397, // 2648: forge.Forge.SetMachineNicFirmwareConfig:output_type -> google.protobuf.Empty
+	1179, // 2649: forge.Forge.GetTenantNicFirmwareConfig:output_type -> forge.GetTenantNicFirmwareConfigResponse
+	1181, // 2650: forge.Forge.SetTenantNicFirmwareConfig:output_type -> forge.SetTenantNicFirmwareConfigResponse
+	1185, // 2651: forge.Forge.GetDesiredNicFirmware:output_type -> forge.GetDesiredNicFirmwareResponse
+	839,  // 2652: forge.Forge.CreateSku:output_type -> forge.SkuIdList
+	835,  // 2653: forge.Forge.GenerateSkuFromMachine:output_type -> forge.Sku
+	1397, // 2654: forge.Forge.VerifySkuForMachine:output_type -> google.protobuf.Empty
+	1397, // 2655: forge.Forge.AssignSkuToMachine:output_type -> google.protobuf.Empty
+	1397, // 2656: forge.Forge.RemoveSkuAssociation:output_type -> google.protobuf.Empty
+	1397, // 2657: forge.Forge.DeleteSku:output_type -> google.protobuf.Empty
+	839,  // 2658: forge.Forge.GetAllSkuIds:output_type -> forge.SkuIdList
+	838,  // 2659: forge.Forge.FindSkusByIds:output_type -> forge.SkuList
+	1397, // 2660: forge.Forge.UpdateSkuMetadata:output_type -> google.protobuf.Empty
+	835,  // 2661: forge.Forge.ReplaceSku:output_type -> forge.Sku
+	835,  // 2662: forge.Forge.ReplaceSkuComponents:output_type -> forge.Sku
+	489,  // 2663: forge.Forge.GetManagedHostQuarantineState:output_type -> forge.GetManagedHostQuarantineStateResponse
+	491,  // 2664: forge.Forge.SetManagedHostQuarantineState:output_type -> forge.SetManagedHostQuarantineStateResponse
+	493,  // 2665: forge.Forge.ClearManagedHostQuarantineState:output_type -> forge.ClearManagedHostQuarantineStateResponse
+	1397, // 2666: forge.Forge.ResetHostReprovisioning:output_type -> google.protobuf.Empty
+	1397, // 2667: forge.Forge.CopyBfbToDpuRshim:output_type -> google.protobuf.Empty
+	845,  // 2668: forge.Forge.GetAllDpaInterfaceIds:output_type -> forge.DpaInterfaceIdList
+	847,  // 2669: forge.Forge.FindDpaInterfacesByIds:output_type -> forge.DpaInterfaceList
+	843,  // 2670: forge.Forge.CreateDpaInterface:output_type -> forge.DpaInterface
+	843,  // 2671: forge.Forge.EnsureDpaInterface:output_type -> forge.DpaInterface
+	850,  // 2672: forge.Forge.DeleteDpaInterface:output_type -> forge.DpaInterfaceDeletionResult
+	855,  // 2673: forge.Forge.GetPowerOptions:output_type -> forge.PowerOptionResponse
+	855,  // 2674: forge.Forge.UpdatePowerOption:output_type -> forge.PowerOptionResponse
+	1397, // 2675: forge.Forge.AllowIngestionAndPowerOn:output_type -> google.protobuf.Empty
+	185,  // 2676: forge.Forge.DetermineMachineIngestionState:output_type -> forge.MachineIngestionStateResponse
+	873,  // 2677: forge.Forge.FindRackIds:output_type -> forge.RackIdList
+	871,  // 2678: forge.Forge.FindRacksByIds:output_type -> forge.RackList
+	870,  // 2679: forge.Forge.GetRack:output_type -> forge.GetRackResponse
+	1397, // 2680: forge.Forge.DeleteRack:output_type -> google.protobuf.Empty
+	882,  // 2681: forge.Forge.AdminForceDeleteRack:output_type -> forge.AdminForceDeleteRackResponse
+	889,  // 2682: forge.Forge.GetRackProfile:output_type -> forge.GetRackProfileResponse
+	891,  // 2683: forge.Forge.ListRackProfiles:output_type -> forge.ListRackProfilesResponse
+	859,  // 2684: forge.Forge.CreateComputeAllocation:output_type -> forge.CreateComputeAllocationResponse
+	861,  // 2685: forge.Forge.FindComputeAllocationIds:output_type -> forge.FindComputeAllocationIdsResponse
+	863,  // 2686: forge.Forge.FindComputeAllocationsByIds:output_type -> forge.FindComputeAllocationsByIdsResponse
+	864,  // 2687: forge.Forge.UpdateComputeAllocation:output_type -> forge.UpdateComputeAllocationResponse
+	867,  // 2688: forge.Forge.DeleteComputeAllocation:output_type -> forge.DeleteComputeAllocationResponse
+	941,  // 2689: forge.Forge.SetFirmwareUpdateTimeWindow:output_type -> forge.SetFirmwareUpdateTimeWindowResponse
+	952,  // 2690: forge.Forge.ListHostFirmware:output_type -> forge.ListHostFirmwareResponse
+	1545, // 2691: forge.Forge.PublishMlxDeviceReport:output_type -> mlx_device.PublishMlxDeviceReportResponse
+	1546, // 2692: forge.Forge.PublishMlxObservationReport:output_type -> mlx_device.PublishMlxObservationReportResponse
+	955,  // 2693: forge.Forge.TrimTable:output_type -> forge.TrimTableResponse
+	957,  // 2694: forge.Forge.ListNvlinkNmxcEndpoints:output_type -> forge.NvlinkNmxcEndpointList
+	956,  // 2695: forge.Forge.CreateNvlinkNmxcEndpoint:output_type -> forge.NvlinkNmxcEndpoint
+	956,  // 2696: forge.Forge.UpdateNvlinkNmxcEndpoint:output_type -> forge.NvlinkNmxcEndpoint
+	1397, // 2697: forge.Forge.DeleteNvlinkNmxcEndpoint:output_type -> google.protobuf.Empty
+	960,  // 2698: forge.Forge.CreateRemediation:output_type -> forge.CreateRemediationResponse
+	1397, // 2699: forge.Forge.ApproveRemediation:output_type -> google.protobuf.Empty
+	1397, // 2700: forge.Forge.RevokeRemediation:output_type -> google.protobuf.Empty
+	1397, // 2701: forge.Forge.EnableRemediation:output_type -> google.protobuf.Empty
+	1397, // 2702: forge.Forge.DisableRemediation:output_type -> google.protobuf.Empty
+	961,  // 2703: forge.Forge.FindRemediationIds:output_type -> forge.RemediationIdList
+	962,  // 2704: forge.Forge.FindRemediationsByIds:output_type -> forge.RemediationList
+	969,  // 2705: forge.Forge.FindAppliedRemediationIds:output_type -> forge.AppliedRemediationIdList
+	972,  // 2706: forge.Forge.FindAppliedRemediations:output_type -> forge.AppliedRemediationList
+	974,  // 2707: forge.Forge.GetNextRemediationForMachine:output_type -> forge.GetNextRemediationForMachineResponse
+	1397, // 2708: forge.Forge.RemediationApplied:output_type -> google.protobuf.Empty
+	1397, // 2709: forge.Forge.SetPrimaryDpu:output_type -> google.protobuf.Empty
+	1397, // 2710: forge.Forge.SetPrimaryInterface:output_type -> google.protobuf.Empty
+	983,  // 2711: forge.Forge.CreateDpuExtensionService:output_type -> forge.DpuExtensionService
+	983,  // 2712: forge.Forge.UpdateDpuExtensionService:output_type -> forge.DpuExtensionService
+	989,  // 2713: forge.Forge.DeleteDpuExtensionService:output_type -> forge.DeleteDpuExtensionServiceResponse
+	991,  // 2714: forge.Forge.FindDpuExtensionServiceIds:output_type -> forge.DpuExtensionServiceIdList
+	993,  // 2715: forge.Forge.FindDpuExtensionServicesByIds:output_type -> forge.DpuExtensionServiceList
+	995,  // 2716: forge.Forge.GetDpuExtensionServiceVersionsInfo:output_type -> forge.DpuExtensionServiceVersionInfoList
+	997,  // 2717: forge.Forge.FindInstancesByDpuExtensionService:output_type -> forge.FindInstancesByDpuExtensionServiceResponse
+	147,  // 2718: forge.Forge.TriggerMachineAttestation:output_type -> forge.SpdmMachineAttestationTriggerResponse
+	1397, // 2719: forge.Forge.WaiveAttestation:output_type -> google.protobuf.Empty
+	1397, // 2720: forge.Forge.FailAttestation:output_type -> google.protobuf.Empty
+	152,  // 2721: forge.Forge.ListAttestation:output_type -> forge.SpdmListAttestationResponse
+	149,  // 2722: forge.Forge.GetAttestation:output_type -> forge.SpdmGetAttestationResponse
+	1190, // 2723: forge.Forge.ListMachineAttestationStatuses:output_type -> forge.ListMachineAttestationStatusesResponse
+	155,  // 2724: forge.Forge.CreateAttestationProfile:output_type -> forge.AttestationProfile
+	155,  // 2725: forge.Forge.UpdateAttestationProfile:output_type -> forge.AttestationProfile
+	159,  // 2726: forge.Forge.DeleteAttestationProfile:output_type -> forge.DeleteAttestationProfileResponse
+	155,  // 2727: forge.Forge.GetAttestationProfile:output_type -> forge.AttestationProfile
+	161,  // 2728: forge.Forge.ListAttestationProfiles:output_type -> forge.ListAttestationProfilesResponse
+	164,  // 2729: forge.Forge.GetAttestationCoverage:output_type -> forge.GetAttestationCoverageResponse
+	166,  // 2730: forge.Forge.SignMachineIdentity:output_type -> forge.MachineIdentityResponse
+	171,  // 2731: forge.Forge.GetTenantIdentityConfiguration:output_type -> forge.TenantIdentityConfigResponse
+	171,  // 2732: forge.Forge.SetTenantIdentityConfiguration:output_type -> forge.TenantIdentityConfigResponse
+	1397, // 2733: forge.Forge.DeleteTenantIdentityConfiguration:output_type -> google.protobuf.Empty
+	174,  // 2734: forge.Forge.GetTokenDelegation:output_type -> forge.TokenDelegationResponse
+	174,  // 2735: forge.Forge.SetTokenDelegation:output_type -> forge.TokenDelegationResponse
+	1397, // 2736: forge.Forge.DeleteTokenDelegation:output_type -> google.protobuf.Empty
+	180,  // 2737: forge.Forge.ReencryptTenantIdentitySecrets:output_type -> forge.ReencryptTenantIdentitySecretsResponse
+	181,  // 2738: forge.Forge.GetJWKS:output_type -> forge.Jwks
+	182,  // 2739: forge.Forge.GetOpenIDConfiguration:output_type -> forge.OpenIdConfiguration
+	1004, // 2740: forge.Forge.ScoutStream:output_type -> forge.ScoutStreamScoutBoundMessage
+	1007, // 2741: forge.Forge.ScoutStreamShowConnections:output_type -> forge.ScoutStreamShowConnectionsResponse
+	1009, // 2742: forge.Forge.ScoutStreamDisconnect:output_type -> forge.ScoutStreamDisconnectResponse
+	1011, // 2743: forge.Forge.ScoutStreamPing:output_type -> forge.ScoutStreamAdminPingResponse
+	1547, // 2744: forge.Forge.MlxAdminProfileSync:output_type -> mlx_device.MlxAdminProfileSyncResponse
+	1548, // 2745: forge.Forge.MlxAdminProfileShow:output_type -> mlx_device.MlxAdminProfileShowResponse
+	1549, // 2746: forge.Forge.MlxAdminProfileCompare:output_type -> mlx_device.MlxAdminProfileCompareResponse
+	1550, // 2747: forge.Forge.MlxAdminProfileList:output_type -> mlx_device.MlxAdminProfileListResponse
+	1551, // 2748: forge.Forge.MlxAdminLockdownLock:output_type -> mlx_device.MlxAdminLockdownLockResponse
+	1552, // 2749: forge.Forge.MlxAdminLockdownUnlock:output_type -> mlx_device.MlxAdminLockdownUnlockResponse
+	1553, // 2750: forge.Forge.MlxAdminLockdownStatus:output_type -> mlx_device.MlxAdminLockdownStatusResponse
+	1554, // 2751: forge.Forge.MlxAdminShowDevice:output_type -> mlx_device.MlxAdminDeviceInfoResponse
+	1555, // 2752: forge.Forge.MlxAdminShowMachine:output_type -> mlx_device.MlxAdminDeviceReportResponse
+	1556, // 2753: forge.Forge.MlxAdminShowDeviceIdentities:output_type -> mlx_device.MlxAdminDeviceIdentitiesResponse
+	1557, // 2754: forge.Forge.MlxAdminRegistryList:output_type -> mlx_device.MlxAdminRegistryListResponse
+	1558, // 2755: forge.Forge.MlxAdminRegistryShow:output_type -> mlx_device.MlxAdminRegistryShowResponse
+	1559, // 2756: forge.Forge.MlxAdminConfigQuery:output_type -> mlx_device.MlxAdminConfigQueryResponse
+	1560, // 2757: forge.Forge.MlxAdminConfigSet:output_type -> mlx_device.MlxAdminConfigSetResponse
+	1561, // 2758: forge.Forge.MlxAdminConfigSync:output_type -> mlx_device.MlxAdminConfigSyncResponse
+	1562, // 2759: forge.Forge.MlxAdminConfigCompare:output_type -> mlx_device.MlxAdminConfigCompareResponse
+	918,  // 2760: forge.Forge.FindNVLinkPartitionIds:output_type -> forge.NVLinkPartitionIdList
+	913,  // 2761: forge.Forge.FindNVLinkPartitionsByIds:output_type -> forge.NVLinkPartitionList
+	913,  // 2762: forge.Forge.NVLinkPartitionsForTenant:output_type -> forge.NVLinkPartitionList
+	929,  // 2763: forge.Forge.FindNVLinkLogicalPartitionIds:output_type -> forge.NVLinkLogicalPartitionIdList
+	923,  // 2764: forge.Forge.FindNVLinkLogicalPartitionsByIds:output_type -> forge.NVLinkLogicalPartitionList
+	922,  // 2765: forge.Forge.CreateNVLinkLogicalPartition:output_type -> forge.NVLinkLogicalPartition
+	931,  // 2766: forge.Forge.UpdateNVLinkLogicalPartition:output_type -> forge.NVLinkLogicalPartitionUpdateResult
+	926,  // 2767: forge.Forge.DeleteNVLinkLogicalPartition:output_type -> forge.NVLinkLogicalPartitionDeletionResult
+	923,  // 2768: forge.Forge.NVLinkLogicalPartitionsForTenant:output_type -> forge.NVLinkLogicalPartitionList
+	1025, // 2769: forge.Forge.GetMachinePositionInfo:output_type -> forge.MachinePositionInfoList
+	911,  // 2770: forge.Forge.NmxcBrowse:output_type -> forge.NmxcBrowseResponse
+	1397, // 2771: forge.Forge.ModifyDPFState:output_type -> google.protobuf.Empty
+	1028, // 2772: forge.Forge.GetDPFState:output_type -> forge.DPFStateResponse
+	1031, // 2773: forge.Forge.GetDPFHostSnapshot:output_type -> forge.DPFHostSnapshotResponse
+	1034, // 2774: forge.Forge.GetDPFServiceVersions:output_type -> forge.DPFServiceVersionsResponse
+	1392, // 2775: forge.Forge.FindPendingDPUServiceSyncIds:output_type -> common.MachineIdList
+	1042, // 2776: forge.Forge.FindPendingDPUServiceSyncsByIds:output_type -> forge.ListPendingDPUServiceSyncsResponse
+	1042, // 2777: forge.Forge.ListDPUServiceSyncHistory:output_type -> forge.ListPendingDPUServiceSyncsResponse
+	1037, // 2778: forge.Forge.ReleaseDPUServiceSyncHold:output_type -> forge.ReleaseDPUServiceSyncHoldResponse
+	1059, // 2779: forge.Forge.ComponentPowerControl:output_type -> forge.ComponentPowerControlResponse
+	1057, // 2780: forge.Forge.GetComponentPowerDetails:output_type -> forge.GetComponentPowerDetailsResponse
+	1251, // 2781: forge.Forge.GetComponentFirmwareDetails:output_type -> forge.GetComponentFirmwareDetailsResponse
+	1063, // 2782: forge.Forge.ComponentReset:output_type -> forge.ComponentResetResponse
+	1066, // 2783: forge.Forge.GetComponentResetStatus:output_type -> forge.GetComponentResetStatusResponse
+	1061, // 2784: forge.Forge.ComponentConfigureSwitchCertificate:output_type -> forge.ComponentConfigureSwitchCertificateResponse
+	1049, // 2785: forge.Forge.GetComponentInventory:output_type -> forge.GetComponentInventoryResponse
+	1073, // 2786: forge.Forge.UpdateComponentFirmware:output_type -> forge.UpdateComponentFirmwareResponse
+	1075, // 2787: forge.Forge.GetComponentFirmwareStatus:output_type -> forge.GetComponentFirmwareStatusResponse
+	1079, // 2788: forge.Forge.ListComponentFirmwareVersions:output_type -> forge.ListComponentFirmwareVersionsResponse
+	1092, // 2789: forge.Forge.CreateOperatingSystem:output_type -> forge.OperatingSystem
+	1092, // 2790: forge.Forge.GetOperatingSystem:output_type -> forge.OperatingSystem
+	1092, // 2791: forge.Forge.UpdateOperatingSystem:output_type -> forge.OperatingSystem
+	1098, // 2792: forge.Forge.DeleteOperatingSystem:output_type -> forge.DeleteOperatingSystemResponse
+	1100, // 2793: forge.Forge.FindOperatingSystemIds:output_type -> forge.OperatingSystemIdList
+	1102, // 2794: forge.Forge.FindOperatingSystemsByIds:output_type -> forge.OperatingSystemList
+	1104, // 2795: forge.Forge.GetOperatingSystemCachableIpxeTemplateArtifacts:output_type -> forge.IpxeTemplateArtifactList
+	1104, // 2796: forge.Forge.UpdateOperatingSystemCachableIpxeTemplateArtifacts:output_type -> forge.IpxeTemplateArtifactList
+	1108, // 2797: forge.Forge.ReWrapSecrets:output_type -> forge.ReWrapSecretsResponse
+	1236, // 2798: forge.Forge.FindRoutingProfileNames:output_type -> forge.RoutingProfileNameList
+	1240, // 2799: forge.Forge.FindRoutingProfilesByNames:output_type -> forge.NamedRoutingProfileList
+	1563, // 2800: forge.Forge.FindExternalValidationHoldIds:output_type -> forge.ExternalValidationHoldIdList
+	1564, // 2801: forge.Forge.FindExternalValidationHoldsByIds:output_type -> forge.ExternalValidationHoldList
+	1565, // 2802: forge.Forge.StartExternalValidation:output_type -> forge.StartExternalValidationResponse
+	1566, // 2803: forge.Forge.CancelExternalValidation:output_type -> forge.ExternalValidationAttempt
+	1566, // 2804: forge.Forge.CompleteExternalValidation:output_type -> forge.ExternalValidationAttempt
+	1397, // 2805: forge.Forge.RemoveExternalValidationHold:output_type -> google.protobuf.Empty
+	2236, // [2236:2806] is the sub-list for method output_type
+	1666, // [1666:2236] is the sub-list for method input_type
+	1666, // [1666:1666] is the sub-list for extension type_name
+	1666, // [1666:1666] is the sub-list for extension extendee
+	0,    // [0:1666] is the sub-list for field type_name
 }
 
 func init() { file_nico_nico_proto_init() }
@@ -97852,7 +97935,7 @@ func file_nico_nico_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_nico_nico_proto_rawDesc), len(file_nico_nico_proto_rawDesc)),
-			NumEnums:      144,
+			NumEnums:      145,
 			NumMessages:   1181,
 			NumExtensions: 0,
 			NumServices:   1,

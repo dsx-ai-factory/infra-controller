@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 
 use base64::prelude::*;
@@ -270,7 +270,10 @@ impl<ID: MachineIdSubtypeTrait> From<model::machine::Machine<ID>> for rpc::forge
         };
 
         let associated_dpu_machine_ids = machine.associated_dpu_machine_ids();
-        let instance_network_restrictions = Some(machine_instance_network_restrictions(&machine));
+        let instance_network_restrictions = Some(machine_instance_network_restrictions(
+            &machine,
+            !associated_dpu_machine_ids.is_empty(),
+        ));
         let capabilities = machine.to_capabilities().map(|mut c| {
             c.sort();
             c.into()
@@ -654,6 +657,7 @@ impl ManagedHostStateSnapshotRpc for ManagedHostStateSnapshot {
 
 fn machine_instance_network_restrictions(
     machine: &model::machine::Machine<impl MachineIdSubtypeTrait>,
+    has_associated_dpus: bool,
 ) -> rpc::forge::InstanceNetworkRestrictions {
     let inband_interfaces = machine
         .status
@@ -662,29 +666,44 @@ fn machine_instance_network_restrictions(
         .filter(|i| matches!(i.network_segment_type, Some(NetworkSegmentType::HostInband)))
         .collect::<Vec<_>>();
 
-    // If there are no HostInband interfaces, this currently means this machine has DPUs and is
-    // not restricted to being in particular network segments
-    if inband_interfaces.is_empty() {
+    // A DPU-managed host can boot on HostInband while its instances use the DPU
+    // data plane.
+    if has_associated_dpus || inband_interfaces.is_empty() {
         return rpc::forge::InstanceNetworkRestrictions {
             network_segment_membership_type:
                 rpc::forge::InstanceNetworkSegmentMembershipType::TenantConfigurable as i32,
             network_segment_ids: vec![],
+            vpc_binding: rpc::forge::HostVpcBindingType::VpcBindingNone as i32,
+            bound_vpc_ids: vec![],
         };
     }
 
-    // The machine has interfaces on HostInband segments, meaning its network segment
-    // memebership is static (cannot be configured at instance allocation time.)
-
-    // Get unique segment ID's and VPC ID's from each HostInband interface
-    let inband_network_segment_ids = inband_interfaces
+    // The remaining hosts have static membership in their HostInband segments.
+    let bound_vpcs_by_inband_segment_id = inband_interfaces
         .iter()
-        .map(|iface| iface.segment_id)
+        .map(|iface| (iface.segment_id, iface.network_segment_vpc_id))
+        .collect::<HashMap<_, _>>();
+
+    let vpc_ids = bound_vpcs_by_inband_segment_id
+        .values()
+        .flatten()
+        .copied()
         .collect::<HashSet<_>>();
+    let (vpc_binding, bound_vpc_ids) = if vpc_ids.is_empty() {
+        (rpc::forge::HostVpcBindingType::VpcBindingAny, vec![])
+    } else {
+        (
+            rpc::forge::HostVpcBindingType::VpcBindingBound,
+            vpc_ids.into_iter().collect(),
+        )
+    };
 
     rpc::forge::InstanceNetworkRestrictions {
         network_segment_membership_type: rpc::forge::InstanceNetworkSegmentMembershipType::Static
             as i32,
-        network_segment_ids: inband_network_segment_ids.into_iter().collect(),
+        network_segment_ids: bound_vpcs_by_inband_segment_id.into_keys().collect(),
+        vpc_binding: vpc_binding as _,
+        bound_vpc_ids,
     }
 }
 

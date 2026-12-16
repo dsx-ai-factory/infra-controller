@@ -199,7 +199,8 @@ macro_rules! machine_interface_snapshot_query {
         mi.association_type,
         COALESCE(addresses_agg.json, '[]'::json) AS addresses,
         COALESCE(vendors_agg.json, '[]'::json) AS vendors,
-        ns.network_segment_type
+        ns.network_segment_type,
+        ns.vpc_id as network_segment_vpc_id
     FROM machine_interfaces mi
     JOIN network_segments ns ON ns.id = mi.segment_id
     LEFT JOIN LATERAL (

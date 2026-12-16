@@ -1376,7 +1376,6 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	var dpsRollback func() error
 
 	err = cdb.WithTx(ctx, bcih.dbSession, func(tx *cdb.Tx) error {
-		siteWorkflowCtx := ctx
 		if bcih.cfg.GetDPSEnabled() {
 			lockErr := powerutil.AcquireVPCPowerLock(ctx, tx, vpc.ID)
 			if lockErr != nil {
@@ -1464,19 +1463,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		// Allocate machines with topology optimization
-		var placement *common.AutoNetworkPlacement
+		var placementVpc *cdbm.Vpc
 		if apiRequest.AutoNetwork {
-			// Candidate reads and allocation share the existing workflow wait budget.
-			var cancel context.CancelFunc
-			siteWorkflowCtx, cancel = context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
-			defer cancel()
-			var apiErr *cutil.APIError
-			placement, apiErr = newAutoNetworkPlacement(logger, bcih.scp, vpc)
-			if apiErr != nil {
-				return apiErr
-			}
+			placementVpc = vpc
 		}
-		machines, apiErr := allocateMachinesForBatch(siteWorkflowCtx, tx, bcih.dbSession, instancetype, apiRequest.Count, topologyOptimized, apiRequest.MachineLabelSelector, apiRequest.SpectrumXAttachments, placement, logger)
+		machines, apiErr := allocateMachinesForBatch(ctx, tx, bcih.dbSession, instancetype, apiRequest.Count, topologyOptimized, apiRequest.MachineLabelSelector, apiRequest.SpectrumXAttachments, placementVpc, logger)
 		if apiErr != nil {
 			return apiErr
 		}
@@ -1990,7 +1981,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 
 		// Add context timeout
-		wfCtx, cancel := context.WithTimeout(siteWorkflowCtx, cutil.WorkflowContextTimeout)
+		wfCtx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
 		defer cancel()
 
 		// Execute batch workflow with full request
@@ -2090,7 +2081,7 @@ func allocateMachinesForBatch(
 	topologyOptimized bool,
 	machineLabelSelector map[string]string,
 	spectrumXAttachments []model.APISpectrumXAttachmentCreateOrUpdateRequest,
-	autoNetwork *common.AutoNetworkPlacement,
+	autoNetworkVpc *cdbm.Vpc,
 	logger zerolog.Logger,
 ) ([]cdbm.Machine, *cutil.APIError) {
 	if instancetype == nil || count <= 0 {
@@ -2137,12 +2128,8 @@ func allocateMachinesForBatch(
 	spectrumXFiltered := len(compatible) < len(machines)
 	machines = compatible
 
-	if autoNetwork != nil {
-		var apiErr *cutil.APIError
-		machines, apiErr = autoNetwork.FilterMachines(ctx, machines)
-		if apiErr != nil {
-			return nil, apiErr
-		}
+	if autoNetworkVpc != nil {
+		machines = common.FilterMachinesForAutoNetwork(autoNetworkVpc, machines)
 		if len(machines) < count {
 			return nil, cutil.NewAPIError(http.StatusConflict,
 				fmt.Sprintf("Insufficient Machines with usable HostInband interfaces for autoNetwork: requested %d, compatible %d", count, len(machines)), nil)

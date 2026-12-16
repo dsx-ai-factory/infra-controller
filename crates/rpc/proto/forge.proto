@@ -5482,7 +5482,27 @@ message InstanceNetworkRestrictions {
   // instance is allocated (empty for no limitations.) Currently this will always be empty if
   // network_segment_membership_type is TENANT_CONFIGURABLE
   repeated common.NetworkSegmentId network_segment_ids = 2;
+
+
+  // The way in which this host is tied to a given VPC or not.
+  HostVpcBindingType vpc_binding = 3;
+
+  // The VPC this host is bound to, if vpc_binding is VPC_BINDING_BOUND. This means that the network segments the host
+  // interfaces are tied to, each have a vpc_id assigned, and this host is a member of that VPC through the given
+  // network segment.
+  repeated common.VpcId bound_vpc_ids = 4;
 }
+
+enum HostVpcBindingType {
+  // This host is not bound to any VPC, and cannot have Host
+  VPC_BINDING_NONE = 0;
+  // This host is a member of a HostInband network segment without a VPC ID, and can thus allow instances assigned to
+  // any flat VPC
+  VPC_BINDING_ANY = 1;
+  // This host is a member of a HostInband network segment with a VPC ID
+  VPC_BINDING_BOUND = 2;
+}
+
 
 // Describes how a machine can connect to network segments.
 //

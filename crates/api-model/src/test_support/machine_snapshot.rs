@@ -275,6 +275,7 @@ fn interface(
         power_shelf_id: None,
         switch_id: None,
         association_type: Some(crate::machine_interface_address::InterfaceAssociationType::Machine),
+        network_segment_vpc_id: None,
     }
 }
 
