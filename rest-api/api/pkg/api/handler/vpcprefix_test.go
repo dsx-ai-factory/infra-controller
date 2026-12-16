@@ -431,6 +431,10 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	explicitFamilyMismatchBody, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "explicit-family-mismatch", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbV6.ID.String()), Prefix: cutil.GetPtr("10.40.0.0/24")})
 	require.NoError(t, err)
 
+	const nullLabelsPrefix = "192.168.250.0/30"
+	nullLabelsBody := fmt.Appendf(nil, `{"name":"null-labels","vpcId":%q,"ipBlockId":%q,"prefix":%q,"labels":null}`,
+		vpc1.ID.String(), ipb1.ID.String(), nullLabelsPrefix)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -445,6 +449,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		expectedErrMsg     string
 		expectedPrefix     string
 		expectedLabels     map[string]string
+		rejectedPrefix     string
 		unexpectedPrefix   string
 		expectedFullGrant  *cdbm.IPBlock
 		verifyChildSpanner bool
@@ -472,6 +477,15 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
+		},
+		{
+			name:           "reject explicit null labels without creating or reserving a prefix",
+			reqOrgName:     tnOrg1,
+			reqBody:        nullLabelsBody,
+			user:           tnu,
+			expectedErr:    true,
+			expectedStatus: http.StatusBadRequest,
+			rejectedPrefix: nullLabelsPrefix,
 		},
 		{
 			name:           "error when request doesnt validate",
@@ -810,6 +824,16 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			if tc.expectedErr {
 				if tc.expectedErrMsg != "" {
 					assert.Contains(t, rec.Body.String(), tc.expectedErrMsg)
+				}
+				if tc.rejectedPrefix != "" {
+					filter := cdbm.VpcPrefixFilterInput{VpcIDs: []uuid.UUID{vpc1.ID}, Prefixes: []string{tc.rejectedPrefix}, IncludeDeleted: true}
+					_, count, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, filter, paginator.PageInput{}, nil)
+					require.NoError(t, err)
+					assert.Zero(t, count)
+					ipamer := cipam.NewWithStorage(ipamStorage)
+					ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, ipb1.RoutingType, ipb1.InfrastructureProviderID.String(), ipb1.SiteID.String()))
+					assert.Nil(t, ipamer.PrefixFrom(ctx, tc.rejectedPrefix))
+					assert.Len(t, tsc.Calls, tscCallCount)
 				}
 
 				return
@@ -1964,7 +1988,6 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 
 	clearLabelsBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{
-		Name:   cutil.GetPtr("test-vpcprefix-updated-1"),
 		Labels: map[string]string{},
 	})
 	assert.Nil(t, err)
@@ -2079,6 +2102,18 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedPrefix:     *vpcprefix.Prefix,
 		},
 		{
+			name:               "reject explicit null labels without applying name",
+			reqOrgName:         tnOrg1,
+			reqBody:            []byte(`{"name":"must-not-be-applied","labels":null}`),
+			user:               tnu,
+			id:                 vpcprefix.ID,
+			expectedErr:        true,
+			expectedStatus:     http.StatusBadRequest,
+			expectedStoredName: vpcprefix.Name,
+			expectedPrefix:     *vpcprefix.Prefix,
+			expectedLabels:     map[string]string{"owner": "original"},
+		},
+		{
 			name:           "success when name is updated with non-clashing value",
 			reqOrgName:     tnOrg1,
 			reqBody:        okBody1,
@@ -2091,7 +2126,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{"owner": "networking"},
 		},
 		{
-			name:           "success when an empty labels object clears labels",
+			name:           "empty labels clear labels and null name preserves the name",
 			reqOrgName:     tnOrg1,
 			reqBody:        clearLabelsBody,
 			user:           tnu,
@@ -2158,6 +2193,10 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, tc.expectedStoredName, persisted.Name)
 					assert.Equal(t, tc.expectedPrefix, persisted.Prefix)
+					if tc.expectedLabels != nil {
+						assert.Equal(t, cdbm.Labels(tc.expectedLabels), persisted.Labels)
+					}
+					assert.Len(t, tsc.Calls, tscCallCount)
 				}
 				return
 			}

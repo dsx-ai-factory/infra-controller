@@ -45,6 +45,37 @@ func TestAPILabels_MarshalJSON(t *testing.T) {
 	}
 }
 
+func TestNonNullRequestLabels_UnmarshalJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		want    nonNullRequestLabels
+		wantErr bool
+	}{
+		{name: "omitted", input: `{}`},
+		{name: "null", input: `{"labels":null}`, wantErr: true},
+		{name: "empty object", input: `{"labels":{}}`, want: nonNullRequestLabels{}},
+		{name: "populated object", input: `{"labels":{"env":"test"}}`, want: nonNullRequestLabels{"env": "test"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var request struct {
+				Labels nonNullRequestLabels `json:"labels,omitzero"`
+			}
+			err := json.Unmarshal([]byte(tc.input), &request)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, request.Labels)
+			raw, err := json.Marshal(request)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.input, string(raw))
+		})
+	}
+}
+
 // Each response must use the shared label type without omitempty. Exercise the
 // constructors as well so DB and protobuf conversion paths stay wired to it.
 func TestAPIResponseLabels(t *testing.T) {

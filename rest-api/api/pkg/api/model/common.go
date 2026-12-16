@@ -3,7 +3,10 @@
 
 package model
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"errors"
+)
 
 const (
 	// DeletionRequestAcceptedMessage is returned when an asynchronous delete has
@@ -39,4 +42,22 @@ func (labels APILabels) MarshalJSON() ([]byte, error) {
 		return []byte("{}"), nil
 	}
 	return json.Marshal(map[string]string(labels))
+}
+
+// nonNullRequestLabels decodes optional request labels as an object, never null.
+// Omitted labels stay nil on a fresh request; {} decodes to a non-nil empty map.
+// Use the omitzero JSON tag to preserve this distinction when encoding.
+type nonNullRequestLabels map[string]string
+
+func (labels *nonNullRequestLabels) UnmarshalJSON(data []byte) error {
+	var decoded map[string]string
+	err := json.Unmarshal(data, &decoded)
+	if err != nil {
+		return err
+	}
+	if decoded == nil {
+		return errors.New("expected a JSON object, got null")
+	}
+	*labels = decoded
+	return nil
 }
