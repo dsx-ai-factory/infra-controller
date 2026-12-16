@@ -24,7 +24,6 @@ use carbide_rack_controller::discovering::handle_discovering;
 use carbide_rack_controller::error_state::handle_error;
 use carbide_rack_controller::maintenance::handle_maintenance;
 use carbide_rack_controller::ready::handle_ready;
-use carbide_rack_controller::validating::handle_validating;
 use carbide_uuid::rack::RackId;
 use model::rack::{Rack, RackState, derive_rack_aggregate_health};
 use state_controller::db_write_batch::DbWriteBatch;
@@ -167,9 +166,8 @@ impl RackStateHandler {
                 handle_maintenance(id, state, rack_profile_id.as_ref(), maintenance_state, ctx)
                     .await
             }
-            RackState::Validating { validating_state } => {
-                handle_validating(id, state, validating_state, ctx).await
-            }
+            // Rack validation was removed; a rack persisted mid-validation is Ready.
+            RackState::Validating { .. } => Ok(StateHandlerOutcome::transition(RackState::Ready)),
             RackState::Ready => handle_ready(id, state, &config, ctx).await,
             RackState::Error {
                 cause,

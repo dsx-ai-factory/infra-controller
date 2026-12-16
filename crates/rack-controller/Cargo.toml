@@ -42,7 +42,6 @@ state-controller = { path = "../state-controller", default-features = false }
 
 async-trait = { workspace = true }
 chrono = { workspace = true }
-duration-str = { workspace = true }
 eyre = { workspace = true }
 mac_address = { workspace = true }
 opentelemetry = { workspace = true }

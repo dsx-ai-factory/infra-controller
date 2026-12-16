@@ -34,7 +34,7 @@ use model::machine::ManagedHostState;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::rack::{
     ConfigureNmxClusterState, FirmwareUpgradeState, MaintenanceScope, Rack, RackConfig,
-    RackErrorRecoveryPolicy, RackMaintenanceState, RackState, RackValidationState,
+    RackErrorRecoveryPolicy, RackMaintenanceState, RackState,
 };
 use rpc::forge::StateHistoryRecord;
 use rpc::forge::forge_server::Forge;
@@ -106,28 +106,7 @@ impl StateHandler for TestRackStateHandler {
                 RackMaintenanceState::ConfigureNmxCluster { .. } => RackState::Maintenance {
                     maintenance_state: RackMaintenanceState::Completed,
                 },
-                RackMaintenanceState::Completed => RackState::Validating {
-                    validating_state: RackValidationState::Pending,
-                },
-                _ => return Ok(StateHandlerOutcome::do_nothing()),
-            },
-            RackState::Validating { validating_state } => match validating_state {
-                RackValidationState::Pending => RackState::Validating {
-                    validating_state: RackValidationState::InProgress {
-                        run_id: "test-run".to_string(),
-                    },
-                },
-                RackValidationState::InProgress { run_id } => RackState::Validating {
-                    validating_state: RackValidationState::Partial {
-                        run_id: run_id.clone(),
-                    },
-                },
-                RackValidationState::Partial { run_id } => RackState::Validating {
-                    validating_state: RackValidationState::Validated {
-                        run_id: run_id.clone(),
-                    },
-                },
-                RackValidationState::Validated { .. } => RackState::Ready,
+                RackMaintenanceState::Completed => RackState::Ready,
                 _ => return Ok(StateHandlerOutcome::do_nothing()),
             },
             RackState::Deleting => {
@@ -298,118 +277,17 @@ async fn test_can_retrieve_rack_state_history_with_real_handler(
 
     //--------------------------------------------------------------------------
 
-    // Iterations 3-6: FirmwareUpgrade(Start) -> Validating(Pending).
+    // Iterations 3-6: FirmwareUpgrade(Start) -> Ready.
     //
     // Simple rack has no switches, so the real handler takes a shortened path:
     // FirmwareUpgrade(Start) skips (no firmware-object JSON configured)
     // -> NVOSUpdate(Start) skips (no switches)
     // -> ConfigureNmxCluster(Start) skips (no switches)
-    // -> Completed -> Validating(Pending). Skipped NVOS does not reset hosts.
+    // -> Completed -> Ready. Skipped NVOS does not reset hosts.
     controller.run_single_iteration().await; // FirmwareUpgrade(Start) -> NVOSUpdate(Start)
     controller.run_single_iteration().await; // NVOSUpdate(Start) -> ConfigureNmxCluster(Start)
     controller.run_single_iteration().await; // ConfigureNmxCluster(Start) -> Completed
-    controller.run_single_iteration().await; // Completed -> Validating(Pending)
-
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(
-        matches!(
-            rack.controller_state.value,
-            RackState::Validating {
-                validating_state: RackValidationState::Pending,
-            }
-        ),
-        "Expected rack to be in Validating(Pending), got: {:?}",
-        rack.controller_state.value
-    );
-
-    //--------------------------------------------------------------------------
-
-    // --- Setup for iterations 7-10: Validation states ---
-    //
-    // Set rv.* labels on both compute trays so the real handler can drive the
-    // validation sub-state machine. Both machines are assigned to the same
-    // partition ("p0") and marked "pass", which is the minimal happy path:
-    // one partition, all nodes validated.
-    {
-        let mut txn = pool.txn_begin().await?;
-        let machines = db_machine::find(
-            &mut *txn,
-            db::ObjectFilter::List(&[machine_id_1, machine_id_2]),
-            MachineSearchConfig::default(),
-        )
-        .await?;
-        for machine in machines {
-            let mut metadata = machine.metadata.clone();
-            metadata
-                .labels
-                .insert("rv.run-id".to_string(), "test-run".to_string());
-            metadata
-                .labels
-                .insert("rv.part-id".to_string(), "p0".to_string());
-            metadata
-                .labels
-                .insert("rv.st".to_string(), "pass".to_string());
-            db_machine::update_metadata(&mut txn, &machine.id, machine.version, metadata).await?;
-        }
-        txn.commit().await?;
-    }
-
-    // Iteration 7: Validating(Pending) -> Validating(InProgress).
-    // The handler finds rv.run-id on a machine and promotes to InProgress.
-    controller.run_single_iteration().await;
-
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(
-        matches!(
-            rack.controller_state.value,
-            RackState::Validating {
-                validating_state: RackValidationState::InProgress { .. }
-            }
-        ),
-        "Expected Validating(InProgress), got: {:?}",
-        rack.controller_state.value
-    );
-
-    //--------------------------------------------------------------------------
-
-    // Iteration 8: Validating(InProgress) -> Validating(Partial).
-    // Partition p0 has validated > 0 (both nodes pass), so InProgress -> Partial.
-    controller.run_single_iteration().await;
-
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(
-        matches!(
-            rack.controller_state.value,
-            RackState::Validating {
-                validating_state: RackValidationState::Partial { .. }
-            }
-        ),
-        "Expected Validating(Partial), got: {:?}",
-        rack.controller_state.value
-    );
-
-    //--------------------------------------------------------------------------
-
-    // Iteration 9: Validating(Partial) -> Validating(Validated).
-    // validated(1) == total_partitions(1) -> Validated.
-    controller.run_single_iteration().await;
-
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(
-        matches!(
-            rack.controller_state.value,
-            RackState::Validating {
-                validating_state: RackValidationState::Validated { .. }
-            }
-        ),
-        "Expected Validating(Validated), got: {:?}",
-        rack.controller_state.value
-    );
-
-    //--------------------------------------------------------------------------
-
-    // Iteration 10: Validating(Validated) -> Ready.
-    controller.run_single_iteration().await;
+    controller.run_single_iteration().await; // Completed -> Ready
 
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert!(

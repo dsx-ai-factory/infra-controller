@@ -1503,9 +1503,7 @@ async fn test_ingestion_ignores_compute_and_power_shelf_counts(
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert_eq!(
         rack.controller_state.value,
-        RackState::Validating {
-            validating_state: RackValidationState::Pending
-        }
+        RackState::Ready
     );
     assert!(!rack.config.ingestion_in_progress);
     Ok(())
@@ -1702,11 +1700,9 @@ async fn test_maintenance_completed_transitions_to_validation(
             assert!(
                 matches!(
                     next_state,
-                    RackState::Validating {
-                        validating_state: RackValidationState::Pending,
-                    }
+                    RackState::Ready
                 ),
-                "Maintenance::Completed should transition to Validating(Pending), got {:?}",
+                "Maintenance::Completed should transition to Ready, got {:?}",
                 next_state
             );
         }
@@ -2226,9 +2222,7 @@ async fn compute_hosts_restart_before_nmx_workflow(
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert!(matches!(
         rack.controller_state.value,
-        RackState::Validating {
-            validating_state: RackValidationState::Pending,
-        }
+        RackState::Ready
     ));
     let machine = db::machine::find_one(&pool, &machine_ids[1], Default::default())
         .await?
@@ -4880,9 +4874,7 @@ async fn ingestion_reopens_firmware_workflow(
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert_eq!(
         rack.controller_state.value,
-        RackState::Validating {
-            validating_state: RackValidationState::Pending,
-        }
+        RackState::Ready
     );
     assert!(!rack.config.ingestion_in_progress);
     assert!(rack.nvos_update_job.is_none());
@@ -7600,9 +7592,7 @@ async fn run_configure_nmx_cluster_v2_workflow(
     let rack = get_db_rack(&env.pool, rack_id).await;
     assert!(matches!(
         rack.controller_state.value,
-        RackState::Validating {
-            validating_state: RackValidationState::Pending,
-        }
+        RackState::Ready
     ));
 
     Ok(())
@@ -9177,10 +9167,9 @@ async fn test_ready_reprovision_requested_transitions_to_maintenance(
     Ok(())
 }
 
-/// test_validation_failed_transitions_to_error verifies that
-/// Validation(Failed) transitions to Error state.
+/// A rack persisted mid-validation before validation was removed becomes Ready.
 #[sqlx_test]
-async fn test_validation_failed_transitions_to_error(
+async fn test_persisted_validating_rack_becomes_ready(
     pool: sqlx::PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env_with_overrides(pool.clone(), TestEnvOverrides::default()).await;
@@ -9220,8 +9209,14 @@ async fn test_validation_failed_transitions_to_error(
         .await?;
 
     assert!(
-        matches!(outcome, StateHandlerOutcome::DoNothing { .. }),
-        "Validation(Failed) should wait for intervention, got {:?}",
+        matches!(
+            outcome,
+            StateHandlerOutcome::Transition {
+                next_state: RackState::Ready,
+                ..
+            }
+        ),
+        "a persisted Validating rack should become Ready, got {:?}",
         std::mem::discriminant(&outcome)
     );
 

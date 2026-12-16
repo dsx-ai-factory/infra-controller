@@ -873,29 +873,6 @@ impl Display for RackState {
     }
 }
 
-/// Machine metadata labels set by RVS to communicate validation state.
-pub enum MachineRvLabels {
-    /// Partition ID grouping nodes into validation partitions.
-    PartitionId,
-    /// Run correlation ID -- used to filter stale labels from prior runs.
-    RunId,
-    /// Per-node validation status.
-    State,
-    /// Failure description (only when status is `fail`).
-    FailDesc,
-}
-
-impl MachineRvLabels {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MachineRvLabels::PartitionId => "rv.part-id",
-            MachineRvLabels::RunId => "rv.run-id",
-            MachineRvLabels::State => "rv.st",
-            MachineRvLabels::FailDesc => "rv.fail-desc",
-        }
-    }
-}
-
 /// Individual maintenance activities that can be performed during on-demand
 /// rack maintenance. When the activities list on [`MaintenanceScope`] is
 /// empty, all non-power activities are performed. Compute resets require an

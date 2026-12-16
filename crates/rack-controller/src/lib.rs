@@ -43,7 +43,6 @@ pub mod io;
 pub mod maintenance;
 pub mod metrics;
 pub mod ready;
-mod validating;
 pub mod write_ops;
 
 /// Loads all machines associated with the given rack via their `rack_id` FK.

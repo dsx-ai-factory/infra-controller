@@ -36,7 +36,6 @@ use carbide_rack_controller::fabric_manager::{
     observed_primary_switch, persist_fabric_manager_statuses, persist_primary_switch,
     switch_endpoint_from_firmware_device, validate_switch_inventory_for_nmx_cluster,
 };
-use carbide_rack_controller::validating::strip_rv_labels;
 use carbide_secrets::credentials::{CredentialKey, CredentialManager, Credentials};
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::rack::{RackId, RackProfileId};
@@ -63,7 +62,7 @@ use model::rack::{
     FirmwareUpgradeJob, FirmwareUpgradeState, MaintenanceActivity, MaintenanceScope,
     NvosPasswordUpdateState, NvosUpdateState, NvosUpdateSwitchStatus, Rack,
     RackErrorRecoveryPolicy, RackFirmwareUpgradeState, RackFirmwareUpgradeStatus,
-    RackMaintenanceState, RackPowerState, RackState, RackValidationState, SwitchNvosUpdateState,
+    RackMaintenanceState, RackPowerState, RackState, SwitchNvosUpdateState,
     SwitchNvosUpdateStatus,
 };
 use model::rack_type::RackProfile;
@@ -72,40 +71,6 @@ use state_controller::state_handler::{
 };
 
 use crate as carbide_rack_controller;
-
-/// Strips all `rv.*` metadata labels from every machine in the rack.
-///
-/// Called on `Maintenance(Completed)` to ensure machines enter the next
-/// validation cycle with a clean slate. RVS is expected to re-populate these
-/// labels when it starts a new run.
-async fn clear_rv_labels(
-    rack: &Rack,
-    ctx: &mut StateHandlerContext<'_, RackStateHandlerContextObjects>,
-) -> Result<(), StateHandlerError> {
-    let mut txn = ctx
-        .services
-        .db_pool
-        .txn_begin()
-        .await
-        .map_err(StateHandlerError::from_transaction)?;
-
-    let machines = super::get_machines_from_rack(rack, &mut txn).await?;
-
-    for machine in machines.into_iter() {
-        let mut metadata = machine.metadata;
-        let id = machine.id;
-        let ver = machine.version;
-
-        if strip_rv_labels(&mut metadata) {
-            db_machine::update_metadata(&mut txn, &id, ver, metadata).await?;
-        }
-    }
-
-    txn.commit()
-        .await
-        .map_err(StateHandlerError::from_transaction)?;
-    Ok(())
-}
 
 async fn request_compute_host_restarts(
     rack: &mut Rack,
@@ -4175,15 +4140,9 @@ async fn handle_maintenance_inner(
                     .with_txn(txn));
                 }
             }
-            tracing::info!(
-                rack_id = %id,
-                "Maintenance completed, clearing rv.* labels and entering Validating(Pending)"
-            );
-            clear_rv_labels(state, ctx).await?;
+            tracing::info!(rack_id = %id, "Maintenance completed, rack is Ready");
 
-            let mut outcome = StateHandlerOutcome::transition(RackState::Validating {
-                validating_state: RackValidationState::Pending,
-            });
+            let mut outcome = StateHandlerOutcome::transition(RackState::Ready);
 
             if state.config.maintenance_requested.is_some() || state.config.ingestion_in_progress {
                 state.config.maintenance_requested = None;
