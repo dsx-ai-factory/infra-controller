@@ -3,14 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Ending Domain maintenance: operator termination, and cleanup of the
-//! request, termination latch and stored access tokens once maintenance stops.
-
-use std::collections::BTreeSet;
+//! Ending Domain maintenance: operator termination, withdrawal on deletion,
+//! and cleanup of the request, termination latch and stored access tokens
+//! once maintenance stops.
 
 use carbide_rack::firmware_object::rack_maintenance_access_token_key;
-use carbide_uuid::rack::RackId;
-use db::nvlink_domain::members::{self, NvLinkDomainTray};
+use db::nvlink_domain::lifecycle::RequestedDevices;
+use db::nvlink_domain::members;
 use db::{
     TransactionVending as _, host_machine_update as db_host_machine_update, machine as db_machine,
     power_shelf as db_power_shelf, switch as db_switch,
@@ -27,7 +26,7 @@ use state_controller::CheckApplied;
 use state_controller::state_handler::{StateHandlerError, StateHandlerOutcome};
 
 use crate::NvLinkDomainStateHandlerServices;
-use crate::firmware::{Outcome, error, rack_power_shelf_ids};
+use crate::firmware::{Outcome, error};
 
 /// Terminates the current maintenance at the operator's request.
 ///
@@ -39,35 +38,28 @@ pub(crate) async fn terminate(
     state: &mut NvLinkDomainSnapshot,
     maintenance_state: &RackMaintenanceState,
 ) -> Outcome {
-    let scope = state
-        .config
-        .maintenance_requested
-        .clone()
-        .unwrap_or_default();
+    withdraw(txn, state, maintenance_state).await?;
+    Ok(error(format!(
+        "domain maintenance terminated by operator while in {maintenance_state}"
+    )))
+}
+
+/// Withdraws the current maintenance's device requests and clears the
+/// per-device progress it recorded, so the members are not left waiting on a
+/// maintenance that will not finish.
+pub(crate) async fn withdraw(
+    txn: &mut PgConnection,
+    state: &mut NvLinkDomainSnapshot,
+    maintenance_state: &RackMaintenanceState,
+) -> Result<(), StateHandlerError> {
+    // Found by initiator rather than by membership, so an ambiguous or
+    // changed position cannot leave a request behind or fail the withdrawal.
     let initiator = nvlink_domain_maintenance_initiator(&state.domain.id);
-    let mut machine_ids = Vec::new();
-    let mut switch_ids = Vec::new();
-    let mut racks = BTreeSet::new();
-    for member in members::resolve_domain_members(&mut *txn, &state.domain).await? {
-        racks.insert(member.rack_id);
-        match member.tray {
-            Some(NvLinkDomainTray::Compute { machine_id, .. })
-                if scope.is_full_rack() || scope.machine_ids.contains(&machine_id) =>
-            {
-                machine_ids.push(machine_id)
-            }
-            Some(NvLinkDomainTray::Switch { switch_id, .. })
-                if scope.is_full_rack() || scope.switch_ids.contains(&switch_id) =>
-            {
-                switch_ids.push(switch_id)
-            }
-            _ => {}
-        }
-    }
-    let mut power_shelf_ids = Vec::new();
-    for rack_id in &racks {
-        power_shelf_ids.extend(rack_power_shelf_ids(txn, rack_id, &scope).await?);
-    }
+    let RequestedDevices {
+        machine_ids,
+        switch_ids,
+        power_shelf_ids,
+    } = db::nvlink_domain::lifecycle::requested_devices(txn, &initiator).await?;
 
     for machine_id in &machine_ids {
         db_host_machine_update::clear_ready_host_reprovisioning_request(
@@ -154,9 +146,7 @@ pub(crate) async fn terminate(
         | RackMaintenanceState::PowerSequence { .. }
         | RackMaintenanceState::Completed => {}
     }
-    Ok(error(format!(
-        "domain maintenance terminated by operator while in {maintenance_state}"
-    )))
+    Ok(())
 }
 
 /// Whether the request named its own SOT JSON, so the request API stored an
@@ -178,21 +168,8 @@ fn uses_stored_tokens(state: &NvLinkDomainSnapshot) -> bool {
         })
 }
 
-async fn member_rack_ids(
-    state: &NvLinkDomainSnapshot,
-    services: &NvLinkDomainStateHandlerServices,
-) -> Result<BTreeSet<RackId>, StateHandlerError> {
-    let mut conn = services
-        .db_pool
-        .acquire()
-        .await
-        .map_err(|e| crate::firmware::generic(format!("failed to acquire connection: {e}")))?;
-    Ok(members::resolve_domain_members(&mut *conn, &state.domain)
-        .await?
-        .into_iter()
-        .map(|member| member.rack_id)
-        .collect())
-}
+/// Bounds each token deletion, which runs while the outcome's transaction is open.
+const CREDENTIAL_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Ends the request once maintenance stops or fails: deletes the stored access
 /// tokens and clears the request and termination latch in the outcome's
@@ -207,22 +184,46 @@ pub(crate) async fn finish_request(
         return Ok(outcome);
     };
     let failed = matches!(next_state, NvLinkDomainState::Error { .. });
-    let leaving = matches!(controller_state, NvLinkDomainState::Maintenance { .. })
-        && !matches!(next_state, NvLinkDomainState::Maintenance { .. });
+    // Deletion from Ready or Error also ends a request that has not started.
+    let leaving = (matches!(controller_state, NvLinkDomainState::Maintenance { .. })
+        && !matches!(next_state, NvLinkDomainState::Maintenance { .. }))
+        || matches!(next_state, NvLinkDomainState::Deleting);
     if leaving && uses_stored_tokens(state) {
-        for rack_id in member_rack_ids(state, services).await? {
-            if let Err(e) = services
-                .credential_manager
-                .delete_credentials(&rack_maintenance_access_token_key(&rack_id))
-                .await
-            {
-                tracing::warn!(
-                    domain_id = %state.domain.id,
-                    %rack_id,
-                    error = %e,
-                    "Failed to delete rack maintenance access token"
-                );
+        // Read with the outcome's transaction when it has one, so this does
+        // not wait on a second pooled connection while holding one.
+        let rack_ids = match outcome.take_transaction() {
+            Some(txn) => {
+                let mut txn = txn;
+                let rack_ids = members::declared_rack_ids(&mut txn, &state.domain).await?;
+                outcome = outcome.with_txn(txn);
+                rack_ids
             }
+            None => {
+                let mut conn = services.db_pool.acquire().await.map_err(|e| {
+                    crate::firmware::generic(format!("failed to acquire connection: {e}"))
+                })?;
+                members::declared_rack_ids(&mut *conn, &state.domain).await?
+            }
+        };
+        for rack_id in rack_ids {
+            let error = match tokio::time::timeout(
+                CREDENTIAL_DELETE_TIMEOUT,
+                services
+                    .credential_manager
+                    .delete_credentials(&rack_maintenance_access_token_key(&rack_id)),
+            )
+            .await
+            {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => format!("timed out after {CREDENTIAL_DELETE_TIMEOUT:?}"),
+            };
+            tracing::warn!(
+                domain_id = %state.domain.id,
+                %rack_id,
+                %error,
+                "Failed to delete rack maintenance access token"
+            );
         }
     }
     if !(failed || leaving)

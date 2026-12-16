@@ -320,16 +320,12 @@ async fn discovery_resumes_and_gates_only_declared_members(pool: sqlx::PgPool) {
     assert_eq!(deleted.controller_state.value, NvLinkDomainState::Deleting);
     assert_eq!(deleted.domain.members, domain.members);
     controller.run_single_iteration().await;
-    let retained = lifecycle::find_snapshot(&pool, &domain.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retained.controller_state.value, NvLinkDomainState::Deleting);
-    assert_eq!(
-        retained.controller_state.version,
-        deleted.controller_state.version
+    assert!(
+        lifecycle::find_snapshot(&pool, &domain.id)
+            .await
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(retained.domain.members, domain.members);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }

@@ -320,29 +320,49 @@ async fn maintenance_initiator_failure_follows_its_domain(pool: sqlx::PgPool) {
     };
     let domain_initiator = nvlink_domain_maintenance_initiator(&domain.id);
 
+    let set_state = |state: NvLinkDomainState| {
+        let pool = pool.clone();
+        let id = domain.id.clone();
+        async move {
+            let version = find_snapshot(&pool, &id)
+                .await
+                .unwrap()
+                .unwrap()
+                .controller_state
+                .version;
+            let mut txn = pool.txn_begin().await.unwrap();
+            assert_eq!(
+                try_update_controller_state(&mut txn, &id, version, version.increment(), &state)
+                    .await
+                    .unwrap(),
+                ConditionalWrite::Applied(())
+            );
+            txn.commit().await.unwrap();
+        }
+    };
+
+    // A Domain outside Maintenance, such as one recreated with a deleted
+    // Domain's ID, did not post the request.
+    assert!(failed(domain_initiator.clone()).await);
+    set_state(NvLinkDomainState::Maintenance {
+        maintenance_state: model::rack::RackMaintenanceState::Completed,
+    })
+    .await;
     assert!(!failed(domain_initiator.clone()).await);
-    let version = find_snapshot(&pool, &domain.id)
-        .await
-        .unwrap()
-        .unwrap()
-        .controller_state
-        .version;
-    let mut txn = pool.txn_begin().await.unwrap();
-    assert_eq!(
-        try_update_controller_state(
-            &mut txn,
-            &domain.id,
-            version,
-            version.increment(),
-            &NvLinkDomainState::Error {
-                cause: "domain failed".into(),
-            },
-        )
-        .await
-        .unwrap(),
-        ConditionalWrite::Applied(())
-    );
-    txn.commit().await.unwrap();
+    // A Domain pending deletion will not finish the request.
+    let mark_deleted = |deleted: bool| {
+        sqlx::query("UPDATE nvlink_domains SET deleted = CASE WHEN $2 THEN now() END WHERE id = $1")
+            .bind(&domain.id)
+            .bind(deleted)
+            .execute(&pool)
+    };
+    mark_deleted(true).await.unwrap();
+    assert!(failed(domain_initiator.clone()).await);
+    mark_deleted(false).await.unwrap();
+    set_state(NvLinkDomainState::Error {
+        cause: "domain failed".into(),
+    })
+    .await;
     assert!(failed(domain_initiator).await);
     // A removed Domain can never finish the request.
     assert!(

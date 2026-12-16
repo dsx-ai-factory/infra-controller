@@ -196,8 +196,11 @@ pub async fn find_snapshot(
 }
 
 /// Whether the maintenance that posted a rack-firmware device request has
-/// failed, so the device must stop waiting for it: the posting Domain is in
-/// Error or no longer exists. Racks no longer run maintenance, so a request a
+/// failed, so the device must stop waiting for it: the posting Domain is
+/// outside Maintenance, is being deleted, or no longer exists. A Domain posts
+/// device requests only in Maintenance and leaves it only after its devices
+/// finish, so a request seen outside Maintenance belongs to maintenance that
+/// ended, including one from a deleted Domain whose ID was reused. Racks no longer run maintenance, so a request a
 /// rack posted before upgrade fails once that rack is outside Maintenance.
 pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
     db: &mut DB,
@@ -208,10 +211,11 @@ pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
         return Ok(find_snapshot(db.as_db_reader(), &domain_id)
             .await?
             .is_none_or(|domain| {
-                matches!(
-                    domain.controller_state.value,
-                    NvLinkDomainState::Error { .. }
-                )
+                domain.deleted.is_some()
+                    || !matches!(
+                        domain.controller_state.value,
+                        NvLinkDomainState::Maintenance { .. }
+                    )
             }));
     }
     let Some(rack_id) = rack_id else {
@@ -229,6 +233,51 @@ pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
             model::rack::RackState::Maintenance { .. }
         )
     }))
+}
+
+/// Devices whose pending maintenance request was posted by `initiator`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RequestedDevices {
+    pub machine_ids: Vec<carbide_uuid::machine::HostMachineId>,
+    pub switch_ids: Vec<carbide_uuid::switch::SwitchId>,
+    pub power_shelf_ids: Vec<carbide_uuid::power_shelf::PowerShelfId>,
+}
+
+/// Finds every device, in any state, that still holds a reprovisioning request
+/// posted by `initiator`, sorted by ID. Soft-deleted switches and power shelves
+/// are excluded. Membership and inventory are not consulted, so ambiguous or
+/// changed positions do not hide a request.
+pub async fn requested_devices(
+    txn: &mut PgConnection,
+    initiator: &str,
+) -> DatabaseResult<RequestedDevices> {
+    let query = "SELECT id FROM machines
+        WHERE host_reprovisioning_requested->>'initiator' = $1 ORDER BY id";
+    let machine_ids = sqlx::query_scalar(query)
+        .bind(initiator)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let query = "SELECT id FROM switches
+        WHERE deleted IS NULL AND switch_reprovisioning_requested->>'initiator' = $1 ORDER BY id";
+    let switch_ids = sqlx::query_scalar(query)
+        .bind(initiator)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let query = "SELECT id FROM power_shelves
+        WHERE deleted IS NULL AND power_shelf_reprovisioning_requested->>'initiator' = $1
+        ORDER BY id";
+    let power_shelf_ids = sqlx::query_scalar(query)
+        .bind(initiator)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(RequestedDevices {
+        machine_ids,
+        switch_ids,
+        power_shelf_ids,
+    })
 }
 
 /// Lock an adopted Domain row until the caller's transaction ends.
@@ -409,6 +458,18 @@ pub async fn delete_pre_hardware(
         .bind(id)
         .bind(Json(NvLinkDomainState::Created))
         .bind(Json(NvLinkDomainState::Discovering))
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(result.rows_affected() != 0)
+}
+
+/// Removes a Domain marked for deletion together with its members, releasing
+/// its rack group. Device requests it posted then see their initiator gone.
+pub async fn delete_marked(txn: &mut PgConnection, id: &NvLinkDomainId) -> DatabaseResult<bool> {
+    let query = "DELETE FROM nvlink_domains WHERE id=$1 AND deleted IS NOT NULL";
+    let result = sqlx::query(query)
+        .bind(id)
         .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;

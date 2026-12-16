@@ -23,7 +23,7 @@ use crate::maintenance::handle_maintenance;
 use crate::nmx::handle_configure_nmx_cluster;
 use crate::nvos::handle_nvos_update;
 use crate::ready::handle_ready;
-use crate::termination::{finish_request, terminate};
+use crate::termination::{finish_request, terminate, withdraw};
 use crate::validating::handle_validating;
 
 /// Reconciles deletion intent while retaining lifecycle state for phase-specific handlers.
@@ -40,6 +40,9 @@ impl NvLinkDomainStateHandler {
         if state.deleted.is_some() && !matches!(controller_state, NvLinkDomainState::Deleting) {
             if db::nvlink_domain::lifecycle::delete_pre_hardware(txn, &state.domain.id).await? {
                 return Ok(StateHandlerOutcome::deleted());
+            }
+            if let NvLinkDomainState::Maintenance { maintenance_state } = controller_state {
+                withdraw(txn, state, maintenance_state).await?;
             }
             return Ok(StateHandlerOutcome::transition(NvLinkDomainState::Deleting));
         }

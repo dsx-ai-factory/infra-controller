@@ -9,7 +9,9 @@ use carbide_rack::test_support::RmsSim;
 use db::TransactionVending as _;
 use db::nvlink_domain::lifecycle;
 use model::machine::ManagedHostState;
-use model::nvlink_domain::{NvLinkDomainSnapshot, NvLinkDomainState};
+use model::nvlink_domain::{
+    NvLinkDomainSnapshot, NvLinkDomainState, nvlink_domain_maintenance_initiator,
+};
 use model::rack::{
     FirmwareProgressState, FirmwareUpgradeJob, FirmwareUpgradeState, MaintenanceActivity,
     MaintenanceScope, NvosUpdateState, RackMaintenanceState,
@@ -151,6 +153,69 @@ async fn operator_requests_drive_domain_maintenance(pool: PgPool) {
     }
 }
 
+/// Deleting a Domain mid-maintenance withdraws the device requests it posted
+/// and then removes the Domain, releasing its members. An ambiguous member
+/// position does not stop the withdrawal.
+#[carbide_macros::sqlx_test]
+async fn deletion_withdraws_maintenance_and_removes_the_domain(pool: PgPool) {
+    let domain = fixture(&pool, vec![member(0, 1)]).await;
+    let machine_id = host(1);
+    insert_host(&pool, machine_id, "rack-a", 1, ManagedHostState::Ready).await;
+    insert_host(&pool, host(2), "rack-a", 1, ManagedHostState::Ready).await;
+    set_state(
+        &pool,
+        &domain.id,
+        maintenance(RackMaintenanceState::FirmwareUpgrade {
+            rack_firmware_upgrade: FirmwareUpgradeState::WaitForComplete,
+        }),
+        Some(MaintenanceScope::default()),
+    )
+    .await;
+    let mut txn = pool.txn_begin().await.unwrap();
+    db::host_machine_update::trigger_host_reprovisioning_request(
+        txn.as_mut(),
+        &nvlink_domain_maintenance_initiator(&domain.id),
+        &machine_id,
+    )
+    .await
+    .unwrap();
+    db::nvlink_domain::delete(txn.as_mut(), &domain.id)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let mut tasks = JoinSet::new();
+    let mut controller =
+        controller_with_services(&pool, &mut tasks, test_services(pool.clone())).await;
+    controller.run_single_iteration().await;
+    let deleting = snapshot(&pool, &domain.id).await;
+    assert_eq!(deleting.controller_state.value, NvLinkDomainState::Deleting);
+    assert!(deleting.config.value.maintenance_requested.is_none());
+    let requested: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT host_reprovisioning_requested FROM machines WHERE id=$1")
+            .bind(machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(requested, None);
+
+    controller.run_single_iteration().await;
+    drop(controller);
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    assert!(
+        lifecycle::find_snapshot(&pool, &domain.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let members: i64 = sqlx::query_scalar("SELECT count(*) FROM nvlink_domain_members")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(members, 0);
+}
+
 /// Termination fails the racks still running and keeps finished results.
 #[carbide_macros::sqlx_test]
 async fn termination_keeps_finished_rack_jobs(pool: PgPool) {
@@ -205,4 +270,67 @@ async fn termination_keeps_finished_rack_jobs(pool: PgPool) {
     };
     assert_eq!(status("rack-a"), Some(FirmwareProgressState::Completed));
     assert_eq!(status("rack-b"), Some(FirmwareProgressState::Failed));
+}
+
+/// Deleting a Ready Domain ends a request that has not started and deletes
+/// the access tokens stored for it.
+#[carbide_macros::sqlx_test]
+async fn deletion_from_ready_ends_the_pending_request(pool: PgPool) {
+    use carbide_rack::firmware_object::rack_maintenance_access_token_key;
+    use carbide_secrets::credentials::{CredentialReader, CredentialWriter, Credentials};
+
+    let domain = fixture(&pool, vec![member(0, 1), member(1, 1)]).await;
+    let scope = MaintenanceScope {
+        activities: vec![MaintenanceActivity::FirmwareUpgrade {
+            firmware_version: Some("{}".into()),
+            components: vec![],
+            force_update: false,
+        }],
+        ..Default::default()
+    };
+    set_state(&pool, &domain.id, NvLinkDomainState::Ready, Some(scope)).await;
+    let credentials =
+        Arc::new(carbide_secrets::test_support::credentials::TestCredentialManager::default());
+    let racks = ["rack-a", "rack-b"].map(carbide_uuid::rack::RackId::new);
+    for rack_id in &racks {
+        credentials
+            .set_credentials(
+                &rack_maintenance_access_token_key(rack_id),
+                &Credentials::UsernamePassword {
+                    username: "access_token".into(),
+                    password: "token".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut txn = pool.txn_begin().await.unwrap();
+    db::nvlink_domain::delete(txn.as_mut(), &domain.id)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+
+    let services = crate::NvLinkDomainStateHandlerServices {
+        credential_manager: credentials.clone(),
+        ..test_services(pool.clone())
+    };
+    let mut tasks = JoinSet::new();
+    let mut controller = controller_with_services(&pool, &mut tasks, services).await;
+    controller.run_single_iteration().await;
+    drop(controller);
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    let after = snapshot(&pool, &domain.id).await;
+    assert_eq!(after.controller_state.value, NvLinkDomainState::Deleting);
+    assert!(after.config.value.maintenance_requested.is_none());
+    for rack_id in &racks {
+        assert!(
+            credentials
+                .get_credentials(&rack_maintenance_access_token_key(rack_id))
+                .await
+                .unwrap()
+                .is_none(),
+            "token for {rack_id} was not deleted"
+        );
+    }
 }
