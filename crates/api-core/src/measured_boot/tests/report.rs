@@ -48,12 +48,7 @@ mod tests {
     use crate::measured_boot::tests::common::{create_test_machine, load_topology_json};
     use crate::tests::create_test_env;
 
-    // test_profile_crudl creates a new profile with 3 attributes,
-    // another new profile with 4 attributes.
-    //
-    // It makes sure each profile results in the correct number
-    // of records being inserted into the database, and also makes
-    // sure the records themselves are correct.
+    // Repeated PCR values refresh a report; different values produce a distinct report.
     #[crate::sqlx_test]
     async fn test_report_crudl(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
         let mut txn = pool.txn_begin().await?;
@@ -98,13 +93,15 @@ mod tests {
         assert_eq!(input_value_map.len(), 7);
 
         // Make a report and make sure it looks good.
-        let report = db::measured_boot::report::new(&mut txn, machine.machine_id, &values).await?;
+        let mut report =
+            db::measured_boot::report::new(&mut txn, machine.machine_id, &values).await?;
         assert_eq!(report.machine_id, machine.machine_id);
         assert_eq!(report.pcr_values().len(), 7);
         let report_value_map = pcr_register_values_to_map(&report.pcr_values())?;
 
         // Get the same report and make sure its the same as the report we made.
-        let same_report = db::measured_boot::report::from_id(&mut txn, report.report_id).await?;
+        let mut same_report =
+            db::measured_boot::report::from_id(&mut txn, report.report_id).await?;
         assert_eq!(report.report_id, same_report.report_id);
         assert_eq!(report.ts, same_report.ts);
         assert_eq!(same_report.machine_id, machine.machine_id);
@@ -151,9 +148,12 @@ mod tests {
             assert!(report2_value.is_some());
             assert_eq!(report2_value.unwrap().sha_any, input_value.sha_any);
         }
+
+        report.values.sort_by_key(|value| value.pcr_register);
+        same_report.values.sort_by_key(|value| value.pcr_register);
         assert_eq!(
-            serde_json::to_string_pretty(&report).unwrap(),
-            serde_json::to_string_pretty(&same_report).unwrap()
+            serde_json::to_value(&report)?,
+            serde_json::to_value(&same_report)?
         );
 
         // And then a third report.
@@ -215,9 +215,43 @@ mod tests {
             assert_eq!(same_report3_value.unwrap().sha_any, input_value.sha_any);
         }
 
-        // And then get everything thus far.
-        let reports = db::measured_boot::report::get_all(txn.as_mut()).await?;
-        assert_eq!(reports.len(), 2);
+        // Neither report has committed. Both list paths must return each report's own values.
+        let expected = HashMap::from([
+            (report.report_id, input_value_map),
+            (report3.report_id, input3_value_map),
+        ]);
+        for reports in [
+            db::measured_boot::report::get_all(&mut txn).await?,
+            db::measured_boot::report::get_all_for_machine_id(&mut txn, machine.machine_id).await?,
+        ] {
+            assert_eq!(reports.len(), expected.len());
+            let mut actual = HashMap::new();
+            for report in reports {
+                assert!(
+                    report
+                        .values
+                        .iter()
+                        .all(|value| value.report_id == report.report_id)
+                );
+                actual.insert(
+                    report.report_id,
+                    pcr_register_values_to_map(&report.pcr_values())?,
+                );
+            }
+            assert_eq!(actual, expected);
+        }
+        let other_machine =
+            "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30".parse()?;
+        assert!(
+            db::measured_boot::report::get_all_for_machine_id(&mut txn, other_machine)
+                .await?
+                .is_empty()
+        );
+        let missing = MeasurementReportId::new();
+        assert!(matches!(
+            db::measured_boot::report::from_id(&mut txn, missing).await,
+            Err(db::DatabaseError::NotFoundError { kind: "MeasurementReport", id }) if id == missing.to_string()
+        ));
 
         // And now lets do some database record checks.
         let report_records = get_all_measurement_report_records(&mut txn).await?;
