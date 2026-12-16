@@ -62,7 +62,6 @@ reqwest = { default-features = false, features = [
 ], workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }
-typed-builder = { workspace = true }
 
 [lints]
 workspace = true
