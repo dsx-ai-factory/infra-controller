@@ -37,6 +37,22 @@ tests:
           pattern: '"enable-multi-threading": false'
         template: configmap-v6.yaml
 
+  - it: renders opt-in DHCPv4 multi-threading with the configured sizes
+    set:
+      dhcp.v6Enabled: true
+      dhcp.v6ServerIdentifier: "020000000001"
+      config.kea.multiThreading.enabled: true
+      config.kea.multiThreading.threadPoolSize: 8
+    asserts:
+      - matchRegex:
+          path: data["kea_config.json"]
+          pattern: '"enable-multi-threading": true,\s*"thread-pool-size": 8,\s*"packet-queue-size": 28\s*}'
+        template: configmap.yaml
+      - matchRegex:
+          path: data["kea_config6.json"]
+          pattern: '"enable-multi-threading": false'
+        template: configmap-v6.yaml
+
   - it: retains explicit subnet IDs independently of list order
     template: configmap.yaml
     set:

@@ -235,6 +235,10 @@ nico-dhcp:
       # rebindTimer: 1800
       # validLifetime: 3600
       # declineProbationPeriod: 900
+      # multiThreading:
+      #   enabled: false
+      #   threadPoolSize: 4
+      #   packetQueueSize: 28
       # hookLibraryPath: /usr/lib/kea/hooks/libdhcp.so
       # additionalHooksLibraries: []
       # loggers:

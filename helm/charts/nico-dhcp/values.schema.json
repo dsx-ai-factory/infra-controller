@@ -109,6 +109,25 @@
                   }
                 }
               }
+            },
+            "multiThreading": {
+              "type": [
+                "object",
+                "null"
+              ],
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "threadPoolSize": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "packetQueueSize": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
             }
           }
         }
