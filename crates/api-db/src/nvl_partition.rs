@@ -95,18 +95,16 @@ pub async fn find_ids(
 ) -> Result<Vec<NvLinkPartitionId>, DatabaseError> {
     // build query
     let mut builder = sqlx::QueryBuilder::new("SELECT id FROM nvlink_partitions");
-    let tenant_org_id = &filter.tenant_organization_id;
-    let name = &filter.name;
 
-    if name.is_some() {
+    if let Some(name) = &filter.name {
         builder.push(" WHERE config->>'name' = ");
         builder.push_bind(name);
 
-        if tenant_org_id.is_some() {
+        if let Some(tenant_org_id) = &filter.tenant_organization_id {
             builder.push(" AND config->>'tenant_organization_id' = ");
             builder.push_bind(tenant_org_id);
         }
-    } else if tenant_org_id.is_some() {
+    } else if let Some(tenant_org_id) = &filter.tenant_organization_id {
         builder.push(" WHERE config->>'tenant_organization_id' = ");
         builder.push_bind(tenant_org_id);
     }
