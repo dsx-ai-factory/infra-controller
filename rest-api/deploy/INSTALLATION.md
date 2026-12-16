@@ -1017,13 +1017,15 @@ An unset or empty variable uses the default. A flag overrides a parsed environme
 
 The Site Agent lowers the starting page size when it can split a page to fit the Temporal payload budget. A single item or a page carrying the site-wide ID list can still exceed the budget. `INVENTORY_CLOUD_PAGE_SIZE` applies to every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf start at up to 100 items per page. Expected Rack and Expected Rack Group keep a fixed size of 25. Site configuration inventory uses one unpaged message.
 
+Cloud fetches SSH Key Group recovery details in batches of up to 25 IDs. If Core's `max_find_by_ids` is lower than 25, set `INVENTORY_CLOUD_PAGE_SIZE` at or below that limit to keep recovery requests within it.
+
 The Cloud activity timeout was sized for 25 items per page. It is 60 seconds for most inventories and 5 minutes for SSH Key Group. Larger pages can exceed that timeout, particularly for Instance Type, Machine, and Instance database work or SSH Key Group calls back to the Site. Cloud retries a timed-out page once. If the retry also times out, Cloud does not finish applying that page in that cycle.
 
 ### Site Agent resources and sizing
 
 The `nico-rest-site-agent` Helm chart defaults each Site Agent pod to requests of `100m` CPU and `128Mi` memory and limits of `1000m` CPU and `1Gi` memory, under `resources`. At startup, the Go runtime reads `GOMEMLIMIT` as a soft memory limit. The chart derives it from 85 percent of `resources.limits.memory`, rounded down to whole MiB. At the default limit, it sets `870MiB`. The chart omits the derived value when the memory limit is absent, its format differs from a whole number of `Mi` or `Gi` with at most nine digits, or the result is below 1 MiB.
 
-Set `envConfig.GOMEMLIMIT` to a quoted string to override the derived value. For example, use `"1500MiB"` or use `"off"` or `""` to disable the soft limit. A `null` value uses the derived value. Other non-string values fail to render with `envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`. Use `envConfig` for this setting.
+Set `envConfig.GOMEMLIMIT` to a quoted string to override the derived value. For example, use `"1500MiB"` or use `"off"` or `""` to disable the soft limit. A `null` value uses the derived value. Other non-string values fail to render with `envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`.
 
 The chart passes strings to the Go runtime without validating their format. Go accepts a nonnegative integer byte count with an optional `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, plus the special values `off` and the empty string. A value such as `1Gi` stops the Site Agent at startup.
 
