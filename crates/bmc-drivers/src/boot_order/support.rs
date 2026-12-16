@@ -64,12 +64,15 @@ pub(crate) fn boot_order<B: Bmc>(system: &ComputerSystem<B>) -> Vec<String> {
 
 /// `order` with each entry resolved to the boot option it names. Boot options
 /// that cannot be read, as `unreadable` judges the error, leave every entry
-/// unresolved rather than losing the order.
+/// unresolved rather than losing the order; an empty order reads none.
 pub(crate) async fn resolved_boot_order<B: Bmc>(
     cx: &OpCx<'_, B>,
     order: &[String],
     unreadable: impl Fn(&PlatformError) -> bool,
 ) -> Result<Vec<BootOrderEntry>, PlatformError> {
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
     let options = match cx.boot_options().await {
         Err(error) if unreadable(&error) => Vec::new(),
         options => options?,

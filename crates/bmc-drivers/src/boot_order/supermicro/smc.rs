@@ -359,18 +359,20 @@ mod tests {
         }
     }
 
-    /// A model with no standard boot order or boot options, only the fixed
-    /// boot order.
+    /// A model with no standard boot order, only the fixed boot order, whose
+    /// linked boot options fail to read.
     async fn fixed_boot_order_only() -> FixtureBmc {
         const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
         const FIXED: &str = "/redfish/v1/Systems/1/Oem/Supermicro/FixedBootOrder";
         Fixture::new("Supermicro", "", "1", "1")
             .document(
                 SYSTEM,
                 json!({"@odata.id": SYSTEM, "Id": "1", "Name": "System",
-                       "Boot": {"BootOrder": []},
+                       "Boot": {"BootOrder": [], "BootOptions": {"@odata.id": OPTIONS}},
                        "Oem": {"Supermicro": {"FixedBootOrder": {"@odata.id": FIXED}}}}),
             )
+            .respond(Method::GET, OPTIONS, StatusCode::INTERNAL_SERVER_ERROR, None)
             .document(
                 FIXED,
                 json!({"@odata.id": FIXED, "@odata.type": "#SmcFixedBootOrder.v1_0_0.SmcFixedBootOrder",
