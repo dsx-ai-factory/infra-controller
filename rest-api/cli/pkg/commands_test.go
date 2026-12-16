@@ -2642,13 +2642,13 @@ func testNewAppFirmwareCommands(t *testing.T) {
 			// The default output must retain populated nested firmware evidence.
 			name: "read populated firmware", command: []string{"tray", "firmware-state", "get"},
 			flags: []string{"--site-id", siteID}, method: http.MethodGet, query: "siteId=" + siteID,
-			response: `{"id":"tray-01","type":"Compute","rackId":"rack-01","actual":{"observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}`,
+			response: `{"id":"tray-01","type":"Compute","rackId":"rack-01","actual":{"source":"Redfish","observed":null,"entries":[{"inventoryId":"BMC","component":{"id":"BMC","name":"BMC firmware","version":"24.10"},"error":null}],"error":null},"desired":{"observed":null,"host":null,"comparisons":null,"error":"Unsupported"},"operations":{"actions":[],"actionsError":null,"tasks":[],"tasksError":null}}`,
 		},
 		{
 			// Empty lists and their availability errors must survive CLI output.
 			name: "read empty firmware", command: []string{"tray", "firmware-state", "get"},
 			flags: []string{"--site-id", siteID, "--output", "json"}, method: http.MethodGet, query: "siteId=" + siteID,
-			response: `{"id":null,"type":"NVSwitch","rackId":null,"actual":{"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":"NotLinked"}}`,
+			response: `{"id":null,"type":"NVSwitch","rackId":null,"actual":{"source":null,"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":"NotLinked"}}`,
 		},
 		{
 			// The existing update alias still dispatches PATCH with a body at the same URL.
