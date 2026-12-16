@@ -102,9 +102,9 @@ During `Assigned/SwitchToAdminNetwork` and `Assigned/WaitingForNetworkReconfig`,
 NICo removes the instance's network configuration. What changes on the fabric
 depends on the VPC's network mode.
 
-- **Forge Native Networking (FNN)** uses a Layer 3 overlay. For a routed
-  interface, the DPU removes the port's tenant address, VRF membership, and any
-  network security group attachment. It withdraws the routes for that interface.
+- **FNN** uses a Layer 3 overlay. For a routed interface, the DPU removes
+  the port's tenant address, VRF membership, and any network security group
+  attachment. It withdraws the routes for that interface.
 - **Ethernet Virtualizer (ETV)** uses a Layer 2 overlay. The DPU removes the
   host's attachment to the tenant segment.
 - **Flat** uses an operator-managed fabric. The operator controls reachability
