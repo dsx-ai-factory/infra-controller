@@ -5547,6 +5547,28 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			wantRecovered: true,
 		},
 		{
+			// Core reports Unknown until a DPU observes the config. Without the row, an Instance
+			// PATCH would remove the service from the Site.
+			name: "recovers a configured DPU Extension Service the Site reports as Unknown as Pending",
+			inventory: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture, report func()) {
+				service := util.TestBuildDpuExtensionService(t, dbSession, "test-service", f.site, f.tenant, cdbm.DpuExtensionServiceServiceTypeDpfHelmChart, cutil.GetPtr("1.0.0"), nil, []string{"1.0.0"}, cdbm.DpuExtensionServiceStatusReady, f.user)
+				f.reported.Config.DpuExtensionServices = &corev1.InstanceDpuExtensionServicesConfig{ServiceConfigs: []*corev1.InstanceDpuExtensionServiceConfig{{
+					ServiceId: service.ID.String(), Version: "1.0.0",
+				}}}
+				f.reported.Status.DpuExtensionServices = &corev1.InstanceDpuExtensionServicesStatus{DpuExtensionServices: []*corev1.InstanceDpuExtensionServiceStatus{{
+					ServiceId: service.ID.String(), Version: "1.0.0", DeploymentStatus: corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_UNKNOWN,
+				}}}
+
+				report()
+				deployments, _, err := cdbm.NewDpuExtensionServiceDeploymentDAO(dbSession).GetAll(ctx, nil, cdbm.DpuExtensionServiceDeploymentFilterInput{InstanceIDs: []uuid.UUID{f.instanceID}}, cdbp.PageInput{}, nil)
+				require.NoError(t, err)
+				require.Len(t, deployments, 1)
+				assert.Equal(t, service.ID, deployments[0].DpuExtensionServiceID)
+				assert.Equal(t, cdbm.DpuExtensionServiceDeploymentStatusPending, deployments[0].Status)
+			},
+			wantRecovered: true,
+		},
+		{
 			name: "suffixes stored name of an undeleted Instance that conflicts with an active Instance",
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
 				softDeleteStaleInstance(t, ctx, dbSession, f)

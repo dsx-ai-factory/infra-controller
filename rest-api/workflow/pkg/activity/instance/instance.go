@@ -3154,6 +3154,12 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			// Like inventory, recover only configured deployments that are not terminal.
 			serviceConfig := configuredDeployments[fmt.Sprintf("%s-%s", desdStatus.GetServiceId(), desdStatus.GetVersion())]
 			reportedStatus, recoverable := dpuExtensionServiceDeploymentStatusFromSite(desdStatus.GetDeploymentStatus())
+			// Core reports a configured service as Unknown until its DPUs observe the config. An
+			// Instance PATCH would remove a service REST does not store, so recover it as Pending,
+			// the status REST creates a deployment with.
+			if desdStatus.GetDeploymentStatus() == corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_UNKNOWN {
+				reportedStatus, recoverable = cdbm.DpuExtensionServiceDeploymentStatusPending, true
+			}
 			if desdStatus == nil || serviceConfig == nil || !recoverable || desdStatus.GetRemoved() != "" {
 				continue
 			}
