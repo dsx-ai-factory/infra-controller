@@ -3250,7 +3250,7 @@ pub(crate) fn allocate_spx_port_mac(
                          use nico-admin-cli spx-maintenance --machine-id <mid> show \
                          to display the maintenance status of the planes. \
                          use nico-admin-cli spx-maintenance --machine-id <mid> \
-                         multiplane plane <plane> rail <rail> off \
+                         multiplane rail <rail> plane <plane> off \
                          to take a plane out of maintenance",
                         spx_interface.id,
                     )));
@@ -3421,7 +3421,7 @@ mod tests {
              use nico-admin-cli spx-maintenance --machine-id <mid> show \
              to display the maintenance status of the planes. \
              use nico-admin-cli spx-maintenance --machine-id <mid> \
-             multiplane plane <plane> rail <rail> off \
+             multiplane rail <rail> plane <plane> off \
              to take a plane out of maintenance"
         )
     }
