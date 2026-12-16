@@ -1138,7 +1138,10 @@ impl InternalRBACRules {
         x.perm("DeleteComputeAllocation", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("ComponentPowerControl", vec![ForgeAdminCLI, Flow]);
         // SiteAgent proxies the REST Machine power read.
-        x.perm("GetComponentPowerDetails", vec![ForgeAdminCLI, Flow, SiteAgent]);
+        x.perm(
+            "GetComponentPowerDetails",
+            vec![ForgeAdminCLI, Flow, SiteAgent],
+        );
         x.perm("GetComponentFirmwareDetails", vec![ForgeAdminCLI, Flow]);
         x.perm("ComponentReset", vec![ForgeAdminCLI, Flow]);
         x.perm("GetComponentResetStatus", vec![ForgeAdminCLI, Flow]);
