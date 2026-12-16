@@ -513,8 +513,14 @@ func (mskg ManageSSHKeyGroup) UpdateSSHKeyGroupsInDB(ctx context.Context, siteID
 	return updatedSkgStrIDs, nil
 }
 
+// tenantKeysetDetailBatchSize is the most keyset IDs one recovery detail request
+// carries. It matches the default Cloud inventory page size and is below Core's
+// default max_find_by_ids of 100.
+const tenantKeysetDetailBatchSize = 25
+
 // getTenantKeysetDetailsFromSite retrieves keysets with their public keys from Core
-// when metadata-only inventory identifies keysets eligible for recovery.
+// when metadata-only inventory identifies keysets eligible for recovery. Requests
+// carry at most tenantKeysetDetailBatchSize IDs, and any failure discards every batch.
 func (mskg ManageSSHKeyGroup) getTenantKeysetDetailsFromSite(
 	ctx context.Context,
 	siteID uuid.UUID,
@@ -530,54 +536,56 @@ func (mskg ManageSSHKeyGroup) getTenantKeysetDetailsFromSite(
 		return nil, fmt.Errorf("failed to retrieve Temporal client for Site: %w", err)
 	}
 
-	requestJSON, err := protojson.Marshal(&corev1.TenantKeysetsByIdsRequest{
-		KeysetIds:      identifiers,
-		IncludeKeyData: true,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode Tenant keyset request: %w", err)
-	}
-
 	workflowContext, cancel := context.WithTimeout(ctx, cwutil.WorkflowContextTimeout)
 	defer cancel()
 
-	run, err := stc.ExecuteWorkflow(
-		workflowContext,
-		client.StartWorkflowOptions{
-			ID:                       "site-ssh-key-group-get-" + uuid.NewString(),
-			TaskQueue:                queue.SiteTaskQueue,
-			WorkflowExecutionTimeout: grpcproxy.WorkflowExecutionTimeout,
-			WorkflowIDReusePolicy:    temporalEnums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
-		},
-		grpcproxy.Core.WorkflowName,
-		grpcproxy.Request{
-			FullMethod:  corev1.Forge_FindTenantKeysetsByIds_FullMethodName,
-			RequestJSON: requestJSON,
-		},
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to execute Core proxy workflow: %w", err)
-	}
-
-	var proxyResponse grpcproxy.Response
-	err = run.Get(workflowContext, &proxyResponse)
-	if err != nil {
-		return nil, fmt.Errorf("failed to retrieve Tenant keyset details: %w", err)
-	}
-
-	var response corev1.TenantKeySetList
-	err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(proxyResponse.ResponseJSON, &response)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode Tenant keyset response: %w", err)
-	}
-
-	for _, detailedKeyset := range response.GetKeyset() {
-		detailedIdentifier := detailedKeyset.GetKeysetIdentifier()
-		if detailedKeyset == nil || detailedIdentifier == nil || detailedKeyset.GetVersion() == "" {
-			log.Warn().Str("Site ID", siteID.String()).Msg("skipping incomplete Tenant keyset entry returned by Core")
-			continue
+	for batch := range slices.Chunk(identifiers, tenantKeysetDetailBatchSize) {
+		requestJSON, err := protojson.Marshal(&corev1.TenantKeysetsByIdsRequest{
+			KeysetIds:      batch,
+			IncludeKeyData: true,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to encode Tenant keyset request: %w", err)
 		}
-		detailedKeysets[getTenantKeysetKey(detailedIdentifier)] = detailedKeyset
+
+		run, err := stc.ExecuteWorkflow(
+			workflowContext,
+			client.StartWorkflowOptions{
+				ID:                       "site-ssh-key-group-get-" + uuid.NewString(),
+				TaskQueue:                queue.SiteTaskQueue,
+				WorkflowExecutionTimeout: grpcproxy.WorkflowExecutionTimeout,
+				WorkflowIDReusePolicy:    temporalEnums.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			},
+			grpcproxy.Core.WorkflowName,
+			grpcproxy.Request{
+				FullMethod:  corev1.Forge_FindTenantKeysetsByIds_FullMethodName,
+				RequestJSON: requestJSON,
+			},
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to execute Core proxy workflow: %w", err)
+		}
+
+		var proxyResponse grpcproxy.Response
+		err = run.Get(workflowContext, &proxyResponse)
+		if err != nil {
+			return nil, fmt.Errorf("failed to retrieve Tenant keyset details: %w", err)
+		}
+
+		var response corev1.TenantKeySetList
+		err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(proxyResponse.ResponseJSON, &response)
+		if err != nil {
+			return nil, fmt.Errorf("failed to decode Tenant keyset response: %w", err)
+		}
+
+		for _, detailedKeyset := range response.GetKeyset() {
+			detailedIdentifier := detailedKeyset.GetKeysetIdentifier()
+			if detailedKeyset == nil || detailedIdentifier == nil || detailedKeyset.GetVersion() == "" {
+				log.Warn().Str("Site ID", siteID.String()).Msg("skipping incomplete Tenant keyset entry returned by Core")
+				continue
+			}
+			detailedKeysets[getTenantKeysetKey(detailedIdentifier)] = detailedKeyset
+		}
 	}
 
 	return detailedKeysets, nil
