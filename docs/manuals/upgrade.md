@@ -454,7 +454,7 @@ In v2.4.0 and v2.4.1, the hook does not run. A site that moved from Kamaji chart
 
 [PR #10112](https://github.com/dsx-ai-factory/infra-controller/pull/10112) made the hook run. That hook passed the output of `helm show crds` to `kubectl`. When that output has no `---` line between the CRDs, `kubectl` applies only `tenantcontrolplanes.kamaji.clastix.io`. On such a site, the Kamaji controller logs `cannot reconcile since DataStore is not ready`, and the DPU cluster `TenantControlPlane` stays at its earlier Kubernetes version.
 
-Kamaji chart 1.4.0 ships three CRDs. In both cases, the site does not have this one:
+Kamaji chart 1.4.0 ships three CRDs. In both cases, the site is missing the `kubeconfiggenerators.kamaji.clastix.io` CRD. To check for it, run the following command:
 
 ```bash
 kubectl get crd kubeconfiggenerators.kamaji.clastix.io
