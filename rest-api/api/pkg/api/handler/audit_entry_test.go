@@ -18,6 +18,7 @@ import (
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
+	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -257,6 +258,8 @@ func TestGetAuditEntryHandler_Handle(t *testing.T) {
 		auditEntries = append(auditEntries, *ae)
 	}
 
+	mixedCaseEntry := common.TestBuildAuditEntry(t, dbSession, "TeSt-OrG-1", &org1user.ID, http.StatusCreated)
+
 	// Setup echo server/context
 	e := echo.New()
 
@@ -278,7 +281,9 @@ func TestGetAuditEntryHandler_Handle(t *testing.T) {
 		fields       fields
 		args         args
 		wantID       string
+		wantOrgName  string
 		wantRespCode int
+		wantRespBody string
 	}{
 		{
 			name: "get from provider org using admin user",
@@ -291,6 +296,7 @@ func TestGetAuditEntryHandler_Handle(t *testing.T) {
 				user: adminUser1,
 			},
 			wantID:       auditEntries[0].ID.String(),
+			wantOrgName:  org1,
 			wantRespCode: http.StatusOK,
 		},
 		{
@@ -304,7 +310,42 @@ func TestGetAuditEntryHandler_Handle(t *testing.T) {
 				user: adminUser2,
 			},
 			wantID:       auditEntries[1].ID.String(),
+			wantOrgName:  org2,
 			wantRespCode: http.StatusOK,
+		},
+		{
+			name:         "get existing mixed-case entry through normalized org",
+			fields:       fields{dbSession: dbSession},
+			args:         args{org: org1, id: mixedCaseEntry.ID.String(), user: adminUser1},
+			wantID:       mixedCaseEntry.ID.String(),
+			wantOrgName:  "TeSt-OrG-1",
+			wantRespCode: http.StatusOK,
+		},
+		{
+			name: "get foreign audit entry through own org using admin user",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				org:  org1,
+				id:   auditEntries[1].ID.String(),
+				user: adminUser1,
+			},
+			wantRespCode: http.StatusNotFound,
+			wantRespBody: `{"source":"","message":"Could not find Audit Entry with specified ID","data":null}`,
+		},
+		{
+			name: "get missing audit entry through own org using admin user",
+			fields: fields{
+				dbSession: dbSession,
+			},
+			args: args{
+				org:  org1,
+				id:   uuid.NewString(),
+				user: adminUser1,
+			},
+			wantRespCode: http.StatusNotFound,
+			wantRespBody: `{"source":"","message":"Could not find Audit Entry with specified ID","data":null}`,
 		},
 		{
 			name: "get from provider org using wrong admin user",
@@ -374,6 +415,9 @@ func TestGetAuditEntryHandler_Handle(t *testing.T) {
 			err := handler.Handle(ec)
 			require.NoError(t, err)
 			require.Equal(t, tt.wantRespCode, rec.Code)
+			if tt.wantRespBody != "" {
+				require.JSONEq(t, tt.wantRespBody, rec.Body.String())
+			}
 
 			if tt.wantRespCode != http.StatusOK {
 				return
@@ -385,6 +429,7 @@ func TestGetAuditEntryHandler_Handle(t *testing.T) {
 			}
 
 			assert.Equal(t, tt.wantID, resp.ID)
+			assert.Equal(t, tt.wantOrgName, resp.OrgName)
 		})
 	}
 }

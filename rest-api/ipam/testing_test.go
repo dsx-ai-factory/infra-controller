@@ -276,7 +276,14 @@ func startMongodb() (container testcontainers.Container, s *mongodb, err error) 
 				`MONGO_INITDB_ROOT_PASSWORD`: `testuser`,
 			},
 			WaitingFor: wait.ForAll(
-				wait.ForLog(`Waiting for connections`).WithStartupTimeout(120*time.Second),
+				// Initialization starts an unauthenticated server first. Require
+				// authorization before using the final server as the fixture.
+				wait.ForExec([]string{
+					`sh`, `-c`, `if command -v mongosh >/dev/null 2>&1; then exec mongosh "$@"; else exec mongo "$@"; fi`,
+					`mongo-readiness`, `--quiet`, `--username`, `testuser`, `--password`, `testuser`,
+					`--authenticationDatabase`, `admin`, `--eval`,
+					`var opts = db.adminCommand({getCmdLineOpts: 1}); quit(opts.ok === 1 && opts.parsed && opts.parsed.security && opts.parsed.security.authorization === "enabled" ? 0 : 1)`,
+				}).WithPollInterval(time.Second).WithStartupTimeout(120*time.Second),
 				wait.ForListeningPort(`27017/tcp`).WithStartupTimeout(120*time.Second),
 			),
 			Cmd: []string{`mongod`},
