@@ -392,7 +392,7 @@ mod tests {
     #[async_trait::async_trait]
     impl MqttPublisher for SignalingPublisher {
         async fn publish(&self, topic: &str, payload: Vec<u8>) -> Result<(), MqtteaClientError> {
-            let _ = self.sender.send((topic.to_string(), payload));
+            self.sender.send((topic.to_string(), payload)).ok();
             Ok(())
         }
     }

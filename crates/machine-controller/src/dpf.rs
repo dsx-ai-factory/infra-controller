@@ -121,6 +121,21 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// Release the maintenance hold on a DPU node.
     async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError>;
 
+    /// Identify the held maintenance object for this DPUNode, or return
+    /// `None` when the hold is absent or released.
+    async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError>;
+
+    /// Release the observed object revision. Its deletion satisfies this
+    /// release, and a changed revision requires a new admission decision.
+    async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError>;
+
     /// Reprovision a DPU (delete DPU CR; operator creates a new one that waits on node effect).
     async fn reprovision_dpu(&self, dpu_device_name: &str, node_name: &str)
     -> Result<(), DpfError>;
@@ -1281,6 +1296,23 @@ impl DpfOperations for DpfSdkOps {
 
     async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError> {
         self.sdk.release_maintenance_hold(node_name).await
+    }
+
+    async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError> {
+        self.sdk.observe_maintenance_hold(node_name).await
+    }
+
+    async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .release_observed_maintenance_hold(node_name, observed)
+            .await
     }
 
     async fn force_delete_host(

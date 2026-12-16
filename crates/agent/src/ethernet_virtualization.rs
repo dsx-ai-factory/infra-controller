@@ -2820,7 +2820,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_received.await;
+                    shutdown_received.await.ok();
                 })
                 .await
                 .expect("NVUE server should stop cleanly");
@@ -3904,7 +3904,7 @@ mod tests {
         )
         .await;
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         assert!(submitted?, "secondary admin DPU must submit service DHCP");
 
         // Decode the request to distinguish omitted `host_config` from a present empty host
@@ -4124,7 +4124,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         Ok(())
     }
 

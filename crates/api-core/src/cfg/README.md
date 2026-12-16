@@ -918,7 +918,14 @@ TOML section: `[switch_state_controller]`.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `controller` | `StateControllerConfig` | *(default)* | Common state controller timing (see [StateControllerConfig](#statecontrollerconfig)). |
-| `switch_mtls_services` | `Vec<SwitchMtlsService>` | all four values below for switch and direct operations | mTLS certificate bindings selected by switch state-controller and direct `ComponentConfigureSwitchCertificate` operations. The switch state-controller omits primary-only cluster applications on non-primary switches; the direct RPC is unchanged. Rack `ConfigureNmxCluster` uses this effective list for primary nmx-telemetry and requires an explicit entry for gNMI. A non-empty list replaces the switch/direct default. Omission and `[]` both use that default. |
+| `switch_mtls_services` | `Vec<SwitchMtlsService>` | All four services before role filtering | Services selected for switch mTLS certificate operations. |
+
+Omit the field or specify an empty list to use the default. A non-empty list
+replaces the default. Pre-ingestion omits primary-only cluster applications.
+The switch state controller omits those applications on non-primary switches.
+The direct `ComponentConfigureSwitchCertificate` RPC forwards the effective
+list. Rack `ConfigureNmxCluster` uses that list for primary nmx-telemetry and
+requires an explicit entry for gNMI.
 
 `switch_mtls_services` accepts these RMS service values:
 
@@ -928,6 +935,14 @@ TOML section: `[switch_state_controller]`.
 | `scale_up_fabric_telemetry` | Scale-up fabric telemetry service |
 | `scale_up_fabric_manager` | Scale-up fabric manager service |
 | `scale_up_fabric_telemetry_interface` | Scale-up fabric telemetry interface service |
+
+Switch pre-ingestion excludes `scale_up_fabric_manager` and
+`scale_up_fabric_telemetry`. If no services remain, either submission phase
+returns an error and retains its state. After repairing this site setting,
+restart `nico-api` to load the new service list and retry the retained phase;
+polling a saved job does not repeat this check. Otherwise it clears
+stale mTLS bindings and installs certificates after initial NVOS password
+rotation and before firmware checks.
 
 Rack `ConfigureNmxCluster` always applies `nvue_api` to every switch and also
 applies `scale_up_fabric_telemetry_interface` when explicitly configured. RMS V2 selects
@@ -974,7 +989,7 @@ Extends `StateControllerConfig` with:
 | `failure_retry_time` | `Duration` | `90m` | Time before re-triggering reboot if machine hasn't called back. |
 | `instance_reboot_queue_enabled` | `bool` | `false` | Queues new ordinary instance reboots for the machine controller. When `false`, the API uses its existing synchronous BMC call; saved queued requests still reconcile. Active NIC firmware work and retained queued reboots reject competing `InvokeInstancePower` calls in either mode; other unfinished mlx* commands block them only when queueing is enabled. When `true`, API success acknowledges the saved request, and the controller sends it later. Read at startup; changes require an API restart. Keep disabled until [unresolved-command recovery](https://github.com/dsx-ai-factory/infra-controller/issues/8942) is available, [power coordination](https://github.com/dsx-ai-factory/infra-controller/issues/8940) is implemented and qualified, and all Core readers support the stored reboot owner. Before rollback, remove this key from effective configuration and restart every writer on compatible Core to stop new requests. Then reconcile pending requests and remove or replace all retained reboot owners, including settled records, before starting older readers. Older strict config readers reject the key even when it is `false`. This guards the reboot API rollout; it does not enable NIC firmware updates. [NIC rollout](https://github.com/dsx-ai-factory/infra-controller/issues/8946) also requires this writer protection. |
 | `dpu_up_threshold` | `Duration` | `5m` | Max time without DPU health report before assuming it's down. |
-| `scout_reporting_timeout` | `Duration` | `5m` | Duration without scout report before host is unhealthy. |
+| `scout_reporting_timeout` | `Duration` | `5m` | Time without a Scout heartbeat before the controller reports the host unhealthy. Each new idle NIC update reservation also requires a physical Scout poll sampled less than this duration ago. Zero prevents new idle reservations. |
 | `waiting_for_measurements_timeout` | `Duration` | `4h` | How long a host may remain in WaitingForMeasurements before being escalated to Failed. |
 | `uefi_boot_wait` | `Duration` | `5m` | Wait time for UEFI boot completion after host reboot. |
 | `max_bios_config_retries` | `u32` | `3` | Shared retry budget for automated host boot-configuration convergence across BIOS recovery and boot-order verification. |
@@ -1036,7 +1051,7 @@ TOML section: `[extension_service_state_controller]`.
 | `downloads` | `FirmwareDownloadConfig` | *(see below)* | Shared downloader limits, applied at Core startup. |
 | `nic_firmware_cache_capacity_bytes` | `u64` | `17179869184` (16 GiB) | Maximum payload bytes in `<firmware_download_cache_directory>/digest-v1`, including partial files and active download reservations. Accepts `1` through `1099511627776` (1 TiB), at least `downloads.max_download_bytes`. Active operations and readers prevent eviction. Verified files already present remain readable after a capacity reduction; new reservations require free space. Legacy URL-cache files are outside this limit. Each Core process must use its own cache directory; sharing it between processes is unsupported. Changes require a Core restart. |
 | `nic_firmware_delivery_mode` | `FirmwareDeliveryMode` | `site_cache` | Site policy for new NIC firmware operations. Accepts `site_cache` for authenticated Core delivery or `direct` for anonymous origin HTTP(S). Changes require a Core restart; each admitted operation freezes its mode. |
-| `nic_firmware_updates_enabled` | `bool` | `false` | Check selected NIC firmware during ingestion and ordinary instance release. Changes require a Core restart. Already-admitted operations continue when disabled; release retains unresolved writes and waits if a new flash is needed while updates are disabled or no profile is selected. |
+| `nic_firmware_updates_enabled` | `bool` | `false` | Check selected NIC firmware during ingestion, ordinary instance release, and automatic maintenance of idle Ready hosts. Changes require a Core restart. Already-admitted operations continue when disabled; release retains unresolved writes and waits if a new flash is needed while updates are disabled or no profile is selected. |
 | `nic_firmware_platforms` | `Vec<NicFirmwarePlatform>` | `[]` | Qualified host DMI and NIC part-number/PSID combinations with tested execution options, described below. An omitted or empty list qualifies no hardware. |
 | `host_firmware_upgrade_retry_interval` | `Duration` | `60m` | Retry delay for failed host firmware upgrades. |
 | `instance_updates_manual_tagging` | `bool` | `true` if field omitted; `false` if merged table absent | When `true`, automatic host candidate discovery requires top-level `Ready`. When `false`, discovery skips this state filter; `Ready` candidates still sort first. Other admission and [execution gates](../../../../docs/operations/firmware-updates/host-firmware.md#scheduling-gates) still apply. |
@@ -1054,7 +1069,13 @@ includes this table, so its omitted-field default is `true`.
 
 Core loads these settings at startup using base configuration, site configuration, then `CARBIDE_API_` environment overrides. Admission freezes `firmware_global.nic_firmware_delivery_mode` in each operation. Changing that setting alone does not start an update. Saved operations retain their mode; an omitted mode in an older operation means `Direct`, independently of the site's `site_cache` default. Legacy host-script and DPU firmware updates do not use this setting. Refer to [supervised firmware operations](../../../libmlx/README.md#supervised-firmware-operations) for delivery behavior.
 
-`firmware_global.nic_firmware_updates_enabled` and `firmware_global.nic_firmware_platforms` require a Core build and schema containing the unreleased [lifecycle admission implementation](https://github.com/dsx-ai-factory/infra-controller/issues/6680). Admission defaults to disabled, and no platform entries ship. Apply the same admission policy to all Core replicas. Refer to [NIC Firmware Recovery](../../../../docs/architecture/state_machines/managedhost.md#nic-firmware-recovery) for supporting deployments, hardware qualification, lifecycle behavior, shared capacity, recovery after disablement, and the unsupported rollback boundary.
+`firmware_global.nic_firmware_updates_enabled` and `firmware_global.nic_firmware_platforms` require the [lifecycle implementation](https://github.com/dsx-ai-factory/infra-controller/issues/6680); automatic Ready maintenance additionally requires the [idle update implementation](https://github.com/dsx-ai-factory/infra-controller/issues/6681). Admission defaults to disabled, and no platform entries ship. Apply the same admission policy to all Core replicas. At sites already using NIC updates, disable this setting and restart every Core replica before upgrading the first reader. Upgrade all Core readers before enabling it for qualified hardware. An empty platform list prevents flashing, but Core can still save a pending request that an older reader rejects. Disabling does not remove those records, so it does not make rollback to an older reader supported. Hardware and deployment qualification remains tracked in [#8946](https://github.com/dsx-ai-factory/infra-controller/issues/8946); operator guidance is maintained separately in [#8856](https://github.com/dsx-ai-factory/infra-controller/issues/8856).
+
+For the default `site_cache` delivery mode, deploy a Scout build that advertises `nic_firmware_site_cache_supported` and its matching `mlx-firmware-supervisor` on eligible hosts before enabling idle updates. Until the physical Scout advertises support, Ready polls return no idle preparation action and the host waits for a reservation. A physical poll refreshes the contact sample when its reported support changes or the sample reaches half the reporting timeout. Once the sample reaches a full timeout, a returning Scout must collect fresh inventory before reservation. Refer to [supervised NIC firmware updates](../../../scout/README.md#supervised-nic-firmware-updates) for the supervisor requirements.
+
+Disabling idle updates retains pending Ready requests. A live admin query still returns diagnostics, but Core preserves the request’s Scout inventory. If profile assignment needs to select a newly discovered card, a populated whole-host report from Scout can refresh that stored inventory while updates are disabled.
+
+At sites with both DPA and S-VPC enabled, deploy a Scout that supports `idle_mlx_device_info_report` for on-demand Ready inventory in either delivery mode. This action collects firmware evidence without registering SuperNIC interfaces for SPX allocation. Older Scouts skip this request. A separate complete inventory collected and received after the applicable cutoff can still supply the evidence.
 
 Release enrolls NIC checking on entry to `Deprovision` cleanup, including entry from failure recovery, when updates are enabled or unresolved writes remain. The check runs after cleanup, validation, and already-started host or DPU reprovisioning, before the host becomes available for allocation. Any new flash uses the current selection; a missing selection does not restore a historical image.
 

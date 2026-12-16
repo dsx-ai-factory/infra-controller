@@ -387,7 +387,7 @@ as `192.0.2.0/24` for IPv4 or `2001:db8:1::/64` for IPv6. An IPv4-only segment
 has one IPv4 prefix; an IPv6-only segment has one IPv6 prefix. A dual-stack
 segment has one prefix of each address family.
 
-Forge Native Networking (FNN) admin networks support IPv4-only, dual-stack, and
+[FNN](../glossary.md#fnn) admin networks support IPv4-only, dual-stack, and
 IPv6-only prefixes. Without FNN, an `admin` segment requires an IPv4 prefix and
 gateway. Before configuring IPv6-only admin networking, deploy Core and
 DPU-agent builds containing [PR #7651](https://github.com/dsx-ai-factory/infra-controller/pull/7651),

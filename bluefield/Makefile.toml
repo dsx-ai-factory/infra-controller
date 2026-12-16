@@ -253,25 +253,64 @@ category = "Build"
 description = "Cleanup go"
 workspace = false
 script = '''
+  set -e
+  exec 9>"${REPO_ROOT}/bluefield/otel/.go-install.lock"
+  flock 9
   GOPATH="${REPO_ROOT}/bluefield/otel/go"
-  chmod -R u+w ${GOPATH} 2>/dev/null || true
-  rm -rf ${GOPATH}
+  chmod -R u+w "${GOPATH}" "${REPO_ROOT}/bluefield/otel"/go-install.* 2>/dev/null || true
+  rm -rf "${GOPATH}" "${REPO_ROOT}/bluefield/otel"/go-install.*
 '''
 
 [tasks.download-go]
 category = "Build"
 description = "Download go"
 workspace = false
-condition = { files_not_exist = ["{REPO_ROOT}/bluefield/otel/go"] }
 script = '''
-  GO_VERSION="1.27.4"
+  set -e
+  GO_VERSION="1.27.5"
   PLATFORM=$(uname -m | sed 's/x86_64/amd64/' | sed 's/aarch64/arm64/')
+  OTEL="${REPO_ROOT}/bluefield/otel"
+  exec 9>"${OTEL}/.go-install.lock"
+  flock 9
+  if INSTALLED_VERSION=$(GOTOOLCHAIN=local "${OTEL}/go/bin/go" version 2>/dev/null) &&
+     [ "${INSTALLED_VERSION}" = "go version go${GO_VERSION} linux/${PLATFORM}" ]; then
+    exit 0
+  fi
+
   TARFILE=go${GO_VERSION}.linux-${PLATFORM}.tar.gz
-  OTEL=${REPO_ROOT}/bluefield/otel
   URL=https://golang.org/dl/${TARFILE}
-  wget -q $URL --directory-prefix=${OTEL} --tries=5 --continue --timeout=300
-  tar -C ${OTEL} -xzf ${OTEL}/${TARFILE}
-  rm ${OTEL}/${TARFILE}
+  STAGING=$(mktemp -d "${OTEL}/go-install.XXXXXXXX")
+  cleanup() {
+    STATUS=$?
+    trap '' HUP INT TERM
+    if [ "${STATUS}" -ne 0 ] && [ -e "${STAGING}/previous-go" ]; then
+      rm -rf "${OTEL}/go"
+      mv -T "${STAGING}/previous-go" "${OTEL}/go" || exit "${STATUS}"
+    fi
+    chmod -R u+w "${STAGING}"
+    rm -rf "${STAGING}"
+    exit "${STATUS}"
+  }
+  trap cleanup EXIT
+  trap 'exit 1' HUP INT TERM
+  if ! wget -nv "$URL" --directory-prefix="${STAGING}" --tries=5 --timeout=300; then
+    printf 'failed to download Go %s from %s\n' "${GO_VERSION}" "${URL}" >&2
+    exit 1
+  fi
+  tar -C "${STAGING}" -xzf "${STAGING}/${TARFILE}"
+  if ! CANDIDATE_VERSION=$(GOTOOLCHAIN=local "${STAGING}/go/bin/go" version 2>&1); then
+    printf 'failed to check downloaded Go %s version: %s\n' "${GO_VERSION}" "${CANDIDATE_VERSION}" >&2
+    exit 1
+  fi
+  EXPECTED_VERSION="go version go${GO_VERSION} linux/${PLATFORM}"
+  if [ "${CANDIDATE_VERSION}" != "${EXPECTED_VERSION}" ]; then
+    printf 'unexpected downloaded Go version: expected "%s", got "%s"\n' "${EXPECTED_VERSION}" "${CANDIDATE_VERSION}" >&2
+    exit 1
+  fi
+  if [ -e "${OTEL}/go" ]; then
+    mv -T "${OTEL}/go" "${STAGING}/previous-go"
+  fi
+  mv -T "${STAGING}/go" "${OTEL}/go"
 '''
 
 [tasks.check-otelcol-builder]
@@ -701,7 +740,7 @@ category = "Build"
 description = "Build the carbide-otelcol container image for arm64"
 workspace = false
 script = '''
-    docker build \
+    docker build --platform=linux/arm64 \
         -t ${CARBIDE_IMAGE_REGISTRY:-nvcr.io/nvidia/carbide}/otelcol-contrib:${DPU_AGENT_PKG_VERSION} \
         -f ${REPO_ROOT}/bluefield/containers/otelcol-contrib/Dockerfile \
         ${REPO_ROOT}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
+	taskmanager "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/manager"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
 )
@@ -177,4 +178,8 @@ func TestRunLeakDetectionOne_SubmitsTaskPerSwitch(t *testing.T) {
 	for i, s := range switches {
 		assert.Equal(t, s, mgr.requests[i].TargetSpec.Components[0].External.ID)
 	}
+}
+
+func (*mockManager) PreviewTask(context.Context, *operation.Request) ([]taskmanager.TaskPreview, error) {
+	return nil, nil
 }

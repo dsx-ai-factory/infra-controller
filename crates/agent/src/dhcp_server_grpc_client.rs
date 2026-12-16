@@ -407,7 +407,7 @@ mod tests {
                     .expect("DHCP control task must not panic")
                     .expect_err("pending response headers must time out");
                 server.abort();
-                let _ = server.await;
+                server.await.ok();
                 Ok::<_, ()>(format!("{error:#}"))
             },
         )

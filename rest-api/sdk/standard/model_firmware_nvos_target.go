@@ -22,7 +22,7 @@ import (
 // checks if the FirmwareNVOSTarget type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &FirmwareNVOSTarget{}
 
-// FirmwareNVOSTarget Recorded NVOS system-image target, independent of password recovery.
+// FirmwareNVOSTarget Recorded NVOS system-image target.
 type FirmwareNVOSTarget struct {
 	// Recorded firmware-object identity, or null when unknown or withheld for safe display.
 	ObjectId NullableString `json:"objectId"`

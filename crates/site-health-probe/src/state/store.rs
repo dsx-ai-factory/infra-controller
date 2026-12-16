@@ -236,7 +236,7 @@ impl SnapshotStore {
         async move {
             // The sender lives as long as the store; a dropped store means
             // shutdown, where readiness no longer matters.
-            let _ = ready.wait_for(|ready| enabled.is_subset(ready)).await;
+            ready.wait_for(|ready| enabled.is_subset(ready)).await.ok();
         }
     }
 
@@ -503,7 +503,7 @@ mod tests {
         *store.lock_contended.lock().unwrap() = Some(Box::new({
             let tx = tx.clone();
             move || {
-                let _ = tx.send(Lookup::Blocked);
+                tx.send(Lookup::Blocked).ok();
             }
         }));
         // Inside the publication of snapshot 2, after it became current and
@@ -520,7 +520,7 @@ mod tests {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
                     let found = store.by_id(Family::Host, &id(1)).is_some();
-                    let _ = tx.send(Lookup::Done(found));
+                    tx.send(Lookup::Done(found)).ok();
                 });
                 *inside.lock().unwrap() = Some(rx.lock().unwrap().recv().expect("lookup reports"));
             }

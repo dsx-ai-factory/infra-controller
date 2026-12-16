@@ -416,7 +416,7 @@ mod tests {
             if !self.failed.swap(true, Ordering::SeqCst) {
                 return Err(MqtteaClientError::UnregisteredType("test".to_string()));
             }
-            let _ = self.sender.send(topic.to_string());
+            self.sender.send(topic.to_string()).ok();
             Ok(())
         }
     }

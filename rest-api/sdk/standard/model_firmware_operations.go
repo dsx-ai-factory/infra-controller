@@ -24,13 +24,13 @@ var _ MappedNullable = &FirmwareOperations{}
 
 // FirmwareOperations Recorded controller work and outstanding firmware tasks. These lists are independent; task status does not establish hardware dispatch. Empty lists do not establish update completion.
 type FirmwareOperations struct {
-	// Current work, requests, backend jobs, unresolved references, then a local stage. Service order is preserved within each category. Usable rows remain visible beside independent read failures.
+	// Current work, requests, jobs, then unresolved references. Service order is preserved within each category. Usable rows remain visible beside independent read failures.
 	Actions []FirmwareAction `json:"actions"`
 	// Independent action read failures, or null when all action sections were available, including successful empty reads.
 	ActionsError NullableFirmwareActionReadErrors `json:"actionsError"`
 	// Outstanding firmware tasks in creation-time then ID order. Empty when tasksError is set. Tray views search the current rack and include recorded membership only; firmware shelf work does not imply work on other rack members.
 	Tasks []FirmwareTask `json:"tasks"`
-	// Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means the tray has no linked rack; `LimitExceeded` means the list exceeded a service bound. Other read failures retain their reported category. This does not describe the result of executing a task.
+	// Task-list read failure, or null on success. `Unsupported` means the list was not supplied; `NotLinked` means the tray has no linked rack. `LimitExceeded` means more than 256 outstanding firmware tasks exist across the rack (before tray filtering), or the encoded Flow response still exceeds its size allowance after optional data is removed. Other read failures retain their reported category. This does not describe the result of executing a task.
 	TasksError NullableFirmwareReadError `json:"tasksError"`
 }
 

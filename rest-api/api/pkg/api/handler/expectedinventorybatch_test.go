@@ -727,11 +727,17 @@ func testExpectedMachineRejectsRecreatedSKU(t *testing.T, mutation string) {
 }
 
 func TestReplaceAllExpectedMachinesHandler_Handle(t *testing.T) {
-	t.Run("pending creation conflicts with replacement", func(t *testing.T) { testExpectedMachinePendingOverlap(t, "replace all") })
 	tests := []struct {
 		name string
 		run  func(*testing.T)
 	}{
+		// Replacement must not drop a declaration whose creation is still pending.
+		{name: "pending creation conflicts with replacement", run: func(t *testing.T) {
+			testExpectedMachinePendingOverlap(t, "replace all")
+		}},
+		{name: "actual inventory guard and override", run: func(t *testing.T) {
+			testExpectedMachineRemovalOptions(t, "replace all", http.StatusOK)
+		}},
 		{name: "Core failure rolls back replacement", run: testReplaceAllExpectedMachinesRollsBackOnCoreFailure},
 		{name: "retained machine loopback intent", run: testReplaceAllExpectedMachinesLoopbacks},
 		{name: "GET and replace-all preserve server name and interface policies", run: testReplaceAllExpectedMachinesInventoryRoundTrip},
@@ -1086,8 +1092,8 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	var captured []grpcproxy.Request
 	client.On("ExecuteWorkflow", mock.Anything, mock.Anything, "InvokeCoreGRPC", mock.Anything).
 		Run(func(args mock.Arguments) { captured = append(captured, args.Get(3).(grpcproxy.Request)) }).
-		Return(run, nil).Times(6)
-	run.On("Get", mock.Anything, mock.Anything).Return(nil).Times(6)
+		Return(run, nil).Times(8)
+	run.On("Get", mock.Anything, mock.Anything).Return(nil).Times(8)
 	t.Cleanup(func() {
 		client.AssertExpectations(t)
 		run.AssertExpectations(t)
@@ -1178,49 +1184,90 @@ func TestExpectedInventoryBatchHandlers(t *testing.T) {
 	require.Len(t, shelfList.ExpectedPowerShelves, 1)
 	require.Equal(t, "shelf-pass", shelfList.ExpectedPowerShelves[0].BmcPassword)
 
+	// Reuse these rows to prove each deletion, including a rejected one, acts on existing inventory.
+	seedSwitch := func(t *testing.T) {
+		t.Helper()
+		_, err := cdbm.NewExpectedSwitchDAO(dbSession).Create(ctx, nil, cdbm.ExpectedSwitchCreateInput{
+			ExpectedSwitchID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:22",
+			SwitchSerialNumber: "retained-switch", CreatedBy: user.ID,
+		})
+		require.NoError(t, err)
+	}
+	seedPowerShelf := func(t *testing.T) {
+		t.Helper()
+		_, err := cdbm.NewExpectedPowerShelfDAO(dbSession).Create(ctx, nil, cdbm.ExpectedPowerShelfCreateInput{
+			ExpectedPowerShelfID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:23",
+			ShelfSerialNumber: "retained-shelf", CreatedBy: user.ID,
+		})
+		require.NoError(t, err)
+	}
+
 	deletions := []struct {
 		name, path, method string
 		handle             func(echo.Context) error
+		overrideValues     []string
+		model              any
+		seed               func(*testing.T)
 	}{
-		{"machine", "/v2/org/test-org/nico/expected-machine/all", corev1.Forge_DeleteAllExpectedMachines_FullMethodName, NewDeleteAllExpectedMachinesHandler(dbSession, pool, cfg).Handle},
-		{"switch", "/v2/org/test-org/nico/expected-switch/all", corev1.Forge_DeleteAllExpectedSwitches_FullMethodName, NewDeleteAllExpectedSwitchesHandler(dbSession, pool, cfg).Handle},
-		{"power shelf", "/v2/org/test-org/nico/expected-power-shelf/all", corev1.Forge_DeleteAllExpectedPowerShelves_FullMethodName, NewDeleteAllExpectedPowerShelvesHandler(dbSession, pool, cfg).Handle},
+		{
+			name: "machine", path: "/v2/org/test-org/nico/expected-machine/all",
+			method:         corev1.Forge_DeleteAllExpectedMachines_FullMethodName,
+			handle:         NewDeleteAllExpectedMachinesHandler(dbSession, pool, cfg).Handle,
+			overrideValues: []string{""}, model: (*cdbm.ExpectedMachine)(nil),
+		},
+		{
+			name: "switch", path: "/v2/org/test-org/nico/expected-switch/all",
+			method:         corev1.Forge_DeleteAllExpectedSwitches_FullMethodName,
+			handle:         NewDeleteAllExpectedSwitchesHandler(dbSession, pool, cfg).Handle,
+			overrideValues: []string{"true", "invalid"}, model: (*cdbm.ExpectedSwitch)(nil), seed: seedSwitch,
+		},
+		{
+			name: "power shelf", path: "/v2/org/test-org/nico/expected-power-shelf/all",
+			method:         corev1.Forge_DeleteAllExpectedPowerShelves_FullMethodName,
+			handle:         NewDeleteAllExpectedPowerShelvesHandler(dbSession, pool, cfg).Handle,
+			overrideValues: []string{"true", "invalid"}, model: (*cdbm.ExpectedPowerShelf)(nil), seed: seedPowerShelf,
+		},
 	}
 	for _, deletion := range deletions {
 		t.Run("delete all "+deletion.name, func(t *testing.T) {
-			recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodDelete, deletion.path, strings.NewReader(""), site.ID.String(), deletion.handle)
-			require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
-			request := captured[len(captured)-1]
-			require.Equal(t, deletion.method, request.FullMethod)
-			require.Empty(t, request.EncryptedSecrets)
+			for _, value := range deletion.overrideValues {
+				name, path := "override omitted", deletion.path
+				if value != "" {
+					name = "ignores override value " + value
+					path += "?allowDeleteWithActualInventory=" + value
+				}
+				t.Run(name, func(t *testing.T) {
+					if deletion.seed != nil {
+						deletion.seed(t)
+					}
+					count, err := dbSession.DB.NewSelect().Model(deletion.model).Where("site_id = ?", site.ID).Count(ctx)
+					require.NoError(t, err)
+					require.Positive(t, count)
+
+					callsBefore := len(captured)
+					recorder := invokeExpectedInventoryBatchHandler(t, user, org, http.MethodDelete, path, strings.NewReader(""), site.ID.String(), deletion.handle)
+					require.Equal(t, http.StatusNoContent, recorder.Code, recorder.Body.String())
+					require.Len(t, captured, callsBefore+1)
+					request := captured[callsBefore]
+					require.Equal(t, deletion.method, request.FullMethod)
+					require.JSONEq(t, `{}`, string(request.RequestJSON))
+					require.Empty(t, request.EncryptedSecrets)
+
+					count, err = dbSession.DB.NewSelect().Model(deletion.model).Where("site_id = ?", site.ID).Count(ctx)
+					require.NoError(t, err)
+					require.Zero(t, count)
+				})
+			}
 		})
 	}
-
-	_, count, err := cdbm.NewExpectedMachineDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedMachineFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Zero(t, count)
-	_, count, err = cdbm.NewExpectedSwitchDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedSwitchFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Zero(t, count)
-	_, count, err = cdbm.NewExpectedPowerShelfDAO(dbSession).GetAll(ctx, nil, cdbm.ExpectedPowerShelfFilterInput{SiteIDs: []uuid.UUID{site.ID}}, paginator.PageInput{}, nil)
-	require.NoError(t, err)
-	require.Zero(t, count)
 
 	_, err = cdbm.NewExpectedMachineDAO(dbSession).Create(ctx, nil, cdbm.ExpectedMachineCreateInput{
 		ExpectedMachineID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:21",
 		ChassisSerialNumber: "retained-machine", CreatedBy: user.ID,
 	})
 	require.NoError(t, err)
-	_, err = cdbm.NewExpectedSwitchDAO(dbSession).Create(ctx, nil, cdbm.ExpectedSwitchCreateInput{
-		ExpectedSwitchID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:22",
-		SwitchSerialNumber: "retained-switch", CreatedBy: user.ID,
-	})
-	require.NoError(t, err)
-	_, err = cdbm.NewExpectedPowerShelfDAO(dbSession).Create(ctx, nil, cdbm.ExpectedPowerShelfCreateInput{
-		ExpectedPowerShelfID: uuid.New(), SiteID: site.ID, BmcMacAddress: "00:11:22:33:44:23",
-		ShelfSerialNumber: "retained-shelf", CreatedBy: user.ID,
-	})
-	require.NoError(t, err)
+	seedSwitch(t)
+	seedPowerShelf(t)
 
 	lockTx, err := cdb.BeginTx(ctx, dbSession, nil)
 	require.NoError(t, err)

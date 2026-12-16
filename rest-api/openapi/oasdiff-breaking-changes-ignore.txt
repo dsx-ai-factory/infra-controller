@@ -301,6 +301,12 @@ API GET /v2/org/{org}/nico/audit the `items/queryParams` response's property `ty
 API GET /v2/org/{org}/nico/audit/{auditEntryId} the `body` response's property `type` changed from `string` to `object` for status `200`
 API GET /v2/org/{org}/nico/audit/{auditEntryId} the `queryParams` response's property `type` changed from `string` to `object` for status `200`
 
+# Rack firmware PATCH already requires org and id. Declaring them per operation
+# lets GET constrain id without duplicate CLI arguments. PATCH parameter
+# schemas and generated SDK argument order remain unchanged.
+API PATCH /v2/org/{org}/nico/rack/{id}/firmware added the new path request parameter `id`
+API PATCH /v2/org/{org}/nico/rack/{id}/firmware added the new path request parameter `org`
+
 # Expected Rack Group PATCH already rejects requests with no non-null update fields.
 API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added 'if' subschema to the request body
 API PATCH /v2/org/{org}/nico/expected-rack-group/{id} added 'else' subschema to the request body
@@ -1225,3 +1231,5 @@ API PATCH /v2/org/{org}/nico/expected-machine/batch added the new `Preserved` en
 API POST /v2/org/{org}/nico/expected-machine/batch added the new `Preserved` enum value to the `items/interfaces/items/ipAllocation` response property for the response status `201`
 API GET /v2/org/{org}/nico/expected-machine/{expectedMachineId} added the new `Preserved` enum value to the `interfaces/items/ipAllocation` response property for the response status `200`
 API PATCH /v2/org/{org}/nico/expected-machine/{expectedMachineId} added the new `Preserved` enum value to the `interfaces/items/ipAllocation` response property for the response status `200`
+API GET /v2/org/{org}/nico/tray/{id}/firmware the `operations/tasks/items/requestedWindowEnd` response's property `type/format` changed from `integer, null/int64` to `string, null/date-time` for status `200`
+API GET /v2/org/{org}/nico/tray/{id}/firmware the `operations/tasks/items/requestedWindowStart` response's property `type/format` changed from `integer, null/int64` to `string, null/date-time` for status `200`

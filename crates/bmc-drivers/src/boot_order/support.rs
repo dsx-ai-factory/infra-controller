@@ -9,7 +9,11 @@
 //! order the way its platform's hardware-verified integration does; these are
 //! the pieces they have in common.
 
-use bmc_platform::{BootInterfaceSelector, DriverOutcome, OpCx, PlatformError};
+use bmc_platform::{
+    BootInterfaceSelector, BootOrderEntry, DriverOutcome, OpCx, PlatformError,
+    matches_http_ipv4_device_path,
+};
+use mac_address::MacAddress;
 use nv_redfish::computer_system::{
     BootOption, BootOptionReference, ComputerSystem, ComputerSystemUpdate,
 };
@@ -34,6 +38,13 @@ pub(crate) fn alias<B: Bmc>(option: &BootOption<B>) -> Option<BootSource> {
     option.raw().alias.flatten()
 }
 
+/// Whether the option's UEFI device path is IPv4 HTTP through `mac`.
+pub(crate) fn is_http_ipv4_option_for<B: Bmc>(option: &BootOption<B>, mac: MacAddress) -> bool {
+    option
+        .uefi_device_path()
+        .is_some_and(|path| matches_http_ipv4_device_path(path.inner(), mac))
+}
+
 /// Whether the option is the one `entry` of a `BootOrder` names, by
 /// reference or resource id.
 fn names_option<B: Bmc>(entry: &str, option: &BootOption<B>) -> bool {
@@ -49,6 +60,24 @@ pub(crate) fn boot_order<B: Bmc>(system: &ComputerSystem<B>) -> Vec<String> {
         .into_iter()
         .map(|reference| reference.inner().to_string())
         .collect()
+}
+
+/// `order` with each entry resolved to the boot option it names. Boot options
+/// that cannot be read, as `unreadable` judges the error, leave every entry
+/// unresolved rather than losing the order; an empty order reads none.
+pub(crate) async fn resolved_boot_order<B: Bmc>(
+    cx: &OpCx<'_, B>,
+    order: &[String],
+    unreadable: impl Fn(&PlatformError) -> bool,
+) -> Result<Vec<BootOrderEntry>, PlatformError> {
+    if order.is_empty() {
+        return Ok(Vec::new());
+    }
+    let options = match cx.boot_options().await {
+        Err(error) if unreadable(&error) => Vec::new(),
+        options => options?,
+    };
+    Ok(BootOrderEntry::resolve(order, &options))
 }
 
 /// The boot option reference a `BootOrder` entry names; some firmware reports
@@ -182,6 +211,13 @@ pub(super) trait RedfishBootOrderExt<B: Bmc> {
         selector: &BootInterfaceSelector,
     ) -> Result<String, PlatformError>;
 
+    /// [`Self::boot_interface_mac`] as an address; one that does not parse is
+    /// an invalid response.
+    async fn boot_interface_mac_address(
+        &self,
+        selector: &BootInterfaceSelector,
+    ) -> Result<MacAddress, PlatformError>;
+
     /// Writes `update` to the system resource at `uri`, with `If-Match` set
     /// to `etag` or `*`.
     async fn patch_system(
@@ -278,6 +314,16 @@ impl<B: Bmc> RedfishBootOrderExt<B> for OpCx<'_, B> {
             .ok_or_else(|| PlatformError::InvalidResponse {
                 message: format!("EthernetInterface {interface_id} reports no MACAddress"),
             })
+    }
+
+    async fn boot_interface_mac_address(
+        &self,
+        selector: &BootInterfaceSelector,
+    ) -> Result<MacAddress, PlatformError> {
+        let mac = self.boot_interface_mac(selector).await?;
+        mac.parse().map_err(|_| PlatformError::InvalidResponse {
+            message: format!("boot interface reports an invalid MAC address {mac}"),
+        })
     }
 
     async fn patch_system(

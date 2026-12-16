@@ -181,6 +181,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(skip_serializing)]",
         )
         .field_attribute(
+            "ExpectedMachineList.allow_delete_with_actual_inventory",
+            "#[serde(skip_serializing)]",
+        )
+        .field_attribute(
             "forge.NetworkSecurityGroupRuleAttributes.direction",
             "#[serde(deserialize_with = \"NetworkSecurityGroupRuleDirection::from_string\", serialize_with = \"NetworkSecurityGroupRuleDirection::serialize_from_enum_i32\")]",
         )

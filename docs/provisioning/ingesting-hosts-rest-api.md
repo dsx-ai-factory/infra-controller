@@ -323,6 +323,9 @@ nicocli expected-machine delete <expected-machine-id>
 
 `update` accepts the same flags as `create` (all optional on update). For complex updates, use `--data-file` with the full `ExpectedMachineUpdateRequest` JSON.
 
+If the removal guard blocks deletion, REST returns `412 Precondition Failed`.
+Refer to [Removing expected machines](expected-inventory.md#removing-expected-machines).
+
 ### Batch Update
 
 ```bash
