@@ -252,6 +252,7 @@ async fn test_rack_firmware_health_lifecycle(
         TestEnvOverrides::with_config(config_with_rack_profiles()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let (rack_id, host_a, host_b) = create_two_compute_rack(&env, &pool).await?;
     let addresses = [
         host_a.host_snapshot.status.bmc_info.ip.unwrap(),
@@ -636,6 +637,7 @@ async fn test_missing_compute_component_health_tracks_host_inventory(
     );
     let env =
         create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -705,6 +707,7 @@ async fn test_missing_component_health_is_persisted_only_on_rack(
         TestEnvOverrides::with_config(config_with_switch_profile()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -1149,6 +1152,7 @@ async fn test_discovery_ignores_compute_and_power_shelf_counts(
         TestEnvOverrides::with_config(config_with_rack_profiles()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -1675,6 +1679,7 @@ async fn test_component_error_refreshes_machine_failures(
         TestEnvOverrides::with_config(config_with_rack_profiles()),
     )
     .await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let (rack_id, host_a, host_b) = create_two_compute_rack(&env, &pool).await?;
     crate::fixtures::rack::set_rack_controller_state(
         pool.acquire().await?.as_mut(),
@@ -1761,6 +1766,7 @@ async fn test_component_error_recovers_with_assigned_machine(
         .count = 1;
     let env =
         create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    env.api.seed_sitewide_bmc_credentials().await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),

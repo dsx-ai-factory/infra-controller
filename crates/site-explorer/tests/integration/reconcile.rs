@@ -92,6 +92,7 @@ async fn test_site_explorer_reconcile_preallocates_host_nic_fixed_ip(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let test_harness = init(&pool).await;
+    test_harness.api().seed_sitewide_bmc_credentials().await;
 
     let bmc_mac: MacAddress = "AA:BB:CC:DD:E1:01".parse().unwrap();
     let nic_mac: MacAddress = "AA:BB:CC:DD:E1:02".parse().unwrap();
@@ -232,6 +233,7 @@ async fn test_site_explorer_reconcile_preallocates_nvos_ip(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let test_harness = init(&pool).await;
+    test_harness.api().seed_sitewide_bmc_credentials().await;
 
     let bmc_mac: MacAddress = "AA:BB:CC:DD:E4:01".parse().unwrap();
     let nvos_mac: MacAddress = "AA:BB:CC:DD:E4:02".parse().unwrap();

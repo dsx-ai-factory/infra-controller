@@ -69,6 +69,7 @@ fn test_site_explorer(
         explorer_config,
         test_harness.test_meter.meter(),
         endpoint_exploration_service,
+        api.test_bmc_credential_reconciler(),
         endpoint_explorer.clone(),
         Default::default(),
         api.common_pools().clone(),
@@ -141,6 +142,7 @@ async fn add_ipv6_bmc_address(
 #[sqlx_test]
 async fn test_site_explorer_health_report(pool: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(ResourcePoolBuilder::default().build())
         .build()
         .await;
@@ -246,6 +248,7 @@ async fn test_dual_stack_bmc_health_preserves_active_alerts(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(ResourcePoolBuilder::default().build())
         .build()
         .await;
@@ -427,6 +430,7 @@ async fn test_site_explorer_timeouts_prevent_allocations_after_threshold(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
         .with_resource_pools(ResourcePoolBuilder::default().build())
         .build()
         .await;
@@ -476,7 +480,10 @@ async fn test_site_explorer_timeouts_prevent_allocations_after_threshold(
 async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_path(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;
@@ -557,7 +564,10 @@ async fn test_site_explorer_machine_audit_state_bulk_lookup_matches_existing_pat
 async fn test_orphan_managed_host_alert_emitted(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+    let test_harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = test_harness.test_domain().await;
     let network_controller = test_harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;

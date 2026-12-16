@@ -33,7 +33,10 @@ use state_controller::io::StateControllerIO;
 async fn controller_state_rejects_stale_snapshots_without_changing_group_history(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let harness = TestHarness::builder(pool.clone()).build().await;
+    let harness = TestHarness::builder(pool.clone())
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = harness.test_domain().await;
     let network_controller = harness.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;

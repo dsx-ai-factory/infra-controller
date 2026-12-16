@@ -21,7 +21,10 @@ use tonic::Request;
 
 #[sqlx_test]
 async fn test_create_inventory(pool: PgPool) -> Result<(), eyre::Report> {
-    let env = TestHarness::builder(pool).build().await;
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let domain = env.test_domain().await;
     let network_controller = env.network_controller();
     let underlay_segment = network_controller.create_underlay_segment(&domain).await;

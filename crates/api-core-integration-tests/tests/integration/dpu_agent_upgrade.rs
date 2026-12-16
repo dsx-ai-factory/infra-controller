@@ -50,7 +50,10 @@ async fn create_ready_managed_host(env: &TestHarness) -> TestManagedHost {
 }
 
 async fn init(pool: PgPool) -> (TestHarness, TestManagedHost) {
-    let env = TestHarness::builder(pool).build().await;
+    let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
+        .build()
+        .await;
     let managed_host = create_ready_managed_host(&env).await;
     (env, managed_host)
 }
@@ -491,6 +494,7 @@ async fn test_dpu_agent_version_staleness(db_pool: PgPool) -> Result<(), eyre::R
         .host_health
         .prevent_allocations_on_stale_dpu_agent_version = true;
     let env = TestHarness::builder(db_pool)
+        .with_sitewide_bmc_credentials()
         .with_api_builder_fn(move |builder| builder.with_runtime_config(runtime_config.into()))
         .build()
         .await;

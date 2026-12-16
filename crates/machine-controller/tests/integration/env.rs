@@ -129,6 +129,7 @@ impl EnvBuilder {
         let api_redfish_sim = redfish_sim.clone();
         let api_runtime_config = Arc::new(self.runtime_config.clone());
         let test_harness = TestHarness::builder(self.pool.clone())
+            .with_sitewide_bmc_credentials()
             .with_api_builder_fn(move |builder| {
                 builder
                     .with_runtime_config(api_runtime_config)
