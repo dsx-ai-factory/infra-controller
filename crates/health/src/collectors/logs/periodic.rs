@@ -188,9 +188,18 @@ impl PageMember for ListedMember {
     }
 }
 
-type ListedEntry = (Arc<LogEntryPage<ListedMember>>, usize);
+/// A page of the entries collection, with the request that reads it again.
+struct PageRequest {
+    uri: ODataId,
+    filtered: bool,
+}
+
+/// An entry's URI, its page, and its position on that page.
+type EntryLocation = (ODataId, usize, usize);
 
 /// Fields that tell two entries read from one URI apart after a log reset.
+/// The listed and individual bodies differ on purpose, so only the fields both
+/// carry are compared, never the full records.
 struct Occurrence {
     id: String,
     timestamp: Option<String>,
@@ -650,19 +659,20 @@ impl<B: Bmc + 'static> LogsCollector<B> {
     /// Collects navigation IDs, following even empty pages with continuations.
     /// Paginated responses require a stable count matching the complete walk,
     /// except for oversized filtered counts covered by the SDK quirk.
-    async fn collect_entry_uris<M: PageMember>(
+    async fn collect_entry_uris(
         &self,
         base: &Url,
         service: &ServiceRef,
         cursor: Option<i64>,
         filter_disabled: &mut bool,
-    ) -> Result<Vec<(ODataId, Arc<LogEntryPage<M>>, usize)>, HealthError> {
+    ) -> Result<(Vec<EntryLocation>, Vec<PageRequest>), HealthError> {
         let mut uri = resolve_log_uri(base, "/", &service.entries.to_string())?;
         let mut visited = HashSet::new();
         let mut member_count = None;
         let mut filtered = false;
         // Gather navigation IDs before reading entries; evicted members fail the scan.
         let mut members = Vec::new();
+        let mut pages = Vec::new();
 
         loop {
             if !visited.insert(uri.clone()) {
@@ -681,10 +691,13 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
                 // Redfish Id is a string even when the local cursor is numeric.
                 self.bmc
-                    .filter::<LogEntryPage<M>>(&uri, FilterQuery::gt(&"Id", cursor.to_string()))
+                    .filter::<LogEntryPage<ReferenceLeaf>>(
+                        &uri,
+                        FilterQuery::gt(&"Id", cursor.to_string()),
+                    )
                     .await
             } else {
-                self.bmc.get::<LogEntryPage<M>>(&uri).await
+                self.bmc.get::<LogEntryPage<ReferenceLeaf>>(&uri).await
             };
 
             let page = match result {
@@ -692,7 +705,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
                     filtered = false;
                     *filter_disabled = true;
                     self.read_limiter.acquire().await;
-                    self.bmc.get::<LogEntryPage<M>>(&uri).await
+                    self.bmc.get::<LogEntryPage<ReferenceLeaf>>(&uri).await
                 }
                 result => result,
             }
@@ -714,10 +727,15 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             for (index, member) in page.members.iter().enumerate() {
                 members.push((
                     resolve_log_uri(base, &current_uri, &member.member_id().to_string())?,
-                    Arc::clone(&page),
+                    pages.len(),
                     index,
                 ));
             }
+
+            pages.push(PageRequest {
+                uri: uri.clone(),
+                filtered: filtered && visited.len() == 1,
+            });
 
             let Some(next) = &page.next_link else {
                 break;
@@ -739,7 +757,33 @@ impl<B: Bmc + 'static> LogsCollector<B> {
             ));
         }
 
-        Ok(members)
+        Ok((members, pages))
+    }
+
+    /// Reads one page again with its entries expanded, so a scan holds one page at a time.
+    async fn read_listed_page(
+        &self,
+        request: &PageRequest,
+        cursor: Option<i64>,
+    ) -> Result<Arc<LogEntryPage<ListedMember>>, HealthError> {
+        self.read_limiter.acquire().await;
+
+        match cursor {
+            Some(cursor) if request.filtered => {
+                self.bmc
+                    .filter::<LogEntryPage<ListedMember>>(
+                        &request.uri,
+                        FilterQuery::gt(&"Id", cursor.to_string()),
+                    )
+                    .await
+            }
+            _ => {
+                self.bmc
+                    .get::<LogEntryPage<ListedMember>>(&request.uri)
+                    .await
+            }
+        }
+        .map_err(|error| HealthError::BmcError(Box::new(error)))
     }
 
     /// Returns a candidate anchor only after the complete scan and continuity checks.
@@ -775,20 +819,9 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         // Freeze eligibility before traversal; page order must not advance the cursor.
         let cursor = original.map(|anchor| anchor.id);
 
-        let members: Vec<(ODataId, Option<ListedEntry>)> =
-            if service.single_entry_reads_are_incomplete {
-                self.collect_entry_uris::<ListedMember>(&base, service, cursor, filter_disabled)
-                    .await?
-                    .into_iter()
-                    .map(|(uri, page, index)| (uri, Some((page, index))))
-                    .collect()
-            } else {
-                self.collect_entry_uris::<ReferenceLeaf>(&base, service, cursor, filter_disabled)
-                    .await?
-                    .into_iter()
-                    .map(|(uri, _, _)| (uri, None))
-                    .collect()
-            };
+        let (members, pages) = self
+            .collect_entry_uris(&base, service, cursor, filter_disabled)
+            .await?;
 
         // An empty baseline must still collect its first future entry.
         let skip_nonnumeric = previous.skip_nonnumeric || (baseline && !members.is_empty());
@@ -798,7 +831,23 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         let mut emitted = 0;
         let mut entry_ids = HashSet::new();
 
-        for (member_uri, listed) in members {
+        let mut page = None;
+
+        for (member_uri, page_index, index) in members {
+            // Read the page before the entry so a log reset between them is detected.
+            let listed_page = if service.single_entry_reads_are_incomplete && !baseline {
+                match &page {
+                    Some((loaded, listed)) if *loaded == page_index => Some(Arc::clone(listed)),
+                    _ => {
+                        let listed = self.read_listed_page(&pages[page_index], cursor).await?;
+                        page = Some((page_index, Arc::clone(&listed)));
+                        Some(listed)
+                    }
+                }
+            } else {
+                None
+            };
+
             let (anchor, mut record, occurrence) = self.read_entry(service, &member_uri).await?;
 
             // Taken before a listed record can replace this one.
@@ -807,20 +856,38 @@ impl<B: Bmc + 'static> LogsCollector<B> {
                 None => entry_fingerprint(&record)?,
             };
 
-            // A bare reference keeps the record from its own read.
-            if let Some((page, index)) = &listed
-                && let ListedMember::Entry(listed_entry) = &page.members[*index]
-            {
-                // A log reset between the two reads can reuse the URI for another event.
-                // Unconfirmed entries keep the record from their own read.
-                match Occurrence::of(listed_entry).compare(&occurrence) {
-                    Some(true) => record = self.map_entry(service, listed_entry)?,
-                    Some(false) => {
-                        return Err(HealthError::GenericError(format!(
-                            "log entry {member_uri} changed between the collection and its own read"
-                        )));
+            if let Some(listed_page) = &listed_page {
+                let listed_uri = listed_page
+                    .members
+                    .get(index)
+                    .map(|member| {
+                        resolve_log_uri(
+                            &base,
+                            &pages[page_index].uri.to_string(),
+                            &member.member_id().to_string(),
+                        )
+                    })
+                    .transpose()?;
+
+                if listed_uri.as_ref() != Some(&member_uri) {
+                    return Err(HealthError::GenericError(
+                        "log collection page changed during collection".to_string(),
+                    ));
+                }
+
+                // A bare reference keeps the record from its own read.
+                if let ListedMember::Entry(listed_entry) = &listed_page.members[index] {
+                    // A log reset between the two reads can reuse the URI for another event.
+                    // Unconfirmed entries keep the record from their own read.
+                    match Occurrence::of(listed_entry).compare(&occurrence) {
+                        Some(true) => record = self.map_entry(service, listed_entry)?,
+                        Some(false) => {
+                            return Err(HealthError::GenericError(format!(
+                                "log entry {member_uri} changed between the collection and its own read"
+                            )));
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
             }
 
@@ -1757,10 +1824,10 @@ mod tests {
             let mut source = rig.source.lock().unwrap();
             source.entries = vec![first.clone(), old];
 
-            // The log resets after the collection page is served.
+            // The log resets after the page is read again for emission.
             source.reset_on_read = Some((
                 "/entries".to_string(),
-                1,
+                2,
                 vec![first.clone(), replacement.clone()],
             ));
         }
@@ -1787,7 +1854,7 @@ mod tests {
 
             source.reset_on_read = Some((
                 "/entries".to_string(),
-                1,
+                2,
                 vec![first, replacement, untimed("new PSU 6 off")],
             ));
         }
