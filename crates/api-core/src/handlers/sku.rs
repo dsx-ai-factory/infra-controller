@@ -15,7 +15,6 @@
  * limitations under the License.
  */
 use carbide_uuid::machine::MachineId;
-use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{BomValidating, ManagedHostState};
 use model::sku::{Sku, SkuComponentsReplacement};
 use rpc::forge::{RemoveSkuRequest, SkuIdList};
@@ -120,23 +119,25 @@ pub(crate) async fn assign_to_machine(
     let sku_machine_pair = request.into_inner();
     let machine_id: MachineId = convert_and_log_machine_id(sku_machine_pair.machine_id.as_ref())?;
 
-    let machine =
-        db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await?;
-
-    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
-        kind: "machine",
-        id: machine_id.to_string(),
-    })?;
+    // Replacement locks the SKU table before requesting verification on its machines.
+    // Keep that order, but report machine eligibility errors before a missing SKU.
+    let mut skus = db::sku::find(&mut txn, std::slice::from_ref(&sku_machine_pair.sku_id)).await?;
+    let (state, assigned_sku) = db::machine::lock_sku_assignment(&mut txn, &machine_id)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
 
     if !sku_machine_pair.force {
-        if let Some(assigned_sku) = machine.config.hw_sku {
+        if let Some(assigned_sku) = assigned_sku {
             return Err(CarbideError::FailedPrecondition(format!(
                 "the specified machine already has a SKU assigned ({assigned_sku})"
             ))
             .into());
         }
 
-        match machine.current_state() {
+        match state {
             ManagedHostState::BomValidating {
                 bom_validating_state: BomValidating::WaitingForSkuAssignment(_),
             }
@@ -155,8 +156,6 @@ pub(crate) async fn assign_to_machine(
             }
         }
     }
-
-    let mut skus = db::sku::find(&mut txn, std::slice::from_ref(&sku_machine_pair.sku_id)).await?;
 
     let sku = skus.pop().ok_or_else(|| CarbideError::NotFoundError {
         kind: "SKU ID",
@@ -189,15 +188,16 @@ pub(crate) async fn verify_for_machine(
 
     let mut txn = api.txn_begin().await?;
 
-    let machine =
-        db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await?;
+    // An idle firmware preflight can advance Ready's revision. Check eligibility
+    // and timestamp this request after any earlier revision writer commits.
+    let state = db::machine::lock_managed_host_state(&mut txn, &machine_id)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
 
-    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
-        kind: "machine",
-        id: machine_id.to_string(),
-    })?;
-
-    match machine.current_state() {
+    match state {
         ManagedHostState::Ready
         | ManagedHostState::BomValidating {
             bom_validating_state: BomValidating::SkuVerificationFailed(_),
@@ -228,16 +228,15 @@ pub(crate) async fn remove_sku_association(
 
     let mut txn = api.txn_begin().await?;
 
-    let machine =
-        db::machine::find_one(&mut txn, &machine_id, MachineSearchConfig::default()).await?;
-
-    let machine = machine.ok_or_else(|| CarbideError::NotFoundError {
-        kind: "machine",
-        id: machine_id.to_string(),
-    })?;
+    let state = db::machine::lock_managed_host_state(&mut txn, &machine_id)
+        .await?
+        .ok_or_else(|| CarbideError::NotFoundError {
+            kind: "machine",
+            id: machine_id.to_string(),
+        })?;
 
     if !request.force {
-        match machine.current_state() {
+        match state {
             ManagedHostState::Ready
             | ManagedHostState::BomValidating {
                 bom_validating_state: BomValidating::SkuVerificationFailed(_),

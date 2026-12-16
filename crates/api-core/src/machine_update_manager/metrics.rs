@@ -75,7 +75,7 @@ pub(crate) enum FirmwareUpdateTarget {
     Host,
     /// DPU NIC firmware, applied through DPU reprovisioning.
     DpuNic,
-    /// Selected NIC firmware, applied during initial host preparation.
+    /// Selected NIC firmware, applied during host preparation or idle maintenance.
     Nic,
     /// SuperNIC firmware, applied through the DPA scout flow.
     SuperNic,
@@ -115,14 +115,14 @@ pub(crate) struct FirmwareUpdateProgress {
     #[label]
     pub(crate) phase: FirmwareUpdatePhase,
     /// The host being reprovisioned (Host), the host whose DPUs update
-    /// (DpuNic), the host ingesting selected NIC firmware (Nic), or the machine
+    /// (DpuNic), the host updating selected NIC firmware (Nic), or the machine
     /// holding the device (SuperNic).
     #[context]
     pub(crate) machine_id: HostMachineId,
     /// What the site knows beyond the machine id: the DPU list with firmware
     /// versions for DpuNic, the device identity and observed/expected
     /// versions for SuperNic. For Host it is empty on automatic starts and
-    /// names the initiator on operator-initiated ones. Initial Nic starts leave it empty.
+    /// names the initiator on operator-initiated ones. Nic starts leave it empty.
     #[context]
     pub(crate) detail: String,
 }

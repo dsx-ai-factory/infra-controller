@@ -133,9 +133,9 @@ impl BuildAndFillLegacyFields for ForgeAgentControlResponse {
                     .transpose()?,
             ),
             // Legacy DISCOVERY resets the IB configuration before registration.
-            fac::Action::MlxDeviceInfoReport(_) | fac::Action::Rediscovery(_) => {
-                (fac::LegacyAction::Noop, None)
-            }
+            fac::Action::MlxDeviceInfoReport(_)
+            | fac::Action::IdleMlxDeviceInfoReport(_)
+            | fac::Action::Rediscovery(_) => (fac::LegacyAction::Noop, None),
         };
         Ok(ForgeAgentControlResponse {
             action: Some(action),
@@ -403,16 +403,20 @@ mod tests {
         );
     }
 
-    /// An older Scout must not run discovery's IB reset for these newer actions.
+    /// Earlier Scouts must not substitute ordinary discovery or interface
+    /// registration when a newer action is absent from their oneof.
     #[test]
-    fn inventory_and_rediscovery_do_not_request_legacy_discovery() {
+    fn inventory_and_rediscovery_preserve_older_scout_actions() {
         use prost::Message;
 
-        // The old typed Scout dispatches ordinary discovery from oneof tag 5.
+        // The predecessor can dispatch ordinary discovery and publish
+        // inventory that announces interfaces to S-VPC.
         #[derive(Clone, PartialEq, prost::Message)]
-        struct OlderDiscoveryReader {
+        struct OlderScoutReader {
             #[prost(message, optional, tag = "5")]
             discovery: Option<fac::Discovery>,
+            #[prost(message, optional, tag = "13")]
+            inventory: Option<fac::MlxDeviceInfoReport>,
         }
 
         // Prove this reader recognizes ordinary discovery before checking that
@@ -422,22 +426,31 @@ mod tests {
         )
         .unwrap();
         assert!(
-            OlderDiscoveryReader::decode(ordinary.encode_to_vec().as_slice())
+            OlderScoutReader::decode(ordinary.encode_to_vec().as_slice())
                 .unwrap()
                 .discovery
                 .is_some()
         );
 
-        for action in [
-            // An inventory refresh asks only for a whole-host NIC observation.
-            fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+        for (action, publishes_interfaces) in [
+            // Existing initial and release scans still use tag 13.
+            (
+                fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                true,
+            ),
+            // An unknown idle action must not fall back to ordinary inventory.
+            (
+                fac::Action::IdleMlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                false,
+            ),
             // Post-flash registration must preserve the current IB settings.
-            fac::Action::Rediscovery(fac::Discovery {}),
+            (fac::Action::Rediscovery(fac::Discovery {}), false),
         ] {
             let response =
                 ForgeAgentControlResponse::build_and_fill_legacy_fields(action.clone()).unwrap();
-            let older = OlderDiscoveryReader::decode(response.encode_to_vec().as_slice()).unwrap();
+            let older = OlderScoutReader::decode(response.encode_to_vec().as_slice()).unwrap();
             assert!(older.discovery.is_none());
+            assert_eq!(older.inventory.is_some(), publishes_interfaces);
             assert_eq!(response.legacy_action(), fac::LegacyAction::Noop);
             assert_eq!(response.action, Some(action));
             assert!(response.data.is_none());
