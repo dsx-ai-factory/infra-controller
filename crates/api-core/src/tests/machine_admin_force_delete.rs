@@ -5619,20 +5619,25 @@ mod machine_preparation {
             .await
             .try_into()
             .unwrap();
-        for (index, busy) in [
+        let cases = [
             Busy::Instance,
             Busy::BmcPeer,
             Busy::RetainedEndpoint,
             Busy::AttachedUpgrade,
             Busy::TerminatingBmcPeer,
             Busy::TerminatingAttached,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        // Ingestion runs the shared machine controller over every host.
+        // Prepare all hosts first so later ingestion avoids reconciling
+        // earlier cases' terminating Service VPC attachments.
+        let mut allocations = Vec::with_capacity(cases.len());
+        for _ in &cases {
+            allocations.push(allocated_with_tenant_network(&env, segment).await);
+        }
+
+        for ((index, busy), (host, instance_id)) in cases.into_iter().enumerate().zip(allocations) {
             let already_terminating =
                 matches!(busy, Busy::TerminatingBmcPeer | Busy::TerminatingAttached);
-            let (host, instance_id) = allocated_with_tenant_network(&env, segment).await;
 
             let mut setup = env.pool.begin().await.unwrap();
             let before = host.snapshot(setup.as_mut()).await;
