@@ -49,6 +49,7 @@ pub(super) struct TestEnvOverrides {
     pub(super) firmware_object_fetcher: Option<Arc<dyn FirmwareObjectFetcher>>,
     pub(super) rack_component_manager_enabled: Option<bool>,
     pub(super) nv_switch_manager: Option<Arc<dyn NvSwitchManager>>,
+    pub(super) compute_tray_use_state_controller: Option<bool>,
 }
 
 impl TestEnvOverrides {
@@ -127,6 +128,9 @@ async fn create_test_env_inner(pool: PgPool, overrides: TestEnvOverrides) -> Tes
             nv_switch_backend: component_manager::nv_switch_manager::Backend::Rms,
             power_shelf_backend: component_manager::power_shelf_manager::Backend::Rms,
             compute_tray_backend: component_manager::compute_tray_manager::Backend::Mock,
+            compute_tray_use_state_controller: overrides
+                .compute_tray_use_state_controller
+                .unwrap_or_default(),
             nv_switch_use_state_controller: true,
             power_shelf_use_state_controller: true,
             ..Default::default()
