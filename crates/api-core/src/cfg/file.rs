@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 
 use bmc_drivers::{Drivers, Rule, Rules};
@@ -2283,6 +2283,23 @@ pub struct DpfConfig {
     /// defaults; BF4 variants are opt-in.
     #[serde(default)]
     pub deployments: DpfDeploymentsConfig,
+    /// Per-VPC DNS resolvers on the DPU.
+    #[serde(default)]
+    pub vpc_dns: DpfVpcDnsConfig,
+}
+
+/// Per-VPC DNS resolvers on the DPU.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DpfVpcDnsConfig {
+    /// Enables per-VPC DNS resolvers. Requires `dpf.enabled` and a positive
+    /// `dpu_config.service_vpc_slot_count`, and reserves one SF per slot. Read at startup.
+    #[serde(default)]
+    pub enabled: bool,
+    /// DNS servers for queries outside the VPC's private zone. An enabled resolver needs
+    /// at least one upstream. Neither resolver address is valid as an upstream, even when disabled.
+    #[serde(default)]
+    pub upstreams: Vec<IpAddr>,
 }
 
 impl Default for DpfConfig {
@@ -2303,6 +2320,7 @@ impl Default for DpfConfig {
             registry_mirrors: Vec::new(),
             extra_bfcfg_parameters: Vec::new(),
             deployments: DpfDeploymentsConfig::default(),
+            vpc_dns: DpfVpcDnsConfig::default(),
         }
     }
 }
@@ -4036,6 +4054,37 @@ impl CarbideConfig {
             !supported_family_enabled || self.dpu_config.service_vpc_slot_count > 0,
             "dpf deployment service_vpc_enabled_address_families requires service_vpc_slot_count > 0"
         );
+        if self.dpf.vpc_dns.enabled {
+            // A resolver occupies a service-VPC slot on a DPF-managed DPU.
+            eyre::ensure!(
+                self.dpf.enabled,
+                "dpf.vpc_dns.enabled requires dpf.enabled = true"
+            );
+            eyre::ensure!(
+                self.dpu_config.service_vpc_slot_count > 0,
+                "dpf.vpc_dns.enabled requires dpu_config.service_vpc_slot_count > 0"
+            );
+            eyre::ensure!(
+                !self.dpf.vpc_dns.upstreams.is_empty(),
+                "dpf.vpc_dns.upstreams must not be empty when dpf.vpc_dns.enabled is true"
+            );
+        }
+        // Reject forwarding loops even when per-VPC DNS is disabled.
+        for resolver in [
+            IpAddr::V4(Ipv4Addr::new(169, 254, 169, 251)),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0x76b9, 0, 0, 0, 0, 0, 0x251)),
+        ] {
+            eyre::ensure!(
+                // Check IPv4-mapped IPv6 addresses against their IPv4 equivalent.
+                !self
+                    .dpf
+                    .vpc_dns
+                    .upstreams
+                    .iter()
+                    .any(|upstream| upstream.to_canonical() == resolver),
+                "dpf.vpc_dns.upstreams must not contain the resolver address {resolver}"
+            );
+        }
         Ok(())
     }
 
@@ -7210,6 +7259,105 @@ path = "credentials.yaml"
                 .unwrap_err()
                 .to_string()
                 .contains("requires site_global_vpc_vni to be unset")
+        );
+    }
+
+    /// Verifies the VPC DNS defaults, enablement prerequisites and upstream address checks.
+    #[test]
+    fn validate_service_vpc_slots_checks_the_vpc_dns_block() {
+        scenarios!(
+            run = |patch| Figment::new()
+                .merge(Toml::file(format!("{TEST_DATA_DIR}/min_config.toml")))
+                .merge(Toml::string(patch))
+                .extract::<CarbideConfig>()
+                .map_err(|error| error.to_string())
+                .and_then(|config| config
+                    .validate_service_vpc_slots()
+                    .map(|()| config.dpf.vpc_dns.enabled)
+                    .map_err(|error| error.to_string()));
+            "accepted" {
+                // An absent block and an empty block are both disabled.
+                "" => Yields(false),
+                "[dpf.vpc_dns]" => Yields(false),
+                // Endpoint capacity may stay zero: resolvers are not service-VPC endpoints.
+                r#"
+                    [dpf]
+                    enabled = true
+                    [dpf.vpc_dns]
+                    enabled = true
+                    upstreams = ["10.0.0.53", "2001:db8::53"]
+                    [dpu_config]
+                    service_vpc_slot_count = 1
+                    max_active_service_vpc_interfaces_per_dpu = 0
+                "# => Yields(true),
+            }
+            "rejected" {
+                r#"
+                    [dpf]
+                    enabled = false
+                    [dpf.vpc_dns]
+                    enabled = true
+                    upstreams = ["10.0.0.53"]
+                    [dpu_config]
+                    service_vpc_slot_count = 1
+                "# => FailsWith("dpf.vpc_dns.enabled requires dpf.enabled = true".to_string()),
+                r#"
+                    [dpf]
+                    enabled = true
+                    [dpf.vpc_dns]
+                    enabled = true
+                    upstreams = ["10.0.0.53"]
+                "# => FailsWith(
+                    "dpf.vpc_dns.enabled requires dpu_config.service_vpc_slot_count > 0".to_string()
+                ),
+                r#"
+                    [dpf]
+                    enabled = true
+                    [dpf.vpc_dns]
+                    enabled = true
+                    [dpu_config]
+                    service_vpc_slot_count = 1
+                "# => FailsWith(
+                    "dpf.vpc_dns.upstreams must not be empty when dpf.vpc_dns.enabled is true"
+                        .to_string()
+                ),
+                // Resolver addresses are rejected even when disabled and in any list position.
+                r#"
+                    [dpf.vpc_dns]
+                    enabled = false
+                    upstreams = ["10.0.0.53", "169.254.169.251"]
+                "# => FailsWith(
+                    "dpf.vpc_dns.upstreams must not contain the resolver address 169.254.169.251"
+                        .to_string()
+                ),
+                r#"
+                    [dpf]
+                    enabled = true
+                    [dpf.vpc_dns]
+                    enabled = true
+                    upstreams = ["fd00:76b9::251"]
+                    [dpu_config]
+                    service_vpc_slot_count = 1
+                "# => FailsWith(
+                    "dpf.vpc_dns.upstreams must not contain the resolver address fd00:76b9::251"
+                        .to_string()
+                ),
+                r#"
+                    [dpf]
+                    enabled = true
+                    [dpf.vpc_dns]
+                    enabled = true
+                    upstreams = ["::ffff:169.254.169.251"]
+                    [dpu_config]
+                    service_vpc_slot_count = 1
+                "# => FailsWith(
+                    "dpf.vpc_dns.upstreams must not contain the resolver address 169.254.169.251"
+                        .to_string()
+                ),
+                // Unknown keys and non-address upstreams fail deserialization.
+                "[dpf.vpc_dns]\nunknown = true" => Fails,
+                "[dpf.vpc_dns]\nupstreams = [\"dns.example\"]" => Fails,
+            }
         );
     }
 
