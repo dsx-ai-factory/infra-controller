@@ -111,13 +111,15 @@ func (f *file) getModTime() time.Time {
 // after https://github.com/metal-stack/go-ipam/issues/111 is addressed
 func (f *file) reload(ctx context.Context) (err error) {
 	// don't do anything when file modification time didn't changed
-	if modTime := f.getModTime(); modTime != nullModTime && modTime == f.modTime {
+	modTime := f.getModTime()
+	if modTime != nullModTime && modTime.Equal(f.modTime) {
 		return nil
 	}
 
 	var data []byte
 	storage := make(fileJSONData)
-	if _, err = os.Stat(f.path); !errors.Is(err, fs.ErrNotExist) {
+	_, err = os.Stat(f.path)
+	if !errors.Is(err, fs.ErrNotExist) {
 		data, err = os.ReadFile(f.path)
 		if err != nil {
 			return fmt.Errorf("failed to read state file %q: %w", f.path, err)
@@ -131,15 +133,18 @@ func (f *file) reload(ctx context.Context) (err error) {
 			return fmt.Errorf("failed to parse state file %q: %w", f.path, err)
 		}
 	}
-	if err = f.clearParent(ctx); err != nil {
+	err = f.clearParent(ctx)
+	if err != nil {
 		return fmt.Errorf("failed to clear memory storage: %w", err)
 	}
 	for namespace, prefixes := range storage {
-		if err = f.parent.CreateNamespace(ctx, namespace); err != nil {
+		err = f.parent.CreateNamespace(ctx, namespace)
+		if err != nil {
 			return fmt.Errorf("failed to reload a %s namespace: %w", namespace, err)
 		}
 		for _, prefix := range prefixes {
-			if _, err = f.parent.CreatePrefix(ctx, prefix.toPrefix(), namespace); err != nil {
+			_, err = f.parent.CreatePrefix(ctx, prefix.toPrefix(), namespace)
+			if err != nil {
 				return fmt.Errorf("failed to reload a %s prefix in %s namespace: %w", prefix.Cidr, namespace, err)
 			}
 		}

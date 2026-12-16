@@ -11,8 +11,11 @@ They must be regenerated whenever:
 - `otelcol_builder_config_yaml.txt` changes (new component, version bump)
 - Any custom processor/receiver version (`version.go`) changes
 - `otelcol_version.txt` is bumped
+- Dependency pins in `update-ocb-modules.sh` change
 
 ## Prerequisites
+
+Use Go 1.27.5 when regenerating the module graph.
 
 Install the OpenTelemetry Collector Builder (`ocb`) at the version in
 `otelcol_version.txt` (currently `0.155.0`):
@@ -36,10 +39,16 @@ From the repo root:
 bash bluefield/otel/update-ocb-modules.sh
 ```
 
-The script substitutes version placeholders into the config template,
-runs `ocb --skip-compilation` (which executes `go mod tidy` with network
-access), and copies the resulting `go.mod` and `go.sum` into
-`bluefield/otel/ocb-generated/`.
+The script substitutes version placeholders into the config template and
+runs `ocb --skip-compilation`, which resolves the component dependencies.
+It then applies the Go and dependency pins declared in
+`update-ocb-modules.sh` with `go get`, runs `go mod tidy`, and copies
+`go.mod` and `go.sum` into `bluefield/otel/ocb-generated/`. Dependency
+resolution requires network access unless the required modules are cached.
+
+To update a pinned dependency, edit `update-ocb-modules.sh` and rerun the
+command above. OCB's initial resolution does not include these pins.
+Do not edit the generated manifests directly.
 
 Verify the output before committing:
 
@@ -51,4 +60,3 @@ head -3 bluefield/otel/ocb-generated/go.mod
 Then commit `ocb-generated/go.mod` and `ocb-generated/go.sum`. The
 Docker build and cargo-make `build-otelcol` task will use the updated
 module graph automatically on the next run.
-
