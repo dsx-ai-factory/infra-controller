@@ -1482,6 +1482,7 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
+		expectedDevice    bool
 		name              string
 		reqOrg            string
 		user              *cdbm.User
@@ -1495,6 +1496,25 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 		expectedStatus    int
 		expectedMessage   string
 	}{
+		{
+			name:           "success - forwards protected device credentials",
+			reqOrg:         org,
+			user:           providerUser,
+			trayID:         trayID,
+			body:           fmt.Sprintf(`{"siteId":"%s","state":"on","overrideReadinessCheck":true,"deviceCredentialOverrides":{"bmc":{"username":"operator","password":"device-secret"}}}`, site.ID.String()),
+			expectedDevice: true,
+			mockTaskIDs:    []*flowv1.UUID{{Id: uuid.NewString()}},
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:            "failure - unknown device login field",
+			reqOrg:          org,
+			user:            providerUser,
+			trayID:          trayID,
+			body:            fmt.Sprintf(`{"siteId":"%s","state":"on","deviceCredentialOverrides":{"bmc":{"token":"device-secret"}}}`, site.ID.String()),
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: `device login contains unknown field "token"`,
+		},
 		{
 			name:            "failure - malformed siteId",
 			reqOrg:          org,
@@ -1632,6 +1652,13 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			var powerOnRequest flowv1.PowerOnRackRequest
 			mockTemporalClient.Mock.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) {
+					if tt.expectedDevice {
+						var power flowv1.PowerOnRackRequest
+						testFlowProxyRequestWithSecrets(t, args, site.ID.String(), "device-secret", &power)
+						require.Equal(t, "device-secret", power.GetDeviceCredentialOverrides().GetBmc().GetPassword())
+						require.True(t, power.GetOverrideReadinessCheck())
+						return
+					}
 					if tt.expectedTrayID != "" {
 						started = args.Get(1).(tClient.StartWorkflowOptions)
 						testFlowProxyRequest(t, args, &powerOnRequest)
@@ -1666,6 +1693,9 @@ func TestUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedDevice {
+				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+			}
 			if tt.expectedMessage != "" {
 				var response map[string]any
 				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
@@ -1723,6 +1753,7 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 	rackID := uuid.NewString()
 
 	tests := []struct {
+		expectedDevice  bool
 		name            string
 		reqOrg          string
 		user            *cdbm.User
@@ -1734,6 +1765,23 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 		expectedStatus  int
 		expectedMessage string
 	}{
+		{
+			name:           "success - forwards protected device credentials",
+			reqOrg:         org,
+			user:           providerUser,
+			body:           fmt.Sprintf(`{"siteId":"%s","state":"on","overrideReadinessCheck":true,"deviceCredentialOverrides":{"bmc":{"username":"operator","password":"device-secret"}}}`, site.ID.String()),
+			expectedDevice: true,
+			mockTaskIDs:    []*flowv1.UUID{{Id: uuid.NewString()}},
+			expectedStatus: http.StatusOK,
+		},
+		{
+			name:            "failure - unknown device login field",
+			reqOrg:          org,
+			user:            providerUser,
+			body:            fmt.Sprintf(`{"siteId":"%s","state":"on","deviceCredentialOverrides":{"bmc":{"token":"device-secret"}}}`, site.ID.String()),
+			expectedStatus:  http.StatusBadRequest,
+			expectedMessage: `device login contains unknown field "token"`,
+		},
 		{
 			name:            "failure - malformed siteId",
 			reqOrg:          org,
@@ -1859,6 +1907,13 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			}
 			mockTemporalClient.Mock.On("ExecuteWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Run(func(args mock.Arguments) {
+					if tt.expectedDevice {
+						var power flowv1.PowerOnRackRequest
+						testFlowProxyRequestWithSecrets(t, args, site.ID.String(), "device-secret", &power)
+						require.Equal(t, "device-secret", power.GetDeviceCredentialOverrides().GetBmc().GetPassword())
+						require.True(t, power.GetOverrideReadinessCheck())
+						return
+					}
 					if lookupDeadline.IsZero() {
 						return
 					}
@@ -1893,6 +1948,9 @@ func TestBatchUpdateTrayPowerStateHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.expectedStatus, rec.Code)
+			if tt.expectedDevice {
+				mockTemporalClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 2)
+			}
 			if tt.expectedMessage != "" {
 				var response map[string]any
 				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))

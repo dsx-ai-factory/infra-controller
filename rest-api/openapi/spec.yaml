@@ -33449,11 +33449,14 @@ components:
             maintenance.
         deviceCredentialOverrides:
           oneOf:
-            - $ref: '#/components/schemas/PowerDeviceCredentialOverrides'
+            - $ref: '#/components/schemas/DeviceCredentialOverrides'
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional per-request device logins for direct tray power dispatch.
+            Optional device logins for direct tray power dispatch. Power status
+            uses inventory. NVOS credentials require NVSwitch trays.
+            After a timeout, check existing tasks before retrying. Each retry
+            with credentials is independent and can repeat the operation.
             Requires overrideReadinessCheck to be true. Omission or null uses
             configured credentials. This field applies only to tray power
             endpoints. The same supplied pairs apply to each tray that reaches dispatch.
@@ -35081,7 +35084,7 @@ components:
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional device logins shared by all directly dispatched tray targets.
+            Supplied device logins apply to firmware dispatch and status polling.
             Requires overrideReadinessCheck=true. Omitted or null preserves
             configured credential lookup. Rack firmware endpoints ignore this field.
             Unsupported for
@@ -35235,11 +35238,14 @@ components:
             maintenance.
         deviceCredentialOverrides:
           oneOf:
-            - $ref: '#/components/schemas/PowerDeviceCredentialOverrides'
+            - $ref: '#/components/schemas/DeviceCredentialOverrides'
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional per-request device logins for direct tray power dispatch.
+            Optional device logins for direct tray power dispatch. Power status
+            uses inventory. NVOS credentials require NVSwitch trays.
+            After a timeout, check existing tasks before retrying. Each retry
+            with credentials is independent and can repeat the operation.
             Requires overrideReadinessCheck to be true. Omission or null uses
             configured credentials.
       example:
@@ -35275,7 +35281,7 @@ components:
         Device login overrides, separate from firmware file-download authentication.
         At least one non-null pair is required. Supplied pairs take precedence over
         stored credentials; authentication failures do not fall back. Omitted pairs
-        retain configured lookup. Used for both dispatch and status polling.
+        retain configured lookup.
         Values are write-only and never returned by task reads.
       properties:
         bmc:
@@ -35294,36 +35300,6 @@ components:
         nvos:
           username: admin
           password: example-nvos-password
-    PowerDeviceCredentialOverrides:
-      title: PowerDeviceCredentialOverrides
-      type: object
-      additionalProperties: false
-      minProperties: 1
-      description: |-
-        BMC and/or NVOS login pairs used for direct tray power dispatch. At
-        least one non-null pair is required. Omitted pairs retain configured
-        credential lookup. NVOS is for NVSwitch trays only. Unsupported
-        managers or target types can fail the corresponding asynchronous task.
-        Power state observation continues through the existing inventory path.
-      properties:
-        bmc:
-          oneOf:
-            - $ref: '#/components/schemas/DeviceLogin'
-            - type: 'null'
-          description: Compute or switch BMC, or power-shelf PMC login.
-        nvos:
-          oneOf:
-            - $ref: '#/components/schemas/DeviceLogin'
-            - type: 'null'
-          description: NVSwitch NVOS login.
-      not:
-        patternProperties:
-          '^(bmc|nvos)$':
-            type: 'null'
-      example:
-        bmc:
-          username: operator
-          password: example-device-password
     DeviceLogin:
       title: DeviceLogin
       type: object
@@ -35519,7 +35495,7 @@ components:
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional device logins shared by all directly dispatched tray targets.
+            Supplied device logins apply to firmware dispatch and status polling.
             Requires overrideReadinessCheck=true. Omitted or null preserves
             configured credential lookup. Rack firmware endpoints ignore this field.
             Unsupported for

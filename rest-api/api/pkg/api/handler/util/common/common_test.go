@@ -4262,7 +4262,8 @@ func TestExecutePowerControlWorkflow(t *testing.T) {
 					require.NoError(t, protojson.Unmarshal(restored, tc.request))
 					require.True(t, tc.request.GetOverrideReadinessCheck())
 					require.True(t, proto.Equal(credentials, tc.request.GetDeviceCredentialOverrides()))
-					if request, ok := tc.request.(interface{ GetForced() bool }); ok {
+					request, ok := tc.request.(interface{ GetForced() bool })
+					if ok {
 						require.Equal(t, tc.forced, request.GetForced())
 					}
 				}

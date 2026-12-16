@@ -211,7 +211,12 @@ func executePowerControlAction(actx actionExecutionContext) error {
 	if powerInfo != nil && powerInfo.DeviceCredentials != nil {
 		activityName = activity.NamePowerControlWithCredentials
 	}
-	if opParam, ok := actx.config.Parameters[operationrules.ParamOperation]; ok {
+	opParam, hasOperation := actx.config.Parameters[operationrules.ParamOperation]
+	if !hasOperation && actx.config.UseTargetFirmwareCredentials &&
+		workflow.GetVersion(actx.workflowContext, "scoped-power-requires-operation", workflow.DefaultVersion, 1) != workflow.DefaultVersion {
+		return fmt.Errorf("firmware PowerControl requires parameters.operation")
+	}
+	if hasOperation {
 		opStr, _ := opParam.(string)
 		op := operations.PowerOperationFromString(opStr)
 		if op == operations.PowerOperationUnknown {

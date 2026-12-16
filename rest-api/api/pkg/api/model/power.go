@@ -118,7 +118,7 @@ func (r *APIUpdateTrayPowerStateRequest) Validate() error {
 		return err
 	}
 	return validation.ValidateStruct(r,
-		validation.Field(&r.DeviceCredentialOverrides, powerCredentialReadinessRule(r.OverrideReadinessCheck)),
+		validation.Field(&r.DeviceCredentialOverrides, validation.By(r.validateDeviceCredentialOverrides)),
 	)
 }
 
@@ -214,17 +214,21 @@ func (r *APIBatchUpdateTrayPowerStateRequest) Validate() error {
 			validation.Required.Error(validationErrorValueRequired),
 			validation.In(validPowerControlStatesAny...).Error(
 				fmt.Sprintf("must be one of %v", ValidPowerControlStates))),
-		validation.Field(&r.DeviceCredentialOverrides, powerCredentialReadinessRule(r.OverrideReadinessCheck)),
+		validation.Field(&r.DeviceCredentialOverrides, validation.By(r.validateDeviceCredentialOverrides)),
 		validation.Field(&r.RuleID, validationis.UUID.Error(validationErrorInvalidUUID)),
 	)
 }
 
-func powerCredentialReadinessRule(overrideReadinessCheck bool) validation.Rule {
-	return validation.By(func(value interface{}) error {
-		credentials, _ := value.(*APIDeviceCredentialOverrides)
-		if credentials != nil && !overrideReadinessCheck {
-			return fmt.Errorf("requires overrideReadinessCheck")
-		}
-		return nil
-	})
+func (r *APIUpdateTrayPowerStateRequest) validateDeviceCredentialOverrides(_ interface{}) error {
+	if r.DeviceCredentialOverrides != nil && !r.OverrideReadinessCheck {
+		return fmt.Errorf("requires overrideReadinessCheck")
+	}
+	return nil
+}
+
+func (r *APIBatchUpdateTrayPowerStateRequest) validateDeviceCredentialOverrides(_ interface{}) error {
+	if r.DeviceCredentialOverrides != nil && !r.OverrideReadinessCheck {
+		return fmt.Errorf("requires overrideReadinessCheck")
+	}
+	return nil
 }

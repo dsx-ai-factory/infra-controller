@@ -13,11 +13,55 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/operation"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/secret"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/operations"
 	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 )
+
+func TestFlowServerImpl_PowerOnRack(t *testing.T) {
+	cipher := newServiceTestCipher(t)
+	credentials := &pb.DeviceCredentialOverrides{Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"}}
+	for _, tc := range []struct {
+		name     string
+		direct   bool
+		key      *secret.Cipher
+		wantCode codes.Code
+	}{
+		{"encrypts before submitting", true, cipher, codes.OK},
+		{"direct dispatch required", false, cipher, codes.InvalidArgument},
+		{"missing key rejects before submission", true, nil, codes.FailedPrecondition},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := &powerControlTaskManager{}
+			server := &FlowServerImpl{taskManager: manager, dataCipher: tc.key}
+			_, err := server.PowerOnRack(context.Background(), &pb.PowerOnRackRequest{
+				TargetSpec: &pb.OperationTargetSpec{
+					Targets: &pb.OperationTargetSpec_Components{Components: &pb.ComponentTargets{
+						Targets: []*pb.ComponentTarget{{Identifier: &pb.ComponentTarget_Id{Id: &pb.UUID{Id: uuid.NewString()}}}},
+					}},
+				},
+				OverrideReadinessCheck:    tc.direct,
+				DeviceCredentialOverrides: credentials,
+			})
+			require.Equal(t, tc.wantCode, status.Code(err))
+			if tc.wantCode != codes.OK {
+				require.Nil(t, manager.request)
+				return
+			}
+			require.NotContains(t, string(manager.request.Operation.Info), "device-secret")
+			var info operations.PowerControlTaskInfo
+			require.NoError(t, info.Unmarshal(manager.request.Operation.Info))
+			opened, err := firmwareauth.DecryptPowerDeviceCredentials(cipher, info.DeviceCredentials)
+			require.NoError(t, err)
+			require.Equal(t, "device-secret", opened.GetBmc().GetPassword())
+			_, err = firmwareauth.DecryptDeviceCredentials(cipher, info.DeviceCredentials)
+			require.Error(t, err, "power ciphertext cannot be used for firmware")
+		})
+	}
+}
 
 func TestFlowServerImpl_ACPowerCycleRack(t *testing.T) {
 	manager := &powerControlTaskManager{}

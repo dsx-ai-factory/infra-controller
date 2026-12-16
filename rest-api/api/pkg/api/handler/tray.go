@@ -933,8 +933,9 @@ func (pcth UpdateTrayPowerStateHandler) Handle(c echo.Context) error {
 
 	// Parse and validate request body
 	apiRequest := model.APIUpdateTrayPowerStateRequest{}
-	if err := c.Bind(&apiRequest); err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data", nil)
+	bindErr := c.Bind(&apiRequest)
+	if bindErr != nil {
+		return firmwareRequestBindError(c, bindErr)
 	}
 	verr := apiRequest.Validate()
 	if verr != nil {
@@ -1029,8 +1030,9 @@ func (pctbh BatchUpdateTrayPowerStateHandler) Handle(c echo.Context) error {
 
 	// Bind and validate the JSON body
 	var request model.APIBatchUpdateTrayPowerStateRequest
-	if err := c.Bind(&request); err != nil {
-		return cutil.NewAPIErrorResponse(c, http.StatusBadRequest, "Failed to parse request data", nil)
+	bindErr := c.Bind(&request)
+	if bindErr != nil {
+		return firmwareRequestBindError(c, bindErr)
 	}
 	if verr := request.Validate(); verr != nil {
 		logger.Warn().Err(verr).Msg("error validating batch tray power control request")

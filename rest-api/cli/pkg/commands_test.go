@@ -461,6 +461,35 @@ func TestGeneratedCommandInfos(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{
+			name: "tray-only power credentials",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+				expected := map[string]bool{
+					"power-control-tray": true, "power-control-trays": true,
+					"power-control-rack": false, "power-control-racks": false,
+					"power-control-nvlink-domain": false, "power-control-nvlink-domains": false,
+				}
+				for _, info := range GeneratedCommandInfos(spec) {
+					want, ok := expected[info.OperationID]
+					if !ok {
+						continue
+					}
+					delete(expected, info.OperationID)
+					var names []string
+					for _, field := range info.BodyFormFields {
+						names = append(names, field.JSONName)
+					}
+					if want {
+						assert.Contains(t, names, "deviceCredentialOverrides", info.Name)
+					} else {
+						assert.NotContains(t, names, "deviceCredentialOverrides", info.Name)
+					}
+				}
+				require.Empty(t, expected)
+			},
+		},
+		{
 			name: "concise aliases",
 			run: func(t *testing.T) {
 				spec, err := ParseSpec(openapi.Spec)
@@ -1272,7 +1301,7 @@ func testNewApp_DpuExtensionServiceServiceVpcInterfaces(t *testing.T) {
 	}
 }
 
-func TestTrayCredentialObjectFlags(t *testing.T) {
+func testNewAppTrayCredentialObjectFlags(t *testing.T) {
 	app, err := NewApp(openapi.Spec)
 	require.NoError(t, err)
 	tray := app.Command("tray")
@@ -1293,7 +1322,7 @@ func TestTrayCredentialObjectFlags(t *testing.T) {
 	}
 }
 
-func TestTrayPowerCredentialDataFile(t *testing.T) {
+func testNewAppTrayPowerCredentialDataFile(t *testing.T) {
 	const body = `{"state":"Cycle","siteId":"60189e9c-7d12-438c-b9ca-6998d9c364b1","overrideReadinessCheck":true,"deviceCredentialOverrides":{"nvos":{"username":"operator","password":"example"}}}`
 	requestPath := filepath.Join(t.TempDir(), "power.json")
 	require.NoError(t, os.WriteFile(requestPath, []byte(body), 0600))
@@ -2490,6 +2519,8 @@ func TestNewApp(t *testing.T) {
 		{name: "preserves repeated query flags", run: testNewAppPreservesRepeatedQueryFlags},
 		{name: "preserves repeated filters across pages", run: testNewAppListAllPreservesRepeatedFilters},
 		{name: "power commands", run: testNewAppPowerCommands},
+		{name: "tray credential object flags", run: testNewAppTrayCredentialObjectFlags},
+		{name: "tray power credential data file", run: testNewAppTrayPowerCredentialDataFile},
 		{
 			name: "array enum values in help",
 			run:  testNewAppArrayEnumHelp,

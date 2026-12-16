@@ -283,6 +283,19 @@ func TestExecuteFirmwareControlActionDeviceCredentials(t *testing.T) {
 }
 
 func TestGenericComponentStepWorkflowPowerCredentialOverrides(t *testing.T) {
+	t.Run("scoped firmware action cannot inherit a power operation", func(t *testing.T) {
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestWorkflowEnvironment()
+		target := common.Target{Type: devicetypes.ComponentTypeNVSwitch, Identifiers: []string{"switch-1"}}
+		env.ExecuteWorkflow(genericComponentStepWorkflow, operationrules.SequenceStep{
+			ComponentType: target.Type, Timeout: time.Second,
+			MainOperation: operationrules.ActionConfig{Name: operationrules.ActionPowerControl, UseTargetFirmwareCredentials: true},
+		}, target, &operations.FirmwareControlTaskInfo{Operation: operations.FirmwareOperationUpgrade}, map[devicetypes.ComponentType]common.Target{target.Type: target})
+		require.ErrorContains(t, env.GetWorkflowError(), "PowerControl requires parameters.operation")
+		env.AssertActivityNumberOfCalls(t, activitypkg.NamePowerControl, 0)
+		env.AssertActivityNumberOfCalls(t, activitypkg.NamePowerControlWithCredentials, 0)
+	})
+
 	envelope := &secret.EncryptedData{Version: 1, KeyID: "test-key", Ciphertext: []byte("ciphertext-only")}
 	for _, tc := range []struct {
 		name            string
