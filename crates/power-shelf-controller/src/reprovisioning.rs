@@ -85,7 +85,7 @@ async fn rack_failed_abort_outcome(
     tracing::info!(
         power_shelf_id = %power_shelf_id,
         initiator = %request.initiator,
-        "Requesting rack or Domain maintenance failed; aborting power shelf ReProvisioning and returning to Ready",
+        "Requesting maintenance failed or no longer runs; aborting power shelf ReProvisioning and returning to Ready",
     );
 
     let mut txn = ctx

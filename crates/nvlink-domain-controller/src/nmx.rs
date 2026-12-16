@@ -13,10 +13,6 @@
 use carbide_rack::firmware_update::{
     RackSwitchFirmwareInventory, load_rack_switch_firmware_inventory,
 };
-use carbide_rack_controller::fabric_manager::{
-    observed_primary_switch, persist_fabric_manager_statuses, persist_primary_switch,
-    switch_endpoint_from_firmware_device, validate_switch_inventory_for_nmx_cluster,
-};
 use carbide_secrets::credentials::{CredentialKey, CredentialManager};
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
@@ -40,6 +36,10 @@ use state_controller::state_handler::{
     StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
 
+use crate::fabric_manager::{
+    observed_primary_switch, persist_fabric_manager_statuses, persist_primary_switch,
+    switch_endpoint_from_firmware_device, validate_switch_inventory_for_nmx_cluster,
+};
 use crate::firmware::{Outcome, error, generic, member_targets, rack_profile, transition};
 use crate::maintenance::domain_scope;
 use crate::{NvLinkDomainStateHandlerContext, NvLinkDomainStateHandlerServices};

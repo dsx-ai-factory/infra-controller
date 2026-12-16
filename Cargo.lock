@@ -3138,6 +3138,8 @@ dependencies = [
  "carbide-rack-controller",
  "carbide-secrets",
  "carbide-sqlx-testing",
+ "carbide-test-support",
+ "carbide-utils",
  "carbide-uuid",
  "chrono",
  "component-manager",

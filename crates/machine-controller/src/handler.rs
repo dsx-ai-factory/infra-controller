@@ -11935,7 +11935,7 @@ async fn rack_failed_abort_host_reprovision_outcome(
         initiator = %request.initiator,
         previous_state = ?state.managed_state,
         next_state = ?target_state,
-        "Requesting rack or Domain maintenance failed; aborting machine HostReprovision and returning to Ready",
+        "Requesting maintenance failed or no longer runs; aborting machine HostReprovision and returning to Ready",
     );
 
     let mut txn = ctx

@@ -299,42 +299,20 @@ async fn maintenance_jobs_round_trip_without_invalidating_the_iteration(pool: sq
 }
 
 #[crate::sqlx_test]
-async fn maintenance_initiator_failure_follows_its_domain_or_rack(pool: sqlx::PgPool) {
+async fn maintenance_initiator_failure_follows_its_domain(pool: sqlx::PgPool) {
     use model::nvlink_domain::nvlink_domain_maintenance_initiator;
-    use model::rack::{RackConfig, RackState};
 
     let domain = declaration(&pool).await;
-    let rack_id = RackId::new("rack-a");
     let mut txn = pool.txn_begin().await.unwrap();
     create(&mut txn, &domain).await.unwrap();
-    let rack = crate::rack::create(&mut txn, &rack_id, None, &RackConfig::default(), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        crate::rack::try_update_controller_state(
-            &mut txn,
-            &rack_id,
-            rack.controller_state.version,
-            rack.controller_state.version.increment(),
-            &RackState::Error {
-                cause: "rack failed".into(),
-                certificate_failure: None,
-                recovery_policy: Default::default(),
-            },
-        )
-        .await
-        .unwrap(),
-        ConditionalWrite::Applied(())
-    );
     txn.commit().await.unwrap();
     let failed = |initiator: String| {
         let pool = pool.clone();
-        let rack_id = rack_id.clone();
         async move {
             maintenance_initiator_failed(
                 &mut crate::db_read::PgPoolReader::from(pool),
                 &initiator,
-                Some(&rack_id),
+                Some(&RackId::new("rack-a")),
             )
             .await
             .unwrap()
@@ -342,7 +320,6 @@ async fn maintenance_initiator_failure_follows_its_domain_or_rack(pool: sqlx::Pg
     };
     let domain_initiator = nvlink_domain_maintenance_initiator(&domain.id);
 
-    // A Domain request follows its Domain, not the rack the device sits in.
     assert!(!failed(domain_initiator.clone()).await);
     let version = find_snapshot(&pool, &domain.id)
         .await
@@ -374,5 +351,36 @@ async fn maintenance_initiator_failure_follows_its_domain_or_rack(pool: sqlx::Pg
         )))
         .await
     );
-    assert!(failed(format!("rack-{rack_id}")).await);
+
+    // Neither can a rack outside Maintenance, since racks no longer run it.
+    let rack_id = RackId::new("rack-a");
+    let mut txn = pool.txn_begin().await.unwrap();
+    let rack = crate::rack::create(
+        &mut txn,
+        &rack_id,
+        None,
+        &model::rack::RackConfig::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    assert!(failed("rack-a".into()).await);
+    let mut txn = pool.txn_begin().await.unwrap();
+    assert_eq!(
+        crate::rack::try_update_controller_state(
+            &mut txn,
+            &rack_id,
+            rack.controller_state.version,
+            rack.controller_state.version.increment(),
+            &model::rack::RackState::Maintenance {
+                maintenance_state: model::rack::RackMaintenanceState::Completed,
+            },
+        )
+        .await
+        .unwrap(),
+        ConditionalWrite::Applied(())
+    );
+    txn.commit().await.unwrap();
+    assert!(!failed("rack-a".into()).await);
 }

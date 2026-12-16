@@ -31,10 +31,9 @@ use db::{
 };
 use model::expected_machine::ExpectedMachineData;
 use model::machine::ManagedHostState;
-use model::machine::machine_search_config::MachineSearchConfig;
 use model::rack::{
     ConfigureNmxClusterState, FirmwareUpgradeState, MaintenanceScope, Rack, RackConfig,
-    RackErrorRecoveryPolicy, RackMaintenanceState, RackState,
+    RackMaintenanceState, RackState, RackValidationState,
 };
 use rpc::forge::StateHistoryRecord;
 use rpc::forge::forge_server::Forge;
@@ -48,7 +47,6 @@ use tokio_util::sync::CancellationToken;
 use crate::env::{
     TestEnvOverrides, TestRackDbBuilder, create_test_env, create_test_env_with_overrides,
 };
-use crate::fixtures::rack::set_rack_controller_state;
 
 #[derive(Debug, Default, Clone)]
 struct TestRackStateHandler {
@@ -106,7 +104,28 @@ impl StateHandler for TestRackStateHandler {
                 RackMaintenanceState::ConfigureNmxCluster { .. } => RackState::Maintenance {
                     maintenance_state: RackMaintenanceState::Completed,
                 },
-                RackMaintenanceState::Completed => RackState::Ready,
+                RackMaintenanceState::Completed => RackState::Validating {
+                    validating_state: RackValidationState::Pending,
+                },
+                _ => return Ok(StateHandlerOutcome::do_nothing()),
+            },
+            RackState::Validating { validating_state } => match validating_state {
+                RackValidationState::Pending => RackState::Validating {
+                    validating_state: RackValidationState::InProgress {
+                        run_id: "test-run".to_string(),
+                    },
+                },
+                RackValidationState::InProgress { run_id } => RackState::Validating {
+                    validating_state: RackValidationState::Partial {
+                        run_id: run_id.clone(),
+                    },
+                },
+                RackValidationState::Partial { run_id } => RackState::Validating {
+                    validating_state: RackValidationState::Validated {
+                        run_id: run_id.clone(),
+                    },
+                },
+                RackValidationState::Validated { .. } => RackState::Ready,
                 _ => return Ok(StateHandlerOutcome::do_nothing()),
             },
             RackState::Deleting => {
@@ -259,35 +278,9 @@ async fn test_can_retrieve_rack_state_history_with_real_handler(
 
     //--------------------------------------------------------------------------
 
-    // Iteration 2: Discovering -> Maintenance(FirmwareUpgrade(Start)).
-    // Both machines are already Ready (created above).
+    // Iteration 2: Discovering -> Ready. Simple caps require no switches;
+    // ingestion, maintenance and validation run in the NVLink Domain.
     controller.run_single_iteration().await;
-
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(
-        matches!(
-            rack.controller_state.value,
-            RackState::Maintenance {
-                maintenance_state: RackMaintenanceState::FirmwareUpgrade { .. }
-            }
-        ),
-        "Expected rack to be in Maintenance(FirmwareUpgrade), got: {:?}",
-        rack.controller_state.value
-    );
-
-    //--------------------------------------------------------------------------
-
-    // Iterations 3-6: FirmwareUpgrade(Start) -> Ready.
-    //
-    // Simple rack has no switches, so the real handler takes a shortened path:
-    // FirmwareUpgrade(Start) skips (no firmware-object JSON configured)
-    // -> NVOSUpdate(Start) skips (no switches)
-    // -> ConfigureNmxCluster(Start) skips (no switches)
-    // -> Completed -> Ready. Skipped NVOS does not reset hosts.
-    controller.run_single_iteration().await; // FirmwareUpgrade(Start) -> NVOSUpdate(Start)
-    controller.run_single_iteration().await; // NVOSUpdate(Start) -> ConfigureNmxCluster(Start)
-    controller.run_single_iteration().await; // ConfigureNmxCluster(Start) -> Completed
-    controller.run_single_iteration().await; // Completed -> Ready
 
     let rack = get_db_rack(&env.pool, &rack_id).await;
     assert!(
@@ -312,78 +305,8 @@ async fn test_can_retrieve_rack_state_history_with_real_handler(
         .records;
 
     // States are serialized via serde with #[serde(tag = "state", rename_all = "snake_case")].
-    let expected = vec![
-        "{\"state\": \"discovering\"}",
-        "{\"state\": \"maintenance\", \"maintenance_state\": {\"FirmwareUpgrade\": {\"rack_firmware_upgrade\": \"Start\"}}}",
-        "{\"state\": \"maintenance\", \"maintenance_state\": {\"NVOSUpdate\": {\"nvos_update\": \"Start\"}}}",
-        "{\"state\": \"maintenance\", \"maintenance_state\": {\"ConfigureNmxCluster\": {\"configure_nmx_cluster\": \"Start\"}}}",
-        "{\"state\": \"maintenance\", \"maintenance_state\": \"Completed\"}",
-        "{\"state\": \"validating\", \"validating_state\": \"Pending\"}",
-        "{\"state\": \"validating\", \"validating_state\": {\"Validated\": {\"run_id\": \"test-run\"}}}",
-        "{\"state\": \"ready\"}",
-    ];
+    let expected = vec!["{\"state\": \"discovering\"}", "{\"state\": \"ready\"}"];
     assert!(validate_state_change_history(&records, &expected));
-
-    Ok(())
-}
-
-/// Verifies (via the full controller) that a rack in Error state stays in
-/// Error state.
-///
-/// Compare with `crate::handler::test_error_state_does_nothing`, which tests the
-/// same behaviour by calling the handler directly — without the controller
-/// ceremony.
-#[sqlx_test]
-async fn test_error_state_does_nothing_with_controller(
-    pool: sqlx::PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env(pool.clone()).await;
-
-    let rack_id = RackId::new(uuid::Uuid::new_v4().to_string());
-    let mut txn = pool.acquire().await?;
-    TestRackDbBuilder::new()
-        .with_rack_id(rack_id.clone())
-        .persist(&mut txn)
-        .await?;
-
-    set_rack_controller_state(
-        pool.acquire().await?.as_mut(),
-        &rack_id,
-        RackState::Error {
-            certificate_failure: None,
-            cause: "test error".to_string(),
-            recovery_policy: RackErrorRecoveryPolicy::MaintenanceRequestRequired,
-        },
-    )
-    .await?;
-
-    let rack_handler = Arc::new(RackStateHandler::default());
-    let handler_services = Arc::new(env.rack_state_handler_services());
-    let cancel_token = CancellationToken::new();
-    let mut controller = StateController::<RackStateControllerIO>::builder()
-        .iteration_config(IterationConfig {
-            iteration_time: Duration::from_millis(50),
-            processor_dispatch_interval: Duration::from_millis(10),
-            ..Default::default()
-        })
-        .database(
-            pool.clone(),
-            env.api.work_lock_manager_handle(),
-            env.api.instrumentation(),
-        )
-        .processor_id(uuid::Uuid::new_v4().to_string())
-        .services(handler_services)
-        .state_handler(rack_handler)
-        .build_for_manual_iterations(cancel_token.clone())
-        .unwrap();
-
-    controller.run_single_iteration().await;
-
-    let rack = get_db_rack(&env.pool, &rack_id).await;
-    assert!(
-        matches!(rack.controller_state.value, RackState::Error { .. }),
-        "Error state should not transition"
-    );
 
     Ok(())
 }

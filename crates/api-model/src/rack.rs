@@ -522,41 +522,31 @@ pub enum RackErrorRecoveryPolicy {
     #[default]
     ComponentsReady,
 
-    /// The rack remains in Error until an operator requests rack maintenance.
+    /// Retired: rack maintenance now runs on the NVLink Domain. A rack
+    /// persisted with this policy recovers as [`Self::ComponentsReady`].
     MaintenanceRequestRequired,
 }
 
 /// State of a Rack as tracked by the controller.
 ///
-/// The rack progresses through discovery and maintenance phases, then enters
-/// validation where partitions (groups of nodes) are validated by an external
-/// service (RVS).
+/// The rack controller only counts discovered devices, checks them against
+/// the rack profile, and raises alerts. Firmware, NVOS, power reset and NMX
+/// configuration run on the rack's NVLink Domain. Rack validation is retired.
 ///
 /// ## State Flow
 ///
 /// ```text
-/// Created -> Discovering -> Maintenance -> Validating -> Ready
-///                ^               |              |          |  |
-///                |               v              v          |  |
-///                |            Error <------  Error         |  |
-///                |                                         |  |
-///                +--- topology_changed --------------------+  |
-///                                                             |
-///           Maintenance <--- reprovision_requested -----------+
+/// Created -> Discovering -> Ready
+///                ^            |  ^
+///                |            |  |
+///                +-- topology_changed
+///                             v  |
+///                            Error
 /// ```
 ///
-/// ### Maintenance Sub-states
-///
-/// ```text
-/// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
-///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
-///
-/// Completed -> FirmwareUpgrade(WaitForComplete) -> Completed
-///   (supplemental compute firmware during automatic ingestion)
-/// ```
-///
-/// During automatic ingestion, Completed may re-enter FirmwareUpgrade for
-/// late compute hosts; supplemental completion returns directly to Completed.
+/// `Maintenance` and `Validating` are retired and stay only so persisted
+/// racks decode. A rack persisted in either state returns to Ready on its next
+/// controller iteration; Ready does not mean validation ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RackState {
@@ -570,23 +560,19 @@ pub enum RackState {
     /// Compute tray and power shelf counts and readiness do not gate this state.
     Discovering,
 
-    /// Rack is in the validation phase. The sub-state tracks progress from
-    /// waiting for RVS through partition-level pass/fail to a final verdict.
-    ///
-    /// The active RVS run ID is stored inside each non-`Pending` substate of
-    /// `rack_validation`. It is set on the `Pending -> InProgress` transition
-    /// when Carbide first observes an `rv.run-id` label on a rack machine.
+    /// Retired validation phase, kept so persisted racks decode. A rack in
+    /// this state moves to Ready without running validation.
     #[serde(alias = "validation")]
     Validating {
         #[serde(alias = "rack_validation")]
         validating_state: RackValidationState,
     },
 
-    /// Rack is fully validated and ready for production workloads.
+    /// Rack has its expected devices and no current failure.
     Ready,
 
-    /// Rack is undergoing maintenance (firmware upgrade, power sequencing, etc.).
-    /// Maintenance happens after discovery and before validation.
+    /// Retired maintenance phase, kept so persisted racks decode. Maintenance
+    /// runs on the rack's NVLink Domain; a rack in this state moves to Ready.
     Maintenance {
         #[serde(alias = "rack_maintenance")]
         maintenance_state: RackMaintenanceState,
@@ -612,17 +598,13 @@ pub enum RackState {
     Deleting,
 }
 
-/// Sub-states of rack maintenance.
-///
-/// The rack enters maintenance after discovery (all devices found, all machines
-/// ready) and exits into `Validation(Pending)` once maintenance is complete,
-/// at which point the validation flow takes over.
+/// Sub-states of maintenance, run by an NVLink Domain.
 ///
 /// ## Sub-state Flow
 ///
 /// ```text
 /// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
-///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
+///   -> ConfigureNmxCluster -> Completed -> Ready
 /// ```
 /// Ingestion resets compute hosts only after an actual NVOS update succeeds.
 /// On-demand maintenance resets only for an explicit PowerSequence activity,
@@ -1035,8 +1017,8 @@ pub struct RackConfig {
     #[serde(default)]
     pub ingestion_in_progress: bool,
 
-    /// When set, the Ready state handler will transition back to Maintenance
-    /// to re-provision the rack to a new version.
+    /// Retired: the rack controller no longer acts on this flag; reprovision
+    /// the rack through its NVLink Domain.
     #[serde(default)]
     pub reprovision_requested: bool,
 
@@ -1045,9 +1027,8 @@ pub struct RackConfig {
     #[serde(default)]
     pub topology_changed: bool,
 
-    /// On-demand maintenance request. When `Some`, the rack state handler
-    /// (in Ready or Error) transitions the rack to Maintenance. The scope
-    /// selects full-rack vs partial-rack and which activities to run.
+    /// Retired: on-demand maintenance requests go to the rack's NVLink Domain.
+    /// The rack controller clears a value left by a retired workflow.
     #[serde(default)]
     pub maintenance_requested: Option<MaintenanceScope>,
 

@@ -10,6 +10,7 @@ mod created;
 mod deleting;
 mod discovering;
 mod error_state;
+mod fabric_manager;
 mod firmware;
 mod handler;
 mod io;

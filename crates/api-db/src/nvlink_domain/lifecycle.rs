@@ -197,7 +197,8 @@ pub async fn find_snapshot(
 
 /// Whether the maintenance that posted a rack-firmware device request has
 /// failed, so the device must stop waiting for it: the posting Domain is in
-/// Error or no longer exists, or the posting rack is in Error.
+/// Error or no longer exists. Racks no longer run maintenance, so a request a
+/// rack posted before upgrade fails once that rack is outside Maintenance.
 pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
     db: &mut DB,
     initiator: &str,
@@ -223,9 +224,9 @@ pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
     .await?
     .pop()
     .is_some_and(|rack| {
-        matches!(
+        !matches!(
             rack.controller_state.value,
-            model::rack::RackState::Error { .. }
+            model::rack::RackState::Maintenance { .. }
         )
     }))
 }
