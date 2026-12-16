@@ -5597,15 +5597,35 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			},
 		},
 		{
-			name: "takes Instance Type from the Machine when Site reports none",
+			// REST creation by Machine ID stores no Instance Type, so it does not count against
+			// the Instance Type allocation.
+			name: "leaves Instance Type unset when Site reports none",
 			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
 				instanceType := util.TestBuildInstanceType(t, dbSession, f.ip, f.site, "test-instance-type")
 				f.machine.InstanceTypeID = &instanceType.ID
 				_, err := dbSession.DB.NewUpdate().Model(f.machine).Column("instance_type_id").WherePK().Exec(ctx)
 				require.NoError(t, err)
+			},
+			wantRecovered: true,
+		},
+		{
+			name: "keeps the Instance Type the Site reports",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				instanceType := util.TestBuildInstanceType(t, dbSession, f.ip, f.site, "test-instance-type")
+				f.machine.InstanceTypeID = &instanceType.ID
+				_, err := dbSession.DB.NewUpdate().Model(f.machine).Column("instance_type_id").WherePK().Exec(ctx)
+				require.NoError(t, err)
+				f.reported.InstanceTypeId = cutil.GetPtr(instanceType.ID.String())
 				f.wantInstanceTypeID = &instanceType.ID
 			},
 			wantRecovered: true,
+		},
+		{
+			// Core reports the old Interfaces until it promotes a staged update.
+			name: "defers Instance whose network configuration is unsynced",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				f.reported.Status.Network.ConfigsSynced = corev1.SyncState_PENDING
+			},
 		},
 		{
 			name: "skips Instance ID that exists on another Site",

@@ -2655,6 +2655,14 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 		logger.Warn().Msgf("unable to create Instance found on Site: %s", err)
 		return nil
 	}
+	// Core stages an Interface update and reports the old Interfaces until it promotes them.
+	// Inventory does not delete an active Interface the Site stops reporting, so recovering
+	// from that config would keep the replaced Interfaces. SYNCED is the zero value, so a
+	// missing status is unsynced too.
+	if networkStatus := controllerInstance.GetStatus().GetNetwork(); networkStatus == nil || networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED {
+		logger.Info().Msg("not recovering Instance yet because its network configuration is unsynced")
+		return nil
+	}
 	// Interface recovery matches each config by its key and skips a shared key, such as two
 	// device-less Interfaces selecting one VPC. Recovering the parent then would leave it
 	// without Interfaces the Site reports.
@@ -2835,11 +2843,8 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			return nil, nil
 		}
 
-		// REST sends the Instance Type to Site only when the request named one. An Instance
-		// created by Machine ID still stores its Machine's Instance Type, so recover it from there.
-		if instanceTypeID == nil {
-			instanceTypeID = machine.InstanceTypeID
-		}
+		// REST stores and sends an Instance Type only when the create request named one, and
+		// counts Instance Type allocations by it. An Instance created by Machine ID stays without one.
 		if instanceTypeID != nil {
 			instanceType, ierr := cdbm.NewInstanceTypeDAO(mi.dbSession).GetByID(ctx, tx, *instanceTypeID, nil)
 			if ierr != nil {
