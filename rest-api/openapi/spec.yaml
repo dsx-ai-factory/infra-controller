@@ -3416,7 +3416,7 @@ paths:
 
         The name and description of a Site fabric IP Block are preserved across Site updates. Renaming it does not prevent automatic deletion when its configured address range is removed.
 
-        A `TENANT_ADMIN` with effective Site access can update the name and description of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates preserve labels and detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
+        A `TENANT_ADMIN` with effective Site access can update the name, description and labels of its own private block at a Registered Site, including when tenant creation is disabled. Names require printable ASCII. Descriptions permit Unicode and newlines, exclude NUL, and allow up to 1024 UTF-8 bytes. Omitted or null JSON properties retain their values. An empty description clears it. A supplied `labels` object replaces all labels, and an empty object clears them. The request rejects unknown properties in the JSON object, including owner, Site, prefix, protocol version, routing type, and managed value. Updates detect conflicting changes. A Deleting block returns 409 after admission checks. If the result is uncertain, GET can show earlier metadata. Retry the desired PATCH to bring the values up to date.
 
         Allocated tenant blocks remain managed through Allocations. Unknown IDs, other tenants' blocks, and allocated blocks requested by a tenant return 404. Providers cannot update tenant-created blocks unless they also have the owning tenant's admin role.
       requestBody:
@@ -26836,7 +26836,6 @@ components:
           vpcId: 0b1c53a0-a27e-4714-98d7-0cd3bc579db2
           ipBlockId: 20d7dd4f-ae43-4245-a9d9-d093296009c4
           prefix: 10.217.98.0/25
-          labels: null
       description: Specify exactly one non-null allocation selector. Use `prefixLength` for automatic allocation or `prefix` to reserve an exact CIDR. The allocated prefix is immutable.
       properties:
         name:
@@ -26942,7 +26941,6 @@ components:
             environment: production
             owner: networking
         - name: renamed-vpc-traffic-net
-          labels: null
       description: Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable.
       properties:
         name:
@@ -36807,7 +36805,7 @@ components:
           oneOf:
             - $ref: '#/components/schemas/Labels'
             - type: 'null'
-          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Only a Provider or privileged Tenant can update Machine labels.
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. If labels are omitted or `null`, provide another non-null update field. Only a Provider or privileged Tenant can update Machine labels.
         onlineRepair:
           $ref: '#/components/schemas/MachineOnlineRepair'
           description: 'Request to enter/exit online repair'

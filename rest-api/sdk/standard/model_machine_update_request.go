@@ -30,7 +30,7 @@ type MachineUpdateRequest struct {
 	SetMaintenanceMode NullableBool `json:"setMaintenanceMode,omitempty"`
 	// Describes the reason for moving Machine into maintenance mode. Required when `setMaintenanceMode` is `true`. Omit or set to null when `setMaintenanceMode` is omitted, null, or `false`; a non-null message is rejected in those cases. Can be updated by Provider or privileged Tenant.
 	MaintenanceMessage NullableString `json:"maintenanceMessage,omitempty" validate:"regexp=[^ \\t\\n\\f\\r]"`
-	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Only a Provider or privileged Tenant can update Machine labels.
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. If labels are omitted or `null`, provide another non-null update field. Only a Provider or privileged Tenant can update Machine labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Request to enter/exit online repair
 	OnlineRepair *MachineOnlineRepair `json:"onlineRepair,omitempty"`
