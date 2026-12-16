@@ -11,11 +11,15 @@ They must be regenerated whenever:
 - `otelcol_builder_config_yaml.txt` changes (new component, version bump)
 - Any custom processor/receiver version (`version.go`) changes
 - `otelcol_version.txt` is bumped
-- Dependency pins in `update-ocb-modules.sh` change
+- Security or instrumentation version requests in `update-ocb-modules.sh` change
+
+When changing `otelcol_version.txt`, also update the `OTELCOL_VERSION` build
+argument default in `bluefield/containers/otelcol-contrib/Dockerfile` to the
+same version before regenerating.
 
 ## Prerequisites
 
-Use Go 1.27.5 when regenerating the module graph.
+Use a Go toolchain that satisfies the `go` directive in `ocb-generated/go.mod`.
 
 Install the OpenTelemetry Collector Builder (`ocb`) at the version in
 `otelcol_version.txt` (currently `0.155.0`):
@@ -39,16 +43,15 @@ From the repo root:
 bash bluefield/otel/update-ocb-modules.sh
 ```
 
-The script substitutes version placeholders into the config template and
-runs `ocb --skip-compilation`, which resolves the component dependencies.
-It then applies the Go and dependency pins declared in
-`update-ocb-modules.sh` with `go get`, runs `go mod tidy`, and copies
-`go.mod` and `go.sum` into `bluefield/otel/ocb-generated/`. Dependency
-resolution requires network access unless the required modules are cached.
-
-To update a pinned dependency, edit `update-ocb-modules.sh` and rerun the
-command above. OCB's initial resolution does not include these pins.
-Do not edit the generated manifests directly.
+The script substitutes version placeholders into the config template,
+runs `ocb --skip-compilation` (which executes `go mod tidy` with network
+access), selects the security and instrumentation versions listed in the
+script, and runs `go mod tidy` again. These exact version requests can raise
+or lower selected dependencies. If they change a Collector core or
+collector-contrib component version, the script stops before copying the
+manifests; reconcile the version requests with the OCB release and rerun it.
+Otherwise, it copies the resulting `go.mod` and `go.sum` into
+`bluefield/otel/ocb-generated/`.
 
 Verify the output before committing:
 

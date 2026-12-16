@@ -30,7 +30,7 @@ REST_IMAGES := nico-rest-api nico-rest-workflow nico-rest-site-manager \
 	nico-rest-site-agent nico-rest-db nico-rest-cert-manager nico-flow \
 	nico-psm nico-nsm nico-mcp
 
-TEST_PACKAGES ?= ./...
+IPAM_TEST_PACKAGES ?= ./...
 
 # PostgreSQL container configuration
 POSTGRES_CONTAINER_NAME := project-test
@@ -149,7 +149,7 @@ lint-go:
 
 test-ipam:
 	$(MAKE) ensure-postgres
-	cd ipam && go test ./... -count=1
+	cd ipam && go test $(IPAM_TEST_PACKAGES) -count=1
 
 test-site-manager:
 	cd site-manager && CGO_ENABLED=1 go test -race -p 1 ./... -count=1
@@ -214,6 +214,9 @@ flow-mock-server-stop:
 test-site-agent: core-mock-server-start flow-mock-server-start
 	cd site-agent/pkg/components && CGO_ENABLED=1 go test -race -p 1 ./... -count=1 ; \
 	ret=$$? ; cd ../../.. && $(MAKE) core-mock-server-stop flow-mock-server-stop ; exit $$ret
+
+# Optional package scope for the API, Flow and standard SDK test targets.
+TEST_PACKAGES ?= ./...
 
 test-api:
 	$(MAKE) ensure-postgres
