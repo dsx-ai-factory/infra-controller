@@ -7,13 +7,13 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderEntry, BootOrderStatus, CurrentBootOrder,
-    DriverOutcome, OpCx, PlatformError,
+    BootInterfaceSelector, BootOrder, BootOrderStatus, CurrentBootOrder, DriverOutcome, OpCx,
+    PlatformError,
 };
 use nv_redfish::core::Bmc;
 use nv_redfish::schema::computer_system::BootUpdate;
 
-use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order};
+use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order, resolved_boot_order};
 
 /// DMTF boot override on the live system resource.
 ///
@@ -39,12 +39,11 @@ impl<B: Bmc> BootOrder<B> for StandardBootOrder {
     /// that lists no boot options.
     async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
         let order = boot_order(cx.system().await?);
-        let options = match cx.boot_options().await {
-            Err(PlatformError::Unsupported) => Vec::new(),
-            options => options?,
-        };
         Ok(CurrentBootOrder {
-            entries: BootOrderEntry::resolve(&order, &options),
+            entries: resolved_boot_order(cx, &order, |error| {
+                matches!(error, PlatformError::Unsupported)
+            })
+            .await?,
             oem: Vec::new(),
         })
     }

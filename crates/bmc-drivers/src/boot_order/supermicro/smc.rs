@@ -17,6 +17,7 @@ use nv_redfish::schema::computer_system::{BootSource, BootSourceOverrideEnabled,
 use crate::boot_order::standard::StandardBootOrder;
 use crate::boot_order::support::{
     RedfishBootOrderExt as _, boot_order, display_name, is_first, persistent_device, reference,
+    resolved_boot_order,
 };
 
 /// Supermicro boot behavior.
@@ -242,12 +243,17 @@ impl<B: Bmc> BootOrder<B> for SmcBootOrder {
         })
     }
 
-    /// The standard boot order, where the model accepts it, and the fixed
-    /// boot order, where the model has one.
+    /// The standard boot order, its entries unresolved where the model
+    /// rejects the boot options read, and the fixed boot order, where the
+    /// model has one.
     async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
-        let mut current = match self.standard().current(cx).await {
-            Err(error) if standard_boot_order_rejected(&error) => CurrentBootOrder::default(),
-            current => current?,
+        let order = boot_order(cx.system().await?);
+        let mut current = CurrentBootOrder {
+            entries: resolved_boot_order(cx, &order, |error| {
+                matches!(error, PlatformError::Unsupported) || standard_boot_order_rejected(error)
+            })
+            .await?,
+            oem: Vec::new(),
         };
         match fixed_boot_order(cx).await {
             Ok(resource) => current.oem.push(OemBootOrder {
@@ -301,6 +307,7 @@ impl<B: Bmc> BootOrder<B> for SmcBootOrder {
 
 #[cfg(test)]
 mod tests {
+    use axum::http::{Method, StatusCode};
     use carbide_test_support::value_scenarios;
     use serde_json::json;
 
@@ -404,6 +411,39 @@ mod tests {
                 entries: entries(&["UEFI Network", "UEFI Hard Disk"]),
             }]
         );
+    }
+
+    /// A model that rejects the boot options read keeps its standard order,
+    /// each entry unresolved.
+    #[tokio::test]
+    async fn current_keeps_the_order_when_the_boot_options_read_is_rejected() {
+        const SYSTEM: &str = "/redfish/v1/Systems/1";
+        const OPTIONS: &str = "/redfish/v1/Systems/1/BootOptions";
+        let bmc = Fixture::new("Supermicro", "", "1", "1")
+            .document(
+                SYSTEM,
+                json!({"@odata.id": SYSTEM, "Id": "1", "Name": "System",
+                       "Boot": {"BootOrder": ["Boot0001"], "BootOptions": {"@odata.id": OPTIONS}}}),
+            )
+            .respond(
+                Method::GET,
+                OPTIONS,
+                StatusCode::BAD_REQUEST,
+                Some(json!({"error": {"code": "Base.1.4.PropertyUnknown", "message": "rejected"}})),
+            )
+            .build()
+            .await;
+        let cx = bmc.cx().await;
+
+        let current = SmcBootOrder.current(&cx).await.expect("boot order reads");
+
+        let entries: Vec<_> = current
+            .entries
+            .iter()
+            .map(|entry| (entry.reference.to_string(), entry.option.is_some()))
+            .collect();
+        assert_eq!(entries, [("Boot0001".to_string(), false)]);
+        assert!(current.oem.is_empty());
     }
 
     #[test]

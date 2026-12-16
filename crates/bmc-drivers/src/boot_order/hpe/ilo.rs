@@ -5,8 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BiosAttributePattern, BootInterfaceSelector, BootOrder, BootOrderEntry, BootOrderStatus,
-    CurrentBootOrder, DriverOutcome, FixedBiosSettings, HpeBootOrder, OpCx, PlatformError,
+    BiosAttributePattern, BootInterfaceSelector, BootOrder, BootOrderStatus, CurrentBootOrder,
+    DriverOutcome, FixedBiosSettings, HpeBootOrder, OpCx, PlatformError,
     hpe_http_boot_option_matches,
 };
 use mac_address::MacAddress;
@@ -19,7 +19,7 @@ use nv_redfish::schema::computer_system::{
 use serde_json::json;
 
 use crate::boot_order::standard::StandardBootOrder;
-use crate::boot_order::support::RedfishBootOrderExt as _;
+use crate::boot_order::support::{RedfishBootOrderExt as _, resolved_boot_order};
 use crate::resources::{RedfishResourcesExt as _, attribute_map};
 
 /// HPE iLO boot behavior.
@@ -86,9 +86,11 @@ impl<B: Bmc> BootOrder<B> for IloBootOrder {
         let order = HpeBootOrder::read(cx.service_root(), &cx.system().await?.raw().odata_id)
             .await
             .map_err(|error| cx.map_redfish_error(error))?;
-        let options = cx.boot_options().await?;
         Ok(CurrentBootOrder {
-            entries: BootOrderEntry::resolve(&order.entries.unwrap_or_default(), &options),
+            entries: resolved_boot_order(cx, &order.entries.unwrap_or_default(), |error| {
+                matches!(error, PlatformError::Unsupported)
+            })
+            .await?,
             oem: Vec::new(),
         })
     }

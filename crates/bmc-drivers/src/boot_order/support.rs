@@ -10,7 +10,8 @@
 //! the pieces they have in common.
 
 use bmc_platform::{
-    BootInterfaceSelector, DriverOutcome, OpCx, PlatformError, matches_http_ipv4_device_path,
+    BootInterfaceSelector, BootOrderEntry, DriverOutcome, OpCx, PlatformError,
+    matches_http_ipv4_device_path,
 };
 use mac_address::MacAddress;
 use nv_redfish::computer_system::{
@@ -59,6 +60,21 @@ pub(crate) fn boot_order<B: Bmc>(system: &ComputerSystem<B>) -> Vec<String> {
         .into_iter()
         .map(|reference| reference.inner().to_string())
         .collect()
+}
+
+/// `order` with each entry resolved to the boot option it names. Boot options
+/// that cannot be read, as `unreadable` judges the error, leave every entry
+/// unresolved rather than losing the order.
+pub(crate) async fn resolved_boot_order<B: Bmc>(
+    cx: &OpCx<'_, B>,
+    order: &[String],
+    unreadable: impl Fn(&PlatformError) -> bool,
+) -> Result<Vec<BootOrderEntry>, PlatformError> {
+    let options = match cx.boot_options().await {
+        Err(error) if unreadable(&error) => Vec::new(),
+        options => options?,
+    };
+    Ok(BootOrderEntry::resolve(order, &options))
 }
 
 /// The boot option reference a `BootOrder` entry names; some firmware reports
