@@ -309,7 +309,7 @@ async fn bind(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpList
 /// task in the middle of a poll finish that poll.
 async fn stop_task(task: JoinHandle<()>) {
     task.abort();
-    let _ = task.await;
+    task.await.ok();
 }
 
 /// How the /v1 server's work ends at shutdown, past its graceful drain.
@@ -823,10 +823,11 @@ mod tests {
             "the server ends once its connections close: {joined:?}"
         );
         assert!(shutdown.connections.is_cancelled());
-        let _ = tokio::time::timeout(Duration::from_secs(5), connection)
+        tokio::time::timeout(Duration::from_secs(5), connection)
             .await
             .expect("the client's connection ends")
-            .expect("join");
+            .expect("join")
+            .ok();
         drop((sender, reply));
     }
 

@@ -48,7 +48,7 @@ type VpcCreateRequest struct {
 	Vni NullableInt32 `json:"vni,omitempty"`
 	// ID of the default NVLink Logical Partition that GPUs for all Instances in the VPC will attach to
 	NvLinkLogicalPartitionId NullableString `json:"nvLinkLogicalPartitionId,omitempty"`
-	// String key-value pairs describing VPC labels. Up to 10 key-value pairs can be specified
+	// String key-value pairs describing VPC labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -533,9 +533,9 @@ func (o *VpcCreateRequest) UnsetNvLinkLogicalPartitionId() {
 	o.NvLinkLogicalPartitionId.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *VpcCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -607,7 +607,7 @@ func (o VpcCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.NvLinkLogicalPartitionId.IsSet() {
 		toSerialize["nvLinkLogicalPartitionId"] = o.NvLinkLogicalPartitionId.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

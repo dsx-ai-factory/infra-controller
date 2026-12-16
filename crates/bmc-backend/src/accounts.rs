@@ -239,7 +239,8 @@ impl BackendAccounts<'_> {
                     | RedfishVendor::LiteOnPowerShelf
                     | RedfishVendor::DeltaPowerShelf
                     | RedfishVendor::NvidiaGBx00
-                    | RedfishVendor::VeraRubin => {
+                    | RedfishVendor::VeraRubin
+                    | RedfishVendor::IngrasysVeraRubin => {
                         rf.change_password_by_id(account_username, password)
                             .await
                             .map_err(|err| platform_error(redact_passwords(err, &secrets)))?;

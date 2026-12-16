@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
 	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -35,6 +36,10 @@ func newExpectedInventoryBatchBase(dbSession *cdb.Session, scp *sc.ClientPool, _
 }
 
 func (b expectedInventoryBatchBase) resolveSite(ctx context.Context, logger zerolog.Logger, org string, dbUser *cdbm.User, siteID string, requireRegistered bool) (*cdbm.Site, *cutil.APIError) {
+	return b.resolveSiteForMutation(ctx, logger, org, dbUser, siteID, requireRegistered, false)
+}
+
+func (b expectedInventoryBatchBase) resolveSiteForMutation(ctx context.Context, logger zerolog.Logger, org string, dbUser *cdbm.User, siteID string, requireRegistered, requireProviderAdmin bool) (*cdbm.Site, *cutil.APIError) {
 	site, err := common.GetSiteFromIDString(ctx, nil, siteID, b.dbSession)
 	if err != nil {
 		if errors.Is(err, cdb.ErrDoesNotExist) {
@@ -44,7 +49,14 @@ func (b expectedInventoryBatchBase) resolveSite(ctx context.Context, logger zero
 		return nil, cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve Site due to DB error", nil)
 	}
 
-	infrastructureProvider, tenant, apiErr := common.IsProviderOrTenant(ctx, logger, b.dbSession, org, dbUser, false, &common.TenantPrivilegeScope{SiteID: &site.ID})
+	var infrastructureProvider *cdbm.InfrastructureProvider
+	var tenant *cdbm.Tenant
+	var apiErr *cutil.APIError
+	if requireProviderAdmin {
+		infrastructureProvider, apiErr = common.IsProvider(ctx, logger, b.dbSession, org, dbUser, false)
+	} else {
+		infrastructureProvider, tenant, apiErr = common.IsProviderOrTenant(ctx, logger, b.dbSession, org, dbUser, false, &common.TenantPrivilegeScope{SiteID: &site.ID})
+	}
 	if apiErr != nil {
 		return nil, apiErr
 	}
@@ -103,7 +115,16 @@ func acquireExpectedInventoryMutationLock(ctx context.Context, logger zerolog.Lo
 	return cutil.NewAPIError(http.StatusInternalServerError, "Failed to lock Expected Inventory for update", nil)
 }
 
+type expectedInventoryDeleteAllOverride struct {
+	method  string
+	request proto.Message
+}
+
 func (b expectedInventoryBatchBase) deleteAll(c echo.Context, resource, method string, deleteDB func(context.Context, *cdb.Tx, uuid.UUID) error) error {
+	return b.deleteAllWithOverride(c, resource, method, nil, deleteDB)
+}
+
+func (b expectedInventoryBatchBase) deleteAllWithOverride(c echo.Context, resource, method string, override *expectedInventoryDeleteAllOverride, deleteDB func(context.Context, *cdb.Tx, uuid.UUID) error) error {
 	org, dbUser, ctx, logger, span := common.SetupHandler(resource, "DeleteAll", c)
 	if span != nil {
 		defer span.End()
@@ -111,11 +132,23 @@ func (b expectedInventoryBatchBase) deleteAll(c echo.Context, resource, method s
 	if dbUser == nil {
 		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve current user", nil)
 	}
+	var request proto.Message = &emptypb.Empty{}
+	var allowDelete bool
+	if override != nil {
+		var apiErr *cutil.APIError
+		allowDelete, apiErr = bindExpectedMachineRemovalOverride(c)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
+		}
+		if allowDelete {
+			method, request = override.method, override.request
+		}
+	}
 	siteID, apiErr := validateDeleteAllSiteID(c)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
-	site, apiErr := b.resolveSite(ctx, logger, org, dbUser, siteID, false)
+	site, apiErr := b.resolveSiteForMutation(ctx, logger, org, dbUser, siteID, false, allowDelete)
 	if apiErr != nil {
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, apiErr.Data)
 	}
@@ -138,7 +171,7 @@ func (b expectedInventoryBatchBase) deleteAll(c echo.Context, resource, method s
 			logger.Error().Err(derr).Msg("error deleting Expected Inventory records from DB")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete Expected Inventory due to DB error", nil)
 		}
-		apiErr = common.ExecuteCoreGRPC(ctx, stc, method, &emptypb.Empty{}, nil, site.ID.String())
+		apiErr = common.ExecuteCoreGRPC(ctx, stc, method, request, nil, site.ID.String())
 		if apiErr != nil {
 			return apiErr
 		}

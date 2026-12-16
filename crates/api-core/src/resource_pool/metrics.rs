@@ -177,7 +177,7 @@ pub async fn poll_resource_pool_stats(
     database: sqlx::PgPool,
     instrumentation: &Instrumentation,
 ) -> eyre::Result<()> {
-    let monitor = ResourcePoolMonitor::new(database, &Default::default())?;
+    let monitor = ResourcePoolMonitor::new(database, Default::default());
     poll(instrumentation, &monitor, &Default::default(), &[]).await;
     Ok(())
 }

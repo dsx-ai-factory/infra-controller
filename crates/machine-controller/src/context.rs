@@ -29,7 +29,6 @@ use carbide_utils::redfish::BmcAccessInfo;
 use carbide_uuid::machine::{MachineId, MachineIdSubtypeTrait};
 use component_manager::component_manager::ComponentManager;
 use db::db_read::PgPoolReader;
-use libredfish::Redfish;
 use model::machine::Machine;
 use sqlx::PgPool;
 use state_controller::state_handler::{
@@ -111,17 +110,6 @@ pub struct MachineStateHandlerServices {
 }
 
 impl MachineStateHandlerServices {
-    pub async fn create_redfish_client_from_machine(
-        &self,
-        machine: &Machine<impl MachineIdSubtypeTrait>,
-    ) -> Result<Box<dyn Redfish>, StateHandlerError> {
-        let bmc_access_info = self.bmc_access_info_for_machine(machine).await?;
-        self.redfish_client_pool
-            .client_by_info(&bmc_access_info)
-            .await
-            .map_err(StateHandlerError::from)
-    }
-
     /// Connects to `machine`'s BMC at its current inventory address.
     pub(crate) async fn connect_bmc(
         &self,

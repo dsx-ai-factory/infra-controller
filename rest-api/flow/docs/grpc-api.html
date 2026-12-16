@@ -987,6 +987,10 @@
                 </li>
 
                 <li>
+                  <a href="#v1.PreviewTaskResponse"><span class="badge">M</span>PreviewTaskResponse</a>
+                </li>
+
+                <li>
                   <a href="#v1.PurgeComponentRequest"><span class="badge">M</span>PurgeComponentRequest</a>
                 </li>
 
@@ -1198,6 +1202,14 @@
                   <a href="#v1.VersionRequest"><span class="badge">M</span>VersionRequest</a>
                 </li>
 
+                <li>
+                  <a href="#v1.WouldBeTask"><span class="badge">M</span>WouldBeTask</a>
+                </li>
+
+                <li>
+                  <a href="#v1.WouldBeTaskComponent"><span class="badge">M</span>WouldBeTaskComponent</a>
+                </li>
+
 
                 <li>
                   <a href="#v1.BMCType"><span class="badge">E</span>BMCType</a>
@@ -1329,6 +1341,10 @@
 
                 <li>
                   <a href="#v1.ScheduleSpecType"><span class="badge">E</span>ScheduleSpecType</a>
+                </li>
+
+                <li>
+                  <a href="#v1.TaskAdmission"><span class="badge">E</span>TaskAdmission</a>
                 </li>
 
                 <li>
@@ -3733,7 +3749,7 @@ this operation. </p></td>
 
 
         <h3 id="v1.FirmwareActionDetails">FirmwareActionDetails</h3>
-        <p>Core stored and backend work, preserving their separate availability.</p><p>Nested Core targets/results are forwarded unchanged; consumers must treat</p><p>their absence as unsupported evidence, not completed or empty work.</p>
+        <p>Core stored and backend work, preserving their separate availability.</p><p>Nested Core targets/results retain their recorded metadata, except unsafe or</p><p>malformed action object IDs are withheld for display. Their target kind and</p><p>other metadata remain available. Missing nested evidence is unsupported,</p><p>not completed or empty work.</p>
 
 
           <table class="field-table">
@@ -8589,6 +8605,30 @@ DeadlineExceeded or ReadFailed means the metadata could not be read. </p></td>
 
 
 
+        <h3 id="v1.PreviewTaskResponse">PreviewTaskResponse</h3>
+        <p>PreviewTaskResponse describes what a real submission of the same request</p><p>would do. Nothing is persisted, locked, or dispatched.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>would_be_tasks</td>
+                  <td><a href="#v1.WouldBeTask">WouldBeTask</a></td>
+                  <td>repeated</td>
+                  <td><p>One entry per rack, ordered by rack ID. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
         <h3 id="v1.PurgeComponentRequest">PurgeComponentRequest</h3>
         <p>PurgeComponent - permanently remove a soft-deleted component</p>
 
@@ -10963,6 +11003,120 @@ Expected by Flow but not found in the component manager service </p></td>
 
 
 
+        <h3 id="v1.WouldBeTask">WouldBeTask</h3>
+        <p>WouldBeTask describes the task a real submission would create for one rack.</p><p>It is a point-in-time snapshot: a later real submission can still be</p><p>rejected or queued if rack state changes in between. Checks that run at</p><p>execution time, such as component readiness, are not evaluated.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>rack_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>rack_name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>components</td>
+                  <td><a href="#v1.WouldBeTaskComponent">WouldBeTaskComponent</a></td>
+                  <td>repeated</td>
+                  <td><p>Components the operation rule would operate on. </p></td>
+                </tr>
+
+                <tr>
+                  <td>skipped_components</td>
+                  <td><a href="#v1.WouldBeTaskComponent">WouldBeTaskComponent</a></td>
+                  <td>repeated</td>
+                  <td><p>Components selected by the request but not operated on: excluded
+before execution (EXECUTION_MODE_BEST_EFFORT), or of a type the
+operation rule has no step for. </p></td>
+                </tr>
+
+                <tr>
+                  <td>rule_id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td>optional</td>
+                  <td><p>The operation rule that would be applied. rule_id is unset when the
+built-in default rule applies. </p></td>
+                </tr>
+
+                <tr>
+                  <td>rule_name</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>admission</td>
+                  <td><a href="#v1.TaskAdmission">TaskAdmission</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>admission_reason</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Human-readable explanation when admission is REJECT or QUEUE. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.WouldBeTaskComponent">WouldBeTaskComponent</h3>
+        <p>WouldBeTaskComponent identifies a component a would-be task targets or skips.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>type</td>
+                  <td><a href="#v1.ComponentType">ComponentType</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>id</td>
+                  <td><a href="#v1.UUID">UUID</a></td>
+                  <td></td>
+                  <td><p> </p></td>
+                </tr>
+
+                <tr>
+                  <td>reason</td>
+                  <td><a href="#string">string</a></td>
+                  <td></td>
+                  <td><p>Why the component is excluded. Set only on skipped components. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
 
 
         <h3 id="v1.BMCType">BMCType</h3>
@@ -12327,6 +12481,44 @@ Known disagreement takes precedence and reports Mixed instead.</p></td>
           </tbody>
         </table>
 
+        <h3 id="v1.TaskAdmission">TaskAdmission</h3>
+        <p>TaskAdmission is the conflict outcome a task would have if it were submitted.</p>
+        <table class="enum-table">
+          <thead>
+            <tr><td>Name</td><td>Number</td><td>Description</td></tr>
+          </thead>
+          <tbody>
+
+              <tr>
+                <td>TASK_ADMISSION_UNSPECIFIED</td>
+                <td>0</td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>TASK_ADMISSION_RUN</td>
+                <td>1</td>
+                <td><p>No conflicting active task, so admission would neither queue nor reject.</p></td>
+              </tr>
+
+              <tr>
+                <td>TASK_ADMISSION_QUEUE</td>
+                <td>2</td>
+                <td><p>A conflicting task is active and the request chose CONFLICT_STRATEGY_QUEUE;
+the task would wait until the rack is available.</p></td>
+              </tr>
+
+              <tr>
+                <td>TASK_ADMISSION_REJECT</td>
+                <td>3</td>
+                <td><p>The task would not be admitted (conflicting task with
+CONFLICT_STRATEGY_REJECT, or the rack&#39;s waiting queue is full).
+A real submission of the same request fails as a whole.</p></td>
+              </tr>
+
+          </tbody>
+        </table>
+
         <h3 id="v1.TaskExecutorType">TaskExecutorType</h3>
         <p></p>
         <table class="enum-table">
@@ -12670,6 +12862,36 @@ becomes available, or can be cancelled explicitly via CancelTask.</p></td>
                 <td>ACPowerCycleRack</td>
                 <td><a href="#v1.ACPowerCycleRackRequest">ACPowerCycleRackRequest</a></td>
                 <td><a href="#v1.SubmitTaskResponse">SubmitTaskResponse</a></td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewPowerOnRack</td>
+                <td><a href="#v1.PowerOnRackRequest">PowerOnRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
+                <td><p>Preview RPCs take the same request as their submit counterpart and report
+the tasks a real submission would create, without creating, locking, or
+dispatching anything.</p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewPowerOffRack</td>
+                <td><a href="#v1.PowerOffRackRequest">PowerOffRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewPowerResetRack</td>
+                <td><a href="#v1.PowerResetRackRequest">PowerResetRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewACPowerCycleRack</td>
+                <td><a href="#v1.ACPowerCycleRackRequest">ACPowerCycleRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
                 <td><p></p></td>
               </tr>
 

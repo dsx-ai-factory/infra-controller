@@ -1156,7 +1156,7 @@ fn build_bmc_url(
         ),
     };
     let mut url = Url::parse(&format!("https://{host}"))?;
-    let _ = url.set_port(Some(port));
+    url.set_port(Some(port)).ok();
     Ok(url)
 }
 
@@ -1658,7 +1658,9 @@ mod tests {
     async fn serve_tls(
         app: axum::Router,
     ) -> (SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>) {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
         let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
             .expect("test cert self-signs");
         let tls = axum_server::tls_rustls::RustlsConfig::from_pem(

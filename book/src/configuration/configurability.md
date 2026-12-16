@@ -1597,7 +1597,7 @@ These are intentional compatibility surfaces, not bugs.
 | **DSX** | Datacenter Sensor eXchange. MQTT-based event bus for BMS metadata and managed-host state. Configured via `[dsx_exchange_event_bus]`. |
 | **ESO** | External Secrets Operator. Syncs secrets from Vault into Kubernetes Secrets. |
 | **FMDS** | Fleet Management Data Service. Tenant-facing API surfaced by `nico-api` (site identity is exposed here via `sitename`). |
-| **FNN** | Forge Native Networking / L3 VPC overlay. Tenant VPC networking over VXLAN. Configured through `[fnn]`. |
+| **FNN** | L3 VPC overlay for tenant networking over VXLAN. Configured through `[fnn]`. |
 | **FRR** | Free Range Routing. Linux routing daemon used inside DPUs for BGP. ASN configured via the top-level `asn` field. |
 | **HGX** | NVIDIA HGX baseboard (H100/H200/GB200 GPU systems). Has its own BMC reachable via `nico-bmc-proxy`. |
 | **IPMI** | Intelligent Platform Management Interface. Legacy OOB management protocol; `dpu_ipmi_tool_impl` selects prod vs fake implementations. |

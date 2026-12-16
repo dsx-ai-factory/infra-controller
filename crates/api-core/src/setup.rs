@@ -478,8 +478,8 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     let mut resource_pool_monitor = crate::resource_pool::ResourcePoolMonitor::new(
         db_pool.clone(),
-        &carbide_config.resource_pool_backends,
-    )?;
+        crate::resource_pool::configured_providers(&carbide_config.resource_pool_backends)?,
+    );
     let registry = resource_pool_monitor
         .resolve_registry(
             pool_definition_source,
@@ -2906,8 +2906,13 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
-        Some(manager) => preingestion_manager
-            .with_component_manager(Arc::new(manager.clone()), credential_manager.clone()),
+        Some(manager) => preingestion_manager.with_component_manager(
+            Arc::new(manager.clone()),
+            credential_manager.clone(),
+            carbide_config
+                .switch_state_controller
+                .effective_switch_mtls_services_as_i32(),
+        ),
         None => preingestion_manager,
     };
 

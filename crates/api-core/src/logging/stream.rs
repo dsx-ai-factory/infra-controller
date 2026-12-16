@@ -176,7 +176,7 @@ impl LogStream {
         }
         // `send` errors when there are no subscribers, so we just
         // ignore the error.
-        let _ = self.tx.send(line);
+        self.tx.send(line).ok();
     }
 }
 

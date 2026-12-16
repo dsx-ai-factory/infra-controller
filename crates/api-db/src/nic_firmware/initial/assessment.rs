@@ -489,7 +489,7 @@ fn card_evidence(
 
 /// A MAC-only NIC can have historical GUIDs. Once its current selector has
 /// its own verified image, other cards' saved images and writes stay with them.
-fn applicable_approvals<'a>(
+pub(super) fn applicable_approvals<'a>(
     baseline: &'a NicFirmwareBaseline,
     device: &'a MlxDeviceInfo,
     selector: &'a NicFirmwareCardSelector,
@@ -507,7 +507,7 @@ fn applicable_approvals<'a>(
 /// which writer last changed a card after its verification.
 /// On first discovery, matching installed and running versions suffice when
 /// Core has no saved image or possible write for the card.
-fn firmware_is_current(
+pub(super) fn firmware_is_current(
     card: &SelectedCard,
     device: &MlxDeviceInfo,
     baseline: &NicFirmwareBaseline,

@@ -62,3 +62,4 @@ tower = { workspace = true, features = ["util"] }
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 todo = "deny"
+let_underscore_must_use = "deny"

@@ -121,6 +121,7 @@ type NVLinkInterfaceClearInput struct {
 type NVLinkInterfaceFilterInput struct {
 	NVLinkInterfaceIDs        []uuid.UUID
 	InstanceIDs               []uuid.UUID
+	TenantIDs                 []uuid.UUID
 	SiteIDs                   []uuid.UUID
 	NVLinkLogicalPartitionIDs []uuid.UUID
 	NVLinkDomainIDs           []uuid.UUID
@@ -228,6 +229,11 @@ func (nvlisd NVLinkInterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filte
 	}
 	if filter.InstanceIDs != nil {
 		query = query.Where("nvli.instance_id IN (?)", bun.In(filter.InstanceIDs))
+	}
+	if filter.TenantIDs != nil {
+		query = query.
+			Join("JOIN instance AS fi ON fi.id = nvli.instance_id AND fi.deleted IS NULL").
+			Where("fi.tenant_id IN (?)", bun.In(filter.TenantIDs))
 	}
 	if filter.SiteIDs != nil {
 		query = query.Where("nvli.site_id IN (?)", bun.In(filter.SiteIDs))

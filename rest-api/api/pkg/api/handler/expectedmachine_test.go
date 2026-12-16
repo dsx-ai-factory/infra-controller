@@ -2619,6 +2619,7 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 		id             string
 		setupContext   func(c echo.Context)
 		expectedStatus int
+		run            func(*testing.T)
 	}{
 		{
 			name: "successful delete",
@@ -2640,12 +2641,22 @@ func TestDeleteExpectedMachineHandler_Handle(t *testing.T) {
 			},
 			expectedStatus: http.StatusForbidden,
 		},
+		{
+			name: "actual inventory guard and override",
+			run: func(t *testing.T) {
+				testExpectedMachineRemovalOptions(t, "single delete", http.StatusNoContent)
+			},
+		},
 	}
 
 	_ = infraProv // Ensure infraProv is used to avoid compiler warning
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			if tt.run != nil {
+				tt.run(t)
+				return
+			}
 			url := "/v2/org/" + org + "/nico/expected-machine/" + tt.id
 			req := httptest.NewRequest(http.MethodDelete, url, nil)
 			req = req.WithContext(context.Background())
@@ -4187,9 +4198,9 @@ func testUpdateExpectedMachinesRequest(t *testing.T) {
 		requestBody string
 	}{
 		{
-			name: "rejects differing ordinary field sets before database access",
+			name: "rejects mixed null and empty labels before database access",
 			requestBody: `[
-				{"id":"00000000-0000-0000-0000-000000000001","fallbackDPUSerialNumbers":[]},
+				{"id":"00000000-0000-0000-0000-000000000001","labels":null},
 				{"id":"00000000-0000-0000-0000-000000000002","labels":{}}
 			]`,
 		},

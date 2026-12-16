@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use carbide_resource_pool::grpc::GrpcResourcePoolError;
+use carbide_resource_pool::provider::ResourcePoolProvider;
 use carbide_resource_pool::value::ResourcePoolEligibility;
 use carbide_resource_pool::{PoolDefinitionSource, registration};
 use carbide_resource_pool_api::v1;
@@ -31,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 use tonic::{Code, Request};
 use uuid::Uuid;
 
-use crate::resource_pool::{ResourcePoolMonitor, ib_fabric_pool_definitions};
+use crate::resource_pool::{ResourcePoolMonitor, configured_providers, ib_fabric_pool_definitions};
 use crate::test_support::builder::TestApiBuilder;
 use crate::tests::common::resource_pool::{
     REMOTE_POOL, RemotePool, RemotePoolFixture, SECOND_REMOTE_POOL,
@@ -311,8 +312,8 @@ async fn registration_restart_keeps_seed_and_pending_request(database: PgPool) -
         .store(false, Ordering::SeqCst);
     let mut monitor = ResourcePoolMonitor::new(
         fixture.env.pool.clone(),
-        &fixture.env.config.resource_pool_backends,
-    )?;
+        configured_providers(&fixture.env.config.resource_pool_backends)?,
+    );
     let mut txn = fixture.env.pool.txn_begin().await?;
     let registry = monitor
         .resolve_registry(
@@ -381,8 +382,8 @@ async fn registration_rejects_missing_or_empty_saved_seed(database: PgPool) -> e
     fixture.selections.remove(SECOND_REMOTE_POOL);
     let mut monitor = ResourcePoolMonitor::new(
         fixture.env.pool.clone(),
-        &fixture.env.config.resource_pool_backends,
-    )?;
+        configured_providers(&fixture.env.config.resource_pool_backends)?,
+    );
     // Save only the binding, as a partially restored database could contain.
     let mut txn = fixture.env.pool.txn_begin().await?;
     let registry = monitor
@@ -557,6 +558,7 @@ async fn registration_retains_removed_pool_until_its_connection_is_missing(
 
 /// A later pool's rejected definition must not undo earlier registrations.
 /// Restart resumes the rejected request exactly, even if its configured seed changes.
+/// A supplied in-process provider uses the same registration and inspection path.
 #[crate::sqlx_test]
 async fn registration_retries_only_the_rejected_pool_after_partial_startup(
     database: PgPool,
@@ -616,8 +618,27 @@ async fn registration_retries_only_the_rejected_pool_after_partial_startup(
 
     // The provider rejected the request before accepting it. Retry must use
     // those saved bytes, while the already accepted pool needs no new Define.
+    let monitor = ResourcePoolMonitor::new(
+        fixture.env.pool.clone(),
+        HashMap::from([(
+            "fabric".into(),
+            ResourcePoolProvider::in_process(
+                fixture.selections[REMOTE_POOL].backend_kind,
+                fixture.provider.clone(),
+            )?,
+        )]),
+    );
+    // Inspection must reuse the resolved in-process client without a configured
+    // gRPC connection to fall back to when the API is rebuilt.
+    let mut config = fixture.env.config.as_ref().clone();
+    config.resource_pool_backends.clear();
+    fixture.env.config = Arc::new(config);
     fixture
-        .initialize(PoolDefinitionSource::SeedConfiguration)
+        .initialize_with_monitor(
+            monitor,
+            PoolDefinitionSource::SeedConfiguration,
+            &HashMap::new(),
+        )
         .await?;
     assert_eq!(fixture.provider.defines.load(Ordering::SeqCst), 3);
     assert_eq!(pool_database_snapshot(&fixture.env.pool).await?, before);
@@ -632,6 +653,13 @@ async fn registration_retries_only_the_rejected_pool_after_partial_startup(
         v1::DefineRequest::decode(rejected.request.as_slice())?
     );
     assert_eq!(requests[2], requests[1]);
+    let inspected = fixture
+        .env
+        .api
+        .admin_inspect_resource_pools(Request::new(forge::InspectResourcePoolsRequest {}))
+        .await?
+        .into_inner()
+        .pools;
     for (binding, mut original) in saved {
         original.accepted = true;
         assert_eq!(
@@ -639,14 +667,16 @@ async fn registration_retries_only_the_rejected_pool_after_partial_startup(
             Some(original.clone())
         );
         let request = v1::DefineRequest::decode(original.request.as_slice())?;
-        fixture
-            .provider
-            .local
-            .stats(Request::new(v1::StatsRequest {
-                pool: request.pool,
-                eligibility_revision: request.eligibility_revision,
-            }))
-            .await?;
+        let pool = inspected
+            .iter()
+            .find(|pool| pool.name == binding.pool_name)
+            .expect("registered pool in public inspection");
+        assert_eq!(pool.backend_kind(), forge::ResourcePoolBackendKind::Grpc);
+        assert_eq!(pool.binding_id, Some(binding.binding_id.to_string()));
+        assert_eq!(pool.accepted_revision, Some(request.eligibility_revision));
+        assert_eq!(pool.stats_status(), forge::ResourcePoolStatsStatus::Known);
+        let stats = pool.stats.as_ref().expect("registered provider statistics");
+        assert_eq!((stats.used, stats.free), (0, 2));
     }
     fixture.stop().await
 }
@@ -662,8 +692,8 @@ async fn registration_cancellation_preserves_provider_acceptance(
     fixture.definitions.remove(SECOND_REMOTE_POOL);
     let mut monitor = ResourcePoolMonitor::new(
         fixture.env.pool.clone(),
-        &fixture.env.config.resource_pool_backends,
-    )?;
+        configured_providers(&fixture.env.config.resource_pool_backends)?,
+    );
     let mut txn = fixture.env.pool.txn_begin().await?;
     let registry = monitor
         .resolve_registry(

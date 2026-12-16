@@ -32,8 +32,9 @@ use sqlx::PgPool;
 
 use crate::endpoint_lock::{EndpointExplorationGuard, EndpointExplorationLocks};
 use crate::{
-    Endpoint, EndpointExplorer, SiteWideBmcPassword, attester_inventory,
-    enrich_endpoint_exploration_report, get_machine_state_by_bmc_ip,
+    Endpoint, EndpointCredentials, EndpointExplorer, PlannedBmcRootCredentials,
+    SiteWideBmcPassword, attester_inventory, enrich_endpoint_exploration_report,
+    get_machine_state_by_bmc_ip,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -147,6 +148,7 @@ impl EndpointExplorationService {
         &self,
         endpoint: Endpoint<'a>,
         concurrency_limiter: &tokio::sync::Semaphore,
+        planned_root: &PlannedBmcRootCredentials,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> Option<EndpointExplorationTaskResult<'a>> {
         let start = Instant::now();
@@ -173,7 +175,12 @@ impl EndpointExplorationService {
                     .last_explored
                     .and_then(ExploredEndpoint::boot_interface_target)
                     .map(Into::into),
-                Box::new(|| Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))),
+                EndpointCredentials {
+                    planned_root: Some(planned_root),
+                    load_sitewide: Box::new(|| {
+                        Box::pin(std::future::ready(Ok(sitewide_bmc_password.clone())))
+                    }),
+                },
             )
             .await
         else {
@@ -244,7 +251,7 @@ impl EndpointExplorationService {
         expected: Option<&ExpectedEntity>,
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<BootInterfaceTarget>,
-        load_sitewide_bmc_password: crate::SiteWideBmcPasswordLoader<'_>,
+        credentials: EndpointCredentials<'_>,
     ) -> Option<EndpointProbeResult> {
         let guard = self.locks.try_claim(address.ip())?;
 
@@ -257,7 +264,7 @@ impl EndpointExplorationService {
                 expected,
                 last_exploration_error,
                 boot_interface.as_ref(),
-                load_sitewide_bmc_password,
+                credentials,
             )
             .await;
         let redfish_explore_duration = redfish_explore_started_at.elapsed();
@@ -379,7 +386,12 @@ impl EndpointExplorationService {
                     expected.as_ref(),
                     existing_report.last_exploration_error.as_ref(),
                     boot_interface,
-                    Box::new(|| service.endpoint_explorer.load_sitewide_bmc_password()),
+                    EndpointCredentials {
+                        planned_root: None,
+                        load_sitewide: Box::new(|| {
+                            service.endpoint_explorer.load_sitewide_bmc_password()
+                        }),
+                    },
                 )
                 .await
                 .ok_or(EndpointExplorationServiceError::AlreadyInProgress(bmc_ip))?;

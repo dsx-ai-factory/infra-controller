@@ -19,13 +19,15 @@ use std::net::SocketAddr;
 
 use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
+use carbide_secrets::credentials::Credentials;
+use mac_address::MacAddress;
 use model::expected_entity::ExpectedEntity;
 use model::machine::MachineInterfaceSnapshot;
 use model::site_explorer::{
     BlueFieldOperatingMode, EndpointExplorationError, EndpointExplorationReport, LockdownStatus,
 };
 
-use super::{SiteWideBmcPassword, SiteWideBmcPasswordLoader};
+use super::{EndpointCredentials, SiteWideBmcPassword};
 
 /// This trait defines how the `SiteExplorer` will query information about endpoints
 #[async_trait::async_trait]
@@ -34,6 +36,12 @@ pub trait EndpointExplorer: Send + Sync + 'static {
     async fn load_sitewide_bmc_password(
         &self,
     ) -> Result<SiteWideBmcPassword, EndpointExplorationError>;
+
+    /// Loads a BMC's existing per-device root credential for a periodic plan.
+    async fn load_bmc_root_credentials(
+        &self,
+        mac_address: MacAddress,
+    ) -> Result<Credentials, EndpointExplorationError>;
 
     /// Query an endpoint for information
     ///
@@ -50,7 +58,7 @@ pub trait EndpointExplorer: Send + Sync + 'static {
         expected: Option<&ExpectedEntity>,
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
-        load_sitewide_bmc_password: SiteWideBmcPasswordLoader<'_>,
+        credentials: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError>;
 }
 

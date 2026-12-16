@@ -32,7 +32,7 @@ type SpectrumXPartitionCreateRequest struct {
 	SiteId string `json:"siteId"`
 	// Requested VXLAN Network Identifier. Omit it to let the Site allocate one from its pool. A requested value that is already allocated or outside that pool is rejected by the Site
 	Vni NullableInt32 `json:"vni,omitempty"`
-	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+	// String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -191,9 +191,9 @@ func (o *SpectrumXPartitionCreateRequest) UnsetVni() {
 	o.Vni.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *SpectrumXPartitionCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -241,7 +241,7 @@ func (o SpectrumXPartitionCreateRequest) ToMap() (map[string]interface{}, error)
 	if o.Vni.IsSet() {
 		toSerialize["vni"] = o.Vni.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

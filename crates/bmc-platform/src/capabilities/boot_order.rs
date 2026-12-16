@@ -15,13 +15,15 @@
  * limitations under the License.
  */
 
+use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use mac_address::MacAddress;
 use nv_redfish::ServiceRoot;
-use nv_redfish::computer_system::BootOption;
+use nv_redfish::computer_system::{BootOption, BootOptionReference};
 use nv_redfish::core::{Bmc, EntityTypeRef as _, ODataETag, ODataId};
+use nv_redfish::schema::boot_option::BootOption as BootOptionSchema;
 use nv_redfish::schema::computer_system::{BootUpdate, ComputerSystem as ComputerSystemSchema};
 use serde::{Deserialize, Serialize};
 
@@ -117,16 +119,25 @@ pub fn gbx00_ordered_boot_options<'a, B: Bmc>(
     order
         .iter()
         .map(|entry| {
-            let reference = entry.split_once(": ").map_or(entry.as_str(), |(id, _)| id);
-            options
-                .iter()
-                .find(|option| option.raw().boot_option_reference.as_deref() == Some(reference))
-                .or_else(|| options.iter().find(|option| option.raw().id == reference))
-                .ok_or_else(|| PlatformError::NotReady {
-                    message: format!("BootOrder lists {entry}, which is not a boot option yet"),
-                })
+            named_option(entry, options).ok_or_else(|| PlatformError::NotReady {
+                message: format!("BootOrder lists {entry}, which is not a boot option yet"),
+            })
         })
         .collect()
+}
+
+/// The boot option a `BootOrder` entry names: by `BootOptionReference` first,
+/// so a colliding resource id cannot win, then by resource id, ignoring a
+/// `: description` suffix some firmware appends.
+fn named_option<'a, B: Bmc>(
+    entry: &str,
+    options: &'a [BootOption<B>],
+) -> Option<&'a BootOption<B>> {
+    let reference = entry.split_once(": ").map_or(entry, |(id, _)| id);
+    options
+        .iter()
+        .find(|option| option.raw().boot_option_reference.as_deref() == Some(reference))
+        .or_else(|| options.iter().find(|option| option.raw().id == reference))
 }
 
 /// Whether `path` describes a UEFI HTTP IPv4 boot option targeting `mac`.
@@ -259,6 +270,84 @@ impl BootOrderStatus {
     }
 }
 
+/// A host's persistent boot order as its BMC reports it now.
+#[derive(Clone, Debug, Default)]
+pub struct CurrentBootOrder {
+    /// The system's `Boot.BootOrder`, in order.
+    pub entries: Vec<BootOrderEntry>,
+    /// The OEM boot orders the platform keeps beside it, as reported.
+    pub oem: Vec<OemBootOrder>,
+}
+
+/// One `Boot.BootOrder` entry.
+#[derive(Clone, Debug)]
+pub struct BootOrderEntry {
+    /// The entry as the BMC reports it.
+    pub reference: BootOptionReference<String>,
+    /// The boot option the entry names; `None` when the BMC lists none.
+    pub option: Option<Arc<BootOptionSchema>>,
+}
+
+impl BootOrderEntry {
+    /// Resolves each entry of `order` to the boot option it names, as
+    /// [`gbx00_ordered_boot_options`] does.
+    pub fn resolve<B: Bmc>(order: &[String], options: &[BootOption<B>]) -> Vec<Self> {
+        order
+            .iter()
+            .map(|entry| Self {
+                reference: BootOptionReference::new(entry.clone()),
+                option: named_option(entry, options).map(BootOption::raw),
+            })
+            .collect()
+    }
+}
+
+/// `Boot0001 (UEFI HTTPv4, id=0001, enabled, path=…)`, or the entry alone
+/// when it names no listed boot option.
+impl fmt::Display for BootOrderEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(option) = &self.option else {
+            return write!(f, "{} (not a listed boot option)", self.reference);
+        };
+        let enabled = match option.boot_option_enabled.flatten() {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown",
+        };
+        write!(
+            f,
+            "{} ({}, id={}, {enabled}, path={})",
+            self.reference,
+            option
+                .display_name
+                .as_ref()
+                .and_then(Option::as_deref)
+                .unwrap_or("N/A"),
+            option.id,
+            option
+                .uefi_device_path
+                .as_ref()
+                .and_then(Option::as_deref)
+                .unwrap_or("N/A"),
+        )
+    }
+}
+
+/// An OEM boot order, such as Lenovo's general boot order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OemBootOrder {
+    /// Which of the platform's OEM orders this is.
+    pub name: String,
+    pub entries: Vec<String>,
+}
+
+/// `General: Network, Hard Disk`.
+impl fmt::Display for OemBootOrder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.name, self.entries.join(", "))
+    }
+}
+
 /// One-time boot override and persistent boot-order policy.
 ///
 /// Every operation defaults to delegating to [`Self::standard`], so a driver
@@ -286,6 +375,12 @@ pub trait BootOrder<B: Bmc>: Send + Sync {
         boot_interface_selector: &BootInterfaceSelector,
     ) -> Result<BootOrderStatus, PlatformError> {
         self.standard().status(cx, boot_interface_selector).await
+    }
+
+    /// The host's persistent boot order as the BMC reports it now, with the
+    /// OEM boot orders the platform keeps beside it.
+    async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
+        self.standard().current(cx).await
     }
 
     /// Boots the override target once (`Once`) or from now on (`Continuous`).
@@ -399,6 +494,53 @@ mod tests {
             ("trailing empty instance", &format!("{http},"), false),
         ].into_iter().map(|(scenario, input, expect)| Check { scenario, input, expect }),
             |path| matches_http_ipv4_device_path(path, mac));
+    }
+
+    /// Log and validator output: a resolved entry with its option's name, id,
+    /// enablement and path, falling back to `N/A` and `unknown`; an unresolved
+    /// entry alone.
+    #[test]
+    fn boot_order_entries_display_the_option_they_name() {
+        let entry = |option: Option<serde_json::Value>| BootOrderEntry {
+            reference: BootOptionReference::new("Boot0001".to_string()),
+            option: option
+                .map(|option| Arc::new(serde_json::from_value(option).expect("boot option"))),
+        };
+        let option = |extra: serde_json::Value| {
+            let mut option = serde_json::json!({
+                "@odata.id": "/redfish/v1/Systems/1/BootOptions/0001", "Id": "0001", "Name": "0001", "BootOptionReference": "Boot0001",
+            });
+            option
+                .as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            Some(option)
+        };
+        check_values(
+            [
+                (
+                    "a listed option",
+                    entry(option(serde_json::json!({
+                        "DisplayName": "UEFI HTTPv4", "BootOptionEnabled": true,
+                        "UefiDevicePath": "MAC(020000000001)/IPv4(0.0.0.0)/Uri()",
+                    }))),
+                    "Boot0001 (UEFI HTTPv4, id=0001, enabled, path=MAC(020000000001)/IPv4(0.0.0.0)/Uri())",
+                ),
+                (
+                    "an option reporting no details",
+                    entry(option(serde_json::json!({}))),
+                    "Boot0001 (N/A, id=0001, unknown, path=N/A)",
+                ),
+                (
+                    "no listed option",
+                    entry(None),
+                    "Boot0001 (not a listed boot option)",
+                ),
+            ]
+            .into_iter()
+            .map(|(scenario, input, expect)| Check { scenario, input, expect: expect.to_string() }),
+            |entry| entry.to_string(),
+        );
     }
 
     #[test]
