@@ -431,6 +431,10 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	explicitFamilyMismatchBody, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "explicit-family-mismatch", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbV6.ID.String()), Prefix: cutil.GetPtr("10.40.0.0/24")})
 	require.NoError(t, err)
 
+	const nullLabelsPrefix = "192.168.250.0/30"
+	nullLabelsBody := fmt.Appendf(nil, `{"name":"null-labels","vpcId":%q,"ipBlockId":%q,"prefix":%q,"labels":null}`,
+		vpc1.ID.String(), ipb1.ID.String(), nullLabelsPrefix)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -635,6 +639,16 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusCreated,
 			expectedIpam:   true,
 			expectedPrefix: "10.20.10.0/24",
+		},
+		{
+			name:           "explicit null labels create an unlabeled prefix",
+			reqOrgName:     tnOrg1,
+			reqBody:        nullLabelsBody,
+			user:           tnu,
+			expectedStatus: http.StatusCreated,
+			expectedIpam:   true,
+			expectedPrefix: nullLabelsPrefix,
+			expectedLabels: map[string]string{},
 		},
 		{
 			name:             "automatic allocation avoids explicit reservation across VPCs",
@@ -875,9 +889,12 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			assert.Equal(t, resp.Name, temporalReq.Metadata.Name)
 			assert.Equal(t, *resp.Prefix, temporalReq.Config.Prefix)
 			if tc.expectedLabels != nil {
-				require.Len(t, temporalReq.Metadata.Labels, 1)
-				assert.Equal(t, "owner", temporalReq.Metadata.Labels[0].GetKey())
-				assert.Equal(t, "networking", temporalReq.Metadata.Labels[0].GetValue())
+				assert.Len(t, temporalReq.Metadata.Labels, len(tc.expectedLabels))
+				for _, label := range temporalReq.Metadata.Labels {
+					expected, ok := tc.expectedLabels[label.GetKey()]
+					assert.True(t, ok, "unexpected label %q", label.GetKey())
+					assert.Equal(t, expected, label.GetValue())
+				}
 			}
 
 			if tc.verifyChildSpanner {
@@ -1964,12 +1981,8 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 
 	clearLabelsBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{
-		Name:   cutil.GetPtr("test-vpcprefix-updated-1"),
 		Labels: map[string]string{},
 	})
-	assert.Nil(t, err)
-
-	okBody3, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr("test-vpcprefix-2")})
 	assert.Nil(t, err)
 
 	// OTEL Spanner configuration
@@ -2079,6 +2092,16 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedPrefix:     *vpcprefix.Prefix,
 		},
 		{
+			name:           "explicit null labels preserve stored labels while applying a name change",
+			reqOrgName:     tnOrg1,
+			reqBody:        []byte(`{"name":"test-vpcprefix-renamed","labels":null}`),
+			user:           tnu,
+			id:             vpcprefix.ID,
+			expectedStatus: http.StatusOK,
+			expectedName:   "test-vpcprefix-renamed",
+			expectedLabels: map[string]string{"owner": "original"},
+		},
+		{
 			name:           "success when name is updated with non-clashing value",
 			reqOrgName:     tnOrg1,
 			reqBody:        okBody1,
@@ -2091,7 +2114,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{"owner": "networking"},
 		},
 		{
-			name:           "success when an empty labels object clears labels",
+			name:           "empty labels clear labels and null name preserves the name",
 			reqOrgName:     tnOrg1,
 			reqBody:        clearLabelsBody,
 			user:           tnu,
@@ -2101,9 +2124,9 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{},
 		},
 		{
-			name:           "success case when name is updated with the same value",
+			name:           "omitted labels preserve stored labels when the name is unchanged",
 			reqOrgName:     tnOrg1,
-			reqBody:        okBody3,
+			reqBody:        []byte(`{"name":"test-vpcprefix-2"}`),
 			user:           tnu,
 			id:             vpcprefix2.ID,
 			expectedErr:    false,
@@ -2176,6 +2199,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			require.NoError(t, err)
 			persistedVpcPrefix, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefixID, nil)
 			require.NoError(t, err)
+			assert.Equal(t, tc.expectedName, persistedVpcPrefix.Name)
 			assert.Equal(t, cdbm.Labels(tc.expectedLabels), persistedVpcPrefix.Labels)
 
 			require.Equal(t, tscCallCount+1, len(tsc.Calls))

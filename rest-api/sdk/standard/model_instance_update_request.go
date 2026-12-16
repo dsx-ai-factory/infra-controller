@@ -50,7 +50,7 @@ type InstanceUpdateRequest struct {
 	AlwaysBootWithCustomIpxe NullableBool `json:"alwaysBootWithCustomIpxe,omitempty"`
 	// Indicates whether the Phone Home service should be enabled or disabled for the Instance
 	PhoneHomeEnabled NullableBool `json:"phoneHomeEnabled,omitempty"`
-	// Update labels of the Instance. The labels will be replaced with the labels sent in the request. Any labels not included in the request will be removed. To retain existing labels, fetch them first and include them in this request.
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Complete IDs of additional VPCs the Instance should attach to through non-primary Interfaces. With effective `crossTenantInterfaceCreation`, these may include same-Site FNN VPC IDs owned by another Tenant, obtained out of band; the capability does not expose them through VPC discovery. This field may only be specified when every entry in `interfaces` uses `vpcPrefixId` or `vpcId`. IDs must be unique, valid UUIDs, and must not include the primary `vpcId`.
 	SecondaryVpcIds []string `json:"secondaryVpcIds,omitempty"`
@@ -676,9 +676,9 @@ func (o *InstanceUpdateRequest) UnsetPhoneHomeEnabled() {
 	o.PhoneHomeEnabled.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *InstanceUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -995,7 +995,7 @@ func (o InstanceUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if o.PhoneHomeEnabled.IsSet() {
 		toSerialize["phoneHomeEnabled"] = o.PhoneHomeEnabled.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.SecondaryVpcIds) {

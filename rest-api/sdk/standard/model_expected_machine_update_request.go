@@ -67,7 +67,7 @@ type ExpectedMachineUpdateRequest struct {
 	DpuPolicy NullableString `json:"dpuPolicy,omitempty"`
 	// When true, Site Explorer skips BMC password rotation for this host and stores its factory-default credentials as-is. Optional. Omission or null leaves the existing setting unchanged. An explicit true or false value updates the setting. Site Explorer reads the setting the first time NICo stores credentials for the BMC; changing it later does not rotate or restore the BMC password. When BMC factory reset on instance termination is enabled, a later reset uses the current value, and true skips restoring the stored credentials. If NICo rotated the password before the value changed to true, NICo still holds the rotated password after the reset, so Site Explorer can no longer log in to the BMC and waits for an operator.
 	RetainBmcCredentials NullableBool `json:"retainBmcCredentials,omitempty"`
-	// User-defined key-value pairs for organizing and categorizing Expected Machines
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. In a batch update, either every entry supplies an object, or every entry omits `labels` or sends `null`.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Optional per-host lifecycle profile
 	HostLifecycleProfile *HostLifecycleProfile `json:"hostLifecycleProfile,omitempty"`
@@ -1021,9 +1021,9 @@ func (o *ExpectedMachineUpdateRequest) UnsetRetainBmcCredentials() {
 	o.RetainBmcCredentials.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedMachineUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -1161,7 +1161,7 @@ func (o ExpectedMachineUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if o.RetainBmcCredentials.IsSet() {
 		toSerialize["retainBmcCredentials"] = o.RetainBmcCredentials.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.HostLifecycleProfile) {

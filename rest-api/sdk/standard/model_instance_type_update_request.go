@@ -26,7 +26,7 @@ type InstanceTypeUpdateRequest struct {
 	Name NullableString `json:"name,omitempty"`
 	// Description of the Instance Type
 	Description NullableString `json:"description,omitempty"`
-	// User-defined key-value labels for the Instance Type
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
 	Labels map[string]string `json:"labels,omitempty"`
 	// List of Machine Capabilities to match
 	MachineCapabilities []MachineCapability `json:"machineCapabilities,omitempty"`
@@ -135,9 +135,9 @@ func (o *InstanceTypeUpdateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *InstanceTypeUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -215,7 +215,7 @@ func (o InstanceTypeUpdateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if !IsNil(o.MachineCapabilities) {
