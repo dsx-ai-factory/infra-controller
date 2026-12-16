@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use ::rpc::forge as rpc;
 use carbide_ib_fabric::config::IbFabricDefinition;
-use carbide_resource_pool::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
+use carbide_resource_pool::grpc::GrpcResourcePoolBackend;
+use carbide_resource_pool::provider::{ResourcePoolProvider, ResourcePoolProviderError};
 use carbide_resource_pool::remote::{RemoteResourcePool, start_cleanup_metrics};
 use carbide_resource_pool::value::ResourcePoolEligibility;
 use carbide_resource_pool::{PoolDefinitionSource, ResourcePoolRegistry, registration};
@@ -61,10 +62,10 @@ const DEFINITION_READ_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) struct ResourcePoolMonitor {
     database: PgPool,
     /// Configured connections, keyed by the backend alias used in TOML.
-    clients: HashMap<String, GrpcResourcePoolBackend>,
+    clients: HashMap<String, ResourcePoolProvider>,
     /// Resolved connections, keyed by provider authority so observations keep
     /// working when a saved binding still names an old configuration alias.
-    authority_clients: HashMap<String, GrpcResourcePoolBackend>,
+    authority_clients: HashMap<String, ResourcePoolProvider>,
 }
 
 /// `ib_fabric_pool_definitions` translates configured fabric ranges for first
@@ -88,27 +89,32 @@ pub(crate) fn ib_fabric_pool_definitions(
         .collect()
 }
 
-impl ResourcePoolMonitor {
-    /// `new` prepares one client per configured gRPC backend without connecting
-    /// or reading credentials. Integrated observations use the database directly.
-    pub(crate) fn new(
-        database: PgPool,
-        backends: &HashMap<String, ResourcePoolBackendConfig>,
-    ) -> Result<Self, GrpcResourcePoolError> {
-        let mut clients = HashMap::new();
-        for (name, config) in backends {
-            if let ResourcePoolBackendConfig::Grpc { endpoint, tls } = config {
-                clients.insert(
-                    name.clone(),
-                    GrpcResourcePoolBackend::new(endpoint.clone(), tls.clone())?,
-                );
-            }
+/// `configured_providers` validates every configured gRPC backend and prepares
+/// its client without connecting or reading credentials.
+pub(crate) fn configured_providers(
+    backends: &HashMap<String, ResourcePoolBackendConfig>,
+) -> Result<HashMap<String, ResourcePoolProvider>, ResourcePoolProviderError> {
+    let mut clients = HashMap::new();
+    for (name, config) in backends {
+        if let ResourcePoolBackendConfig::Grpc { endpoint, tls } = config {
+            clients.insert(
+                name.clone(),
+                GrpcResourcePoolBackend::new(endpoint.clone(), tls.clone())?,
+            );
         }
-        Ok(Self {
+    }
+    Ok(clients)
+}
+
+impl ResourcePoolMonitor {
+    /// `new` shares prepared clients by their configured backend alias.
+    /// Integrated observations use the database directly.
+    pub(crate) fn new(database: PgPool, clients: HashMap<String, ResourcePoolProvider>) -> Self {
+        Self {
             database,
             clients,
             authority_clients: HashMap::new(),
-        })
+        }
     }
 
     /// `resolve_registry` uses database state to select one shared coordinator
@@ -147,11 +153,12 @@ impl ResourcePoolMonitor {
                 )
             }));
         for (pool_name, kind, authority_id, backend_name) in providers {
-            if kind != ResourcePoolBackendKind::Grpc || remotes.contains_key(authority_id) {
+            if !kind.uses_provider() || remotes.contains_key(authority_id) {
                 continue;
             }
             let client = backend_name
                 .and_then(|name| self.clients.get(name))
+                .filter(|client| client.kind() == kind)
                 .ok_or_else(|| {
                     eyre::eyre!(
                         "resource pool `{pool_name}` has no configured gRPC backend matching alias {backend_name:?} for authority `{authority_id}`"
@@ -241,7 +248,7 @@ impl ResourcePoolMonitor {
     /// current protocol check.
     async fn register_pool(
         &self,
-        backend: &GrpcResourcePoolBackend,
+        backend: &ResourcePoolProvider,
         binding: &ResourcePoolBinding,
         source: PoolDefinitionSource,
         initial_definition: Option<&ResourcePoolDef>,
@@ -364,7 +371,7 @@ impl ResourcePoolMonitor {
 
         let mut remote = Vec::new();
         for binding in bindings {
-            if binding.backend_kind == ResourcePoolBackendKind::Grpc {
+            if binding.backend_kind.uses_provider() {
                 // A remote binding replaces any local inventory with the same name.
                 // Remove it before yielding so callers never see local counts for it.
                 pools.remove(&binding.pool_name);
@@ -392,7 +399,10 @@ impl ResourcePoolMonitor {
     async fn inspect_remote(&self, binding: ResourcePoolBinding) -> rpc::ResourcePoolInspection {
         let mut pool = rpc::ResourcePoolInspection {
             name: binding.pool_name.clone(),
-            backend_kind: rpc::ResourcePoolBackendKind::Grpc as i32,
+            backend_kind: match binding.backend_kind {
+                ResourcePoolBackendKind::Integrated => rpc::ResourcePoolBackendKind::Integrated,
+                ResourcePoolBackendKind::Grpc => rpc::ResourcePoolBackendKind::Grpc,
+            } as i32,
             backend_name: binding.backend_name.clone(),
             binding_id: Some(binding.binding_id.to_string()),
             authority_id: binding.authority_id.clone(),
@@ -430,11 +440,13 @@ impl ResourcePoolMonitor {
         let Some(backend) = self
             .authority_clients
             .get(&binding.authority_id)
+            .filter(|client| client.kind() == binding.backend_kind)
             .or_else(|| {
                 binding
                     .backend_name
                     .as_ref()
                     .and_then(|name| self.clients.get(name))
+                    .filter(|client| client.kind() == binding.backend_kind)
             })
         else {
             pool.stats_message = Some("saved gRPC backend is not configured".to_owned());
@@ -470,7 +482,7 @@ impl ResourcePoolMonitor {
                 }
             }
             Err(error) => {
-                if matches!(&error, GrpcResourcePoolError::Rpc(status) if status.code() == tonic::Code::Unimplemented)
+                if matches!(&error, ResourcePoolProviderError::Rpc(status) if status.code() == tonic::Code::Unimplemented)
                 {
                     pool.stats_status = rpc::ResourcePoolStatsStatus::Unknown as i32;
                 }

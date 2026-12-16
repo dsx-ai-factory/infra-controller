@@ -61,6 +61,7 @@ mod growth;
 pub mod grpc;
 mod membership;
 mod owned;
+pub mod provider;
 pub mod registration;
 mod registry;
 pub mod remote;
@@ -99,7 +100,7 @@ pub enum ResourcePoolBackend {
     /// Use the existing SQL allocator in the caller's entity transaction.
     Integrated(IntegratedResourcePoolBackend),
     /// Coordinate provider calls separately from the entity transaction.
-    Grpc(RemoteResourcePool),
+    Provider(RemoteResourcePool),
 }
 
 /// `ResourcePoolWithBackend` borrows a typed pool and its selected allocator.
@@ -130,7 +131,7 @@ impl ResourcePoolBackend {
     pub fn requires_external_preparation(&self) -> bool {
         match self {
             Self::Integrated(_) => false,
-            Self::Grpc(_) => true,
+            Self::Provider(_) => true,
         }
     }
 
@@ -139,7 +140,7 @@ impl ResourcePoolBackend {
     pub fn remote(&self) -> Option<&RemoteResourcePool> {
         match self {
             Self::Integrated(_) => None,
-            Self::Grpc(remote) => Some(remote),
+            Self::Provider(remote) => Some(remote),
         }
     }
 
@@ -148,7 +149,7 @@ impl ResourcePoolBackend {
     pub fn require_integrated(&self) -> Result<&IntegratedResourcePoolBackend, DatabaseError> {
         match self {
             Self::Integrated(integrated) => Ok(integrated),
-            Self::Grpc(_) => Err(DatabaseError::FailedPrecondition(
+            Self::Provider(_) => Err(DatabaseError::FailedPrecondition(
                 "operation requires an integrated resource pool".to_owned(),
             )),
         }
