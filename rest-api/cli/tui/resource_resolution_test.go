@@ -182,6 +182,50 @@ func TestSession_fetchLabelKeys(t *testing.T) {
 	}
 }
 
+// TestSession_fetchBindableNetworkSegments checks the selector lists HostInband
+// segments of the VPC's own Site, not of the active Site scope.
+func TestSession_fetchBindableNetworkSegments(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		vpc       string
+		wantError string
+	}{
+		{name: "segments on the VPC Site", vpc: `{"siteId":"vpc-site"}`},
+		{name: "VPC without site", vpc: `{}`, wantError: "VPC vpc-1 has no siteId"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v2/org/acme/nico/vpc/vpc-1":
+					_, _ = io.WriteString(w, test.vpc)
+				case "/v2/org/acme/nico/network-segment":
+					assert.Equal(t, "vpc-site", r.URL.Query().Get("siteId"))
+					assert.Equal(t, "HostInband", r.URL.Query().Get("type"))
+					_, _ = io.WriteString(w, `[{"id":"segment-1","name":"host-inband","status":"Ready"},{"id":"segment-2","name":""}]`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = "different-active-site"
+
+			descriptor := GeneratedPathResourceDescriptor("network-segment bind", "networkSegmentId")
+			items, supported, err := session.GeneratedResourceItems(context.Background(), descriptor, map[string]string{"vpcId": "vpc-1"})
+			assert.True(t, supported)
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, 2)
+			assert.Equal(t, "host-inband", items[0].Name)
+			assert.Equal(t, "segment-1", items[0].ID)
+			assert.Equal(t, "segment-2", items[1].Name)
+		})
+	}
+}
+
 func TestSession_fetchMachineChassis(t *testing.T) {
 	for _, test := range []struct {
 		name                 string

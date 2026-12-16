@@ -126,10 +126,7 @@ impl InternalRBACRules {
             "CreateNetworkSegment",
             vec![ForgeAdminCLI, Machineatron, SiteAgent],
         );
-        x.perm(
-            "AttachNetworkSegmentToVpc",
-            vec![ForgeAdminCLI, SiteAgent],
-        );
+        x.perm("AttachNetworkSegmentToVpc", vec![ForgeAdminCLI, SiteAgent]);
         x.perm("AddNetworkSegmentPrefix", vec![ForgeAdminCLI]);
         x.perm(
             "DeleteNetworkSegment",

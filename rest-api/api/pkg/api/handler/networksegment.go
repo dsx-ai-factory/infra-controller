@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"sort"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
+	tclient "go.temporal.io/sdk/client"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	"github.com/NVIDIA/infra-controller/rest-api/api/pkg/api/handler/util/common"
@@ -29,6 +31,9 @@ const (
 	networkSegmentOrderByFieldID = "id"
 	networkSegmentOrderByIDAsc   = "ID_ASC"
 	networkSegmentOrderByIDDesc  = "ID_DESC"
+
+	// defaultCoreMaxFindByIDs is Core's default ID limit, used when Core reports none.
+	defaultCoreMaxFindByIDs = 100
 )
 
 // GetAllNetworkSegmentHandler lists network segments for a Site via Core.
@@ -119,43 +124,25 @@ func (h GetAllNetworkSegmentHandler) Handle(c echo.Context) error {
 	}
 	siteID := site.ID.String()
 
-	var ids corev1.NetworkSegmentIdList
-	apiErr = common.ExecuteCoreGRPC(
-		ctx,
-		stc,
-		corev1.Forge_FindNetworkSegmentIds_FullMethodName,
-		&corev1.NetworkSegmentSearchFilter{},
-		&ids,
-		siteID,
-	)
+	// All Core calls and the VPC lookup share one budget, so their total stays
+	// inside the server's write timeout.
+	ctx, cancel := context.WithTimeout(ctx, cutil.WorkflowContextTimeout)
+	defer cancel()
+
+	segments, apiErr := findNetworkSegments(ctx, stc, siteID)
 	if apiErr != nil {
-		logAPIError(logger, apiErr, "failed to retrieve network segment IDs from Site")
+		logAPIError(logger, apiErr, "failed to retrieve network segments from Site")
 		return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
 	}
 
 	// Core's search filter has no segment type, so the type filter runs here.
 	// That means every segment is read before the page is cut.
 	allSegments := []*model.APINetworkSegment{}
-	if len(ids.GetNetworkSegmentsIds()) > 0 {
-		var segmentList corev1.NetworkSegmentList
-		apiErr = common.ExecuteCoreGRPC(
-			ctx,
-			stc,
-			corev1.Forge_FindNetworkSegmentsByIds_FullMethodName,
-			&corev1.NetworkSegmentsByIdsRequest{NetworkSegmentsIds: ids.GetNetworkSegmentsIds()},
-			&segmentList,
-			siteID,
-		)
-		if apiErr != nil {
-			logAPIError(logger, apiErr, "failed to find network segments by IDs")
-			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+	for _, segment := range segments {
+		if apiRequest.Type != nil && segment.GetConfig().GetSegmentType() != apiRequest.Type.ToProto() {
+			continue
 		}
-		for _, segment := range segmentList.GetNetworkSegments() {
-			if apiRequest.Type != nil && segment.GetConfig().GetSegmentType() != apiRequest.Type.ToProto() {
-				continue
-			}
-			allSegments = append(allSegments, model.NewAPINetworkSegment(segment))
-		}
+		allSegments = append(allSegments, model.NewAPINetworkSegment(segment))
 	}
 
 	sort.Slice(allSegments, func(i, j int) bool {
@@ -298,6 +285,61 @@ func (h CreateOrUpdateVPCNetworkSegmentHandler) Handle(c echo.Context) error {
 	apiSegment := model.NewAPINetworkSegment(&segment)
 	apiSegment.VpcID = cutil.GetPtr(vpc.ID.String())
 	return c.JSON(http.StatusOK, apiSegment)
+}
+
+// findNetworkSegments reads every network segment of a Site, in batches no
+// larger than the ID limit Core reports.
+func findNetworkSegments(ctx context.Context, stc tclient.Client, siteID string) ([]*corev1.NetworkSegment, *cutil.APIError) {
+	var ids corev1.NetworkSegmentIdList
+	apiErr := common.ExecuteCoreGRPC(
+		ctx,
+		stc,
+		corev1.Forge_FindNetworkSegmentIds_FullMethodName,
+		&corev1.NetworkSegmentSearchFilter{},
+		&ids,
+		siteID,
+	)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	if len(ids.GetNetworkSegmentsIds()) == 0 {
+		return nil, nil
+	}
+
+	var buildInfo corev1.BuildInfo
+	apiErr = common.ExecuteCoreGRPC(
+		ctx,
+		stc,
+		corev1.Forge_Version_FullMethodName,
+		&corev1.VersionRequest{DisplayConfig: true},
+		&buildInfo,
+		siteID,
+	)
+	if apiErr != nil {
+		return nil, apiErr
+	}
+	batchSize := int(buildInfo.GetRuntimeConfig().GetMaxFindByIds())
+	if batchSize == 0 {
+		batchSize = defaultCoreMaxFindByIDs
+	}
+
+	segments := make([]*corev1.NetworkSegment, 0, len(ids.GetNetworkSegmentsIds()))
+	for batch := range slices.Chunk(ids.GetNetworkSegmentsIds(), batchSize) {
+		var segmentList corev1.NetworkSegmentList
+		apiErr = common.ExecuteCoreGRPC(
+			ctx,
+			stc,
+			corev1.Forge_FindNetworkSegmentsByIds_FullMethodName,
+			&corev1.NetworkSegmentsByIdsRequest{NetworkSegmentsIds: batch},
+			&segmentList,
+			siteID,
+		)
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		segments = append(segments, segmentList.GetNetworkSegments()...)
+	}
+	return segments, nil
 }
 
 // useRESTVpcIDs replaces the Core VPC IDs of segments with REST VPC IDs. Older
