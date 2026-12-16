@@ -64,7 +64,9 @@ flowchart LR
 
 - **Name:** for example `numa-4-zones`.
 - **Hardware** it supports, named by vendor and model the way the site config's BIOS list is, so a profile and a baseline match the same hosts.
-- **Settings:** common names. Each vendor's driver maps a common name to one or more of its own settings, as data. The first names are confidential compute, the memory NUMA mode and EGM. A profile with a name a driver can't map is rejected for that hardware.
+- **Settings:** common names, the vendor's own setting names, or both.
+  - **Common names:** each vendor's driver maps a common name to one or more of its own settings, as data. The first names are confidential compute, the memory NUMA mode and EGM. A profile with a name a driver can't map is rejected for that hardware.
+  - **Vendor settings:** the vendor's own names and values, as in the baseline, so a provider can use a new setting without a NICo code change. The coverage and name checks in section 4 apply. NICo rejects a profile that sets the same setting through a common name and directly.
 - **Version:** with an optional `if_version_match`, as for attestation profiles, and `updated_by` set by NICo.
 - **Fixed settings are off limits.** Profiles can't change a driver's fixed settings or the BMC lock. NICo rejects them on save.
 - **Driver system only:** profiles need `bmc_backend = "drivers"`.
@@ -87,7 +89,7 @@ flowchart LR
 - **Writes happen only during NICo's own reboots.** Nothing stays staged on a tenant's machine, and pending changes are cleared on abort.
 - **Dependent settings** (one that needs another to take effect first) get a limited number of passes, then a clear failure.
 - **The TPM clear** runs only in release scrubbing. The profile write before handover skips it.
-- **Power, fan and memory error-handling settings** live in the baseline only.
+- **Power, fan and memory error-handling settings** belong in the baseline. They get no common names, and providers keep them out of a profile's vendor settings.
 - **Measured boot:** settings can change the boot measurements NICo checks before Ready, so each profile needs approved measurements. Today nothing ties measurements to UEFI settings (`crates/machine-controller/src/handler.rs:1426-1431`); approving measurements per profile comes with phase 2.
 - **Failure is explicit.** The instance fails, and release returns the machine to the baseline.
 
