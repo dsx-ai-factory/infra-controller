@@ -106,8 +106,8 @@ the DPU needs to configure its VRFs, BGP sessions, and VTEPs.
 
 The handler proceeds as follows:
 
-1. **Load the managed host snapshot** from the database. If the DPU is unknown, a `NotFound`
-   error is returned and the DPU places itself into isolated mode.
+1. **Load the managed host snapshot** from the database. NICo can return
+   `NOT_FOUND` for an unknown DPU. Refer to [Failed configuration lookups](#failed-configuration-lookups).
 1. **Determine `use_admin_network`**. The DPU is placed on the admin network when no instance is
    allocated, when the instance has no interfaces configured for this DPU, or when the host is in
    specific transient lifecycle states.
@@ -166,13 +166,14 @@ Secondary DPUs omit that port. A secondary DPU can still have service interfaces
 VRFs. See [Network Cleanup](../../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants)
 for the release behavior of each network mode and interface role.
 
-### Isolated mode (fail-closed)
+<a id="isolated-mode-fail-closed"></a>
 
-A DPU that cannot retrieve its configuration at all — for example, because the host is unknown to
-NICo and `GetManagedHostNetworkConfig` returns `NOT_FOUND` — places itself into **isolated
-mode**: every host interface is detached from any overlay until NICo issues an explicit
-configuration. This is the fail-closed default. Nothing in the data path silently falls back to a
-tenant network.
+### Failed configuration lookups
+
+The DPU agent retains any previously accepted configuration and retries a
+failed `GetManagedHostNetworkConfig` request, including after a `NOT_FOUND`
+response. Refer to [Host isolation](../../dpu-management/dpu_configuration.md#host-isolation)
+for details.
 
 ### Termination guard
 

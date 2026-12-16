@@ -153,10 +153,10 @@ requires clearing the old attachment.
 [astra-admin]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/api-core/src/handlers/astra.rs#L234-L246
 [svpc-release]: https://github.com/dsx-ai-factory/infra-controller/blob/1f6a60bd61b0413532ffa2944bc972a64ac2f1ab/crates/dpa-manager/src/card_handler/svpc.rs#L230-L256
 
-**Missing DPU configuration.** When NICo returns `NOT_FOUND` for an unknown
-DPU, the agent clears its cached configuration. The intended state is
-isolation, with every host interface detached from tenant overlays. On a
-transient lookup error, the agent keeps its last-known configuration.
+**Failed DPU configuration lookup.** The DPU agent keeps any previously
+accepted configuration when a lookup fails, including when NICo returns
+`NOT_FOUND`. Verify the applied configuration version before relying on
+tenant network cleanup. Refer to [Host isolation](../dpu-management/dpu_configuration.md#host-isolation).
 
 **Check the discovery boot interface.** When the host boots through the primary
 DPU, its DHCP server supplies the admin lease, including NTP, nameservers, and
