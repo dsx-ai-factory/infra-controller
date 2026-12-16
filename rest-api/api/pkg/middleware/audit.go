@@ -136,6 +136,10 @@ func AuditBody(dbSession *cdb.Session) echo.MiddlewareFunc {
 			// check if method should be skipped
 			return auditSkipMethods[c.Request().Method]
 		},
+		// Echo captures 5 MiB by default, which would truncate a larger accepted
+		// body and record it as malformed JSON. The extra byte lets BodyLimit see
+		// an oversized chunked body and reject it with 413.
+		MaxRequestBytes: cutil.MaxRequestBodyBytes + 1,
 		Handler: func(c echo.Context, reqBody []byte, resBody []byte) {
 			auditEntryID, ok := c.Get("auditEntryID").(uuid.UUID)
 			if !ok {
@@ -146,11 +150,17 @@ func AuditBody(dbSession *cdb.Session) echo.MiddlewareFunc {
 			}
 			// save status message
 			if c.Response().Status >= 400 {
-				responseError := ResponseError{}
-				if err := json.Unmarshal(resBody, &responseError); err != nil {
-					log.Error().Err(err).Msgf("failed to unmarshall error response %s for audit entry %s", string(resBody), auditEntryID)
+				message, ok := c.Get(cutil.APIErrorMessageContextKey).(string)
+				if ok {
+					updateInput.StatusMessage = &message
 				} else {
-					updateInput.StatusMessage = cutil.GetPtr(responseError.Message)
+					responseError := ResponseError{}
+					err := json.Unmarshal(resBody, &responseError)
+					if err != nil {
+						log.Error().Err(err).Msgf("failed to unmarshall error response %s for audit entry %s", resBody, auditEntryID)
+					} else {
+						updateInput.StatusMessage = cutil.GetPtr(responseError.Message)
+					}
 				}
 			}
 			// save request body

@@ -17,7 +17,7 @@
 
 # mat-k8s-controller image: the Go controller for the controller container. The build context is the repository root.
 
-ARG GO_IMAGE=golang:1.26.4-bookworm@sha256:b305420a68d0f229d91eb3b3ed9e519fcf2cf5461da4bef997bf927e8c0bfd2b
+ARG GO_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 # Go controller build stage
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS controller-builder
 

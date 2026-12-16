@@ -15,11 +15,19 @@ const (
 	// APINameContextKey is the context key for the API name
 	APINameContextKey = "apiName"
 
+	// APIErrorMessageContextKey stores the public message from every `APIError.Send`
+	// call, so audit capture does not depend on Echo's response body capture limit.
+	APIErrorMessageContextKey = "apiErrorMessage"
+
 	// APIErrorInternalServer indicates an unexpected error is reported from the API
 	APIErrorInternalServer = "An unexpected error occurred while processing the request"
 
 	// APIErrorNotFound indicates that the requested path was not found
 	APIErrorNotFound = "The requested path was not found"
+
+	// MaxRequestBodyBytes is the largest request body the API accepts. The audit
+	// capture uses the same limit so every accepted body is audited in full.
+	MaxRequestBodyBytes = 10_000_000
 )
 
 var (
@@ -85,6 +93,7 @@ func (a *APIError) WithRetryable(retryable bool) *APIError {
 func (a *APIError) Send(c echo.Context) error {
 	response := *a
 	response.Source, _ = c.Get(APINameContextKey).(string)
+	c.Set(APIErrorMessageContextKey, response.Message)
 	cotel.RecordHTTPError(c.Request().Context(), response.Code)
 	return c.JSON(response.Code, response)
 }

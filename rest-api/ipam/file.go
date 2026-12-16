@@ -111,7 +111,8 @@ func (f *file) getModTime() time.Time {
 // after https://github.com/metal-stack/go-ipam/issues/111 is addressed
 func (f *file) reload(ctx context.Context) (err error) {
 	// don't do anything when file modification time didn't changed
-	if modTime := f.getModTime(); modTime != nullModTime && modTime == f.modTime {
+	modTime := f.getModTime()
+	if !modTime.Equal(nullModTime) && modTime.Equal(f.modTime) {
 		return nil
 	}
 
