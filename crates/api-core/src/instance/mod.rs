@@ -3247,11 +3247,11 @@ pub(crate) fn allocate_spx_port_mac(
                     );
                     return Err(CarbideError::InvalidArgument(format!(
                         "SPX interface {} has no functional planes. \
-                         Use nico-admin-cli spx-maintenance --machine <mid> show \
+                         use nico-admin-cli spx-maintenance --machine <mid> show \
                          to display the maintenance status of the planes. \
-                         Use nico-admin-cli spx-maintenance --machine <mid> \
-                         multiplane --plane <plane> --rail <rail> off\
-                         to take a plane out of maintenance.",
+                         use nico-admin-cli spx-maintenance --machine <mid> \
+                         multiplane --plane <plane> --rail <rail> off \
+                         to take a plane out of maintenance",
                         spx_interface.id,
                     )));
                 }
@@ -3414,6 +3414,18 @@ mod tests {
         MachineSpxMultiplaneStatus { interfaces }
     }
 
+    /// Admission's rejection of an Astra card with no plane proven out of maintenance.
+    fn no_functional_planes_error(interface_id: DpaInterfaceId) -> String {
+        format!(
+            "SPX interface {interface_id} has no functional planes. \
+             use nico-admin-cli spx-maintenance --machine <mid> show \
+             to display the maintenance status of the planes. \
+             use nico-admin-cli spx-maintenance --machine <mid> \
+             multiplane --plane <plane> --rail <rail> off \
+             to take a plane out of maintenance"
+        )
+    }
+
     /// An Astra card is usable only while one of its four planes is out of
     /// maintenance, so a host whose planes are all drained must be rejected
     /// instead of binding attachments to hardware that cannot carry traffic.
@@ -3465,7 +3477,7 @@ mod tests {
             .map(|card| astra_plane_name(card * 4 + 3))
             .collect::<Vec<_>>();
 
-        let drained = format!("SPX interface {first_bound} has no functional planes");
+        let drained = no_functional_planes_error(first_bound);
         check_cases(
             [
                 Case {
@@ -3547,7 +3559,7 @@ mod tests {
             Some(astra_multiplane_status(revision, &every_plane));
         // Attachments bind highest index first, so the last card fails first.
         let first_bound = snapshot.dpa_interface_snapshots.last().unwrap().id;
-        let drained = format!("SPX interface {first_bound} has no functional planes");
+        let drained = no_functional_planes_error(first_bound);
 
         check_cases(
             [
@@ -3653,10 +3665,7 @@ mod tests {
         else {
             panic!("an undeclared astra card must not bind");
         };
-        assert_eq!(
-            message,
-            format!("SPX interface {first_bound} has no functional planes")
-        );
+        assert_eq!(message, no_functional_planes_error(first_bound));
     }
 
     /// Legacy Astra inventory registers indexed `CX_n` locators and declares no
