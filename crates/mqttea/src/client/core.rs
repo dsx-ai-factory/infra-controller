@@ -258,7 +258,10 @@ impl MqtteaClient {
                             backoff_strategy.reset();
 
                             if should_replay {
-                                client_for_reconnect.replay_subscriptions().await;
+                                // Replay outside the event loop: subscribe waits for room in
+                                // the request queue, which only this loop's poll() frees.
+                                let client = client_for_reconnect.clone();
+                                tokio::spawn(async move { client.replay_subscriptions().await });
                             }
                         }
 
