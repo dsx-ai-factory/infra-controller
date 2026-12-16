@@ -199,28 +199,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn members_carry_the_platform_repairs() {
-        let bmc = fixture("Dell", "1.0")
-            .document(
-                MEMBER,
-                json!({
-                    "@odata.id": MEMBER,
-                    "@odata.type": "#SoftwareInventory.v1_4_0.SoftwareInventory",
-                    "Id": "BMC_Firmware",
-                    "Name": "BMC",
-                    "Version": "1.0",
-                    "ReleaseDate": "00:00:00Z",
-                }),
-            )
-            .build()
-            .await;
-        let cx = bmc.cx().await;
+    async fn release_dates_that_are_not_datetimes_read_as_absent() {
+        for (scenario, vendor, reported, expected) in [
+            ("Dell's placeholder", "Dell", "00:00:00Z", None),
+            ("a date without a time", "Vendor", "2025-01-31", None),
+            (
+                "a datetime",
+                "Vendor",
+                "2025-01-31T00:00:00Z",
+                Some("2025-01-31T00:00:00Z"),
+            ),
+        ] {
+            let bmc = fixture(vendor, "1.0")
+                .document(
+                    MEMBER,
+                    json!({
+                        "@odata.id": MEMBER,
+                        "@odata.type": "#SoftwareInventory.v1_4_0.SoftwareInventory",
+                        "Id": "BMC_Firmware",
+                        "Name": "BMC",
+                        "Version": "1.0",
+                        "ReleaseDate": reported,
+                    }),
+                )
+                .build()
+                .await;
+            let cx = bmc.cx().await;
 
-        let member = StandardFirmware
-            .inventory_member(&cx, MEMBER)
-            .await
-            .expect("Dell's placeholder release date is removed");
+            let member = StandardFirmware
+                .inventory_member(&cx, MEMBER)
+                .await
+                .expect(scenario);
 
-        assert!(member.release_date.flatten().is_none());
+            assert_eq!(
+                member
+                    .release_date
+                    .flatten()
+                    .map(|date| date.to_string())
+                    .as_deref(),
+                expected,
+                "{scenario}"
+            );
+        }
     }
 }

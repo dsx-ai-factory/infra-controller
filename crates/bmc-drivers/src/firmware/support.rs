@@ -11,8 +11,8 @@ use std::sync::Arc;
 use bmc_platform::{DriverOutcome, FirmwareUpload, OpCx, OperationReference, PlatformError};
 use nv_redfish::core::upload::HttpPushUriUpdateRequest;
 use nv_redfish::core::{
-    Action, Bmc, EntityTypeRef, ModificationResponse, MultipartUpdateRequest, ODataId,
-    OemMultipartPart, Repair, RepairError, UploadReader, UploadStream,
+    Action, Bmc, EdmDateTimeOffset, EntityTypeRef, ModificationResponse, MultipartUpdateRequest,
+    ODataId, OemMultipartPart, Repair, RepairError, UploadReader, UploadStream,
 };
 use nv_redfish::schema::message::Message;
 use nv_redfish::schema::software_inventory::SoftwareInventory;
@@ -32,7 +32,8 @@ pub(super) trait RedfishFirmwareExt<B: Bmc> {
     async fn firmware_chassis_target(&self, id: &str) -> Result<String, PlatformError>;
 
     /// The firmware inventory entry at `member`, with the platform's repairs
-    /// and then `repair` applied before it is decoded.
+    /// and then `repair` applied before it is decoded. A `ReleaseDate` that is
+    /// not a `DateTimeOffset` reads as absent.
     async fn firmware_inventory_member<R: Repair>(
         &self,
         member: &str,
@@ -119,7 +120,7 @@ impl<B: Bmc> RedfishFirmwareExt<B> for OpCx<'_, B> {
     ) -> Result<Arc<SoftwareInventory>, PlatformError> {
         self.service_root()
             .compat()
-            .get_repaired(&ODataId::from(member.to_string()), repair)
+            .get_repaired(&ODataId::from(member.to_string()), &MemberRepair(repair))
             .await
             .map_err(|error| match error {
                 RepairError::Transport(error) => self.map_redfish_error(error.into()),
@@ -229,6 +230,23 @@ impl Repair for VersionRepair {
     fn repair(&self, document: &mut serde_json::Value) {
         if let Some(serde_json::Value::String(version)) = document.get_mut("Version") {
             *version = (self.0)(version).to_string();
+        }
+    }
+}
+
+/// Applies a driver's repair, then drops a `ReleaseDate` that is not a
+/// `DateTimeOffset`. nv-redfish repairs only Dell's placeholders, and any
+/// other unparseable date would fail the whole entry.
+struct MemberRepair<'a, R>(&'a R);
+
+impl<R: Repair> Repair for MemberRepair<'_, R> {
+    fn repair(&self, document: &mut serde_json::Value) {
+        self.0.repair(document);
+        if let Some(entry) = document.as_object_mut()
+            && let Some(serde_json::Value::String(date)) = entry.get("ReleaseDate")
+            && date.parse::<EdmDateTimeOffset>().is_err()
+        {
+            entry.remove("ReleaseDate");
         }
     }
 }

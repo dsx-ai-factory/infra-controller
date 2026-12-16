@@ -107,8 +107,8 @@ pub fn redfish_vendor(root: &ServiceRootIdentity) -> Result<RedfishVendor, Optio
 }
 
 /// `inventory` as the drivers report it. A release date that is not a
-/// `DateTimeOffset`, such as Dell's `00:00:00Z`, is dropped, as the drivers'
-/// compatibility layer drops it.
+/// `DateTimeOffset`, such as Dell's `00:00:00Z`, is dropped, as the drivers
+/// drop it from a firmware inventory member.
 pub(crate) fn software_inventory_from_libredfish(
     inventory: LibredfishSoftwareInventory,
 ) -> Result<Arc<SoftwareInventory>, PlatformError> {
