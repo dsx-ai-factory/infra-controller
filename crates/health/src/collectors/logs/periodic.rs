@@ -170,13 +170,25 @@ impl PageMember for ReferenceLeaf {
     }
 }
 
-impl PageMember for LogEntry {
+/// A member of a page read with entries expanded. Redfish allows a page to mix
+/// expanded entries with bare references.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ListedMember {
+    Entry(Box<LogEntry>),
+    Reference(ReferenceLeaf),
+}
+
+impl PageMember for ListedMember {
     fn member_id(&self) -> &ODataId {
-        self.odata_id()
+        match self {
+            Self::Entry(entry) => entry.odata_id(),
+            Self::Reference(reference) => &reference.odata_id,
+        }
     }
 }
 
-type ListedEntry = (Arc<LogEntryPage<LogEntry>>, usize);
+type ListedEntry = (Arc<LogEntryPage<ListedMember>>, usize);
 
 /// Fields that tell two entries read from one URI apart after a log reset.
 struct Occurrence {
@@ -765,7 +777,7 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
         let members: Vec<(ODataId, Option<ListedEntry>)> =
             if service.single_entry_reads_are_incomplete {
-                self.collect_entry_uris::<LogEntry>(&base, service, cursor, filter_disabled)
+                self.collect_entry_uris::<ListedMember>(&base, service, cursor, filter_disabled)
                     .await?
                     .into_iter()
                     .map(|(uri, page, index)| (uri, Some((page, index))))
@@ -789,9 +801,10 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         for (member_uri, listed) in members {
             let (anchor, mut record, occurrence) = self.read_entry(service, &member_uri).await?;
 
-            if let Some((page, index)) = &listed {
-                let listed_entry = &page.members[*index];
-
+            // A bare reference keeps the record from its own read.
+            if let Some((page, index)) = &listed
+                && let ListedMember::Entry(listed_entry) = &page.members[*index]
+            {
                 // A log reset between the two reads can reuse the URI for another event.
                 // Unconfirmed entries keep the record from their own read.
                 match Occurrence::of(listed_entry).compare(&occurrence) {
@@ -1133,6 +1146,7 @@ mod tests {
         reset_on_read: Option<(String, usize, Vec<Value>)>,
         reset_before_read: bool,
         inline_members: bool,
+        reference_ids: Vec<&'static str>,
         strip_single_reads: bool,
     }
 
@@ -1186,7 +1200,9 @@ mod tests {
             .skip(skip)
             .take(page_size)
             .map(|e| {
-                if source.inline_members {
+                if source.inline_members
+                    && !source.reference_ids.contains(&e["Id"].as_str().unwrap())
+                {
                     (*e).clone()
                 } else {
                     json!({"@odata.id":format!("/entries/{}", e["Id"].as_str().unwrap())})
@@ -1696,6 +1712,21 @@ mod tests {
 
         rig.collect(&entries, Some(2), &["psu5 off"]).await;
         rig.collect(&entries, Some(2), &[]).await;
+
+        // A reference member on a page of listed entries keeps the record from its own read.
+        rig.source.lock().unwrap().reference_ids = vec!["4"];
+
+        rig.collect(
+            &[
+                (1, "psu4 off"),
+                (2, "psu5 off"),
+                (3, "psu6 off"),
+                (4, "psu7 off"),
+            ],
+            Some(4),
+            &["psu6 off", "stripped"],
+        )
+        .await;
     }
 
     #[tokio::test]
