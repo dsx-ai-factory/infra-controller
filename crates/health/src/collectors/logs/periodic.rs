@@ -194,8 +194,8 @@ struct PageRequest {
     filtered: bool,
 }
 
-/// An entry's URI, its page, and its position on that page.
-type EntryLocation = (ODataId, usize, usize);
+/// An entry's URI and the page it was listed on.
+type EntryLocation = (ODataId, usize);
 
 /// Fields that tell two entries read from one URI apart after a log reset.
 /// The listed and individual bodies differ on purpose, so only fields both
@@ -729,11 +729,10 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
             let current_uri = uri.to_string();
 
-            for (index, member) in page.members.iter().enumerate() {
+            for member in &page.members {
                 members.push((
                     resolve_log_uri(base, &current_uri, &member.member_id().to_string())?,
                     pages.len(),
-                    index,
                 ));
             }
 
@@ -763,6 +762,26 @@ impl<B: Bmc + 'static> LogsCollector<B> {
         }
 
         Ok((members, pages))
+    }
+
+    /// Maps each entry URI on a re-read page to its position, so entries added or
+    /// dropped ahead of it do not shift the match.
+    fn listed_positions(
+        &self,
+        base: &Url,
+        request: &PageRequest,
+        page: &LogEntryPage<ListedMember>,
+    ) -> Result<HashMap<ODataId, usize>, HealthError> {
+        let page_uri = request.uri.to_string();
+
+        page.members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                resolve_log_uri(base, &page_uri, &member.member_id().to_string())
+                    .map(|uri| (uri, index))
+            })
+            .collect()
     }
 
     /// Reads one page again with its entries expanded, so a scan holds one page at a time.
@@ -838,17 +857,20 @@ impl<B: Bmc + 'static> LogsCollector<B> {
 
         let mut page = None;
 
-        for (member_uri, page_index, index) in members {
+        for (member_uri, page_index) in members {
             // Read the page before the entry so a log reset between them is detected.
             let listed_page = if service.single_entry_reads_are_incomplete && !baseline {
-                match &page {
-                    Some((loaded, listed)) if *loaded == page_index => Some(Arc::clone(listed)),
-                    _ => {
-                        let listed = self.read_listed_page(&pages[page_index], cursor).await?;
-                        page = Some((page_index, Arc::clone(&listed)));
-                        Some(listed)
-                    }
+                if page
+                    .as_ref()
+                    .is_none_or(|(loaded, _, _): &(usize, _, _)| *loaded != page_index)
+                {
+                    let listed = self.read_listed_page(&pages[page_index], cursor).await?;
+                    let positions = self.listed_positions(&base, &pages[page_index], &listed)?;
+
+                    page = Some((page_index, listed, positions));
                 }
+
+                page.as_ref()
             } else {
                 None
             };
@@ -861,24 +883,13 @@ impl<B: Bmc + 'static> LogsCollector<B> {
                 None => entry_fingerprint(&record)?,
             };
 
-            if let Some(listed_page) = &listed_page {
-                let listed_uri = listed_page
-                    .members
-                    .get(index)
-                    .map(|member| {
-                        resolve_log_uri(
-                            &base,
-                            &pages[page_index].uri.to_string(),
-                            &member.member_id().to_string(),
-                        )
-                    })
-                    .transpose()?;
-
-                if listed_uri.as_ref() != Some(&member_uri) {
-                    return Err(HealthError::GenericError(
-                        "log collection page changed during collection".to_string(),
-                    ));
-                }
+            if let Some((_, listed_page, positions)) = listed_page {
+                // An entry that left the page, or a page that changed, fails the scan.
+                let Some(&index) = positions.get(&member_uri) else {
+                    return Err(HealthError::GenericError(format!(
+                        "log entry {member_uri} left its page during collection"
+                    )));
+                };
 
                 // A bare reference keeps the record from its own read.
                 if let ListedMember::Entry(listed_entry) = &listed_page.members[index] {
@@ -1836,6 +1847,77 @@ mod tests {
             ],
             |(listed, own)| listed.compare(&own),
         );
+    }
+
+    #[tokio::test]
+    async fn incomplete_single_entry_reads_match_the_reread_page_by_uri() {
+        let mut rig = Rig::new(false);
+
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.vendor = Some("LITE-ON TECHNOLOGY CORP.");
+            source.page_size = 10;
+            source.inline_members = true;
+            source.entries = vec![entry(1, "psu1 off")];
+        }
+
+        rig.collector.run_iteration().await.unwrap();
+
+        // An entry added ahead of the listed ones between the two page reads shifts
+        // their positions but not their URIs.
+        {
+            let mut source = rig.source.lock().unwrap();
+            source.entries = vec![
+                entry(1, "psu1 off"),
+                entry(2, "psu2 off"),
+                entry(3, "psu3 off"),
+            ];
+
+            source.reset_on_read = Some((
+                "/entries".to_string(),
+                1,
+                vec![
+                    entry(1, "psu1 off"),
+                    entry(9, "psu9 off"),
+                    entry(2, "psu2 off"),
+                    entry(3, "psu3 off"),
+                ],
+            ));
+        }
+
+        let result = rig.collector.run_iteration().await.unwrap();
+        assert_eq!(result.fetch_failures, 0);
+
+        assert_eq!(
+            *rig.sink.0.lock().unwrap(),
+            ["psu1 off", "psu2 off", "psu3 off"]
+        );
+
+        // An entry that left the page between the two reads fails the scan for retry.
+        {
+            let mut source = rig.source.lock().unwrap();
+
+            source.entries = vec![
+                entry(1, "psu1 off"),
+                entry(2, "psu2 off"),
+                entry(3, "psu3 off"),
+                entry(4, "psu4 off"),
+                entry(5, "psu5 off"),
+            ];
+
+            source.reset_on_read = Some((
+                "/entries".to_string(),
+                1,
+                vec![
+                    entry(1, "psu1 off"),
+                    entry(2, "psu2 off"),
+                    entry(3, "psu3 off"),
+                    entry(4, "psu4 off"),
+                ],
+            ));
+        }
+
+        rig.fail_scan("entry left the page").await;
     }
 
     #[tokio::test]
