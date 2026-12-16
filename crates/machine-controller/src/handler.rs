@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use attestation::{
     handle_spdm_attestation_failed_recovery, handle_spdm_poll_state, handle_spdm_trigger_state,
 };
-use bmc_backend::{BackendBmc, BmcConnector, idrac_job, redfish_task};
+use bmc_backend::{BackendBmc, idrac_job, redfish_task};
 use bmc_platform::{
     BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, ImageUpdate,
     LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
@@ -64,7 +64,6 @@ use health_report::{
     HealthAlertClassification, HealthProbeAlert, HealthProbeId, HealthReport, HealthReportApplyMode,
 };
 use itertools::Itertools;
-use libredfish::Redfish;
 use mac_address::MacAddress;
 use machine_validation::{handle_machine_validation_requested, handle_machine_validation_state};
 use measured_boot::records::MeasurementMachineState;
@@ -7037,12 +7036,8 @@ async fn trigger_reboot_if_needed_with_policy(
                     )
                     .await?;
                 } else {
-                    // The host config diagnostics read through libredfish only.
-                    if !matches!(ctx.services.bmc_connector, BmcConnector::Drivers(_))
-                        && let Ok(client) =
-                            ctx.services.create_redfish_client_from_machine(host).await
-                    {
-                        log_host_config(client.as_ref(), state).await;
+                    if let Ok(bmc) = ctx.services.connect_bmc(host).await {
+                        log_host_config(ctx.services, &bmc, state).await;
                     }
 
                     handler_host_power_control_with_location(
@@ -15195,83 +15190,85 @@ fn is_machine_validation_requested(state: &ManagedHostStateSnapshot) -> bool {
     on_demand_machine_validation_request
 }
 
-async fn log_host_config(redfish_client: &dyn Redfish, mh_snapshot: &ManagedHostStateSnapshot) {
-    let host_id = mh_snapshot.host_snapshot.id;
-    let managed_state = &mh_snapshot.managed_state;
-
-    let boot_options = match redfish_client.get_boot_options().await {
-        Ok(opts) => opts,
-        Err(e) => {
-            tracing::warn!(
-                host_machine_id = %host_id,
-                %managed_state,
-                error = %e,
-                "Failed to fetch boot options"
-            );
-            return;
-        }
+/// Logs the host's live boot order, with the OEM boot orders its platform
+/// keeps, and the PCIe devices its last exploration found, to diagnose a host
+/// that has not come up after a reboot. Logs nothing on the libredfish backend.
+async fn log_host_config(
+    services: &MachineStateHandlerServices,
+    bmc: &BackendBmc,
+    mh_snapshot: &ManagedHostStateSnapshot,
+) {
+    let BackendBmc::Drivers(bmc) = bmc else {
+        return;
     };
+    let host = &mh_snapshot.host_snapshot;
+    let mut sections = Vec::new();
 
-    let mut boot_entries = Vec::with_capacity(boot_options.members.len());
-    for (i, member) in boot_options.members.iter().enumerate() {
-        let option_id = member.odata_id.split('/').next_back().unwrap_or("unknown");
-        match redfish_client.get_boot_option(option_id).await {
-            Ok(opt) => {
-                let enabled = match opt.boot_option_enabled {
-                    Some(true) => "enabled",
-                    Some(false) => "disabled",
-                    None => "unknown",
-                };
-                let device_path = opt.uefi_device_path.as_deref().unwrap_or("N/A");
-                boot_entries.push(format!(
-                    "  #{}: {} (id={}, {}, path={})",
-                    i + 1,
-                    opt.display_name,
-                    opt.id,
-                    enabled,
-                    device_path
-                ));
+    match bmc.boot_order() {
+        Ok(boot_order) => match boot_order.current().await {
+            Ok(current) => {
+                let entries: Vec<String> = current
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(index, entry)| format!("  #{}: {entry}", index + 1))
+                    .collect();
+                sections.push(format!("Boot order:\n{}", entries.join("\n")));
+                sections.extend(
+                    current
+                        .oem
+                        .iter()
+                        .map(|order| format!("OEM boot order {order}")),
+                );
             }
-            Err(e) => {
-                boot_entries.push(format!(
-                    "  #{}: {} (failed to fetch details: {})",
-                    i + 1,
-                    option_id,
-                    e
-                ));
-            }
-        }
+            Err(error) => sections.push(format!("Boot order: failed to read ({error})")),
+        },
+        Err(error) => sections.push(format!("Boot order: no driver ({error})")),
     }
 
-    let pcie_section = match redfish_client.pcie_devices().await {
-        Ok(devices) => {
-            let entries: Vec<String> = devices
+    let report = match host.status.bmc_info.ip_addr() {
+        Ok(ip) => db::explored_endpoints::find_by_ips(&services.db_pool, vec![ip])
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|endpoints| {
+                endpoints
+                    .into_iter()
+                    .next()
+                    .map(|endpoint| endpoint.report)
+                    .ok_or_else(|| "no explored endpoint".to_string())
+            }),
+        Err(error) => Err(error.to_string()),
+    };
+    sections.push(match report {
+        Ok(report) => {
+            let devices: Vec<String> = report
+                .systems
                 .iter()
+                .flat_map(|system| &system.pcie_devices)
                 .enumerate()
-                .map(|(i, dev)| {
+                .map(|(index, device)| {
                     format!(
                         "  #{}: {} (id={}, manufacturer={}, part={}, serial={}, fw={})",
-                        i + 1,
-                        dev.name.as_deref().unwrap_or("N/A"),
-                        dev.id.as_deref().unwrap_or("N/A"),
-                        dev.manufacturer.as_deref().unwrap_or("N/A"),
-                        dev.part_number.as_deref().unwrap_or("N/A"),
-                        dev.serial_number.as_deref().unwrap_or("N/A"),
-                        dev.firmware_version.as_deref().unwrap_or("N/A"),
+                        index + 1,
+                        device.name.as_deref().unwrap_or("N/A"),
+                        device.id.as_deref().unwrap_or("N/A"),
+                        device.manufacturer.as_deref().unwrap_or("N/A"),
+                        device.part_number.as_deref().unwrap_or("N/A"),
+                        device.serial_number.as_deref().unwrap_or("N/A"),
+                        device.firmware_version.as_deref().unwrap_or("N/A"),
                     )
                 })
                 .collect();
-            format!("PCIe devices:\n{}", entries.join("\n"))
+            format!("PCIe devices (last exploration):\n{}", devices.join("\n"))
         }
-        Err(e) => format!("PCIe devices: failed to fetch ({})", e),
-    };
+        Err(error) => format!("PCIe devices: failed to read the explored report ({error})"),
+    });
 
     tracing::info!(
-        %host_id,
-        %managed_state,
-        "Host config:\nBoot order:\n{}\n{}",
-        boot_entries.join("\n"),
-        pcie_section
+        host_id = %host.id,
+        managed_state = %mh_snapshot.managed_state,
+        "Host config:\n{}",
+        sections.join("\n")
     );
 }
 
@@ -15838,10 +15835,8 @@ async fn set_host_boot_order(
                     // triggered so we capture full diagnostic context (UEFI device paths +
                     // PCIe inventory) before state resets. Skipped when waiting on an
                     // already-in-progress reboot to avoid redundant Redfish calls.
-                    if reboot_status.increase_retry_count
-                        && let BackendBmc::Libredfish(client) = bmc
-                    {
-                        log_host_config(client.as_ref(), mh_snapshot).await;
+                    if reboot_status.increase_retry_count {
+                        log_host_config(ctx.services, bmc, mh_snapshot).await;
                     }
 
                     // Return WaitingForReboot instead of Err to ensure the transaction is
