@@ -2617,6 +2617,14 @@ func testNewAppPowerCommands(t *testing.T) {
 			wantBody: `{"siteId":"550e8400-e29b-41d4-a716-446655440000","action":"ForceRestart"}`,
 			wantPath: "/v2/org/test-org/nico/dpu/dpu-01/power",
 		},
+		{
+			// The Machine getter takes no site selector and must not collide with the PATCH alias.
+			name:     "read machine power state",
+			command:  []string{"machine", "power-state", "get"},
+			args:     []string{"machine-1"},
+			method:   http.MethodGet,
+			wantPath: "/v2/org/test-org/nico/machine/machine-1/power",
+		},
 	}
 
 	for _, test := range tests {
