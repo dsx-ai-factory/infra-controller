@@ -77,6 +77,7 @@ impl InstanceEnv {
             nmxc: nmxc.clone(),
         };
         let harness = TestHarness::builder(pool)
+            .with_sitewide_bmc_credentials()
             .with_resource_pools(pools.build())
             .with_api_builder_fn(move |builder| {
                 builder

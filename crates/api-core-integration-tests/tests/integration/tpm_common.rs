@@ -33,6 +33,7 @@ impl<'a> DiscoveryNetwork<'a> {
         let domain = env.test_domain().await;
         let admin = networks.create_admin_segment(&domain).await;
         let underlay = networks.create_underlay_segment(&domain).await;
+        env.api().seed_sitewide_bmc_credentials().await;
         Self {
             env,
             admin,

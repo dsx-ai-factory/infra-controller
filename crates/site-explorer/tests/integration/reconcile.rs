@@ -19,6 +19,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use carbide_site_explorer::config::SiteExplorerConfig;
+use carbide_test_harness::builder::TestHarnessBuilder;
 use carbide_test_harness::prelude::*;
 use carbide_test_harness::test_support::network_segment::create_static_assignments_segment;
 use db::TransactionVending as _;
@@ -27,8 +28,8 @@ use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
 use model::metadata::Metadata;
 use model::site_explorer::EndpointExplorationReport;
 
-async fn init(pool: &PgPool) -> TestHarness {
-    let test_harness = TestHarness::builder(pool.clone()).build().await;
+async fn init(builder: TestHarnessBuilder) -> TestHarness {
+    let test_harness = builder.build().await;
     let domain = test_harness.test_domain().await;
     create_static_assignments_segment(test_harness.api(), Some(domain.id)).await;
     test_harness
@@ -41,7 +42,7 @@ async fn init(pool: &PgPool) -> TestHarness {
 async fn test_site_explorer_reconcile_is_idempotent(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    init(&pool).await;
+    init(TestHarness::builder(pool.clone())).await;
 
     let bmc_mac: MacAddress = "AA:BB:CC:DD:E2:01".parse().unwrap();
     let bmc_ip: IpAddr = "10.99.0.30".parse().unwrap();
@@ -91,7 +92,8 @@ async fn test_site_explorer_reconcile_is_idempotent(
 async fn test_site_explorer_reconcile_preallocates_host_nic_fixed_ip(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_harness = init(&pool).await;
+    let test_harness =
+        init(TestHarness::builder(pool.clone()).with_sitewide_bmc_credentials()).await;
 
     let bmc_mac: MacAddress = "AA:BB:CC:DD:E1:01".parse().unwrap();
     let nic_mac: MacAddress = "AA:BB:CC:DD:E1:02".parse().unwrap();
@@ -157,7 +159,7 @@ async fn test_site_explorer_reconcile_preallocates_host_nic_fixed_ip(
 async fn test_site_explorer_reconcile_tolerates_per_entry_conflicts(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    init(&pool).await;
+    init(TestHarness::builder(pool.clone())).await;
 
     let mac_a: MacAddress = "AA:BB:CC:DD:E3:01".parse().unwrap();
     let mac_b: MacAddress = "AA:BB:CC:DD:E3:02".parse().unwrap();
@@ -231,7 +233,8 @@ async fn test_site_explorer_reconcile_tolerates_per_entry_conflicts(
 async fn test_site_explorer_reconcile_preallocates_nvos_ip(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let test_harness = init(&pool).await;
+    let test_harness =
+        init(TestHarness::builder(pool.clone()).with_sitewide_bmc_credentials()).await;
 
     let bmc_mac: MacAddress = "AA:BB:CC:DD:E4:01".parse().unwrap();
     let nvos_mac: MacAddress = "AA:BB:CC:DD:E4:02".parse().unwrap();

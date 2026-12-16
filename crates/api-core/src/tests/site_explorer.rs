@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use carbide_instrument::testing::MetricsCapture;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
+use carbide_secrets::credentials::Credentials;
 use carbide_site_explorer::MachineCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use common::api_fixtures::TestEnv;
@@ -1552,6 +1553,145 @@ async fn test_ad_hoc_explore_uses_stored_boot_interface_target(
         );
     }
 
+    env.api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await?;
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_manual_exploration_requires_initialized_per_bmc_credentials(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let mut txn = env.pool.txn_begin().await?;
+    let bmc_mac = db::machine_interface::find_by_ip(txn.as_mut(), bmc_ip)
+        .await?
+        .unwrap()
+        .mac_address;
+    if let Some(mut expected) =
+        db::expected_machine::find_by_bmc_mac_address(txn.as_mut(), bmc_mac).await?
+    {
+        expected.data.bmc_retain_credentials = Some(true);
+        expected.data.bmc_username = "root".to_string();
+        expected.data.bmc_password = "retained-password".to_string();
+        db::expected_machine::update(txn.as_mut(), &expected).await?;
+    } else {
+        db::expected_machine::create(
+            txn.as_mut(),
+            model::expected_machine::ExpectedMachine {
+                id: None,
+                bmc_mac_address: bmc_mac,
+                data: model::expected_machine::ExpectedMachineData {
+                    bmc_retain_credentials: Some(true),
+                    bmc_username: "root".to_string(),
+                    bmc_password: "retained-password".to_string(),
+                    ..Default::default()
+                },
+            },
+        )
+        .await?;
+    }
+    txn.commit().await?;
+    let missing = EndpointExplorationError::MissingCredentials {
+        key: "per-bmc".to_string(),
+        cause: "missing credential".to_string(),
+    };
+    env.endpoint_explorer
+        .set_bmc_root_credential_loader(move |mac| {
+            assert_eq!(mac, bmc_mac);
+            let missing = missing.clone();
+            Box::pin(async move { Err(missing) })
+        });
+
+    let redfish_calls = env.redfish_sim.create_client_calls();
+    let auth_attempts = env.redfish_sim.auth_attempts();
+    let before = explored_endpoint(&env, bmc_ip).await?;
+    let count = endpoint_explore_call_count(&env, bmc_ip);
+    let rejections = [
+        env.api
+            .explore(Request::new(rpc::forge::BmcEndpointRequest {
+                ip_address: bmc_ip.to_string(),
+                mac_address: None,
+            }))
+            .await
+            .unwrap_err(),
+        env.api
+            .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+                ip_address: bmc_ip.to_string(),
+            }))
+            .await
+            .unwrap_err(),
+    ];
+    for rejection in rejections {
+        assert_eq!(rejection.code(), tonic::Code::FailedPrecondition);
+        assert!(rejection.message().contains("credential add-bmc"));
+    }
+    let after = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(after.report_version, before.report_version);
+    assert_eq!(after.report, before.report);
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), count);
+    assert_eq!(env.redfish_sim.create_client_calls(), redfish_calls);
+    assert_eq!(env.redfish_sim.auth_attempts(), auth_attempts);
+
+    // Even with an available per-BMC credential, pending DPF recovery is not a
+    // manual exploration operation.
+    env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
+        panic!("manual exploration must check DPF recovery before loading credentials")
+    });
+    let mut txn = env.pool.txn_begin().await?;
+    let operation_id = uuid::Uuid::new_v4();
+    let host_id = model::test_support::machine_snapshot::host_machine_id();
+    db::dpf_bmc_rotation::insert(
+        txn.as_mut(),
+        &db::dpf_bmc_rotation::Recovery {
+            device_mac: bmc_mac,
+            operation_id,
+            host_machine_id: host_id.to_string(),
+            host_dpf_id: "02-00-00-00-00-10".to_string(),
+            previous_version: Some(2),
+            target_version: 3,
+            patch_pending: false,
+            detached: false,
+        },
+    )
+    .await?;
+    db::dpf_bmc_rotation::detach(txn.as_mut(), &host_id, &[bmc_mac]).await?;
+    txn.commit().await?;
+    let rejected = env
+        .api
+        .explore(Request::new(rpc::forge::BmcEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            mac_address: None,
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::Internal);
+    assert!(rejected.message().contains("DPF BMC credential recovery"));
+
+    env.api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await?;
+    let pending = db::dpf_bmc_rotation::get(&env.pool, bmc_mac)
+        .await?
+        .unwrap();
+    assert_eq!(pending.operation_id, operation_id);
+    let refreshed = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(
+        refreshed.report_version.version_nr(),
+        before.report_version.version_nr() + 1
+    );
+    assert!(matches!(refreshed.report.last_exploration_error,
+        Some(EndpointExplorationError::Other { details }) if details.contains("DPF BMC credential recovery")));
+    assert_eq!(endpoint_explore_call_count(&env, bmc_ip), count);
+    assert_eq!(env.redfish_sim.create_client_calls(), redfish_calls);
+    assert_eq!(env.redfish_sim.auth_attempts(), auth_attempts);
     Ok(())
 }
 
@@ -1647,6 +1787,118 @@ async fn test_refresh_endpoint_report_rejects_duplicate_refresh(
         "error should identify the locked endpoint"
     );
 
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_refresh_holds_endpoint_guard_during_lookup(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let mac = db::machine_interface::find_by_ip(&env.pool, bmc_ip)
+        .await?
+        .unwrap()
+        .mac_address;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    env.endpoint_explorer.set_bmc_root_credential_loader({
+        let (started, release) = (started.clone(), release.clone());
+        move |target| {
+            let (started, release) = (started.clone(), release.clone());
+            Box::pin(async move {
+                if target == mac {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                Ok(Credentials::new("root", "test-root"))
+            })
+        }
+    });
+    let api = env.api.clone();
+    let refresh = tokio::spawn(async move {
+        api.refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified()).await?;
+
+    let duplicate = env
+        .api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+    release.notify_one();
+    refresh.await??;
+
+    Ok(())
+}
+
+#[sqlx_test]
+async fn test_periodic_credential_lookup_failure_does_not_race_manual_refresh(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = common::api_fixtures::create_test_env(pool).await;
+    let mh = common::api_fixtures::create_managed_host(&env).await;
+    let bmc_ip = host_bmc_ip(&env, &mh).await?;
+    let mac = db::machine_interface::find_by_ip(&env.pool, bmc_ip)
+        .await?
+        .unwrap()
+        .mac_address;
+    env.api
+        .re_explore_endpoint(Request::new(rpc::forge::ReExploreEndpointRequest {
+            ip_address: bmc_ip.to_string(),
+            if_version_match: None,
+        }))
+        .await?;
+    let baseline = explored_endpoint(&env, bmc_ip).await?;
+
+    let blocker = env.endpoint_explorer.block_next_exploration();
+    let api = env.api.clone();
+    let refresh = tokio::spawn(async move {
+        api.refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await
+    });
+    blocker.wait_until_started().await;
+    let lookup_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    env.endpoint_explorer.set_bmc_root_credential_loader({
+        let lookup_count = lookup_count.clone();
+        move |target| {
+            let lookup_count = lookup_count.clone();
+            Box::pin(async move {
+                if target == mac {
+                    lookup_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(EndpointExplorationError::SecretsEngineError {
+                        cause: "test periodic lookup failure".to_string(),
+                    });
+                }
+                Ok(Credentials::new("root", "test-root"))
+            })
+        }
+    });
+    env.run_site_explorer_iteration().await;
+    assert_eq!(lookup_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    let while_blocked = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(while_blocked.report_version, baseline.report_version);
+    assert_eq!(while_blocked.report, baseline.report);
+    assert!(while_blocked.exploration_requested);
+
+    blocker.release();
+    refresh.await??;
+    let after = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(
+        after.report_version.version_nr(),
+        baseline.report_version.version_nr() + 1
+    );
+    assert!(after.report.last_exploration_error.is_none());
+    assert!(!after.exploration_requested);
     Ok(())
 }
 
@@ -1786,8 +2038,40 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
         .await?,
         db::ConditionalWrite::Applied(())
     );
+    db::explored_endpoints::request_exploration_for_addresses(&[bmc_ip], txn.as_mut()).await?;
+    db::explored_endpoints::set_waiting_for_explorer_refresh(bmc_ip, txn.as_mut()).await?;
     txn.commit().await?;
-    let initial_version = explored_endpoint(&env, bmc_ip).await?.report_version;
+    let baseline = explored_endpoint(&env, bmc_ip).await?;
+    let backend_failure = EndpointExplorationError::SecretsEngineError {
+        cause: "test backend failure".to_string(),
+    };
+    env.endpoint_explorer.set_bmc_root_credential_loader({
+        let backend_failure = backend_failure.clone();
+        move |_| {
+            let backend_failure = backend_failure.clone();
+            Box::pin(async move { Err(backend_failure) })
+        }
+    });
+    env.api
+        .refresh_endpoint_report(Request::new(rpc::forge::RefreshEndpointReportRequest {
+            ip_address: bmc_ip.to_string(),
+        }))
+        .await?;
+    let after_lookup_failure = explored_endpoint(&env, bmc_ip).await?;
+    assert_eq!(
+        after_lookup_failure.report.last_exploration_error.as_ref(),
+        Some(&backend_failure)
+    );
+    assert_eq!(
+        after_lookup_failure.report_version.version_nr(),
+        baseline.report_version.version_nr() + 1
+    );
+    assert!(!after_lookup_failure.exploration_requested);
+    assert!(!after_lookup_failure.waiting_for_explorer_refresh);
+
+    env.endpoint_explorer.set_bmc_root_credential_loader(|_| {
+        Box::pin(async { Ok(Credentials::new("root", "test-root")) })
+    });
     env.endpoint_explorer.insert_endpoint_result(
         bmc_ip,
         Err(EndpointExplorationError::Unreachable {
@@ -1803,9 +2087,10 @@ async fn test_refresh_endpoint_report_failure_persists_error_and_bumps_version(
 
     let refreshed = explored_endpoint(&env, bmc_ip).await?;
     assert!(
-        refreshed.report_version.version_nr() > initial_version.version_nr(),
+        refreshed.report_version.version_nr() > after_lookup_failure.report_version.version_nr(),
         "failed refresh should still bump report version"
     );
+    assert!(!refreshed.exploration_requested);
     assert!(
         refreshed.report.last_exploration_error.is_some(),
         "failed refresh should persist the exploration error"

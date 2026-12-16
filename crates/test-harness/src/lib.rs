@@ -72,6 +72,7 @@ impl TestHarness {
             api_builder_fn: None,
             test_meter: None,
             pools: None,
+            sitewide_bmc_credentials: false,
         }
     }
 
@@ -128,6 +129,8 @@ impl TestHarness {
         TestManagedHostBuilder::new(self, site_explorer, segment)
     }
 
+    /// Create an explorer with the supplied configuration.
+    /// Use [`TestHarnessBuilder::with_sitewide_bmc_credentials`] for periodic exploration.
     pub fn test_site_explorer(&self, config: SiteExplorerConfig) -> TestSiteExplorer {
         let endpoint_explorer = Arc::new(MockEndpointExplorer::default());
         let api = self.api();
@@ -141,6 +144,7 @@ impl TestHarness {
             config,
             self.test_meter.meter(),
             endpoint_exploration_service,
+            api.test_bmc_credential_reconciler(),
             endpoint_explorer.clone(),
             Default::default(),
             api.common_pools().clone(),
@@ -154,6 +158,7 @@ impl TestHarness {
         TestSiteExplorer::new(site_explorer, endpoint_explorer)
     }
 
+    /// Create an explorer with default configuration.
     pub fn default_test_site_explorer(&self) -> TestSiteExplorer {
         self.test_site_explorer(SiteExplorerConfig::default())
     }

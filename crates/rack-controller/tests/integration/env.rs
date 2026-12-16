@@ -49,6 +49,7 @@ pub(super) struct TestEnvOverrides {
     pub(super) firmware_object_fetcher: Option<Arc<dyn FirmwareObjectFetcher>>,
     pub(super) rack_component_manager_enabled: Option<bool>,
     pub(super) nv_switch_manager: Option<Arc<dyn NvSwitchManager>>,
+    pub(super) sitewide_bmc_credentials: bool,
 }
 
 impl TestEnvOverrides {
@@ -57,6 +58,11 @@ impl TestEnvOverrides {
             config: Some(Box::new(config)),
             ..Default::default()
         }
+    }
+
+    pub(super) fn with_sitewide_bmc_credentials(mut self) -> Self {
+        self.sitewide_bmc_credentials = true;
+        self
     }
 }
 
@@ -176,8 +182,8 @@ async fn create_test_env_inner(pool: PgPool, overrides: TestEnvOverrides) -> Tes
     let api_component_manager = component_manager.clone();
     let api_rms = rms_sim.as_rms_client();
     let api_fetcher = firmware_object_fetcher.clone();
-    let test_harness = TestHarness::builder(pool.clone())
-        .with_api_builder_fn(move |builder| {
+    let test_harness_builder =
+        TestHarness::builder(pool.clone()).with_api_builder_fn(move |builder| {
             let builder = builder
                 .with_runtime_config(api_config)
                 .with_credential_manager(api_credentials)
@@ -187,9 +193,13 @@ async fn create_test_env_inner(pool: PgPool, overrides: TestEnvOverrides) -> Tes
                 Some(client) => builder.with_rms_client(client),
                 None => builder,
             }
-        })
-        .build()
-        .await;
+        });
+    let test_harness_builder = if overrides.sitewide_bmc_credentials {
+        test_harness_builder.with_sitewide_bmc_credentials()
+    } else {
+        test_harness_builder
+    };
+    let test_harness = test_harness_builder.build().await;
     let api = test_harness.api_arc();
     let domain = test_harness.test_domain().await;
     let nc = test_harness.network_controller();
@@ -223,6 +233,7 @@ async fn create_test_env_inner(pool: PgPool, overrides: TestEnvOverrides) -> Tes
             explorer_config,
             test_harness.test_meter.meter(),
             exploration_service,
+            api.test_bmc_credential_reconciler(),
             endpoint_explorer.clone(),
             Default::default(),
             api.common_pools().clone(),
@@ -479,6 +490,25 @@ impl TestRackDbBuilder {
 
         Ok(self.rack_id.clone())
     }
+}
+
+#[sqlx_test]
+async fn rack_environment_does_not_initialize_bmc_credentials(pool: PgPool) {
+    use carbide_secrets::credentials::{BmcCredentialType, CredentialKey};
+
+    let env = create_test_env(pool).await;
+    let credential = env
+        .api
+        .credential_manager()
+        .get_credentials(&CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::SiteWideRoot,
+        })
+        .await
+        .expect("read the test credential store");
+    assert_eq!(
+        credential, None,
+        "rack-only fixtures must not initialize periodic exploration credentials"
+    );
 }
 
 #[sqlx_test]

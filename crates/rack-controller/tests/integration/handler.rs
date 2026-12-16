@@ -249,7 +249,7 @@ async fn test_rack_firmware_health_lifecycle(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env_with_overrides(
         pool.clone(),
-        TestEnvOverrides::with_config(config_with_rack_profiles()),
+        TestEnvOverrides::with_config(config_with_rack_profiles()).with_sitewide_bmc_credentials(),
     )
     .await;
     let (rack_id, host_a, host_b) = create_two_compute_rack(&env, &pool).await?;
@@ -634,8 +634,11 @@ async fn test_missing_compute_component_health_tracks_host_inventory(
             ..Default::default()
         },
     );
-    let env =
-        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    let env = create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides::with_config(config).with_sitewide_bmc_credentials(),
+    )
+    .await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),
@@ -702,7 +705,7 @@ async fn test_missing_component_health_is_persisted_only_on_rack(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env_with_overrides(
         pool.clone(),
-        TestEnvOverrides::with_config(config_with_switch_profile()),
+        TestEnvOverrides::with_config(config_with_switch_profile()).with_sitewide_bmc_credentials(),
     )
     .await;
     let rack_id = new_rack_id();
@@ -1146,7 +1149,7 @@ async fn test_discovery_ignores_compute_and_power_shelf_counts(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let env = create_test_env_with_overrides(
         pool.clone(),
-        TestEnvOverrides::with_config(config_with_rack_profiles()),
+        TestEnvOverrides::with_config(config_with_rack_profiles()).with_sitewide_bmc_credentials(),
     )
     .await;
     let rack_id = new_rack_id();
@@ -1672,7 +1675,7 @@ async fn test_component_error_refreshes_machine_failures(
 
     let env = create_test_env_with_overrides(
         pool.clone(),
-        TestEnvOverrides::with_config(config_with_rack_profiles()),
+        TestEnvOverrides::with_config(config_with_rack_profiles()).with_sitewide_bmc_credentials(),
     )
     .await;
     let (rack_id, host_a, host_b) = create_two_compute_rack(&env, &pool).await?;
@@ -1759,8 +1762,11 @@ async fn test_component_error_recovers_with_assigned_machine(
         .rack_capabilities
         .compute
         .count = 1;
-    let env =
-        create_test_env_with_overrides(pool.clone(), TestEnvOverrides::with_config(config)).await;
+    let env = create_test_env_with_overrides(
+        pool.clone(),
+        TestEnvOverrides::with_config(config).with_sitewide_bmc_credentials(),
+    )
+    .await;
     let rack_id = new_rack_id();
     db_rack::create(
         pool.acquire().await?.as_mut(),

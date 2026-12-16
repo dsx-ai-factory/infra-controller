@@ -1029,6 +1029,17 @@ pub(crate) async fn explore(
         .and_then(|ep| ep.boot_interface_target())
         .map(Into::into);
 
+    let credentials = match api
+        .endpoint_exploration_service
+        .credentials_for_manual_exploration(bmc_mac_address)
+        .await
+    {
+        Err(carbide_site_explorer::EndpointExplorationServiceError::CredentialLookup(error)) => {
+            Err(error)
+        }
+        result => Ok(result.map_err(CarbideError::from)?),
+    };
+
     let report = api
         .endpoint_explorer
         .explore_endpoint(
@@ -1038,10 +1049,7 @@ pub(crate) async fn explore(
             None,
             boot_interface.as_ref(),
             IpAddressFamily::Ipv4,
-            carbide_site_explorer::EndpointCredentials {
-                planned_root: None,
-                load_sitewide: Box::new(|| api.endpoint_explorer.load_sitewide_bmc_password()),
-            },
+            credentials.as_ref().map_err(Clone::clone),
         )
         .await
         .map_err(|e| CarbideError::internal(e.to_string()))?;

@@ -74,6 +74,54 @@ impl Api {
         &self.credential_manager
     }
 
+    /// Seed the initial site-wide secret during periodic Site Explorer fixture setup.
+    /// Preserve configured values and leave active rotations under test control.
+    pub async fn seed_sitewide_bmc_credentials(&self) {
+        use carbide_secrets::credentials::{BmcCredentialType, CredentialKey, Credentials};
+        let target = db::credential_rotation::current_target_version(
+            &self.database_connection,
+            db::credential_rotation::CredentialRotationType::Bmc,
+        )
+        .await
+        .expect("read the fixture's BMC rotation target")
+        .expect("the fixture must have a BMC rotation target");
+        if target != 0 {
+            return;
+        }
+        let key = CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::SiteWideRoot,
+        };
+        if self
+            .credential_manager
+            .get_credentials(&key)
+            .await
+            .expect("read site-wide BMC credential")
+            .is_none()
+        {
+            self.credential_manager
+                .set_credentials(&key, &Credentials::new("", "test-sitewide-bmc-password"))
+                .await
+                .expect("seed site-wide BMC credential");
+        }
+    }
+
+    /// Build the real credential reconciler over this fixture's Redfish pool and store.
+    pub fn test_bmc_credential_reconciler(&self) -> carbide_site_explorer::BmcCredentialReconciler {
+        let client = Arc::new(carbide_site_explorer::AuthenticatedBmcClient::new(
+            self.direct_redfish_pool.clone(),
+            carbide_redfish::nv_redfish::new_pool(Default::default()),
+            None,
+            carbide_ipmi::test_support(),
+            self.credential_manager.clone(),
+        ));
+        carbide_site_explorer::BmcCredentialReconciler::new(
+            client,
+            Some(self.database_connection.clone()),
+            self.instrumentation.clone(),
+            false,
+        )
+    }
+
     pub fn start_dynamic_settings_reset_task(
         &self,
         join_set: &mut JoinSet<()>,

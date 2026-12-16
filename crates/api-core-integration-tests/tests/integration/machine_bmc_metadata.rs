@@ -49,6 +49,7 @@ fn bmc_info_rejects_invalid_proto_ip() {
 async fn init(pool: PgPool) -> (TestHarness, TestManagedHost) {
     let host_config = ManagedHostConfig::default();
     let env = TestHarness::builder(pool)
+        .with_sitewide_bmc_credentials()
         .with_api_builder_fn(|builder| {
             builder.with_credential_manager(Arc::new(TestCredentialManager::new(
                 Credentials::UsernamePassword {
