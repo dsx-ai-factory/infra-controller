@@ -237,6 +237,9 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// DPUDevices + DPUs). `node_name` is the full DPUNode CR name.
     async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError>;
 
+    /// Incident-only reads of the host's DPF provisioning and service resources.
+    async fn snapshot_host_overview(&self, node_name: &str) -> Result<serde_json::Value, DpfError>;
+
     /// List helm-chart versions declared on each live `DPUServiceTemplate`
     /// CR — used for comparing config vs deployed state.
     async fn list_service_template_versions(&self)
@@ -1461,6 +1464,10 @@ impl DpfOperations for DpfSdkOps {
 
     async fn snapshot_host(&self, node_name: &str) -> Result<HostDpfSnapshot, DpfError> {
         self.sdk.snapshot_host(node_name).await
+    }
+
+    async fn snapshot_host_overview(&self, node_name: &str) -> Result<serde_json::Value, DpfError> {
+        self.sdk.snapshot_host_overview(node_name).await
     }
 
     async fn is_dpu_outdated(&self, dpu_name: &str) -> Result<bool, DpfError> {

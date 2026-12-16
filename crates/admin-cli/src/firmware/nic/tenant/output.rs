@@ -161,6 +161,7 @@ mod tests {
                 let tenant_org_id = "fds34511233a".parse().expect("valid tenant ID");
                 let mut captured = CapturedOutput::new();
                 let mut ctx = RuntimeContext {
+                    color_output: false,
                     api_client: ApiClient(CarbideApiClient::new(&ApiConfig::new(
                         "http://127.0.0.1:1",
                         &CarbideClientConfig::default(),
@@ -215,6 +216,7 @@ mod tests {
         let (writer, reader) = tokio::io::duplex(64);
         drop(reader);
         let mut ctx = RuntimeContext {
+            color_output: false,
             api_client: ApiClient(CarbideApiClient::new(
                 &ApiConfig::new("http://127.0.0.1:1", &CarbideClientConfig::default()),
                 carbide_instrument::Instrumentation::noop(),
