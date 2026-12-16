@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use carbide_firmware::{FirmwareConfig, FirmwareConfigSnapshot};
+use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use db::explored_endpoints::EndpointReportNotCurrent;
 use db::{ConditionalWrite, TransactionVending as _};
@@ -264,6 +265,7 @@ impl EndpointExplorationService {
                 expected,
                 last_exploration_error,
                 boot_interface.as_ref(),
+                IpAddressFamily::Ipv4,
                 credentials,
             )
             .await;

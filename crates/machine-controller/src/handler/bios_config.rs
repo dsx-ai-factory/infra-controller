@@ -19,7 +19,9 @@
 //! work they start, and PollingBiosSetup escalation.
 
 use bmc_backend::{BackendBmc, idrac_job};
-use bmc_platform::{OperationStatus, PlatformError, PowerState, ResetType, VendorJobId};
+use bmc_platform::{
+    IpAddressFamily, OperationStatus, PlatformError, PowerState, ResetType, VendorJobId,
+};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use chrono::Utc;
@@ -112,6 +114,7 @@ pub(super) async fn configure_host_bios(
         &ctx.services.site_config,
         boot_interface,
         mh_snapshot.host_snapshot.associated_dpu_machine_ids().len(),
+        IpAddressFamily::Ipv4,
     )
     .await;
     let outcome = match applied {
@@ -188,9 +191,14 @@ pub(super) async fn platform_settings_in_effect(
     bmc: &BackendBmc,
     boot_interface: Option<&BootInterfaceTarget>,
 ) -> Result<bool, StateHandlerError> {
-    platform_config::in_effect(bmc, &services.site_config, boot_interface)
-        .await
-        .map_err(|e| platform_error("is_bios_setup", e))
+    platform_config::in_effect(
+        bmc,
+        &services.site_config,
+        boot_interface,
+        IpAddressFamily::Ipv4,
+    )
+    .await
+    .map_err(|e| platform_error("is_bios_setup", e))
 }
 
 /// Advance one step of the BIOS config job wait state machine.
@@ -451,7 +459,14 @@ pub(super) async fn advance_polling_bios_setup(
     let machine_controller_config = &services.site_config.machine_state_controller;
     let stuck_for = mh_snapshot.host_snapshot.state.version.since_state_change();
 
-    match platform_config::in_effect(bmc, &services.site_config, boot_interface).await {
+    match platform_config::in_effect(
+        bmc,
+        &services.site_config,
+        boot_interface,
+        IpAddressFamily::Ipv4,
+    )
+    .await
+    {
         Ok(true) => {
             tracing::info!("BIOS setup verified successfully");
             Ok(PollingBiosSetupOutcome::Verified)
@@ -522,7 +537,13 @@ pub(super) async fn handle_bios_setup_failed_recovery(
         super::resolve_boot_interface_for_step(ctx, mh_snapshot, explicit_target).await?;
     let boot_interface = boot_interface.into_target();
     let bmc = ctx.services.connect_bmc(&mh_snapshot.host_snapshot).await?;
-    match platform_config::in_effect(&bmc, &ctx.services.site_config, boot_interface.as_ref()).await
+    match platform_config::in_effect(
+        &bmc,
+        &ctx.services.site_config,
+        boot_interface.as_ref(),
+        IpAddressFamily::Ipv4,
+    )
+    .await
     {
         Ok(true) => {
             tracing::info!("BIOS setup verified after manual remediation; resuming state machine");

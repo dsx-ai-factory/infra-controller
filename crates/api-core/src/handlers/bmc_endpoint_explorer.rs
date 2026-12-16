@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 
 use ::rpc::forge as rpc;
 use ::rpc::model::machine::machine_id::try_parse_machine_id;
-use bmc_platform::LockdownDesiredState;
+use bmc_platform::{IpAddressFamily, LockdownDesiredState};
 use carbide_machine_controller::config::MachineStateHandlerSiteConfig;
 use carbide_machine_controller::platform_config;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
@@ -729,9 +729,14 @@ pub(crate) async fn machine_setup(
                 oem_manager_profiles: Default::default(),
                 ..api.runtime_config.machine_state_handler_site_config()
             };
-            platform_config::apply_through_drivers(&bmc, &site_config, boot_interface.as_ref())
-                .await
-                .map_err(|e| CarbideError::internal(e.to_string()))?;
+            platform_config::apply_through_drivers(
+                &bmc,
+                &site_config,
+                boot_interface.as_ref(),
+                IpAddressFamily::Ipv4,
+            )
+            .await
+            .map_err(|e| CarbideError::internal(e.to_string()))?;
         }
         None => {
             api.bmc_client
@@ -838,9 +843,13 @@ pub(crate) async fn set_dpu_first_boot_order(
     };
     match api.connect_drivers(&access).await? {
         Some(bmc) => {
-            platform_config::configure_boot_order_through_drivers(&bmc, &boot_interface)
-                .await
-                .map_err(|e| CarbideError::internal(e.to_string()))?;
+            platform_config::configure_boot_order_through_drivers(
+                &bmc,
+                &boot_interface,
+                IpAddressFamily::Ipv4,
+            )
+            .await
+            .map_err(|e| CarbideError::internal(e.to_string()))?;
         }
         None => {
             api.bmc_client
@@ -1028,6 +1037,7 @@ pub(crate) async fn explore(
             expected.as_ref(),
             None,
             boot_interface.as_ref(),
+            IpAddressFamily::Ipv4,
             carbide_site_explorer::EndpointCredentials {
                 planned_root: None,
                 load_sitewide: Box::new(|| api.endpoint_explorer.load_sitewide_bmc_password()),

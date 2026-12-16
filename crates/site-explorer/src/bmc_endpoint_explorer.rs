@@ -26,6 +26,7 @@ use bmc_platform::{LockdownDesiredState, NicMode, PowerState, ResetType};
 use bmc_runtime::DriverConnector;
 use carbide_hw_identification::host_serial::HostSerialRules;
 use carbide_ipmi::IPMITool;
+use carbide_network::ip::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::libredfish::DirectRedfishPool;
 use carbide_redfish::nv_redfish::NvRedfishClientPool;
@@ -548,11 +549,17 @@ impl BmcEndpointExplorer {
         Ok(())
     }
 
+    /// Reads the endpoint's Redfish inventory and checks its setup against
+    /// the requested HTTP boot family and, when known, the boot NIC.
+    /// If required inventory reads succeed, an unsupported family adds a setup
+    /// difference without marking the NIC as evaluated. A failed required
+    /// read is still an exploration error.
     pub async fn generate_exploration_report(
         &self,
         bmc_ip_address: SocketAddr,
         access: BmcAccess,
         boot_interface: Option<&BootInterfaceTarget>,
+        boot_address_family: IpAddressFamily,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         self.bmc_client
             .redfish_client
@@ -560,6 +567,7 @@ impl BmcEndpointExplorer {
                 bmc_ip_address,
                 access,
                 boot_interface,
+                boot_address_family,
                 self.explore_drive_firmware,
                 &|chassis| self.host_serial_rules.needs_chassis_assembly(&chassis.id),
             )
@@ -1026,6 +1034,7 @@ impl EndpointExplorer for BmcEndpointExplorer {
         expected: Option<&ExpectedEntity>,
         last_exploration_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
+        boot_address_family: IpAddressFamily,
         credential_inputs: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         if let Some(machine_id) = interface.machine_id {
@@ -1078,6 +1087,7 @@ impl EndpointExplorer for BmcEndpointExplorer {
                             credentials,
                         }),
                         boot_interface,
+                        boot_address_family,
                     )
                     .await
                 {
@@ -1159,6 +1169,7 @@ impl EndpointExplorer for BmcEndpointExplorer {
                     bmc_ip_address,
                     BmcAccess::Direct(bmc_credentials),
                     boot_interface,
+                    boot_address_family,
                 )
                 .await?
             }
@@ -2164,7 +2175,11 @@ mod tests {
         assert_eq!(failures[0].level, tracing::Level::ERROR);
     }
 
-    async fn explore_router_in_default_mode(router: Router) -> EndpointExplorationReport {
+    async fn explore_router_in_default_mode(
+        router: Router,
+        boot_interface: Option<&BootInterfaceTarget>,
+        boot_address_family: IpAddressFamily,
+    ) -> EndpointExplorationReport {
         let test_meter = TestMeter::default();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let bmc_ip_address = listener.local_addr().unwrap();
@@ -2197,7 +2212,8 @@ mod tests {
                 &interface,
                 None,
                 None,
-                None,
+                boot_interface,
+                boot_address_family,
                 EndpointCredentials {
                     planned_root: None,
                     load_sitewide: Box::new(|| {
@@ -2207,6 +2223,42 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    /// IPv4 records the probe input even on Lenovo, which checks a network
+    /// boot group. An unsupported IPv6 check names the NIC only in its diff.
+    #[tokio::test]
+    async fn authenticated_probe_records_the_requested_nic_only_for_supported_boot_checks() {
+        let mac = "94:6d:ae:53:cb:9b".parse().unwrap();
+        let target = BootInterfaceTarget::MacOnly(mac);
+        for family in [IpAddressFamily::Ipv4, IpAddressFamily::Ipv6] {
+            let report = explore_router_in_default_mode(
+                bmc_mock::test_support::lenovo_xcc_router_with_partial_system_network_inventory(),
+                Some(&target),
+                family,
+            )
+            .await;
+            assert!(!report.systems.is_empty());
+            let status = report.machine_setup_status.expect("host setup status");
+            let unsupported = status.diffs.iter().find(|diff| {
+                diff.key == "boot_first"
+                    && diff.actual == "IPv6 HTTP boot verification is not supported"
+            });
+            match family {
+                IpAddressFamily::Ipv4 => {
+                    assert_eq!(status.evaluated_boot_interface, Some((&target).into()));
+                    assert!(unsupported.is_none());
+                }
+                IpAddressFamily::Ipv6 => {
+                    assert!(!status.is_done);
+                    assert_eq!(status.evaluated_boot_interface, None);
+                    assert_eq!(
+                        unsupported.expect("IPv6 boot diff").expected,
+                        format!("IPv6 HTTP on {mac}")
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -2230,13 +2282,15 @@ mod tests {
             ..Default::default()
         });
 
-        let explore = |planned_root, expected| {
+        let target = BootInterfaceTarget::MacOnly("94:6d:ae:53:cb:9b".parse().unwrap());
+        let explore = |planned_root, expected, family| {
             explorer.explore_endpoint(
                 server.address,
                 &interface,
                 expected,
                 None,
-                None,
+                Some(&target),
+                family,
                 EndpointCredentials {
                     planned_root: Some(planned_root),
                     load_sitewide: Box::new(|| panic!("must not load the site-wide password")),
@@ -2249,7 +2303,9 @@ mod tests {
         };
         let failed_lookup = PlannedBmcRootCredentials::from_pointee(Err(vault_error.clone()));
         assert_eq!(
-            explore(&failed_lookup, Some(&expected)).await.unwrap_err(),
+            explore(&failed_lookup, Some(&expected), IpAddressFamily::Ipv4)
+                .await
+                .unwrap_err(),
             vault_error,
         );
 
@@ -2259,7 +2315,17 @@ mod tests {
             Err(EndpointExplorationError::MissingCredentials { .. })
         ));
         let planned_root = PlannedBmcRootCredentials::from_pointee(lookup);
-        explore(&planned_root, Some(&expected)).await.unwrap();
+        // First ingestion generates its own report before the credential-reuse path runs.
+        let report = explore(&planned_root, Some(&expected), IpAddressFamily::Ipv6)
+            .await
+            .unwrap();
+        assert!(!report.systems.is_empty());
+        let status = report.machine_setup_status.expect("host setup status");
+        assert!(!status.is_done);
+        assert_eq!(status.evaluated_boot_interface, None);
+        assert!(status.diffs.iter().any(|diff| diff.key == "boot_first"
+            && diff.expected == format!("IPv6 HTTP on {}", target.mac_address())
+            && diff.actual == "IPv6 HTTP boot verification is not supported"));
         assert_eq!(
             planned_root.load_full().as_ref(),
             &Ok(Credentials::new("root", "retained-password")),
@@ -2274,7 +2340,9 @@ mod tests {
             .delete_credentials(&get_bmc_root_credential_key(mac))
             .await
             .unwrap();
-        explore(&planned_root, None).await.unwrap();
+        explore(&planned_root, None, IpAddressFamily::Ipv4)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2321,6 +2389,7 @@ mod tests {
                 Some(&expected),
                 None,
                 None,
+                IpAddressFamily::Ipv4,
                 EndpointCredentials {
                     planned_root: None,
                     load_sitewide: Box::new(|| {
@@ -2357,7 +2426,7 @@ mod tests {
                 }
                 }),
             );
-        let report = explore_router_in_default_mode(router).await;
+        let report = explore_router_in_default_mode(router, None, IpAddressFamily::Ipv4).await;
 
         assert!(report.all_mac_addresses().is_empty());
         assert!(
@@ -2377,7 +2446,12 @@ mod tests {
 
     #[tokio::test]
     async fn explorer_chooses_correct_manager() {
-        let report = explore_router_in_default_mode(nvidia_gh200_swapped_managers_router()).await;
+        let report = explore_router_in_default_mode(
+            nvidia_gh200_swapped_managers_router(),
+            None,
+            IpAddressFamily::Ipv4,
+        )
+        .await;
         assert_eq!(report.managers[0].id, "BMC_0");
     }
 
@@ -2385,6 +2459,8 @@ mod tests {
     async fn exploration_records_the_identity_drivers_select_from() {
         let report = explore_router_in_default_mode(
             bmc_mock::test_support::lenovo_xcc_router_with_partial_system_network_inventory(),
+            None,
+            IpAddressFamily::Ipv4,
         )
         .await;
 
@@ -2401,6 +2477,8 @@ mod tests {
     async fn default_nvredfish_mode_discovers_lenovo_port_mac_with_partial_system_inventory() {
         let report = explore_router_in_default_mode(
             bmc_mock::test_support::lenovo_xcc_router_with_partial_system_network_inventory(),
+            None,
+            IpAddressFamily::Ipv4,
         )
         .await;
         let port_mac_address = "94:6d:ae:53:cb:9b".parse().unwrap();

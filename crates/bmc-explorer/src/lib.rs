@@ -60,6 +60,7 @@ use std::time::Duration;
 
 use bmc_platform::ServiceRootIdentity;
 use carbide_network::BaseMac;
+use carbide_network::ip::IpAddressFamily;
 use chassis::ExploredChassisCollection;
 use component_integrity::ExploredComponentIntegrity;
 use computer_system::ExploredComputerSystem;
@@ -142,8 +143,14 @@ fn vera_rubin_type<B: Bmc>(root: &ServiceRoot<B>) -> Option<hw::HwType> {
 pub type ChassisAssemblyFilter<'a> =
     &'a (dyn Fn(&nv_redfish::schema::chassis::Chassis) -> bool + Sync);
 
+/// Inventory to collect and the host setup to check during one Redfish probe.
 pub struct Config<'a, B: Bmc> {
+    /// Expected HTTP boot NIC. Without a MAC, only checks that require it are skipped.
     pub boot_interface_mac: Option<MacAddress>,
+    /// Address family to verify even when the NIC is unknown. An IPv6
+    /// request reports setup as not ready when inventory collection succeeds;
+    /// no platform here verifies IPv6 HTTP boot.
+    pub boot_address_family: IpAddressFamily,
     pub error_classifier: ErrorClassifier<'a, B>,
     pub retry_timeout: Duration,
     /// Follow the Assembly link when this predicate matches the chassis.
@@ -153,6 +160,27 @@ pub struct Config<'a, B: Bmc> {
     /// and version as a `Drive_<Model>_<DriveId>` firmware inventory entry.
     /// Costs one request per Storage subsystem and per drive.
     pub explore_drive_firmware: bool,
+}
+
+impl<B: Bmc> Config<'_, B> {
+    /// Inventory can succeed on an endpoint with no host firmware, such as a
+    /// power shelf. It does not satisfy an explicit IPv6 HTTP boot check.
+    fn setup_status(&self, mut diffs: Vec<MachineSetupDiff>) -> MachineSetupStatus {
+        if self.boot_address_family == IpAddressFamily::Ipv6 {
+            diffs.push(MachineSetupDiff {
+                key: "boot_first".into(),
+                expected: self
+                    .boot_interface_mac
+                    .map_or_else(|| "IPv6 HTTP".into(), |mac| format!("IPv6 HTTP on {mac}")),
+                actual: "IPv6 HTTP boot verification is not supported".into(),
+            });
+        }
+        MachineSetupStatus {
+            is_done: diffs.is_empty(),
+            diffs,
+            evaluated_boot_interface: None,
+        }
+    }
 }
 
 pub fn is_bf4_product(product: Option<Product<&str>>) -> bool {
@@ -258,7 +286,10 @@ pub fn primary_manager_index<B: Bmc>(
     Some(linked.unwrap_or(0))
 }
 
-/// Collects required resources, then converts them into an exploration report.
+/// Collects Redfish inventory and compares it with the requested host setup.
+/// An unsupported boot check adds a setup difference; it does not skip required
+/// inventory reads. The primary System may omit its BootOptions link, but a
+/// failed read of an advertised collection or member is an exploration error.
 #[tracing::instrument(name = "generate_exploration_report", skip_all)]
 pub async fn nv_generate_exploration_report<B: Bmc>(
     mut root: Arc<ServiceRoot<B>>,
@@ -286,6 +317,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         return build_powershelf_report(
             &root,
             hw_type,
+            config,
             explored_chassis,
             explored_inventories,
             explored_component_integrities,
@@ -496,25 +528,23 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
             .flatten(),
     };
 
-    let machine_setup_status = hw_type
+    let setup_diffs = hw_type
         .map(|hw_type| {
-            machine_setup_status(
+            machine_setup_diffs(
                 &hw_type,
                 &explored_manager,
                 &explored_chassis,
                 explored_system,
                 &lockdown_status,
-                config.boot_interface_mac,
+                config,
             )
         })
-        .unwrap_or_else(|| MachineSetupStatus {
-            is_done: false,
-            diffs: vec![MachineSetupDiff {
+        .unwrap_or_else(|| {
+            vec![MachineSetupDiff {
                 key: "platform type".into(),
                 expected: "can detect".into(),
                 actual: "cannot detect".into(),
-            }],
-            evaluated_boot_interface: None,
+            }]
         });
 
     let systems = explored_systems
@@ -552,7 +582,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
         model: None,
         power_shelf_id: None,
         switch_id: None,
-        machine_setup_status: Some(machine_setup_status),
+        machine_setup_status: Some(config.setup_status(setup_diffs)),
         secure_boot_status,
         lockdown_status,
         ..Default::default()
@@ -589,6 +619,7 @@ fn should_fetch_supplemental_network_adapter_ports(
 async fn build_powershelf_report<B: Bmc>(
     root: &ServiceRoot<B>,
     hw_type: hw::HwType,
+    config: &Config<'_, B>,
     explored_chassis: ExploredChassisCollection<B>,
     explored_inventories: ExploredInventories<B>,
     explored_component_integrities: ExploredComponentIntegrity<B>,
@@ -628,11 +659,7 @@ async fn build_powershelf_report<B: Bmc>(
         model: None,
         power_shelf_id: None,
         switch_id: None,
-        machine_setup_status: Some(MachineSetupStatus {
-            is_done: true,
-            diffs: vec![],
-            evaluated_boot_interface: None,
-        }),
+        machine_setup_status: Some(config.setup_status(Vec::new())),
         secure_boot_status: None,
         lockdown_status: None,
         ..Default::default()
@@ -1147,14 +1174,29 @@ fn giga_computing_ami_lockdown_status(
     LockdownStatus { status, message }
 }
 
-fn machine_setup_status<B: Bmc>(
+/// Compares the host's observed settings with NICo's policy for the requested family.
+fn machine_setup_diffs<B: Bmc>(
     hw_type: &hw::HwType,
     explored_manager: &ExploredManager<B>,
     chassis: &ExploredChassisCollection<B>,
     explored_system: &ExploredComputerSystem<B>,
     lockdown_status: &Option<LockdownStatus>,
-    boot_interface_mac: Option<MacAddress>,
-) -> MachineSetupStatus {
+    config: &Config<'_, B>,
+) -> Vec<MachineSetupDiff> {
+    // These checks implement the existing IPv4 policy. Depending on the
+    // platform they may check a network group or NIC alias rather than the
+    // protocol. Independent NIC settings still use the requested MAC.
+    let boot_interface_mac = match config.boot_address_family {
+        IpAddressFamily::Ipv4 => config.boot_interface_mac,
+        IpAddressFamily::Ipv6 => None,
+    };
+    let verify_bios_attr = |expected: &hw::BiosAttr<'_>| {
+        if hw_type.checks_bios_attr(expected.key, config.boot_address_family) {
+            explored_system.verify_bios_attr(expected)
+        } else {
+            None
+        }
+    };
     let mut diffs = Vec::new();
 
     if let Some(lockdown_status) = lockdown_status
@@ -1175,7 +1217,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::giga_computing_ami::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             if let Some(mac) = boot_interface_mac
                 && let Some(diff) = explored_system.check_boot_by_uefi_prefix(mac)
@@ -1187,7 +1229,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::viking::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             if let Some(mac) = boot_interface_mac
                 && let Some(diff) = explored_system.check_boot_by_uefi_prefix(mac)
@@ -1200,7 +1242,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::lenovo_ami::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             if let Some(mac) = boot_interface_mac
                 && let Some(diff) = explored_system.check_boot_by_uefi_prefix(mac)
@@ -1213,7 +1255,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::hpe::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             if let Some(mac) = boot_interface_mac {
                 // References identify firmware entries; neither collection
@@ -1248,7 +1290,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::bluefield::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
         }
 
@@ -1257,7 +1299,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::dell::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
 
             // Dell BMC Attrbiutes:
@@ -1280,33 +1322,36 @@ fn machine_setup_status<B: Bmc>(
                 }
             }
 
-            // Boot order:
-            if let Some(mac) = boot_interface_mac {
-                // HttpDev1Interface identifies the network device function for this MAC.
-                // Check the first BootOrder option's own RelatedItem, falling back to
-                // Dell's NIC description when that option supplies no links.
-                let actual = explored_system.boot_order_first_option();
-                let expected = if let Some((_adapter, function)) = chassis
+            // HttpDev1Interface selects the NIC independently of HttpDev1Protocol.
+            let function = config.boot_interface_mac.and_then(|mac| {
+                chassis
                     .members
                     .iter()
                     .find_map(|c| c.network_adapters.find_by_mac(mac))
-                {
-                    let function = function.raw();
-                    if let Some(bios_interface) = explored_system
-                        .bios
-                        .as_ref()
-                        .and_then(|bios| bios.attribute("HttpDev1Interface"))
-                        && bios_interface.str_value() != Some(&function.id)
-                    {
-                        diffs.push(MachineSetupDiff {
-                            key: "HttpDev1Interface".to_string(),
-                            expected: function.id.clone(),
-                            actual: bios_interface
-                                .str_value()
-                                .unwrap_or("unexpected type")
-                                .to_string(),
-                        })
-                    }
+                    .map(|(_, function)| function.raw())
+            });
+            if let Some(function) = &function
+                && let Some(bios_interface) = explored_system
+                    .bios
+                    .as_ref()
+                    .and_then(|bios| bios.attribute("HttpDev1Interface"))
+                && bios_interface.str_value() != Some(&function.id)
+            {
+                diffs.push(MachineSetupDiff {
+                    key: "HttpDev1Interface".to_string(),
+                    expected: function.id.clone(),
+                    actual: bios_interface
+                        .str_value()
+                        .unwrap_or("unexpected type")
+                        .to_string(),
+                });
+            }
+
+            // Check the first BootOrder option's own RelatedItem, falling back to
+            // Dell's NIC description when that option supplies no links.
+            if boot_interface_mac.is_some() {
+                let actual = explored_system.boot_order_first_option();
+                let expected = function.and_then(|function| {
                     let expected_name = function
                         .oem
                         .as_ref()
@@ -1331,9 +1376,7 @@ fn machine_setup_status<B: Bmc>(
                         })
                         .min_by_key(|(kind, _)| *kind)
                         .map(|(_, option)| option)
-                } else {
-                    None
-                };
+                });
 
                 if let Some(diff) = compare_boot_options(expected, actual) {
                     diffs.push(diff);
@@ -1346,7 +1389,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::lenovo::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
 
             // Boot order:
@@ -1367,7 +1410,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::lenovo_gb300::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             if let Some(mac) = boot_interface_mac {
                 if let Some(diff) = explored_system.check_boot_by_uefi_prefix(mac) {
@@ -1413,6 +1456,9 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::supermicro::EXPECTED_BIOS_ATTRS_PREFIXES
                     .iter()
+                    .filter(|expected| {
+                        hw_type.checks_bios_attr(expected.key, config.boot_address_family)
+                    })
                     .flat_map(|expected| {
                         actual_attrs_keys
                             .get(expected.key)
@@ -1466,7 +1512,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::gb200::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             // Boot order
             if let Some(mac) = boot_interface_mac {
@@ -1544,7 +1590,7 @@ fn machine_setup_status<B: Bmc>(
             diffs.extend(
                 hw::supermicro_gb300::EXPECTED_BIOS_ATTRS
                     .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+                    .filter_map(verify_bios_attr),
             );
             if let Some(mac) = boot_interface_mac {
                 diffs.extend(gbx00_boot_diff(explored_system, mac));
@@ -1552,11 +1598,7 @@ fn machine_setup_status<B: Bmc>(
         }
     }
 
-    MachineSetupStatus {
-        is_done: diffs.is_empty(),
-        diffs,
-        evaluated_boot_interface: None,
-    }
+    diffs
 }
 
 fn uefi_mac_needle(mac: MacAddress) -> String {
