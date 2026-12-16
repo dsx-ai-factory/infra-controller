@@ -28,7 +28,7 @@ type APIVpcPrefixCreateRequest struct {
 	// Name is the name of the VpcPrefix
 	Name string `json:"name"`
 	// Labels is a set of user-defined key-value pairs
-	Labels nonNullRequestLabels `json:"labels,omitzero"`
+	Labels map[string]string `json:"labels"`
 	// VpcID is the ID of the vpc containing the VpcPrefix
 	VpcID string `json:"vpcId"`
 	// IPBlockID is the derived ipBlockId for the tenant from an allocation
@@ -149,7 +149,7 @@ func (vpcr *APIVpcPrefixCreateRequest) Validate() error {
 		return err
 	}
 
-	err = util.ValidateLabels(map[string]string(vpcr.Labels))
+	err = util.ValidateLabels(vpcr.Labels)
 	if err != nil {
 		return err
 	}
@@ -186,7 +186,7 @@ type APIVpcPrefixUpdateRequest struct {
 	// Name is the name of the VpcPrefix
 	Name *string `json:"name"`
 	// Labels replaces the VpcPrefix's user-defined key-value pairs when supplied
-	Labels nonNullRequestLabels `json:"labels,omitzero"`
+	Labels map[string]string `json:"labels"`
 	// IPBlockID is the derived ipBlockId for the tenant from an allocation
 	IPBlockID *string `json:"ipBlockId"`
 	// Prefix is the immutable CIDR allocated to the VpcPrefix
@@ -219,7 +219,7 @@ func (vpur *APIVpcPrefixUpdateRequest) Validate() error {
 		return err
 	}
 
-	return util.ValidateLabels(map[string]string(vpur.Labels))
+	return util.ValidateLabels(vpur.Labels)
 }
 
 // ToProto builds the workflow request that pushes this Update's

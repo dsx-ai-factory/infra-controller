@@ -26832,6 +26832,7 @@ components:
           vpcId: 0b1c53a0-a27e-4714-98d7-0cd3bc579db2
           ipBlockId: 20d7dd4f-ae43-4245-a9d9-d093296009c4
           prefix: 10.217.98.0/25
+          labels: null
       description: Specify exactly one non-null allocation selector. Use `prefixLength` for automatic allocation or `prefix` to reserve an exact CIDR. The allocated prefix is immutable.
       properties:
         name:
@@ -26840,8 +26841,10 @@ components:
           maxLength: 256
           description: Human readable name for the VPC Prefix
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing VPC Prefix labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Labels for the new VPC Prefix. Omission, `null`, or an empty object creates the prefix without labels.
         vpcId:
           type: string
           format: uuid
@@ -26872,7 +26875,9 @@ components:
               minLength: 2
               maxLength: 256
             labels:
-              $ref: '#/components/schemas/Labels'
+              oneOf:
+                - $ref: '#/components/schemas/Labels'
+                - type: 'null'
             vpcId:
               type: string
               format: uuid
@@ -26901,7 +26906,9 @@ components:
               minLength: 2
               maxLength: 256
             labels:
-              $ref: '#/components/schemas/Labels'
+              oneOf:
+                - $ref: '#/components/schemas/Labels'
+                - type: 'null'
             vpcId:
               type: string
               format: uuid
@@ -26930,7 +26937,9 @@ components:
           labels:
             environment: production
             owner: networking
-      description: Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable. Omitting `labels` preserves the stored labels.
+        - name: renamed-vpc-traffic-net
+          labels: null
+      description: Request data for updating a VPC Prefix. Omitting `name` or passing `null` preserves the stored name. The allocated `prefix`, `prefixLength`, and `ipBlockId` are immutable.
       properties:
         name:
           type:
@@ -26940,8 +26949,10 @@ components:
           minLength: 2
           maxLength: 256
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: Update labels of the VPC Prefix. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: A supplied map replaces all stored labels. An empty object clears them. Omission or `null` preserves them without affecting other fields in the update.
     Subnet:
       title: Subnet
       type: object

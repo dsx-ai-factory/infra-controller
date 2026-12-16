@@ -449,7 +449,6 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		expectedErrMsg     string
 		expectedPrefix     string
 		expectedLabels     map[string]string
-		rejectedPrefix     string
 		unexpectedPrefix   string
 		expectedFullGrant  *cdbm.IPBlock
 		verifyChildSpanner bool
@@ -477,15 +476,6 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			user:           tnu,
 			expectedErr:    true,
 			expectedStatus: http.StatusBadRequest,
-		},
-		{
-			name:           "reject explicit null labels without creating or reserving a prefix",
-			reqOrgName:     tnOrg1,
-			reqBody:        nullLabelsBody,
-			user:           tnu,
-			expectedErr:    true,
-			expectedStatus: http.StatusBadRequest,
-			rejectedPrefix: nullLabelsPrefix,
 		},
 		{
 			name:           "error when request doesnt validate",
@@ -649,6 +639,16 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusCreated,
 			expectedIpam:   true,
 			expectedPrefix: "10.20.10.0/24",
+		},
+		{
+			name:           "explicit null labels create an unlabeled prefix",
+			reqOrgName:     tnOrg1,
+			reqBody:        nullLabelsBody,
+			user:           tnu,
+			expectedStatus: http.StatusCreated,
+			expectedIpam:   true,
+			expectedPrefix: nullLabelsPrefix,
+			expectedLabels: map[string]string{},
 		},
 		{
 			name:             "automatic allocation avoids explicit reservation across VPCs",
@@ -825,16 +825,6 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 				if tc.expectedErrMsg != "" {
 					assert.Contains(t, rec.Body.String(), tc.expectedErrMsg)
 				}
-				if tc.rejectedPrefix != "" {
-					filter := cdbm.VpcPrefixFilterInput{VpcIDs: []uuid.UUID{vpc1.ID}, Prefixes: []string{tc.rejectedPrefix}, IncludeDeleted: true}
-					_, count, err := cdbm.NewVpcPrefixDAO(dbSession).GetAll(ctx, nil, filter, paginator.PageInput{}, nil)
-					require.NoError(t, err)
-					assert.Zero(t, count)
-					ipamer := cipam.NewWithStorage(ipamStorage)
-					ipamer.SetNamespace(ipam.GetIpamNamespaceForIPBlock(ctx, ipb1.RoutingType, ipb1.InfrastructureProviderID.String(), ipb1.SiteID.String()))
-					assert.Nil(t, ipamer.PrefixFrom(ctx, tc.rejectedPrefix))
-					assert.Len(t, tsc.Calls, tscCallCount)
-				}
 
 				return
 			}
@@ -899,9 +889,12 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			assert.Equal(t, resp.Name, temporalReq.Metadata.Name)
 			assert.Equal(t, *resp.Prefix, temporalReq.Config.Prefix)
 			if tc.expectedLabels != nil {
-				require.Len(t, temporalReq.Metadata.Labels, 1)
-				assert.Equal(t, "owner", temporalReq.Metadata.Labels[0].GetKey())
-				assert.Equal(t, "networking", temporalReq.Metadata.Labels[0].GetValue())
+				assert.Len(t, temporalReq.Metadata.Labels, len(tc.expectedLabels))
+				for _, label := range temporalReq.Metadata.Labels {
+					expected, ok := tc.expectedLabels[label.GetKey()]
+					assert.True(t, ok, "unexpected label %q", label.GetKey())
+					assert.Equal(t, expected, label.GetValue())
+				}
 			}
 
 			if tc.verifyChildSpanner {
@@ -1992,9 +1985,6 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 	})
 	assert.Nil(t, err)
 
-	okBody3, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr("test-vpcprefix-2")})
-	assert.Nil(t, err)
-
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -2102,16 +2092,14 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedPrefix:     *vpcprefix.Prefix,
 		},
 		{
-			name:               "reject explicit null labels without applying name",
-			reqOrgName:         tnOrg1,
-			reqBody:            []byte(`{"name":"must-not-be-applied","labels":null}`),
-			user:               tnu,
-			id:                 vpcprefix.ID,
-			expectedErr:        true,
-			expectedStatus:     http.StatusBadRequest,
-			expectedStoredName: vpcprefix.Name,
-			expectedPrefix:     *vpcprefix.Prefix,
-			expectedLabels:     map[string]string{"owner": "original"},
+			name:           "explicit null labels preserve stored labels while applying a name change",
+			reqOrgName:     tnOrg1,
+			reqBody:        []byte(`{"name":"test-vpcprefix-renamed","labels":null}`),
+			user:           tnu,
+			id:             vpcprefix.ID,
+			expectedStatus: http.StatusOK,
+			expectedName:   "test-vpcprefix-renamed",
+			expectedLabels: map[string]string{"owner": "original"},
 		},
 		{
 			name:           "success when name is updated with non-clashing value",
@@ -2136,9 +2124,9 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{},
 		},
 		{
-			name:           "success case when name is updated with the same value",
+			name:           "omitted labels preserve stored labels when the name is unchanged",
 			reqOrgName:     tnOrg1,
-			reqBody:        okBody3,
+			reqBody:        []byte(`{"name":"test-vpcprefix-2"}`),
 			user:           tnu,
 			id:             vpcprefix2.ID,
 			expectedErr:    false,
@@ -2193,10 +2181,6 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 					require.NoError(t, err)
 					assert.Equal(t, tc.expectedStoredName, persisted.Name)
 					assert.Equal(t, tc.expectedPrefix, persisted.Prefix)
-					if tc.expectedLabels != nil {
-						assert.Equal(t, cdbm.Labels(tc.expectedLabels), persisted.Labels)
-					}
-					assert.Len(t, tsc.Calls, tscCallCount)
 				}
 				return
 			}
@@ -2215,6 +2199,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			require.NoError(t, err)
 			persistedVpcPrefix, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefixID, nil)
 			require.NoError(t, err)
+			assert.Equal(t, tc.expectedName, persistedVpcPrefix.Name)
 			assert.Equal(t, cdbm.Labels(tc.expectedLabels), persistedVpcPrefix.Labels)
 
 			require.Equal(t, tscCallCount+1, len(tsc.Calls))
