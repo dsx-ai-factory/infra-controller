@@ -17,7 +17,7 @@
 #
 set -u
 
-# The Ubuntu imager tests also use util-linux findmnt and dpkg-realpath.
+# The Ubuntu imager tests also use jq, util-linux findmnt and flock, and dpkg-realpath.
 # Requires GNU bash 4.3 or newer: the script under test uses `local -n`
 # namerefs, which Apple's default /bin/bash 3.2 does not support.
 
@@ -699,6 +699,10 @@ run_cloud_init_url_tests() (
 )
 run_cloud_init_url_tests || exit $?
 
+# Use a regular file so the real whole-disk lock can be exercised safely.
+test_disk="$temp_dir/test-disk"
+: >"$test_disk"
+
 # Replaces the host, disk, and mount operations that main uses so a test
 # subshell can drive main's control flow. Callers define read() to supply the
 # kernel arguments.
@@ -709,22 +713,264 @@ stub_main_host_operations() {
 		builtin [ "$@"
 	}
 	get_serial_port() { :; }
-	readlink() { printf '%s\n' /dev/test; }
-	lsblk() { printf '%s\n' disk; }
+	readlink() { printf '%s\n' "$test_disk"; }
+	lsblk() {
+		case "$1 $2" in
+			"-dnro TYPE") echo disk ;;
+			"-Jblo MAJ:MIN,TYPE,FSTYPE,SIZE,MODEL,SERIAL") echo '{"blockdevices":[{"maj:min":"8:0","type":"disk","size":4096}]}' ;;
+			"-Jlo TYPE,MOUNTPOINTS"|"-Jlo TYPE") echo '{"blockdevices":[{"type":"disk","mountpoints":[]}]}' ;;
+			*) return 1 ;;
+		esac
+	}
 	precheck_image_identifiers() { :; }
+	blockdev() { echo 4096; }
+	qemu-img() {
+		if [[ $1 == info ]]; then echo '{"format":"qcow2","virtual-size":4096}'; fi
+	}
+	pvs() { echo '{"report":[{"pv":[]}]}'; }
+	vgchange() { return 1; }
+	wipefs() { :; }
 	write_image_to_disk() { :; }
 	curl_url() { :; }
 	sgdisk() { :; }
 	partprobe() { :; }
-	pvscan() { :; }
-	vgscan() { :; }
-	lvscan() { :; }
 	udevadm() { :; }
 	get_root_dev() { root_dev=/dev/test1; }
 	mount() { :; }
 	umount() { printf '%s\n' "$*" >>"$temp_dir/unmounts"; }
 	add_testing_user() { touch "$temp_dir/provisioning-continued"; }
 }
+
+echo "disk cleanup and activation use only complete volume groups on the target"
+run_disk_cleanup_tests() (
+	local row scenario status expected result calls="$temp_dir/cleanup-calls"
+	local deactivate='vgchange -an --select vg_uuid=local'
+	local activate='vgchange -aay --activationmode complete --devices /dev/test3 --select vg_uuid=image'
+	local wipe="wipefs --all $test_disk"
+	local probe="partprobe $test_disk"
+	local wipe_steps="settle,$wipe,$probe,settle"
+	local cleanup="$wipe_steps,check-layout"
+	local offline="$deactivate,$cleanup"
+	local refresh="write,$probe,settle"
+	local success="$offline,$refresh,$activate,settle,lookup"
+	local forget_function lvm_dir="$temp_dir/lvm"
+	# The mock pvs report ends each PV UUID with 100000 plus the device minor.
+	local record_prefix="$lvm_dir/pvs_online/0123456789abcdefghijklmnop"
+	local disk_record="${record_prefix}100000" other_record="${record_prefix}100017"
+	local first_record="${record_prefix}100001" second_record="${record_prefix}100002"
+	stub_main_host_operations
+	mkdir -p "$lvm_dir"/{pvs_online,pvs_lookup}
+	forget_function=$(declare -f forget_target_pv)
+	eval "${forget_function//\/run\/lvm/$lvm_dir}"
+	# Preserve the full serial stream when the destination is a regular file.
+	tee() { command tee -a "$@"; }
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
+			update_grub_template=no update_grub_cfg=no)
+	}
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	file=sha256:abc
+	qemu-img() {
+		case "$*" in
+			'info --output=json ./sha256:abc')
+				case "$scenario" in
+					oversized) echo '{"format":"qcow2","virtual-size":8192}' ;;
+					raw|invalid-raw) echo '{"format":"raw","virtual-size":4096}' ;;
+					unsupported) echo '{"format":"vdi","virtual-size":4096}' ;;
+					*) echo '{"format":"qcow2","virtual-size":4096}' ;;
+				esac
+				[[ $scenario != info ]] ;;
+			'check -q -f qcow2 ./sha256:abc')
+				case "$scenario" in
+					corrupt)
+						printf 'ERROR cluster %s\n' {1..12} >&2
+						return 2 ;;
+					leaked) return 3 ;;
+				esac ;;
+			*) return 1 ;;
+		esac
+	}
+	blkid() { [[ $* == '-p ./sha256:abc' && $scenario == raw ]]; }
+	lsblk() {
+		case "$*" in
+			"-dnro TYPE $test_disk") echo disk ;;
+			"-Jblo MAJ:MIN,TYPE,FSTYPE,SIZE,MODEL,SERIAL $test_disk")
+				echo '{"blockdevices":[{"maj:min":"8:0","type":"disk","size":17179869184,"model":"Test NVMe","serial":"SER123"}'
+				if [[ $scenario == blank ]]; then
+					:
+				elif grep -qx write "$calls"; then
+					echo ',{"maj:min":"8:3","type":"part","fstype":"LVM2_member"}'
+				elif [[ $scenario != whole-* ]]; then
+					echo ',{"maj:min":"8:1","type":"part","fstype":"LVM2_member"},
+						{"maj:min":"8:2","type":"part","fstype":"LVM2_member"},
+						{"maj:min":"253:0","type":"lvm","fstype":"ext4"}'
+				fi
+				echo ']}' ;;
+			"-Jlo TYPE,MOUNTPOINTS $test_disk")
+				echo '{"blockdevices":[{"type":"disk","mountpoints":[]}'
+				case "$scenario" in
+					mounted) echo ',{"type":"part","mountpoints":["/mnt/data disk"]}' ;;
+					held) echo ',{"type":"lvm","mountpoints":[]}' ;;
+				esac
+				echo ']}' ;;
+			"-Jlo TYPE $test_disk")
+				echo check-layout >>"$calls"
+				case "$scenario" in
+					layout-empty) return 0 ;;
+					retained|probe-retained) echo '{"blockdevices":[{"type":"disk"},{"type":"part"}]}' ;;
+					*) echo '{"blockdevices":[{"type":"disk"}]}' ;;
+				esac
+				[[ $scenario != layout-failed ]] ;;
+			*) return 1 ;;
+		esac
+	}
+	pvs() {
+		local phase=old
+		if grep -qx write "$calls"; then phase=new; fi
+		[[ $* == *'--reportformat json_std --units b --nosuffix'* && $* == *pv_name* && $* == *pv_uuid* &&
+			$* == *pv_size* && $* == *vg_name* && $* == *vg_size* ]] || return 1
+		jq -n --arg scenario "$scenario" --arg phase "$phase" '
+			def pv($minor; $vg; $count):
+				{pv_major:8, pv_minor:$minor, pv_name:"/dev/test\($minor)", vg_name:("vg-" + $vg), vg_uuid:$vg,
+				 pv_uuid:"012345-6789-abcd-efgh-ijkl-mnop-\(100000 + $minor)",
+				 pv_size:"4294967296", vg_size:($count * 4294967296 | tostring),
+				 pv_count:$count, vg_missing_pv_count:0, pv_in_use:1};
+			{report:[{pv:[
+				(pv(17; "other"; 2) | .vg_name = "vg-local" | .vg_missing_pv_count = 1),
+				if $scenario == "blank" then empty
+				elif $phase == "new" then
+					if $scenario == "new-spanning" then pv(3; "image"; 2), pv(18; "image"; 2)
+					else pv(3; "image"; 1) end
+				elif $scenario | startswith("whole-") then pv(0; "local"; 1)
+				elif $scenario == "spanning" then pv(1; "local"; 1), pv(2; "shared"; 2), pv(18; "shared"; 2)
+				elif $scenario == "missing" then (pv(1; "local"; 3), pv(2; "local"; 3)) | .vg_missing_pv_count = 1
+				elif $scenario == "unresolved" then pv(1; "local"; 1), pv(2; ""; 0)
+				elif $scenario == "unreported" then pv(1; "local"; 1)
+				else pv(1; "local"; 2), pv(2; "local"; 2) end
+			]}]}
+		' || return 1
+		[[ $scenario != inventory ]]
+	}
+	lvs() {
+		[[ $1 == --devices && $* == *'--reportformat json_std --units b --nosuffix'* && $* == *lv_active_locally* ]] || return 1
+		if grep -qx "$activate" "$calls"; then
+			[[ $2 == /dev/test3 ]] || return 1
+			echo '{"report":[{"lv":[{"vg_uuid":"image","lv_name":"root","lv_size":"805306368","lv_active_locally":1}]}]}'
+		else
+			if grep -qx "$deactivate" "$calls"; then return 1; fi
+			[[ $2 == /dev/test1,/dev/test2 || $2 == /dev/test0 ]] || return 1
+			echo '{"report":[{"lv":[{"vg_uuid":"local","lv_name":"old","lv_size":"3758096384","lv_active_locally":0}]}]}'
+		fi
+	}
+	vgchange() {
+		echo "vgchange $*" >>"$calls"
+		[[ $scenario != deactivate && ( $1 != -aay || $scenario != activate ) ]]
+	}
+	pvscan() { echo "pvscan $*" >>"$calls"; return 1; }
+	wipefs() { echo "wipefs $*" >>"$calls"; [[ $scenario != wipe ]]; }
+	partprobe() { echo "partprobe $*" >>"$calls"; [[ $scenario != probe* ]] || grep -qx write "$calls"; }
+	udevadm() {
+		echo "$*" >>"$calls"
+		if grep -q '^wipefs ' "$calls"; then
+			[[ $scenario != final-settle ]]
+		else
+			[[ $scenario != first-settle ]]
+		fi
+	}
+	write_image_to_disk() { echo write >>"$calls"; }
+	get_root_dev() { echo lookup >>"$calls"; root_dev=/dev/test1; }
+	expand_root_fs() { :; }
+	for row in \
+		'info|1|' 'corrupt|1|' 'oversized|1|' 'invalid-raw|1|' 'unsupported|1|' \
+		'inventory|1|' 'spanning|1|' 'missing|1|' 'unreported|1|' 'unresolved|1|' \
+		"deactivate|1|$deactivate" \
+		"first-settle|1|$deactivate,settle" \
+		"mounted|1|$deactivate,settle" \
+		"held|1|$deactivate,settle" \
+		"wipe|1|$deactivate,settle,$wipe" \
+		"final-settle|1|$deactivate,$wipe_steps" \
+		"retained|1|$deactivate,$cleanup" \
+		"probe-retained|1|$deactivate,$cleanup" \
+		"layout-failed|1|$deactivate,$cleanup" \
+		"layout-empty|1|$deactivate,$cleanup" \
+		"record-error|1|$offline" \
+		"whole-local|0|$success" \
+		"whole-other|0|$success" \
+		"new-spanning|1|$offline,$refresh" \
+		"activate|1|$offline,$refresh,$activate" \
+		"blank|0|$cleanup,$refresh,settle,lookup" \
+		"probe|0|$success" \
+		"leaked|0|$success" \
+		"raw|0|$success" \
+		"success|0|$success"; do
+		IFS='|' builtin read -r scenario status expected <<<"$row"
+		echo '8:1' >"$first_record"
+		echo '8:2' >"$second_record"
+		case "$scenario" in
+			record-error) : >"$first_record" ;;
+			whole-local) echo '8:0' >"$disk_record" ;;
+			whole-other) echo '8:17' >"$disk_record" ;;
+			success)
+				echo '8:17' >"$other_record"
+				echo 'other' >"$lvm_dir/pvs_lookup/vg-local" ;;
+		esac
+		: >"$calls"
+		: >"$log_output"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario cleanup steps" "$expected" "$(paste -sd, "$calls")"
+		assert_eq "$scenario main status" "$status" "$result"
+		case "$scenario" in
+			corrupt)
+				assert_eq "limited cluster errors" 3 "$(grep -c '^ERROR cluster' "$log_output")"
+				assert_log_contains "9 more diagnostics suppressed"
+				assert_log_contains "qemu-img exited 2" ;;
+			leaked) assert_log_contains "leaked clusters only, continuing" ;;
+			oversized) assert_log_contains "Invalid image size 8192 for disk capacity 4096 bytes" ;;
+			unsupported) assert_log_contains "Unsupported image format 'vdi'" ;;
+			spanning) assert_log_contains "Volume group vg-shared (UUID shared) is not entirely on $test_disk" ;;
+			new-spanning) assert_log_contains "Volume group vg-image (UUID image) is not entirely on $test_disk" ;;
+			unreported) assert_log_contains "Missing LVM inventory for 8:2" ;;
+			whole-local) [[ ! -e $disk_record ]] || fail "stale whole-disk PV record retained" ;;
+			whole-other) [[ -f $disk_record ]] || fail "unrelated PV record removed" ;;
+			mounted|held) assert_log_contains "Cannot confirm that $test_disk is free of mounts and holders" ;;
+			retained|probe-retained|layout-failed|layout-empty)
+				assert_log_contains "Cannot confirm that all partitions and holders have been removed from $test_disk"
+				if grep -q "Disk cleanup completed" "$log_output"; then fail "reported cleanup after $scenario"; fi ;;
+			record-error)
+				assert_log_contains "Failed to clear LVM device record for 8:1"
+				if grep -q "Disk cleanup completed" "$log_output"; then fail "reported cleanup after record failure"; fi ;;
+			blank)
+				assert_log_contains "No existing LVM storage detected on $test_disk"
+				assert_log_contains "No new LVM storage detected on $test_disk"
+				if grep -q "Clearing stale LVM" "$log_output"; then fail "reported clearing absent records"; fi ;;
+			success)
+				[[ ! -e $first_record && ! -e $second_record ]] || fail "stale partition PV record retained"
+				assert_eq "unrelated PV record" "8:17" "$(<"$other_record")"
+				assert_eq "same-name VG lookup" "other" "$(<"$lvm_dir/pvs_lookup/vg-local")"
+				assert_log_contains "Image validation passed"
+				assert_log_contains "Target disk $test_disk (16 GiB)"
+				assert_log_contains "Model   Test NVMe"
+				assert_log_contains "Serial  SER123"
+				assert_log_contains "PV  /dev/test1  4 GiB"
+				assert_log_contains "VG  vg-local  8 GiB"
+				assert_log_contains "LV  vg-local/old  3.5 GiB  inactive"
+				assert_log_contains "WARNING: Existing data on $test_disk will be lost"
+				assert_log_contains "Deactivating volume group vg-local"
+				assert_log_contains "Removing existing disk signatures"
+				assert_log_contains "Clearing stale LVM device records"
+				assert_log_contains "Disk cleanup completed successfully"
+				assert_log_contains "Refreshing partition table"
+				assert_log_contains "Activating volume group vg-image"
+				assert_log_contains "LV  vg-image/root  768 MiB  active"
+				if grep -q '/dev/test17' "$log_output"; then fail "unexpected storage diagnostic"; fi ;;
+		esac
+	done
+)
+run_disk_cleanup_tests || exit $?
 
 # Exercise main's cloud-init failure branch with all disk operations replaced.
 # Keep the real cloud-init downloader and its curl/tee status handling.
@@ -830,19 +1076,33 @@ echo "partition table failures stop imaging before partition discovery"
 run_partition_table_tests() (
 	local row scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic result
 	local calls="$temp_dir/partition-table-calls"
-	local gpt="write,sgdisk -epv /dev/test"
-	local refresh="$gpt,partprobe /dev/test"
-	local gpt_error="Failed to update GPT on /dev/test"
-	local refresh_error="Failed to refresh partition table on /dev/test"
+	local gpt="write,sgdisk -epv $test_disk"
+	local refresh="$gpt,partprobe $test_disk"
+	local gpt_error="Failed to update GPT on $test_disk"
+	local refresh_error="Failed to refresh partition table on $test_disk"
 	stub_main_host_operations
+	release_existing_disk_state() { :; }
 	read() {
 		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
 			update_grub_template=no update_grub_cfg=no)
 	}
-	write_image_to_disk() { echo write >>"$calls"; }
-	sgdisk() { echo "sgdisk $*" >>"$calls"; return "$sgdisk_status"; }
-	partprobe() { echo "partprobe $*" >>"$calls"; return "$partprobe_status"; }
-	pvscan() { echo pvscan >>"$calls"; }
+	flock() { [[ $scenario != lock-error ]] && command flock "$@"; }
+	write_image_to_disk() {
+		if command flock -xn "$test_disk" true; then echo unlocked >>"$calls"; fi
+		echo write >>"$calls"
+		[[ $scenario != write-error ]]
+	}
+	sgdisk() {
+		if command flock -xn "$test_disk" true; then echo unlocked >>"$calls"; fi
+		echo "sgdisk $*" >>"$calls"
+		return "$sgdisk_status"
+	}
+	partprobe() {
+		command flock -xn "$test_disk" true || echo locked >>"$calls"
+		echo "partprobe $*" >>"$calls"
+		return "$partprobe_status"
+	}
+	activate_image_volume_groups() { echo activate >>"$calls"; }
 	get_root_dev() { echo lookup >>"$calls"; root_dev=/dev/test1; }
 	mount() { echo "mount $*" >>"$calls"; }
 	systemctl() { echo "systemctl $*" >>"$calls"; }
@@ -852,11 +1112,13 @@ run_partition_table_tests() (
 	distro_name=
 	cloud_init_url=
 	for row in \
+		"lock-error|0|0|1||Failed to lock $test_disk for imaging" \
+		"write-error|0|0|1|write|" \
 		"gpt-read-error|2|0|1|$gpt|$gpt_error (sgdisk exited 2)" \
 		"gpt-write-error|4|0|1|$gpt|$gpt_error (sgdisk exited 4)" \
 		"refresh-error|0|1|1|$refresh|$refresh_error (partprobe exited 1)" \
 		"mbr-refresh-error|3|1|1|$refresh|$refresh_error (partprobe exited 1)" \
-		"mbr|3|0|0|$refresh,pvscan,lookup,mount /dev/test1 /mnt|"; do
+		"mbr|3|0|0|$refresh,activate,lookup,mount /dev/test1 /mnt|"; do
 		IFS='|' builtin read -r scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic <<<"$row"
 		: >"$log_output"
 		: >"$calls"

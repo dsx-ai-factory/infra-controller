@@ -1554,17 +1554,212 @@ function parse_kernel_cmdline_argument() {
 	return 0
 }
 
-# Writes the downloaded image to image_disk and returns qemu-img's status, not tee's.
-function write_image_to_disk() {
+function local_image_path() {
 	# OCI registries serve blobs at .../blobs/sha256:<hash>, so the downloaded
 	# image can be named sha256:<hash>. qemu-img parses the text before a colon
 	# as a protocol and fails with "Unknown protocol 'sha256'", so anchor a
 	# bare filename to the working directory.
-	local image_path=$file
-	case "$image_path" in
-		/* | ./*) ;;
-		*) image_path="./$image_path" ;;
+	case "$file" in
+		/* | ./*) printf '%s\n' "$file" ;;
+		*) printf './%s\n' "$file" ;;
 	esac
+}
+
+# Check disk capacity, QCOW2 consistency and raw image signatures before cleanup.
+function validate_image() {
+	local image_path info format size capacity status
+	image_path=$(local_image_path)
+	capacity=$(blockdev --getsize64 "$image_disk") || return 1
+	info=$(qemu-img info --output=json "$image_path") || return 1
+	format=$(jq -er '.format | strings | select(length > 0)' <<< "$info") || return 1
+	size=$(jq -er '.["virtual-size"] | numbers' <<< "$info") || return 1
+	if [[ ! $size =~ ^[1-9][0-9]*$ || ! $capacity =~ ^[1-9][0-9]*$ || $size -gt $capacity ]]; then
+		echo "Invalid image size $size for disk capacity $capacity bytes" | tee "$log_output" >&2
+		return 1
+	fi
+	case "$format" in
+		qcow2)
+			# Even with -q, QEMU can report every bad cluster. Drain the entire
+			# stream so limiting serial output cannot interrupt the check.
+			qemu-img check -q -f qcow2 "$image_path" 2>&1 |
+				awk 'NR <= 3 { print } END { if (NR > 3) print NR - 3 " more diagnostics suppressed" }' |
+				tee "$log_output" >&2
+			status=${PIPESTATUS[0]}
+			case "$status" in
+				0) return 0 ;;
+				3)
+					echo "WARNING: QCOW2 image has leaked clusters only, continuing" | tee "$log_output" >&2
+					return 0
+					;;
+				*)
+					echo "QCOW2 consistency check failed (qemu-img exited $status)" | tee "$log_output" >&2
+					return "$status"
+					;;
+			esac
+			;;
+		# QEMU also identifies arbitrary downloads as raw.
+		raw) blkid -p "$image_path" >/dev/null ;;
+		*)
+			echo "Unsupported image format '$format'. Supported formats are qcow2 and raw." | tee "$log_output" >&2
+			return 1
+			;;
+	esac
+}
+
+# Compare every target PV with the complete VG before changing activation.
+# A PV with no local metadata can look unassigned if we scan only this disk.
+function target_lvm_inventory() {
+	local layout inventory
+
+	layout=$(lsblk -Jblo MAJ:MIN,TYPE,FSTYPE,SIZE,MODEL,SERIAL "$image_disk") || return 1
+	inventory=$(pvs --allpvs --foreign --shared --reportformat json_std --units b --nosuffix \
+		-o pv_major,pv_minor,pv_name,pv_uuid,pv_size,vg_name,vg_uuid,vg_size,pv_count,vg_missing_pv_count,pv_in_use) || return 1
+
+	# Match by device number so different aliases for a PV cannot change ownership.
+	jq -ce --argjson layout "$layout" --arg disk "$image_disk" '
+		INDEX(.report[0].pv[]; "\(.pv_major):\(.pv_minor)") as $pvs
+		| $layout.blockdevices
+		| first(.[] | select(.type == "disk")) as $target
+		| map(
+			.["maj:min"] as $dev
+			| if .type == "lvm" then empty
+			  elif .type != "disk" and .type != "part" then error("Unsupported device \($dev) (\(.type))")
+			  elif .fstype == "LVM2_member" and $pvs[$dev] == null then error("Missing LVM inventory for \($dev)")
+			  else ($pvs[$dev] // empty) + {dev: $dev} end
+			| if .vg_missing_pv_count != 0 or
+			     (.vg_uuid | type) != "string" or (.vg_uuid == "" and .pv_in_use != 0)
+			  then error("Incomplete or ambiguous LVM membership on \($dev)")
+			  else . end
+		)
+		| {
+			disk: $target,
+			pvs: map({dev, pv_uuid, pv_name, pv_size}),
+			groups: (map(select(.vg_uuid != "")) | group_by(.vg_uuid) | map(
+				if length == .[0].pv_count then
+					{uuid: .[0].vg_uuid, name: .[0].vg_name, size: .[0].vg_size, devices: (map(.pv_name) | join(","))}
+				else error("Volume group \(.[0].vg_name) (UUID \(.[0].vg_uuid)) is not entirely on \($disk)") end
+			))
+		}
+	' <<< "$inventory"
+}
+
+# Query LV state only for the target groups, before deactivation or after
+# activation. This report is informational and never determines what we change.
+function log_target_storage() {
+	local phase=$1 inventory=$2 devices volumes='[]'
+	devices=$(jq -r '[.groups[].devices] | join(",")' <<< "$inventory") || return 1
+	if [[ -n $devices ]]; then
+		volumes=$(lvs --devices "$devices" --reportformat json_std --units b --nosuffix \
+			-o vg_uuid,lv_name,lv_size,lv_active_locally | jq -ce '.report[0].lv | arrays') || {
+			echo "WARNING: Could not list logical volumes on $image_disk" >&2
+			volumes='[]'
+		}
+	fi
+	jq -r --arg phase "$phase" --arg disk "$image_disk" --argjson volumes "$volumes" '
+		def size:
+			tonumber | if . >= 1073741824 then "\(. / 1073741824 * 100 | round / 100) GiB"
+			else "\(. / 1048576 * 100 | round / 100) MiB" end;
+		def state: if . == 1 then "active" elif . == 0 then "inactive" else "unknown" end;
+		if $phase == "Existing" then
+			"Target disk \($disk) (\(.disk.size | size))",
+			"  Model   \(.disk.model // "unknown")",
+			"  Serial  \(.disk.serial // "unknown")"
+		else empty end,
+		if .pvs == [] then "No \($phase | ascii_downcase) LVM storage detected on \($disk)"
+		else
+			"\($phase) LVM storage detected on \($disk)",
+			(.pvs[] | "  PV  \(.pv_name)  \(.pv_size | size)"),
+			(.groups[] as $vg |
+				"  VG  \($vg.name)  \($vg.size | size)",
+				($volumes[] | select(.vg_uuid == $vg.uuid) |
+					"  LV  \($vg.name)/\(.lv_name)  \(.lv_size | size)  \(.lv_active_locally | state)"))
+		end
+	' <<< "$inventory"
+}
+
+# For a removed partition, pvscan --cache also deletes the lookup file
+# by VG name. Another disk can have a different VG with the same name.
+# Remove only the online record matching both the target PV and device.
+function forget_target_pv() {
+	local dev=$1 pvid=${2//-/} record recorded_dev
+	[[ $pvid =~ ^[[:alnum:]!#]{32}$ ]] || return 1
+	record="/run/lvm/pvs_online/$pvid"
+	[[ -f $record ]] || return 0
+	IFS= builtin read -r recorded_dev <"$record" || return 1
+	if [[ $recorded_dev == "$dev" ]]; then
+		rm -f -- "$record" || return 1
+	fi
+}
+
+function release_existing_disk_state() (
+	set -o pipefail
+	local inventory layout uuid name dev pvid
+	inventory=$(target_lvm_inventory) || return 1
+	log_target_storage Existing "$inventory" || echo "WARNING: Could not display existing storage on $image_disk" >&2
+	echo "WARNING: Existing data on $image_disk will be lost"
+	jq -r '.groups[] | [.uuid, .name] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r uuid name; do
+			echo "Deactivating volume group $name"
+			vgchange -an --select "vg_uuid=$uuid" || return 1
+		done || return 1
+	udevadm settle || return 1
+
+	# Refuse mounts, swap and any remaining holders, including reactivated LVs.
+	layout=$(lsblk -Jlo TYPE,MOUNTPOINTS "$image_disk") || return 1
+	if ! jq -e '
+		.blockdevices
+		| any(.type == "disk") and
+		  all((.type == "disk" or .type == "part") and all(.mountpoints[]; . == null))
+	' <<< "$layout" >/dev/null; then
+		echo "Cannot confirm that $image_disk is free of mounts and holders" >&2
+		return 1
+	fi
+	echo "Removing existing disk signatures from $image_disk"
+	wipefs --all "$image_disk" || return 1
+	partprobe "$image_disk" || true
+	udevadm settle || return 1
+
+	# Confirm the old partitions are gone before marking their PVs offline.
+	# Slurp the report so even empty output fails the check with jq 1.6.
+	if ! lsblk -Jlo TYPE "$image_disk" | jq -se 'map(.blockdevices[].type) == ["disk"]' >/dev/null; then
+		echo "Cannot confirm that all partitions and holders have been removed from $image_disk" >&2
+		return 1
+	fi
+
+	# A recreated partition can have the same PV UUID but a different device
+	# number. Tell LVM the old PV is offline before the image reappears.
+	if jq -e '.pvs | length > 0' <<< "$inventory" >/dev/null; then
+		echo "Clearing stale LVM device records for $image_disk"
+	fi
+	jq -r '.pvs[] | [.dev, .pv_uuid] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r dev pvid; do
+			if ! forget_target_pv "$dev" "$pvid"; then
+				echo "Failed to clear LVM device record for $dev" >&2
+				return 1
+			fi
+		done || return 1
+	echo "Disk cleanup completed successfully on $image_disk"
+)
+
+function activate_image_volume_groups() (
+	set -o pipefail
+	local inventory uuid name devices
+	udevadm settle || return 1
+	inventory=$(target_lvm_inventory) || return 1
+	# Read the new image's UUIDs and restrict each activation to its own PVs.
+	jq -r '.groups[] | [.uuid, .name, .devices] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r uuid name devices; do
+			echo "Activating volume group $name"
+			vgchange -aay --activationmode complete --devices "$devices" --select "vg_uuid=$uuid" || return 1
+		done || return 1
+	udevadm settle || return 1
+	log_target_storage New "$inventory" || echo "WARNING: Could not display new storage on $image_disk" >&2
+)
+
+# Writes the downloaded image to image_disk and returns qemu-img's status, not tee's.
+function write_image_to_disk() {
+	local image_path
+	image_path=$(local_image_path)
 	echo "Imaging $file to $image_disk" | tee $log_output
 	qemu-img convert -p -O raw -S 0 "$image_path" "$image_disk" 2>&1 | tee $log_output
 	local ret=${PIPESTATUS[0]}
@@ -1573,6 +1768,24 @@ function write_image_to_disk() {
 	fi
 	return $ret
 }
+
+# Keep udev from activating old LVM metadata under a partially written GPT.
+# Release the whole-disk lock before partprobe, which waits for udev itself.
+function write_image_and_update_gpt() (
+	local disk_fd status
+	if ! exec {disk_fd}<"$image_disk" || ! flock -x "$disk_fd"; then
+		echo "Failed to lock $image_disk for imaging" | tee "$log_output" >&2
+		return 1
+	fi
+	write_image_to_disk || return $?
+	sgdisk -epv "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	# sgdisk returns 3 for a non-GPT image when conversion was not requested.
+	if [[ "$status" -ne 0 && "$status" -ne 3 ]]; then
+		echo "Failed to update GPT on $image_disk (sgdisk exited $status)" | tee "$log_output"
+		return 1
+	fi
+)
 
 function main() {
 
@@ -1648,28 +1861,32 @@ function main() {
 	fi
 	image_disk=$resolved_image_disk
 	precheck_image_identifiers || return 1
-
-	write_image_to_disk || return $?
-
-	local status
-	sgdisk -epv "$image_disk" 2>&1 | tee "$log_output"
-	status=${PIPESTATUS[0]}
-	# sgdisk returns 3 for a non-GPT image when conversion was not requested.
-	if [[ "$status" -ne 0 && "$status" -ne 3 ]]; then
-		echo "Failed to update GPT on $image_disk (sgdisk exited $status)" | tee "$log_output"
+	if ! validate_image; then
+		echo "Image validation failed for $image_disk" | tee "$log_output" >&2
 		return 1
 	fi
+	echo "Image validation passed" | tee "$log_output"
+	release_existing_disk_state 2>&1 | tee "$log_output" >&2
+	if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+		echo "Failed to release existing storage on $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
+
+	write_image_and_update_gpt || return $?
+
+	local status
+	echo "Refreshing partition table on $image_disk" | tee "$log_output"
 	partprobe "$image_disk" 2>&1 | tee "$log_output"
 	status=${PIPESTATUS[0]}
 	if [[ "$status" -ne 0 ]]; then
 		echo "Failed to refresh partition table on $image_disk (partprobe exited $status)" | tee "$log_output"
 		return 1
 	fi
-	for cmd in pvscan vgscan lvscan
-	do
-		$cmd | tee $log_output
-		udevadm settle | tee $log_output
-	done
+	activate_image_volume_groups 2>&1 | tee "$log_output" >&2
+	if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+		echo "Failed to activate image storage on $image_disk" | tee "$log_output" >&2
+		return 1
+	fi
 	if [ ! -z "$rootfs_uuid" -o ! -z "$rootfs_label" ]; then
 		# find the root partition/volume
 		get_root_dev || return 1
