@@ -20,12 +20,15 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use mqttea::client::ClientOptions;
 use mqttea::registry::traits::{JsonRegistration, ProtobufRegistration, RawRegistration};
 use mqttea::traits::{MessageHandler, RawMessageType};
 use mqttea::{MqtteaClient, MqtteaClientError, QoS};
 use rumqttc::AsyncClient;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 #[derive(Clone, PartialEq, prost::Message, serde::Serialize, serde::Deserialize)]
@@ -343,4 +346,104 @@ async fn test_publish_stats() {
         stats.total_bytes_published, 0,
         "Initial published bytes should be 0"
     );
+}
+
+// MQTT 3.1.1 control packet types (high nibble of the fixed header).
+const CONNECT: u8 = 1;
+const PUBLISH: u8 = 3;
+const SUBSCRIBE: u8 = 8;
+
+// Reads one MQTT packet from the fake broker's side and returns its type and body.
+async fn read_packet(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+    let header = stream.read_u8().await.unwrap();
+    let mut len = 0usize;
+    let mut shift = 0;
+    loop {
+        let byte = stream.read_u8().await.unwrap();
+        len |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            break;
+        }
+        shift += 7;
+    }
+    let mut body = vec![0; len];
+    stream.read_exact(&mut body).await.unwrap();
+    (header >> 4, body)
+}
+
+// Accepts the client's next connection and reads its CONNECT.
+async fn accept_connect(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    assert_eq!(read_packet(&mut stream).await.0, CONNECT);
+    stream
+}
+
+// Answers CONNECT with a CONNACK that reports no saved session.
+async fn send_fresh_connack(stream: &mut TcpStream) {
+    stream.write_all(&[0x20, 0x02, 0x00, 0x00]).await.unwrap();
+}
+
+// Reads a SUBSCRIBE for `topic` and answers it with a QoS 0 SUBACK.
+async fn expect_subscribe(stream: &mut TcpStream, topic: &str) {
+    let (kind, body) = read_packet(stream).await;
+    assert_eq!(kind, SUBSCRIBE);
+    assert!(body.windows(topic.len()).any(|w| w == topic.as_bytes()));
+    stream
+        .write_all(&[0x90, 0x03, body[0], body[1], 0x00])
+        .await
+        .unwrap();
+}
+
+// After a reconnect without a saved session, the subscription replay must not
+// stop the event loop when the request queue is full (#10559).
+#[tokio::test]
+async fn test_fresh_session_replay_with_full_request_queue() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let client = MqtteaClient::new(
+        "127.0.0.1",
+        port,
+        "test-replay-client",
+        Some(
+            ClientOptions::default()
+                .with_qos(QoS::AtMostOnce)
+                .with_message_channel_capacity(1),
+        ),
+        carbide_instrument::Instrumentation::from_meter_provider(
+            &opentelemetry::metrics::noop::NoopMeterProvider::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    client
+        .subscribe("test/replay", QoS::AtMostOnce)
+        .await
+        .unwrap();
+    client.connect().await.unwrap();
+
+    // First session: the subscription is sent, then the broker drops the connection.
+    let mut stream = accept_connect(&listener).await;
+    send_fresh_connack(&mut stream).await;
+    expect_subscribe(&mut stream, "test/replay").await;
+    drop(stream);
+
+    // Reconnect: fill the one-slot request queue before the CONNACK arrives.
+    let mut stream = accept_connect(&listener).await;
+    client
+        .publish("test/queued", b"queued".to_vec())
+        .await
+        .unwrap();
+    send_fresh_connack(&mut stream).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(read_packet(&mut stream).await.0, PUBLISH);
+        expect_subscribe(&mut stream, "test/replay").await;
+        client
+            .publish("test/after", b"after".to_vec())
+            .await
+            .unwrap();
+        assert_eq!(read_packet(&mut stream).await.0, PUBLISH);
+    })
+    .await
+    .expect("MQTT event loop stalled after replaying subscriptions");
 }
