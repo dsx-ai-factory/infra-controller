@@ -5,7 +5,8 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BootInterfaceSelector, BootOrder, BootOrderStatus, CurrentBootOrder, DriverOutcome,
+    OemBootOrder, OpCx, PlatformError,
 };
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
@@ -241,6 +242,24 @@ impl<B: Bmc> BootOrder<B> for SmcBootOrder {
         })
     }
 
+    /// The standard boot order, where the model accepts it, and the fixed
+    /// boot order, where the model has one.
+    async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
+        let mut current = match self.standard().current(cx).await {
+            Err(error) if standard_boot_order_rejected(&error) => CurrentBootOrder::default(),
+            current => current?,
+        };
+        match fixed_boot_order(cx).await {
+            Ok(resource) => current.oem.push(OemBootOrder {
+                name: "FixedBootOrder".to_string(),
+                entries: resource.fixed_boot_order().unwrap_or_default().to_vec(),
+            }),
+            Err(PlatformError::Unsupported) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(current)
+    }
+
     /// A persistent device goes first in the fixed boot order, or becomes a
     /// continuous override on models without one.
     async fn set_override(
@@ -286,7 +305,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::test_support::Fixture;
+    use crate::test_support::{Fixture, FixtureBmc};
 
     const MAC: &str = "B8:E9:24:17:6D:72";
     const ADAPTER: &str =
@@ -333,13 +352,12 @@ mod tests {
         }
     }
 
-    /// A model with no standard boot order or boot options reports the
-    /// fixed boot order `configure` writes.
-    #[tokio::test]
-    async fn status_reads_the_fixed_boot_order_without_a_standard_boot_order() {
+    /// A model with no standard boot order or boot options, only the fixed
+    /// boot order.
+    async fn fixed_boot_order_only() -> FixtureBmc {
         const SYSTEM: &str = "/redfish/v1/Systems/1";
         const FIXED: &str = "/redfish/v1/Systems/1/Oem/Supermicro/FixedBootOrder";
-        let bmc = Fixture::new("Supermicro", "", "1", "1")
+        Fixture::new("Supermicro", "", "1", "1")
             .document(
                 SYSTEM,
                 json!({"@odata.id": SYSTEM, "Id": "1", "Name": "System",
@@ -354,7 +372,13 @@ mod tests {
                        "UEFINetwork": [ADAPTER]}),
             )
             .build()
-            .await;
+            .await
+    }
+
+    /// Such a model reports the fixed boot order `configure` writes.
+    #[tokio::test]
+    async fn status_reads_the_fixed_boot_order_without_a_standard_boot_order() {
+        let bmc = fixed_boot_order_only().await;
         let cx = bmc.cx().await;
 
         let status = SmcBootOrder
@@ -362,6 +386,24 @@ mod tests {
             .await
             .expect("status reads the fixed boot order");
         assert!(status.boot_interface_first);
+    }
+
+    /// Such a model's current boot order is its fixed boot order.
+    #[tokio::test]
+    async fn current_reports_the_fixed_boot_order() {
+        let bmc = fixed_boot_order_only().await;
+        let cx = bmc.cx().await;
+
+        let current = SmcBootOrder.current(&cx).await.expect("boot order reads");
+
+        assert!(current.entries.is_empty());
+        assert_eq!(
+            current.oem,
+            [OemBootOrder {
+                name: "FixedBootOrder".to_string(),
+                entries: entries(&["UEFI Network", "UEFI Hard Disk"]),
+            }]
+        );
     }
 
     #[test]

@@ -7,12 +7,13 @@
 
 use async_trait::async_trait;
 use bmc_platform::{
-    BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
+    BootInterfaceSelector, BootOrder, BootOrderEntry, BootOrderStatus, CurrentBootOrder,
+    DriverOutcome, OpCx, PlatformError,
 };
 use nv_redfish::core::Bmc;
 use nv_redfish::schema::computer_system::BootUpdate;
 
-use crate::boot_order::support::RedfishBootOrderExt as _;
+use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order};
 
 /// DMTF boot override on the live system resource.
 ///
@@ -32,6 +33,20 @@ impl<B: Bmc> BootOrder<B> for StandardBootOrder {
         _selector: &BootInterfaceSelector,
     ) -> Result<BootOrderStatus, PlatformError> {
         Err(PlatformError::Unsupported)
+    }
+
+    /// The system's `Boot.BootOrder`; entries stay unresolved on a system
+    /// that lists no boot options.
+    async fn current(&self, cx: &OpCx<'_, B>) -> Result<CurrentBootOrder, PlatformError> {
+        let order = boot_order(cx.system().await?);
+        let options = match cx.boot_options().await {
+            Err(PlatformError::Unsupported) => Vec::new(),
+            options => options?,
+        };
+        Ok(CurrentBootOrder {
+            entries: BootOrderEntry::resolve(&order, &options),
+            oem: Vec::new(),
+        })
     }
 
     async fn set_override(

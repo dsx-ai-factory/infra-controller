@@ -60,6 +60,10 @@ pub(super) fn checks() -> Vec<Check> {
         )
         .needs(&[Needs::BootInterface]),
         Check::read(
+            CheckId::new(Capability::BootOrder, "current"),
+            run!(boot_order_current),
+        ),
+        Check::read(
             CheckId::new(Capability::SecureBoot, "status"),
             run!(secure_boot_status),
         ),
@@ -172,6 +176,28 @@ async fn boot_order_status(cx: &CheckCx<'_>) -> Step {
     let selector = cx.inputs().required_boot_interface()?;
     let status = cx.bmc().boot_order()?.status(&selector).await?;
     Ok(boot_order_summary(status))
+}
+
+/// Each boot order entry with the option it names, then the platform's OEM
+/// boot orders.
+async fn boot_order_current(cx: &CheckCx<'_>) -> Checked {
+    let current = cx.bmc().boot_order()?.current().await?;
+    let mut fields: Vec<(String, String)> = current
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (format!("#{}", index + 1), entry.to_string()))
+        .collect();
+    fields.extend(
+        current
+            .oem
+            .iter()
+            .map(|order| (format!("OEM {}", order.name), order.entries.join(", "))),
+    );
+    Ok(Detail {
+        summary: counted(current.entries.len(), "entry", "entries"),
+        fields,
+    })
 }
 
 async fn secure_boot_status(cx: &CheckCx<'_>) -> Step {

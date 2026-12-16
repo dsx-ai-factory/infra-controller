@@ -136,8 +136,20 @@ pub(super) async fn boot_order_configure(cx: &CheckCx<'_>) -> Step {
                 .status(&selector)
                 .await
                 .map_err(failed("status"))?;
-            Ok((!status.is_configured())
-                .then(|| NotInEffect::described(boot_order_summary(status))))
+            if status.is_configured() {
+                return Ok(None);
+            }
+            let first = match boot_order.current().await {
+                Ok(current) => current
+                    .entries
+                    .first()
+                    .map_or_else(|| "empty".to_string(), ToString::to_string),
+                Err(error) => format!("unreadable ({error})"),
+            };
+            Ok(Some(NotInEffect::described(format!(
+                "{}; first: {first}",
+                boot_order_summary(status)
+            ))))
         },
         // The BMC lists a boot option only once the host has booted with the
         // BIOS settings that create it, a while after they read back.
