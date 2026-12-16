@@ -103,9 +103,10 @@ func (m *powerControlTaskManager) PreviewTask(
 	return m.previews, nil
 }
 
-// TestFlowServerImpl_PowerControlDryRun proves each power RPC forwards dry_run,
-// previews instead of submitting, and converts the preview for the wire.
-func TestFlowServerImpl_PowerControlDryRun(t *testing.T) {
+// TestFlowServerImpl_PowerControlPreview proves each Preview RPC builds the
+// same operation as its submit counterpart, previews instead of submitting, and
+// converts the preview for the wire.
+func TestFlowServerImpl_PowerControlPreview(t *testing.T) {
 	targetSpec := &pb.OperationTargetSpec{
 		Targets: &pb.OperationTargetSpec_Racks{
 			Racks: &pb.RackTargets{Targets: []*pb.RackTarget{{
@@ -117,34 +118,34 @@ func TestFlowServerImpl_PowerControlDryRun(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		call func(*FlowServerImpl) (*pb.SubmitTaskResponse, error)
+		call func(*FlowServerImpl) (*pb.PreviewTaskResponse, error)
 		want operations.PowerOperation
 	}{
 		{
 			name: "power on",
-			call: func(s *FlowServerImpl) (*pb.SubmitTaskResponse, error) {
-				return s.PowerOnRack(context.Background(), &pb.PowerOnRackRequest{TargetSpec: targetSpec, DryRun: true})
+			call: func(s *FlowServerImpl) (*pb.PreviewTaskResponse, error) {
+				return s.PreviewPowerOnRack(context.Background(), &pb.PowerOnRackRequest{TargetSpec: targetSpec})
 			},
 			want: operations.PowerOperationPowerOn,
 		},
 		{
 			name: "power off",
-			call: func(s *FlowServerImpl) (*pb.SubmitTaskResponse, error) {
-				return s.PowerOffRack(context.Background(), &pb.PowerOffRackRequest{TargetSpec: targetSpec, DryRun: true})
+			call: func(s *FlowServerImpl) (*pb.PreviewTaskResponse, error) {
+				return s.PreviewPowerOffRack(context.Background(), &pb.PowerOffRackRequest{TargetSpec: targetSpec})
 			},
 			want: operations.PowerOperationPowerOff,
 		},
 		{
 			name: "power reset",
-			call: func(s *FlowServerImpl) (*pb.SubmitTaskResponse, error) {
-				return s.PowerResetRack(context.Background(), &pb.PowerResetRackRequest{TargetSpec: targetSpec, DryRun: true})
+			call: func(s *FlowServerImpl) (*pb.PreviewTaskResponse, error) {
+				return s.PreviewPowerResetRack(context.Background(), &pb.PowerResetRackRequest{TargetSpec: targetSpec})
 			},
 			want: operations.PowerOperationRestart,
 		},
 		{
 			name: "AC power cycle",
-			call: func(s *FlowServerImpl) (*pb.SubmitTaskResponse, error) {
-				return s.ACPowerCycleRack(context.Background(), &pb.ACPowerCycleRackRequest{TargetSpec: targetSpec, DryRun: true})
+			call: func(s *FlowServerImpl) (*pb.PreviewTaskResponse, error) {
+				return s.PreviewACPowerCycleRack(context.Background(), &pb.ACPowerCycleRackRequest{TargetSpec: targetSpec})
 			},
 			want: operations.PowerOperationColdReset,
 		},
@@ -162,14 +163,12 @@ func TestFlowServerImpl_PowerControlDryRun(t *testing.T) {
 			response, err := tc.call(&FlowServerImpl{taskManager: manager})
 
 			require.NoError(t, err)
-			require.Nil(t, manager.request, "dry run must not submit a task")
+			require.Nil(t, manager.request, "preview must not submit a task")
 			require.NotNil(t, manager.previewRequest)
 			var info operations.PowerControlTaskInfo
 			require.NoError(t, info.Unmarshal(manager.previewRequest.Operation.Info))
 			assert.Equal(t, tc.want, info.Operation)
 
-			assert.True(t, response.GetDryRun())
-			assert.Empty(t, response.GetTaskIds())
 			require.Len(t, response.GetWouldBeTasks(), 2)
 			first := response.GetWouldBeTasks()[0]
 			assert.Equal(t, rackID.String(), first.GetRackId().GetId())

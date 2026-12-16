@@ -987,6 +987,10 @@
                 </li>
 
                 <li>
+                  <a href="#v1.PreviewTaskResponse"><span class="badge">M</span>PreviewTaskResponse</a>
+                </li>
+
+                <li>
                   <a href="#v1.PurgeComponentRequest"><span class="badge">M</span>PurgeComponentRequest</a>
                 </li>
 
@@ -1436,15 +1440,6 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
-                </tr>
-
-                <tr>
-                  <td>dry_run</td>
-                  <td><a href="#bool">bool</a></td>
-                  <td></td>
-                  <td><p>When true, run target resolution, rule selection, validation, and conflict
-evaluation without creating, locking, or dispatching any task. The
-response carries would_be_tasks instead of task_ids. </p></td>
                 </tr>
 
             </tbody>
@@ -8148,15 +8143,6 @@ All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
                 </tr>
 
-                <tr>
-                  <td>dry_run</td>
-                  <td><a href="#bool">bool</a></td>
-                  <td></td>
-                  <td><p>When true, run target resolution, rule selection, validation, and conflict
-evaluation without creating, locking, or dispatching any task. The
-response carries would_be_tasks instead of task_ids. </p></td>
-                </tr>
-
             </tbody>
           </table>
 
@@ -8224,15 +8210,6 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
-                </tr>
-
-                <tr>
-                  <td>dry_run</td>
-                  <td><a href="#bool">bool</a></td>
-                  <td></td>
-                  <td><p>When true, run target resolution, rule selection, validation, and conflict
-evaluation without creating, locking, or dispatching any task. The
-response carries would_be_tasks instead of task_ids. </p></td>
                 </tr>
 
             </tbody>
@@ -8340,15 +8317,6 @@ Cross-type stage ordering remains a dependency barrier; failed predecessor
 types skip later dependent types. Group checks retain the complete group.
 All exclusions and failures remain in the task report. Tenant readiness
 and task conflict checks remain enforced. Omitted means Strict. </p></td>
-                </tr>
-
-                <tr>
-                  <td>dry_run</td>
-                  <td><a href="#bool">bool</a></td>
-                  <td></td>
-                  <td><p>When true, run target resolution, rule selection, validation, and conflict
-evaluation without creating, locking, or dispatching any task. The
-response carries would_be_tasks instead of task_ids. </p></td>
                 </tr>
 
             </tbody>
@@ -8628,6 +8596,30 @@ blockers, queue position, historical causes, or execution order. </p></td>
                   <td><p>Absent on success. LimitExceeded means the metadata row limit was exceeded
 or context references were removed to fit the response byte limit.
 DeadlineExceeded or ReadFailed means the metadata could not be read. </p></td>
+                </tr>
+
+            </tbody>
+          </table>
+
+
+
+
+
+        <h3 id="v1.PreviewTaskResponse">PreviewTaskResponse</h3>
+        <p>PreviewTaskResponse describes what a real submission of the same request</p><p>would do. Nothing is persisted, locked, or dispatched.</p>
+
+
+          <table class="field-table">
+            <thead>
+              <tr><td>Field</td><td>Type</td><td>Label</td><td>Description</td></tr>
+            </thead>
+            <tbody>
+
+                <tr>
+                  <td>would_be_tasks</td>
+                  <td><a href="#v1.WouldBeTask">WouldBeTask</a></td>
+                  <td>repeated</td>
+                  <td><p>One entry per rack, ordered by rack ID. </p></td>
                 </tr>
 
             </tbody>
@@ -9877,22 +9869,7 @@ Defaults to &#34;UTC&#34;. Ignored for interval and one-time specs. </p></td>
                   <td>task_ids</td>
                   <td><a href="#v1.UUID">UUID</a></td>
                   <td>repeated</td>
-                  <td><p>Multiple task IDs (1 task per rack). Empty for a dry run, which creates no tasks. </p></td>
-                </tr>
-
-                <tr>
-                  <td>dry_run</td>
-                  <td><a href="#bool">bool</a></td>
-                  <td></td>
-                  <td><p>True when the request was a dry run: nothing was persisted, locked, or
-dispatched, and would_be_tasks describes what a real submission would do. </p></td>
-                </tr>
-
-                <tr>
-                  <td>would_be_tasks</td>
-                  <td><a href="#v1.WouldBeTask">WouldBeTask</a></td>
-                  <td>repeated</td>
-                  <td><p>One entry per rack, ordered by rack ID. Populated only for a dry run. </p></td>
+                  <td><p>Multiple task IDs (1 task per rack) </p></td>
                 </tr>
 
             </tbody>
@@ -12885,6 +12862,36 @@ becomes available, or can be cancelled explicitly via CancelTask.</p></td>
                 <td>ACPowerCycleRack</td>
                 <td><a href="#v1.ACPowerCycleRackRequest">ACPowerCycleRackRequest</a></td>
                 <td><a href="#v1.SubmitTaskResponse">SubmitTaskResponse</a></td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewPowerOnRack</td>
+                <td><a href="#v1.PowerOnRackRequest">PowerOnRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
+                <td><p>Preview RPCs take the same request as their submit counterpart and report
+the tasks a real submission would create, without creating, locking, or
+dispatching anything.</p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewPowerOffRack</td>
+                <td><a href="#v1.PowerOffRackRequest">PowerOffRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewPowerResetRack</td>
+                <td><a href="#v1.PowerResetRackRequest">PowerResetRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
+                <td><p></p></td>
+              </tr>
+
+              <tr>
+                <td>PreviewACPowerCycleRack</td>
+                <td><a href="#v1.ACPowerCycleRackRequest">ACPowerCycleRackRequest</a></td>
+                <td><a href="#v1.PreviewTaskResponse">PreviewTaskResponse</a></td>
                 <td><p></p></td>
               </tr>
 

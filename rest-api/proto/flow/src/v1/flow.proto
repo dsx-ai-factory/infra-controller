@@ -50,6 +50,13 @@ service Flow {
     rpc PowerOffRack(PowerOffRackRequest) returns (SubmitTaskResponse);
     rpc PowerResetRack(PowerResetRackRequest) returns (SubmitTaskResponse);
     rpc ACPowerCycleRack(ACPowerCycleRackRequest) returns (SubmitTaskResponse);
+    // Preview RPCs take the same request as their submit counterpart and report
+    // the tasks a real submission would create, without creating, locking, or
+    // dispatching anything.
+    rpc PreviewPowerOnRack(PowerOnRackRequest) returns (PreviewTaskResponse);
+    rpc PreviewPowerOffRack(PowerOffRackRequest) returns (PreviewTaskResponse);
+    rpc PreviewPowerResetRack(PowerResetRackRequest) returns (PreviewTaskResponse);
+    rpc PreviewACPowerCycleRack(ACPowerCycleRackRequest) returns (PreviewTaskResponse);
     // Restores NVOS or SDN configuration defaults on switches. Accepted work is polled;
     // uncertain submissions are never automatically repeated. No reprovisioning.
     rpc FactoryResetSwitches(FactoryResetSwitchesRequest) returns (SubmitTaskResponse);
@@ -797,13 +804,14 @@ message PatchComponentResponse {
 }
 
 message SubmitTaskResponse {
-    // Multiple task IDs (1 task per rack). Empty for a dry run, which creates no tasks.
-    repeated UUID task_ids = 1;
-    // True when the request was a dry run: nothing was persisted, locked, or
-    // dispatched, and would_be_tasks describes what a real submission would do.
-    bool dry_run = 2;
-    // One entry per rack, ordered by rack ID. Populated only for a dry run.
-    repeated WouldBeTask would_be_tasks = 3;
+    repeated UUID task_ids = 1;  // Multiple task IDs (1 task per rack)
+}
+
+// PreviewTaskResponse describes what a real submission of the same request
+// would do. Nothing is persisted, locked, or dispatched.
+message PreviewTaskResponse {
+    // One entry per rack, ordered by rack ID.
+    repeated WouldBeTask would_be_tasks = 1;
 }
 
 // TaskAdmission is the conflict outcome a task would have if it were submitted.
@@ -903,10 +911,6 @@ message PowerOnRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
-    // When true, run target resolution, rule selection, validation, and conflict
-    // evaluation without creating, locking, or dispatching any task. The
-    // response carries would_be_tasks instead of task_ids.
-    bool dry_run = 8;
 }
 
 // Targets must resolve exclusively to ingested switches. Domain selectors must
@@ -938,10 +942,6 @@ message PowerOffRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
-    // When true, run target resolution, rule selection, validation, and conflict
-    // evaluation without creating, locking, or dispatching any task. The
-    // response carries would_be_tasks instead of task_ids.
-    bool dry_run = 9;
 }
 
 message PowerResetRackRequest {
@@ -964,10 +964,6 @@ message PowerResetRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 8;
-    // When true, run target resolution, rule selection, validation, and conflict
-    // evaluation without creating, locking, or dispatching any task. The
-    // response carries would_be_tasks instead of task_ids.
-    bool dry_run = 9;
 }
 
 message ACPowerCycleRackRequest {
@@ -989,10 +985,6 @@ message ACPowerCycleRackRequest {
     // All exclusions and failures remain in the task report. Tenant readiness
     // and task conflict checks remain enforced. Omitted means Strict.
     ExecutionMode execution_mode = 7;
-    // When true, run target resolution, rule selection, validation, and conflict
-    // evaluation without creating, locking, or dispatching any task. The
-    // response carries would_be_tasks instead of task_ids.
-    bool dry_run = 8;
 }
 
 message BringUpRackRequest {
