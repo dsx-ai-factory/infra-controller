@@ -38,7 +38,9 @@ use axum::middleware::Next;
 use axum::response::IntoResponse;
 use carbide_instrument::LabelValue;
 use engine::{AdmissionObserver, AdmissionRejection, ClientKeyRef, FairAdmission, RejectionReason};
-use in_flight::{ClientKindLabel, ExecutionRegistry, client_identifier, parse_grpc_timeout};
+use in_flight::{
+    ClientKindLabel, ExecutionRegistry, client_identifier, client_organization, parse_grpc_timeout,
+};
 pub(crate) use limits::{AdmissionLimits, ClientLimits};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Meter, ObservableGauge};
@@ -413,6 +415,7 @@ impl ApiAdmissionControl {
                 route,
                 client_kind = ClientKindLabel::from(client).label_value().as_str(),
                 client_identifier = client_identifier(client).as_str(),
+                client_organization = client_organization(client),
                 "API request rejected by admission control"
             );
         }
@@ -637,8 +640,8 @@ mod tests {
     use axum::Router;
     use axum::http::Request;
     use axum::routing::get;
-    use carbide_authn::middleware::Principal;
-    use carbide_instrument::testing::{MetricsCapture, capture_logs_async};
+    use carbide_authn::middleware::{ExternalUserInfo, Principal};
+    use carbide_instrument::testing::{MetricsCapture, capture_logs, capture_logs_async};
     use futures::poll;
     use prost::Message;
     use prost_types::FileDescriptorSet;
@@ -1381,6 +1384,47 @@ mod tests {
             ("client_identifier", "service-a"),
         ] {
             assert_eq!(warning.field(field), Some(value), "log field {field}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rejection_warning_names_the_organization_of_an_external_user() {
+        let _serial = ADMISSION_TEST_SERIAL.lock().await;
+        let user = ExternalUserInfo::new(
+            Some("example-org".to_owned()),
+            "admins".to_owned(),
+            Some("alice".to_owned()),
+        );
+        let cases = [
+            (
+                ClientKeyRef::ExternalUser(&user),
+                "admins/alice",
+                Some("example-org"),
+            ),
+            (ClientKeyRef::ServiceId("service-a"), "service-a", None),
+        ];
+        for (client, identifier, organization) in cases {
+            // A new controller per case: the warning is rate limited per reason and transport.
+            let (control, _join_set, _test_meter) =
+                controller(1, 1, Duration::from_secs(5), CancellationToken::new());
+            let logs = capture_logs(|| {
+                control.rejection_response(
+                    RequestTransport::Grpc,
+                    rejection(RejectionReason::ShuttingDown, 3),
+                    ::rpc::service_path!("Ready"),
+                    client,
+                );
+            });
+            let warning = logs
+                .iter()
+                .find(|log| log.message == "API request rejected by admission control")
+                .expect("the rejection is logged");
+            assert_eq!(warning.field("client_identifier"), Some(identifier));
+            assert_eq!(
+                warning.field("client_organization"),
+                organization,
+                "client {identifier}"
+            );
         }
     }
 
