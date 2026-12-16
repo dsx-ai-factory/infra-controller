@@ -34,8 +34,8 @@ use model::resource_pool::common::{
 };
 use model::resource_pool::define::{ResourcePoolDef, ResourcePoolType};
 use model::resource_pool::{
-    OwnerType, ResourcePool, ResourcePoolBackendKind, ResourcePoolBinding, ResourcePoolEntry,
-    ResourcePoolEntryState, ResourcePoolError, ResourcePoolSnapshot, ResourcePoolStats, ValueType,
+    OwnerType, ResourcePool, ResourcePoolEntry, ResourcePoolEntryState, ResourcePoolError,
+    ResourcePoolSnapshot, ResourcePoolStats, ValueType,
 };
 use sqlx::{PgConnection, Row};
 
@@ -1212,7 +1212,7 @@ pub async fn reconcile_pool_defs(
     let remote_pools: HashSet<_> = binding::all(&mut *txn)
         .await?
         .into_iter()
-        .filter(|pool| pool.backend_kind == ResourcePoolBackendKind::Grpc)
+        .filter(|pool| pool.backend_kind.uses_provider())
         .map(|pool| pool.pool_name)
         .collect();
 
@@ -1741,25 +1741,17 @@ where
     // accepted provider definition when remote.
     for name in &pool_names {
         match binding::load(&mut *conn, name).await? {
-            Some(ResourcePoolBinding {
-                backend_kind: ResourcePoolBackendKind::Grpc,
-                binding_id,
-                ..
-            }) => {
+            Some(binding) if binding.backend_kind.uses_provider() => {
                 // Local inventory cannot establish remote readiness. Provider
                 // capacity is checked when allocating.
-                if registration::latest_accepted(&mut *conn, binding_id)
+                if registration::latest_accepted(&mut *conn, binding.binding_id)
                     .await?
                     .is_none()
                 {
                     eyre::bail!("remote resource pool '{name}' has no accepted definition");
                 }
             }
-            None
-            | Some(ResourcePoolBinding {
-                backend_kind: ResourcePoolBackendKind::Integrated,
-                ..
-            }) => {
+            _ => {
                 if stats(&mut *conn, name).await?.free == 0 {
                     eyre::bail!(
                         "resource pool '{name}' missing or full. edit config file and restart"
@@ -3344,7 +3336,9 @@ mod tests {
     async fn common_pool_readiness_uses_the_saved_backend(pool: sqlx::PgPool) -> eyre::Result<()> {
         use model::resource_pool::binding::INTEGRATED_AUTHORITY_ID;
         use model::resource_pool::registration::ResourcePoolRegistration;
-        use model::resource_pool::{ResourcePoolSelection, ResourcePoolValueDomain};
+        use model::resource_pool::{
+            ResourcePoolBackendKind, ResourcePoolSelection, ResourcePoolValueDomain,
+        };
 
         let loopback = ResourcePool::<IpAddr>::new(LOOPBACK_IP.to_owned(), ValueType::Ipv4);
         let vlan = ResourcePool::<i16>::new(VLANID.to_owned(), ValueType::Integer);

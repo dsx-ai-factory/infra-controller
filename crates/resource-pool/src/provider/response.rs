@@ -10,14 +10,16 @@ use carbide_resource_pool_api::v1::{
     RecoverRequest, RecoverResponse, RouteTargetMode, StatsResponse, ValueDomain,
 };
 use model::resource_pool::OwnerType;
+use prost::encoding::{key_len, message, string};
+use prost::length_delimiter_len;
 
-use super::GrpcResourcePoolError;
-use super::GrpcResourcePoolError::InvalidResponse;
+use super::ResourcePoolProviderError::InvalidResponse;
+use super::{MAX_MESSAGE_BYTES, ResourcePoolProviderError};
 
 #[cfg(test)]
 mod tests;
 
-pub(super) fn describe(response: &DescribeResponse) -> Result<(), GrpcResourcePoolError> {
+pub(super) fn describe(response: &DescribeResponse) -> Result<(), ResourcePoolProviderError> {
     if !is_valid_text(&response.authority_id) || !is_valid_text(&response.pool_id) {
         return Err(InvalidResponse(
             "provider and pool identities must be nonempty and contain no NUL",
@@ -32,12 +34,12 @@ pub(super) fn describe(response: &DescribeResponse) -> Result<(), GrpcResourcePo
 pub(super) fn allocate(
     request: &AllocateRequest,
     response: &AllocateResponse,
-) -> Result<(), GrpcResourcePoolError> {
+) -> Result<(), ResourcePoolProviderError> {
     let allocation = response
         .allocation
         .as_ref()
         .ok_or(InvalidResponse("allocation is required"))?;
-    validate_allocation(allocation)?;
+    let (operation, pool) = validate_allocation(allocation)?;
     if allocation.operation != request.operation {
         return Err(InvalidResponse(
             "allocation operation does not match request",
@@ -57,18 +59,18 @@ pub(super) fn allocate(
     if allocation.assignment_mode != expected_mode as i32 {
         return Err(InvalidResponse("assignment mode does not match selection"));
     }
-    Ok(())
+    validate_recovery_size(allocation, operation, pool)
 }
 
 pub(super) fn allocate_exact(
     request: &AllocateExactRequest,
     response: &AllocateExactResponse,
-) -> Result<(), GrpcResourcePoolError> {
+) -> Result<(), ResourcePoolProviderError> {
     let allocation = response
         .allocation
         .as_ref()
         .ok_or(InvalidResponse("allocation is required"))?;
-    validate_allocation(allocation)?;
+    let (operation, pool) = validate_allocation(allocation)?;
     if allocation.operation != request.operation {
         return Err(InvalidResponse(
             "allocation operation does not match request",
@@ -79,13 +81,13 @@ pub(super) fn allocate_exact(
             "allocated value does not match exact value",
         ));
     }
-    Ok(())
+    validate_recovery_size(allocation, operation, pool)
 }
 
 pub(super) fn recover(
     request: &RecoverRequest,
     response: &RecoverResponse,
-) -> Result<(), GrpcResourcePoolError> {
+) -> Result<(), ResourcePoolProviderError> {
     let identity = validate_echoed_identity(
         request.operation_identity.as_ref(),
         response.operation_identity.as_ref(),
@@ -98,7 +100,7 @@ pub(super) fn recover(
     match state {
         State::Unknown(_) | State::Pending(_) | State::Cancelled(_) | State::Released(_) => Ok(()),
         State::Allocated(allocation) => {
-            let operation = validate_allocation(allocation)?;
+            let (operation, _) = validate_allocation(allocation)?;
             if operation.pool != identity.pool || operation.request_id != identity.request_id {
                 return Err(InvalidResponse(
                     "recovered allocation does not match operation identity",
@@ -128,7 +130,7 @@ pub(super) fn recover(
 pub(super) fn cancel(
     request: &CancelRequest,
     response: &CancelResponse,
-) -> Result<(), GrpcResourcePoolError> {
+) -> Result<(), ResourcePoolProviderError> {
     validate_echoed_identity(
         request.operation_identity.as_ref(),
         response.operation_identity.as_ref(),
@@ -146,12 +148,12 @@ pub(super) fn cancel(
 pub(super) fn lookup(
     request: &LookupRequest,
     response: &LookupResponse,
-) -> Result<(), GrpcResourcePoolError> {
+) -> Result<(), ResourcePoolProviderError> {
     let allocation = response
         .allocation
         .as_ref()
         .ok_or(InvalidResponse("allocation is required"))?;
-    let operation = validate_allocation(allocation)?;
+    let (operation, _) = validate_allocation(allocation)?;
     if operation.pool != request.pool || allocation.allocation_id != request.allocation_id {
         return Err(InvalidResponse(
             "allocation does not match lookup pool and handle",
@@ -160,7 +162,7 @@ pub(super) fn lookup(
     Ok(())
 }
 
-pub(super) fn stats(response: &StatsResponse) -> Result<(), GrpcResourcePoolError> {
+pub(super) fn stats(response: &StatsResponse) -> Result<(), ResourcePoolProviderError> {
     let stats = response
         .stats
         .as_ref()
@@ -183,12 +185,12 @@ pub(super) fn stats(response: &StatsResponse) -> Result<(), GrpcResourcePoolErro
 
 fn validate_allocation(
     allocation: &Allocation,
-) -> Result<&AllocationOperation, GrpcResourcePoolError> {
+) -> Result<(&AllocationOperation, &PoolBinding), ResourcePoolProviderError> {
     let operation = allocation
         .operation
         .as_ref()
         .ok_or(InvalidResponse("allocation operation is required"))?;
-    validate_pool(operation.pool.as_ref())?;
+    let pool = validate_pool(operation.pool.as_ref())?;
     if !is_valid_text(&operation.request_id) || !is_valid_text(&operation.eligibility_revision) {
         return Err(InvalidResponse(
             "allocation request and revision identities must be nonempty and contain no NUL",
@@ -246,13 +248,39 @@ fn validate_allocation(
             Err(_) => return Err(InvalidResponse("route target mode is unknown")),
         }
     }
-    Ok(operation)
+    Ok((operation, pool))
+}
+
+fn validate_recovery_size(
+    allocation: &Allocation,
+    operation: &AllocationOperation,
+    pool: &PoolBinding,
+) -> Result<(), ResourcePoolProviderError> {
+    // Recover repeats the validated operation identity and nests the allocation
+    // inside OperationStatus. Budget for that reply when accepting a new assignment;
+    // existing assignments must remain inspectable through Lookup.
+    // Use the protocol's field tags and Prost lengths without cloning the assignment.
+    let identity_len =
+        message::encoded_len(1, pool) + string::encoded_len(2, &operation.request_id);
+    let status_len = message::encoded_len(3, allocation);
+    let recovery_len = key_len(1)
+        + length_delimiter_len(identity_len)
+        + identity_len
+        + key_len(2)
+        + length_delimiter_len(status_len)
+        + status_len;
+    if recovery_len > MAX_MESSAGE_BYTES {
+        return Err(InvalidResponse(
+            "allocation recovery response exceeds 4 MiB",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_echoed_identity<'a>(
     expected: Option<&OperationIdentity>,
     echoed: Option<&'a OperationIdentity>,
-) -> Result<&'a OperationIdentity, GrpcResourcePoolError> {
+) -> Result<&'a OperationIdentity, ResourcePoolProviderError> {
     let echoed = echoed.ok_or(InvalidResponse("operation identity is required"))?;
     validate_pool(echoed.pool.as_ref())?;
     if !is_valid_text(&echoed.request_id) {
@@ -266,7 +294,7 @@ fn validate_echoed_identity<'a>(
     Ok(echoed)
 }
 
-fn validate_pool(pool: Option<&PoolBinding>) -> Result<(), GrpcResourcePoolError> {
+fn validate_pool(pool: Option<&PoolBinding>) -> Result<&PoolBinding, ResourcePoolProviderError> {
     let pool = pool.ok_or(InvalidResponse("pool binding is required"))?;
     if !is_valid_text(&pool.authority_id)
         || !is_valid_text(&pool.pool_id)
@@ -277,7 +305,7 @@ fn validate_pool(pool: Option<&PoolBinding>) -> Result<(), GrpcResourcePoolError
             "pool binding identities must be nonempty and contain no NUL",
         ));
     }
-    Ok(())
+    Ok(pool)
 }
 
 // Provider identities and diagnostics use the same text contract. Do not trim

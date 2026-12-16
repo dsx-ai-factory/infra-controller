@@ -21,7 +21,6 @@ use ::rpc::forge as rpc;
 use carbide_resource_pool::ResourcePoolGrowthError;
 use db::resource_pool::DefineResourcePoolError as DE;
 use futures::StreamExt;
-use model::resource_pool::binding::ResourcePoolBackendKind;
 use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
@@ -154,7 +153,7 @@ pub(crate) async fn list(
         .await
         .map_err(CarbideError::from)?
         .iter()
-        .any(|binding| binding.backend_kind == ResourcePoolBackendKind::Grpc)
+        .any(|binding| binding.backend_kind.uses_provider())
     {
         return Err(CarbideError::FailedPrecondition(
             "remote resource pools require AdminInspectResourcePools".to_owned(),
