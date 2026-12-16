@@ -18,7 +18,8 @@ import (
 	"fmt"
 )
 
-// NetworkSegmentStatus Current state of a Network Segment
+// NetworkSegmentStatus Current state of a Network Segment. `Unknown` is a state this API version
+// does not recognize.
 type NetworkSegmentStatus string
 
 // List of NetworkSegmentStatus
@@ -34,6 +35,7 @@ const (
 	NETWORKSEGMENTSTATUS_UPDATING            NetworkSegmentStatus = "Updating"
 	NETWORKSEGMENTSTATUS_INVALID             NetworkSegmentStatus = "Invalid"
 	NETWORKSEGMENTSTATUS_REPAIRING           NetworkSegmentStatus = "Repairing"
+	NETWORKSEGMENTSTATUS_UNKNOWN             NetworkSegmentStatus = "Unknown"
 )
 
 // All allowed values of NetworkSegmentStatus enum
@@ -49,6 +51,7 @@ var AllowedNetworkSegmentStatusEnumValues = []NetworkSegmentStatus{
 	"Updating",
 	"Invalid",
 	"Repairing",
+	"Unknown",
 }
 
 func (v *NetworkSegmentStatus) UnmarshalJSON(src []byte) error {

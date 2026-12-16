@@ -20,6 +20,8 @@ const (
 	APINetworkSegmentTypeAdmin      APINetworkSegmentType = "Admin"
 	APINetworkSegmentTypeUnderlay   APINetworkSegmentType = "Underlay"
 	APINetworkSegmentTypeHostInband APINetworkSegmentType = "HostInband"
+	// APINetworkSegmentTypeUnknown is response-only; it is not a valid filter.
+	APINetworkSegmentTypeUnknown APINetworkSegmentType = "Unknown"
 )
 
 // ToProto maps a validated type to its Core enum.
@@ -38,7 +40,7 @@ func (t APINetworkSegmentType) ToProto() corev1.NetworkSegmentType {
 	}
 }
 
-// FromProto maps Core's type, leaving unknown values empty.
+// FromProto maps Core's type, reporting values this build does not know as Unknown.
 func (t *APINetworkSegmentType) FromProto(p corev1.NetworkSegmentType) {
 	switch p {
 	case corev1.NetworkSegmentType_TENANT:
@@ -51,7 +53,7 @@ func (t *APINetworkSegmentType) FromProto(p corev1.NetworkSegmentType) {
 		*t = APINetworkSegmentTypeHostInband
 	default:
 		log.Warn().Str("NetworkSegmentType", p.String()).Msg("unsupported NetworkSegmentType received from Core")
-		*t = ""
+		*t = APINetworkSegmentTypeUnknown
 	}
 }
 
@@ -71,9 +73,10 @@ const (
 	APINetworkSegmentStatusUpdating           APINetworkSegmentStatus = "Updating"
 	APINetworkSegmentStatusInvalid            APINetworkSegmentStatus = "Invalid"
 	APINetworkSegmentStatusRepairing          APINetworkSegmentStatus = "Repairing"
+	APINetworkSegmentStatusUnknown            APINetworkSegmentStatus = "Unknown"
 )
 
-// FromProto maps Core's tenant state, leaving unknown values empty.
+// FromProto maps Core's tenant state, reporting values this build does not know as Unknown.
 func (s *APINetworkSegmentStatus) FromProto(p corev1.TenantState) {
 	switch p {
 	case corev1.TenantState_PROVISIONING:
@@ -100,7 +103,7 @@ func (s *APINetworkSegmentStatus) FromProto(p corev1.TenantState) {
 		*s = APINetworkSegmentStatusRepairing
 	default:
 		log.Warn().Str("TenantState", p.String()).Msg("unsupported Network Segment state received from Core")
-		*s = ""
+		*s = APINetworkSegmentStatusUnknown
 	}
 }
 

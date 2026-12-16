@@ -6,9 +6,11 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v4"
@@ -45,6 +47,7 @@ type networkSegmentFixture struct {
 	scp         *sc.ClientPool
 	tsc         *tmocks.Client
 	proxiedReqs []grpcproxy.Request
+	deadlines   []time.Time
 }
 
 func newNetworkSegmentFixture(t *testing.T, roles []string) *networkSegmentFixture {
@@ -104,6 +107,9 @@ func (f *networkSegmentFixture) expectProxyResponse(t *testing.T, resp proto.Mes
 		mock.Anything,
 	).Run(func(args mock.Arguments) {
 		f.proxiedReqs = append(f.proxiedReqs, args.Get(3).(grpcproxy.Request))
+		deadline, ok := args.Get(0).(context.Context).Deadline()
+		require.True(t, ok)
+		f.deadlines = append(f.deadlines, deadline)
 	}).Return(wrun, nil).Once()
 }
 
@@ -177,7 +183,7 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			ids:        ids,
 			segments:   segments,
 			wantStatus: http.StatusOK,
-			wantCalls:  2,
+			wantCalls:  3,
 			wantIDs:    []string{"1", "3"},
 			wantTotal:  2,
 		},
@@ -187,7 +193,7 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			ids:        ids,
 			segments:   segments,
 			wantStatus: http.StatusOK,
-			wantCalls:  2,
+			wantCalls:  3,
 			wantIDs:    []string{"1", "2", "3"},
 			wantTotal:  3,
 		},
@@ -198,7 +204,7 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			ids:        ids,
 			segments:   segments,
 			wantStatus: http.StatusOK,
-			wantCalls:  2,
+			wantCalls:  3,
 			wantIDs:    []string{"1"},
 			wantTotal:  3,
 		},
@@ -207,7 +213,7 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			roles:      []string{authz.ProviderAdminRole},
 			legacyVPC:  true,
 			wantStatus: http.StatusOK,
-			wantCalls:  2,
+			wantCalls:  3,
 			wantIDs:    []string{"1"},
 			wantTotal:  1,
 		},
@@ -299,6 +305,7 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 				f.expectProxyResponse(t, nil, tt.proxyError)
 			}
 			if tt.segments != nil {
+				f.expectProxyResponse(t, &corev1.BuildInfo{RuntimeConfig: &corev1.RuntimeConfig{MaxFindByIds: 100}}, nil)
 				f.expectProxyResponse(t, tt.segments, nil)
 			}
 
@@ -323,8 +330,9 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 			}
 
 			assert.Equal(t, corev1.Forge_FindNetworkSegmentIds_FullMethodName, f.proxiedReqs[0].FullMethod)
-			if tt.wantCalls == 2 {
-				assert.Equal(t, corev1.Forge_FindNetworkSegmentsByIds_FullMethodName, f.proxiedReqs[1].FullMethod)
+			if tt.wantCalls == 3 {
+				assert.Equal(t, corev1.Forge_Version_FullMethodName, f.proxiedReqs[1].FullMethod)
+				assert.Equal(t, corev1.Forge_FindNetworkSegmentsByIds_FullMethodName, f.proxiedReqs[2].FullMethod)
 			}
 
 			var got []*model.APINetworkSegment
@@ -356,6 +364,81 @@ func TestGetAllNetworkSegmentHandler_Handle(t *testing.T) {
 				assert.Equal(t, model.APINetworkSegmentTypeHostInband, got[0].Type)
 				assert.Equal(t, []string{"10.0.0.1/24"}, got[0].Prefixes)
 			}
+		})
+	}
+}
+
+// TestGetAllNetworkSegmentHandler_Batches checks that records are read within
+// Core's ID limit, all under one deadline, and that later batches still count.
+func TestGetAllNetworkSegmentHandler_Batches(t *testing.T) {
+	const segmentCount = 101
+
+	tests := []struct {
+		name        string
+		maxFindByID uint32
+		wantBatches []int
+	}{
+		{name: "Core default limit", maxFindByID: 100, wantBatches: []int{100, 1}},
+		{name: "lower configured limit", maxFindByID: 50, wantBatches: []int{50, 50, 1}},
+		{name: "limit not reported", maxFindByID: 0, wantBatches: []int{100, 1}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newNetworkSegmentFixture(t, []string{authz.ProviderAdminRole})
+			h := NewGetAllNetworkSegmentHandler(f.dbSession, f.scp, common.GetTestConfig())
+
+			ids := &corev1.NetworkSegmentIdList{}
+			for i := range segmentCount {
+				ids.NetworkSegmentsIds = append(ids.NetworkSegmentsIds, &corev1.NetworkSegmentId{Value: fmt.Sprintf("segment-%03d", i)})
+			}
+			lastID := ids.NetworkSegmentsIds[segmentCount-1].GetValue()
+
+			// Only the last segment, which lands in the final batch, is HostInband.
+			f.expectProxyResponse(t, ids, nil)
+			f.expectProxyResponse(t, &corev1.BuildInfo{RuntimeConfig: &corev1.RuntimeConfig{MaxFindByIds: tt.maxFindByID}}, nil)
+			start := 0
+			for _, size := range tt.wantBatches {
+				segments := &corev1.NetworkSegmentList{}
+				for _, id := range ids.NetworkSegmentsIds[start : start+size] {
+					segmentType := corev1.NetworkSegmentType_TENANT
+					if id.GetValue() == lastID {
+						segmentType = corev1.NetworkSegmentType_HOST_INBAND
+					}
+					segments.NetworkSegments = append(segments.NetworkSegments, &corev1.NetworkSegment{
+						Id:     id,
+						Config: &corev1.NetworkSegmentConfig{SegmentType: segmentType},
+					})
+				}
+				f.expectProxyResponse(t, segments, nil)
+				start += size
+			}
+
+			rec := httptest.NewRecorder()
+			target := "/?siteId=" + f.site.ID.String() + "&type=HostInband&pageSize=1"
+			require.NoError(t, h.Handle(f.newContext(http.MethodGet, target, f.org, f.user, rec)))
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			require.Len(t, f.proxiedReqs, 2+len(tt.wantBatches))
+			for i, size := range tt.wantBatches {
+				var coreReq corev1.NetworkSegmentsByIdsRequest
+				require.NoError(t, protojson.Unmarshal(f.proxiedReqs[2+i].RequestJSON, &coreReq))
+				assert.Len(t, coreReq.GetNetworkSegmentsIds(), size)
+			}
+
+			// A shared budget gives every Core call the same deadline.
+			for _, deadline := range f.deadlines {
+				assert.Equal(t, f.deadlines[0], deadline)
+			}
+
+			var got []*model.APINetworkSegment
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+			require.Len(t, got, 1)
+			assert.Equal(t, lastID, got[0].ID)
+
+			var page pagination.PageResponse
+			require.NoError(t, json.Unmarshal([]byte(rec.Header().Get(pagination.ResponseHeaderName)), &page))
+			assert.Equal(t, 1, page.Total)
 		})
 	}
 }
