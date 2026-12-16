@@ -1398,8 +1398,14 @@ pub fn rms_machine_info_provider(client: Arc<dyn RmsApi>) -> impl MachineInfoPro
 /// Exceeding either limit makes that batch `LimitExceeded` before node scans.
 /// Within those limits, invalid evidence for one node preserves healthy peers.
 /// Each device allows 256 rows, 1024 bytes per retained field and 64 KiB of
-/// retained metadata. Response limits apply after decoding and do not cap SDK
-/// wire allocations.
+/// retained metadata. To associate inventory, the reader must check every
+/// installed name, including groups and duplicates. If one name exceeds the
+/// field limit or the names together exceed the remaining metadata allowance,
+/// it returns that device's manifest rows without associations. A matched or
+/// mismatched row with no usable installed name and a nonblank or over-limit
+/// installed version has the same effect. Once the names have been checked,
+/// an installed version that does not fit affects only its own row. These
+/// limits apply after SDK decoding.
 pub fn rms_rack_firmware_update_manager(
     client: Arc<dyn RmsApi>,
     instrumentation: carbide_instrument::Instrumentation,

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use api_test_helper::mock_rms::MockRmsApi;
 use carbide_instrument::testing::capture_logs_async;
-use carbide_test_support::{Check, check_values};
+use carbide_test_support::{Check, check_values, value_scenarios};
 use carbide_uuid::rack::RackId;
 use librms::RmsApi;
 use model::rack::FirmwareUpgradeDeviceInfo;
@@ -89,6 +89,16 @@ async fn enqueue(mock: &MockRmsApi, devices: &[FirmwareUpgradeDeviceInfo]) {
     }
 }
 
+/// Inspect a node with associations enabled so the projection tests exercise
+/// the same metadata limits as a request that asks for the installed pairs.
+fn expectations_for_node(
+    response: &rms::CompareFirmwareObjectResponse,
+    node_id: &str,
+) -> Result<Vec<FirmwareExpectation>, FirmwareExpectationError> {
+    manifest_for_node(response, node_id)
+        .map(|manifest| manifest.into_expectations(true, Instant::now() + READ_TIMEOUT))
+}
+
 /// Supplies selected JSON and empty filters while borrowing the caller's targets.
 fn request<'a>(
     rack: &'a RackId,
@@ -102,6 +112,7 @@ fn request<'a>(
         profile,
         config_json: "{\"selected\":\"manifest\"}",
         components: &[],
+        inventory_associations_deadline: None,
         machines,
         switches,
         power_shelves,
@@ -183,6 +194,8 @@ async fn public_manager_reuses_apply_policy_without_writes() {
             components: vec![rms::FirmwareManifestComponentComparison {
                 component: "GPU".to_owned(),
                 proposed_version: "gpu-v9".to_owned(),
+                installed_component: "GPU_0".to_owned(),
+                installed_version: "gpu-v8".to_owned(),
                 sku_id: "gpu-a".to_owned(),
                 target: "/FirmwareInventory/GPU_0".to_owned(),
                 status: rms::FirmwareComparisonStatus::Mismatched as i32,
@@ -192,11 +205,14 @@ async fn public_manager_reuses_apply_policy_without_writes() {
         },
     ];
     let mut switch = reply(&["switch-000"]);
+    // A switch BMC's inventory name can differ from its manifest selector.
     switch.nodes[0].components = vec![rms::FirmwareManifestComponentComparison {
-        component: "NVOS".to_owned(),
-        proposed_version: "nvos-v1".to_owned(),
+        component: "BMC".to_owned(),
+        proposed_version: "88.1".to_owned(),
+        installed_component: "MGX_FW_BMC_0".to_owned(),
+        installed_version: "88.1".to_owned(),
         sku_id: "switch-a".to_owned(),
-        target: "system_image".to_owned(),
+        target: "/redfish/v1/UpdateService".to_owned(),
         status: rms::FirmwareComparisonStatus::Matched as i32,
         ..Default::default()
     }];
@@ -204,6 +220,9 @@ async fn public_manager_reuses_apply_policy_without_writes() {
     shelf.nodes[0].components = vec![rms::FirmwareManifestComponentComparison {
         component: "PMC".to_owned(),
         proposed_version: "pmc-v6".to_owned(),
+        // RMS could not verify the comparison despite reporting an installed pair.
+        installed_component: "PMC_0".to_owned(),
+        installed_version: "pmc-v6".to_owned(),
         sku_id: "shelf-a".to_owned(),
         target: "/FirmwareInventory/PMC".to_owned(),
         status: rms::FirmwareComparisonStatus::Unverified as i32,
@@ -218,6 +237,7 @@ async fn public_manager_reuses_apply_policy_without_writes() {
     );
     let mut input = request(&rack, &profile, &machines, &switches, &shelves);
     input.components = &filters;
+    input.inventory_associations_deadline = Some(Instant::now() + READ_TIMEOUT);
 
     let result = manager.get_firmware_expectations(input).await.unwrap();
 
@@ -227,6 +247,10 @@ async fn public_manager_reuses_apply_policy_without_writes() {
         sku_id: Some("gpu-a".to_owned()),
         reported_target: Some("/FirmwareInventory/GPU_0".to_owned()),
         status: FirmwareExpectationStatus::Mismatched,
+        installed: Some(FirmwareComparisonInventory {
+            name: "GPU_0".to_owned(),
+            version: "gpu-v8".to_owned(),
+        }),
     };
     assert_eq!(
         result,
@@ -248,6 +272,7 @@ async fn public_manager_reuses_apply_policy_without_writes() {
                         sku_id: Some("bmc-a".to_owned()),
                         reported_target: Some("/FirmwareInventory/BMC_A".to_owned()),
                         status: FirmwareExpectationStatus::Matched,
+                        installed: None,
                     },
                     FirmwareExpectation {
                         component: Some("BMC".to_owned()),
@@ -255,6 +280,7 @@ async fn public_manager_reuses_apply_policy_without_writes() {
                         sku_id: Some("bmc-b".to_owned()),
                         reported_target: Some("/FirmwareInventory/BMC_B".to_owned()),
                         status: FirmwareExpectationStatus::Missing,
+                        installed: None,
                     },
                     FirmwareExpectation {
                         component: Some("CPLD".to_owned()),
@@ -262,6 +288,7 @@ async fn public_manager_reuses_apply_policy_without_writes() {
                         sku_id: Some("cpld-a".to_owned()),
                         reported_target: Some("/FirmwareInventory/CPLD_0".to_owned()),
                         status: FirmwareExpectationStatus::Unverified,
+                        installed: None,
                     },
                 ])
             },
@@ -272,11 +299,15 @@ async fn public_manager_reuses_apply_policy_without_writes() {
             DeviceFirmwareExpectations {
                 node_id: "switch-000".to_owned(),
                 expectations: Ok(vec![FirmwareExpectation {
-                    component: Some("NVOS".to_owned()),
-                    proposed_version: Some("nvos-v1".to_owned()),
+                    component: Some("BMC".to_owned()),
+                    proposed_version: Some("88.1".to_owned()),
                     sku_id: Some("switch-a".to_owned()),
-                    reported_target: Some("system_image".to_owned()),
+                    reported_target: Some("/redfish/v1/UpdateService".to_owned()),
                     status: FirmwareExpectationStatus::Matched,
+                    installed: Some(FirmwareComparisonInventory {
+                        name: "MGX_FW_BMC_0".to_owned(),
+                        version: "88.1".to_owned(),
+                    }),
                 }])
             },
             DeviceFirmwareExpectations {
@@ -287,6 +318,7 @@ async fn public_manager_reuses_apply_policy_without_writes() {
                     sku_id: Some("shelf-a".to_owned()),
                     reported_target: Some("/FirmwareInventory/PMC".to_owned()),
                     status: FirmwareExpectationStatus::Unverified,
+                    installed: None,
                 }])
             },
         ]
@@ -415,6 +447,7 @@ fn logical_rows_preserve_order_duplicates_absence_and_unknown_status() {
         sku_id: Some("sku-1".to_owned()),
         reported_target: Some("/UpdateService/FirmwareInventory/CPLD_0".to_owned()),
         status: FirmwareExpectationStatus::Unverified,
+        installed: None,
     };
     assert_eq!(
         rows,
@@ -427,6 +460,7 @@ fn logical_rows_preserve_order_duplicates_absence_and_unknown_status() {
                 sku_id: None,
                 reported_target: None,
                 status: FirmwareExpectationStatus::Unknown(987),
+                installed: None,
             }
         ]
     );
@@ -459,6 +493,155 @@ fn logical_rows_preserve_order_duplicates_absence_and_unknown_status() {
             response.nodes[0].components[0].status = status;
             expectations_for_node(&response, "node").unwrap()[0].status
         },
+    );
+}
+
+/// Reading installed pairs is optional. Completed manifest rows must survive
+/// an exhausted association budget exactly as they do on a default request.
+#[test]
+fn completed_manifest_survives_an_omitted_or_expired_association_read() {
+    let mut response = reply(&["node"]);
+    response.nodes[0]
+        .components
+        .push(rms::FirmwareManifestComponentComparison {
+            component: "BMC".to_owned(),
+            proposed_version: "88.2".to_owned(),
+            installed_component: "MGX_FW_BMC_0".to_owned(),
+            installed_version: "88.1".to_owned(),
+            status: rms::FirmwareComparisonStatus::Mismatched as i32,
+            ..Default::default()
+        });
+    let read = |(include, deadline)| {
+        manifest_for_node(&response, "node")
+            .unwrap()
+            .into_expectations(include, deadline)
+    };
+    let now = Instant::now();
+    let future = now + READ_TIMEOUT;
+    let mut manifest_only = read((true, future));
+    assert!(manifest_only[0].installed.take().is_some());
+
+    value_scenarios!(run = read;
+        "default requests return the manifest with no installed pairs" {
+            (false, future) => manifest_only.clone(),
+        }
+        "the manifest completed before the optional pass started" {
+            (true, now) => manifest_only,
+        }
+    );
+}
+
+/// A proposal needs both sides of the comparison before Core can look for a
+/// matching inventory entry. RMS can report several distinct installed versions
+/// for one name when it groups physical instances.
+#[test]
+fn incomplete_or_grouped_comparisons_have_no_installed_pair() {
+    use rms::FirmwareManifestComponentComparison as Row;
+
+    let row = Row {
+        component: "BMC".to_owned(),
+        proposed_version: "88.2".to_owned(),
+        installed_component: "MGX_FW_BMC_0".to_owned(),
+        installed_version: "88.1".to_owned(),
+        status: rms::FirmwareComparisonStatus::Mismatched as i32,
+        ..Default::default()
+    };
+    let installed = |input| {
+        let mut response = reply(&["node"]);
+        response.nodes[0].components.push(input);
+        expectations_for_node(&response, "node")
+            .unwrap()
+            .remove(0)
+            .installed
+    };
+
+    value_scenarios!(run = installed;
+        "an individual name and version can each fill the per-field allowance" {
+            Row { installed_component: "n".repeat(1024), installed_version: "v".repeat(1024), reason: "r".repeat(65537), ..row.clone() }
+                => Some(FirmwareComparisonInventory { name: "n".repeat(1024), version: "v".repeat(1024) }),
+        }
+        "a reported name is retained exactly for comparison with inventory" {
+            Row { installed_component: " BMC_0 ".to_owned(), ..row.clone() }
+                => Some(FirmwareComparisonInventory { name: " BMC_0 ".to_owned(), version: "88.1".to_owned() }),
+        }
+        "missing or unrecognized evidence cannot identify an installed pair" {
+            Row { status: rms::FirmwareComparisonStatus::Missing as i32, ..row.clone() } => None,
+            Row { status: 987, ..row.clone() } => None,
+        }
+        "one name can represent instances at different versions" {
+            Row { installed_version: "88.0,88.1".to_owned(), ..row.clone() } => None,
+        }
+        "a blank field leaves the comparison incomplete" {
+            Row { component: " ".to_owned(), ..row.clone() } => None,
+            Row { proposed_version: " ".to_owned(), ..row.clone() } => None,
+            Row { installed_component: " ".to_owned(), ..row.clone() } => None,
+            Row { installed_version: " ".to_owned(), ..row } => None,
+        }
+    );
+}
+
+/// A second comparison can mention a name even when it cannot supply its own
+/// installed pair. Keep independent associations when we can inspect every name.
+#[test]
+fn every_comparison_counts_when_associating_installed_names() {
+    use rms::FirmwareComparisonStatus::{Matched, Unverified};
+    use rms::FirmwareManifestComponentComparison as Row;
+
+    let bmc = Row {
+        component: "BMC".to_owned(),
+        proposed_version: "88.1".to_owned(),
+        installed_component: "BMC_0".to_owned(),
+        installed_version: "88.1".to_owned(),
+        status: Matched as i32,
+        ..Default::default()
+    };
+    let gpu = Row {
+        component: "GPU".to_owned(),
+        installed_component: "GPU_0".to_owned(),
+        ..bmc.clone()
+    };
+    let associations = |(name, version, status): (&str, &str, rms::FirmwareComparisonStatus)| {
+        let mut response = reply(&["node"]);
+        let other = Row {
+            installed_component: name.to_owned(),
+            installed_version: version.to_owned(),
+            status: status as i32,
+            ..bmc.clone()
+        };
+        response.nodes[0].components = vec![bmc.clone(), other, gpu.clone()];
+
+        expectations_for_node(&response, "node")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.installed.is_some())
+            .collect::<Vec<_>>()
+    };
+    let oversized = "x".repeat(1025);
+
+    value_scenarios!(run = associations;
+        "an unverified comparison still names its BMC" {
+            ("BMC_0", "88.1", Unverified) => vec![false, false, true],
+        }
+        "one of the names in a legacy group also appears individually" {
+            ("BMC_1, BMC_0", "88.1", Matched) => vec![false, false, true],
+        }
+        "padding around a name cannot hide a competing claim" {
+            (" BMC_0 ", "88.1", Matched) => vec![false, false, true],
+        }
+        "a manifest row without an installed name makes no claim" {
+            ("", "", Unverified) => vec![true, false, true],
+        }
+        "a live comparison with a version and no name could refer to either peer" {
+            (" ", "88.1", rms::FirmwareComparisonStatus::Mismatched) => vec![false, false, false],
+            (" , , ", "88.1", Matched) => vec![false, false, false],
+        }
+        "an overlong name could hide another claim on any component" {
+            (oversized.as_str(), "88.1", Matched) => vec![false, false, false],
+        }
+        "an overlong version leaves all installed name claims readable" {
+            ("BMC_0", oversized.as_str(), Matched) => vec![false, false, true],
+            ("CPLD_0", oversized.as_str(), Matched) => vec![true, false, true],
+        }
     );
 }
 
@@ -635,8 +818,8 @@ fn decoded_response_array_limits_are_independent() {
     );
 }
 
-/// Retained fields share one byte budget. `reason`, `installed_component` and
-/// `installed_version` are discarded and cannot consume that retention budget.
+/// A node's retained metadata has a byte limit independent of the row count.
+/// An oversized optional field or diagnostic must leave the manifest row readable.
 #[test]
 fn retained_rows_and_metadata_have_independent_bounds() {
     let component = rms::FirmwareManifestComponentComparison {
@@ -711,10 +894,11 @@ fn retained_rows_and_metadata_have_independent_bounds() {
                 expect: Err(FirmwareExpectationError::LimitExceeded),
             },
             Check {
-                scenario: "discarded text is outside retention budget",
+                scenario: "oversized optional fields leave the manifest row readable",
                 input: vec![rms::FirmwareManifestComponentComparison {
                     component: "BMC".to_owned(),
                     proposed_version: "v1".to_owned(),
+                    status: rms::FirmwareComparisonStatus::Matched as i32,
                     reason: "r".repeat(65537),
                     installed_component: "c".repeat(65537),
                     installed_version: "v".repeat(65537),
@@ -729,6 +913,59 @@ fn retained_rows_and_metadata_have_independent_bounds() {
 
             expectations_for_node(&response, "node").map(|rows| rows.len())
         },
+    );
+}
+
+/// Manifest rows take priority. Count every installed name before spending
+/// the remaining budget on individual versions so we can reject competing claims.
+#[test]
+fn all_installed_names_take_priority_over_individual_versions() {
+    let row = rms::FirmwareManifestComponentComparison {
+        component: "c".repeat(1024),
+        proposed_version: "v".repeat(1024),
+        sku_id: "s".repeat(1024),
+        target: "t".repeat(1024),
+        status: rms::FirmwareComparisonStatus::Matched as i32,
+        ..Default::default()
+    };
+    let mut response = reply(&["node"]);
+    response.nodes[0].components = vec![row; 16];
+    for (row, (name, version)) in response.nodes[0]
+        .components
+        .iter_mut()
+        .zip([("x", "12"), ("y", "1")])
+    {
+        row.installed_component = name.to_owned();
+        row.installed_version = version.to_owned();
+    }
+    let installed = |available: usize| {
+        let mut response = response.clone();
+        // Sixteen 4 KiB rows fill the budget. Shorten the last target to
+        // leave a known allowance for the installed names and versions.
+        response.nodes[0].components[15].target = "t".repeat(1024 - available);
+        let rows = expectations_for_node(&response, "node").unwrap();
+
+        assert_eq!(rows.len(), 16);
+        assert_eq!(
+            rows[15].reported_target.as_ref(),
+            Some(&response.nodes[0].components[15].target)
+        );
+        rows.into_iter()
+            .enumerate()
+            .filter_map(|(index, row)| row.installed.map(|item| (index, item.name)))
+            .collect::<Vec<_>>()
+    };
+
+    value_scenarios!(run = installed;
+        "both names and both versions fit exactly" {
+            5 => vec![(0, "x".to_owned()), (1, "y".to_owned())],
+        }
+        "a later short version fits when the earlier version is too large" {
+            3 => vec![(1, "y".to_owned())],
+        }
+        "an unread name could hide a competing claim" {
+            1 => vec![],
+        }
     );
 }
 
@@ -1313,6 +1550,7 @@ async fn comparison_failures_keep_installed_evidence_separate_and_diagnostics_pr
                         sku_id: Some("switch-a".to_owned()),
                         reported_target: Some("system_image".to_owned()),
                         status: FirmwareExpectationStatus::Unverified,
+                        installed: None,
                     }]),
                 },
             ]

@@ -7,6 +7,7 @@
 //! including an empty string, does not prove that its wire field was supplied:
 //! non-optional protobuf strings cannot distinguish omitted and empty values.
 
+use carbide_uuid::rack::RackId;
 use mac_address::MacAddress;
 
 /// `FirmwareInventorySource` identifies a backend with passive inventory reads.
@@ -38,11 +39,24 @@ pub enum FirmwareReadError {
     Unsupported,
 }
 
+/// The rack and node for which RMS accepted an inventory read. RMS node IDs
+/// are scoped to a rack and can be managed IDs or pre-ingestion MAC addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RmsFirmwareInventoryTarget {
+    /// Rack selected when preparing the inventory request.
+    pub rack_id: RackId,
+    /// Node ID in the validated inventory response for this rack.
+    pub node_id: String,
+}
+
 /// `ComponentFirmwareInventoryResult` keeps an observation with its requested endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComponentFirmwareInventoryResult {
     /// Requested BMC MAC for compute/switches, or PMC MAC for a power shelf.
     pub mac_address: MacAddress,
+    /// Present on a successful RMS collection. A separate read for the same
+    /// management MAC may have resolved a different rack or managed node.
+    pub rms_target: Option<RmsFirmwareInventoryTarget>,
     /// Collection failure or every listed member, in backend order, including repeats.
     /// An empty success means the backend returned an empty collection. Each member
     /// must also be checked: a successful list can contain failed member reads.
