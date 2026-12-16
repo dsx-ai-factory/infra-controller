@@ -5,11 +5,11 @@
 
 //! Persistence and membership admission for NVLink domains.
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackGroupId;
 use config_version::ConfigVersion;
 use model::nvlink_domain::{NvLinkDomain, NvLinkDomainRecord};
 use sqlx::PgConnection;
-use uuid::Uuid;
 
 use crate::db_read::DbReader;
 use crate::{DatabaseError, DatabaseResult};
@@ -37,7 +37,7 @@ pub async fn create(txn: &mut PgConnection, domain: &NvLinkDomain) -> DatabaseRe
 
     let query = "INSERT INTO nvlink_domains (id, rack_group_id, name) VALUES ($1, $2, $3)";
     sqlx::query(query)
-        .bind(domain.id)
+        .bind(&domain.id)
         .bind(&domain.rack_group_id)
         .bind(&domain.name)
         .execute(&mut *txn)
@@ -58,7 +58,7 @@ pub async fn claim_members(
     for member in members {
         let query = "INSERT INTO nvlink_domain_members (domain_id, rack_group_id, rack_index, slot_index, component_type) VALUES ($1, $2, $3, $4, $5)";
         sqlx::query(query)
-            .bind(domain.id)
+            .bind(&domain.id)
             .bind(&domain.rack_group_id)
             .bind(i64::from(member.rack_index))
             .bind(i64::from(member.slot_index))
@@ -91,7 +91,7 @@ pub async fn claim_members(
 pub async fn find_ids(
     txn: impl DbReader<'_>,
     rack_group_id: Option<&RackGroupId>,
-) -> DatabaseResult<Vec<Uuid>> {
+) -> DatabaseResult<Vec<NvLinkDomainId>> {
     let query =
         "SELECT id FROM nvlink_domains WHERE ($1::varchar IS NULL OR rack_group_id=$1) ORDER BY id";
     sqlx::query_scalar(query)
@@ -107,7 +107,7 @@ const MEMBERS_COLUMN: &str = "COALESCE((SELECT jsonb_agg(jsonb_build_object('rac
 /// Load declarations in UUID order with membership from the same database snapshot.
 pub async fn find_by_ids(
     txn: impl DbReader<'_>,
-    ids: &[Uuid],
+    ids: &[NvLinkDomainId],
 ) -> DatabaseResult<Vec<NvLinkDomainRecord>> {
     let query = format!(
         "SELECT d.id, d.rack_group_id, d.name, d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted, {MEMBERS_COLUMN} FROM nvlink_domains d WHERE d.id = ANY($1) ORDER BY d.id"
@@ -133,7 +133,7 @@ pub async fn find_not_deleted(txn: impl DbReader<'_>) -> DatabaseResult<Vec<NvLi
 
 /// Mark controller-owned Domains for deletion while retaining their member claims.
 /// Declarations predating lifecycle adoption are deleted immediately.
-pub async fn delete(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<()> {
+pub async fn delete(txn: &mut PgConnection, id: &NvLinkDomainId) -> DatabaseResult<()> {
     let query = "SELECT version FROM nvlink_domains WHERE id=$1 FOR UPDATE";
     let version: Option<Option<ConfigVersion>> = sqlx::query_scalar(query)
         .bind(id)

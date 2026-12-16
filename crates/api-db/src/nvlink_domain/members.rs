@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 
 use carbide_uuid::machine::{HostMachineId, MachineId};
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::{RackGroupId, RackId};
 use carbide_uuid::switch::SwitchId;
 use config_version::{ConfigVersion, Versioned};
@@ -16,7 +17,6 @@ use model::machine::ManagedHostState;
 use model::nvlink_domain::{NvLinkDomain, NvLinkDomainMember, NvLinkDomainMemberType};
 use model::switch::SwitchControllerState;
 use sqlx::types::Json;
-use uuid::Uuid;
 
 use crate::db_read::AsDbReader;
 use crate::{DatabaseError, DatabaseResult};
@@ -55,7 +55,7 @@ pub struct ResolvedNvLinkDomainMember {
 #[derive(Clone, Debug)]
 pub struct ResolvedNvLinkDomain {
     /// Declaration identity. Not the domain UUID NMX-C reports in Hello.
-    pub id: Uuid,
+    pub id: NvLinkDomainId,
     /// Physical inventory group the declared positions index into.
     pub rack_group_id: RackGroupId,
     /// Every declared position, in declaration order.
@@ -84,7 +84,7 @@ impl ResolvedNvLinkDomain {
 #[derive(Clone, Debug)]
 pub struct UnresolvedNvLinkDomain {
     /// Declaration identity.
-    pub id: Uuid,
+    pub id: NvLinkDomainId,
     /// Why the declaration could not be resolved against inventory.
     pub reason: String,
 }

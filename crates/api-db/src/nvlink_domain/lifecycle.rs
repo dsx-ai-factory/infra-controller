@@ -5,6 +5,7 @@
 
 //! Persistence shared by Domain ingestion and maintenance handlers.
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackGroupId;
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
@@ -14,14 +15,13 @@ use model::nvlink_domain::{
 };
 use sqlx::PgConnection;
 use sqlx::types::Json;
-use uuid::Uuid;
 
 use crate::db_read::DbReader;
 use crate::{ConditionalWrite, ControllerStateNotCurrent, DatabaseError, DatabaseResult};
 
 #[derive(sqlx::FromRow)]
 struct ControllerRow {
-    id: Uuid,
+    id: NvLinkDomainId,
     rack_group_id: RackGroupId,
     name: Option<String>,
     members: Json<Vec<NvLinkDomainMember>>,
@@ -90,7 +90,7 @@ pub async fn create_default_if_missing(
         return Ok(());
     }
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(rack_group_id.as_str()),
         rack_group_id: rack_group_id.clone(),
         name: Some(group.metadata.name).filter(|name| !name.is_empty()),
         members: Vec::new(),
@@ -117,7 +117,7 @@ async fn create_with_config(
     let query = "UPDATE nvlink_domains SET controller_state=$2,
         controller_state_version=$3, version=$3, config=$4 WHERE id=$1";
     let result = sqlx::query(query)
-        .bind(domain.id)
+        .bind(&domain.id)
         .bind(Json(NvLinkDomainState::Created))
         .bind(version)
         .bind(Json(config))
@@ -142,7 +142,7 @@ async fn create_with_config(
 }
 
 /// List adopted Domains, including deletion requests that still hold member positions.
-pub async fn find_ids(reader: impl DbReader<'_>) -> DatabaseResult<Vec<Uuid>> {
+pub async fn find_ids(reader: impl DbReader<'_>) -> DatabaseResult<Vec<NvLinkDomainId>> {
     let query = "SELECT id FROM nvlink_domains WHERE controller_state IS NOT NULL
         AND controller_state_version IS NOT NULL AND version IS NOT NULL ORDER BY id";
     sqlx::query_scalar(query)
@@ -155,7 +155,7 @@ pub async fn find_ids(reader: impl DbReader<'_>) -> DatabaseResult<Vec<Uuid>> {
 /// Missing or unadopted declarations return None.
 pub async fn find_snapshot(
     reader: impl DbReader<'_>,
-    id: Uuid,
+    id: &NvLinkDomainId,
 ) -> DatabaseResult<Option<NvLinkDomainSnapshot>> {
     let query = "SELECT d.id, d.rack_group_id, d.name, d.config, d.version,
         d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted,
@@ -192,8 +192,8 @@ pub async fn lock_snapshot(
 ) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
     let query = "SELECT id FROM nvlink_domains WHERE id=$1 AND version=$2
         AND controller_state_version=$3 FOR UPDATE";
-    let id: Option<Uuid> = sqlx::query_scalar(query)
-        .bind(snapshot.domain.id)
+    let id: Option<NvLinkDomainId> = sqlx::query_scalar(query)
+        .bind(&snapshot.domain.id)
         .bind(snapshot.config.version)
         .bind(snapshot.controller_state.version)
         .fetch_optional(txn)
@@ -210,7 +210,7 @@ pub async fn lock_snapshot(
 /// A deletion request prevents transitions other than Deleting.
 pub async fn try_update_controller_state(
     txn: &mut PgConnection,
-    id: Uuid,
+    id: &NvLinkDomainId,
     old_version: ConfigVersion,
     new_version: ConfigVersion,
     new_state: &NvLinkDomainState,
@@ -237,7 +237,7 @@ pub async fn try_update_controller_state(
 /// Save the last iteration's result in the caller's transaction.
 pub async fn update_controller_state_outcome(
     txn: &mut PgConnection,
-    id: Uuid,
+    id: &NvLinkDomainId,
     outcome: PersistentStateHandlerOutcome,
 ) -> DatabaseResult<()> {
     let query = "UPDATE nvlink_domains SET controller_state_outcome=$2 WHERE id=$1";
@@ -257,7 +257,10 @@ pub async fn update_controller_state_outcome(
 }
 
 /// Delete a Domain and release its positions only after deletion is requested and hardware work is known not to have started.
-pub async fn delete_pre_hardware(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<bool> {
+pub async fn delete_pre_hardware(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+) -> DatabaseResult<bool> {
     let query = "DELETE FROM nvlink_domains WHERE id=$1 AND deleted IS NOT NULL
         AND controller_state IN ($2, $3)";
     let result = sqlx::query(query)

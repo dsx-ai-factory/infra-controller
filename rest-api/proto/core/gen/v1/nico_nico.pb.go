@@ -77884,7 +77884,8 @@ func (x *ListMachineAttestationStatusesResponse) GetNextPageToken() string {
 // Membership and attributes are immutable; delete and recreate to change them.
 type NvLinkDomain struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Core-generated declaration UUID, not an NMX-C domain UUID.
+	// Domain ID, not an NMX-C domain UUID. The value is an opaque string: Core
+	// uses the rack group ID for a Domain it manages for a group.
 	Id          *UUID        `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	RackGroupId *RackGroupId `protobuf:"bytes,2,opt,name=rack_group_id,json=rackGroupId,proto3" json:"rack_group_id,omitempty"`
 	// Absent when no name was supplied. Names are not unique.
@@ -78146,7 +78147,7 @@ func (x *CreateNvLinkDomainRequest) GetMembers() []*NvLinkDomainMember {
 
 type NvLinkDomainRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Required non-nil declaration UUID.
+	// Required Domain ID, nonblank and at most 128 characters.
 	Id            *UUID `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -78191,7 +78192,7 @@ func (x *NvLinkDomainRequest) GetId() *UUID {
 
 type NvLinkDomainSearchFilter struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Optional group filter; omission lists all declaration IDs, sorted by UUID.
+	// Optional group filter; omission lists all declaration IDs, sorted by ID.
 	RackGroupId   *RackGroupId `protobuf:"bytes,1,opt,name=rack_group_id,json=rackGroupId,proto3" json:"rack_group_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -78280,8 +78281,8 @@ func (x *NvLinkDomainIdList) GetIds() []*UUID {
 
 type NvLinkDomainsByIdsRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Nonempty batch of non-nil UUIDs, limited by max_find_by_ids. Missing IDs are
-	// omitted and duplicates collapsed; results are sorted by UUID.
+	// Nonempty batch of Domain IDs, limited by max_find_by_ids. Missing IDs are
+	// omitted and duplicates collapsed; results are sorted by ID.
 	Ids           []*UUID `protobuf:"bytes,1,rep,name=ids,proto3" json:"ids,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

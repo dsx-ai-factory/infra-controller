@@ -12,7 +12,7 @@ async fn declaration(pool: &sqlx::PgPool) -> NvLinkDomain {
     sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ('group', 'topology', '[]')")
         .execute(pool).await.unwrap();
     NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: RackGroupId::new("group"),
         name: Some("domain-a".into()),
         members: vec![NvLinkDomainMember {
@@ -57,7 +57,7 @@ async fn migration_preserves_unadopted_declarations_and_predecessor_writer(pool:
     .execute(&pool)
     .await
     .unwrap();
-    let [record]: [_; 1] = super::super::find_by_ids(&pool, &[domain.id])
+    let [record]: [_; 1] = super::super::find_by_ids(&pool, std::slice::from_ref(&domain.id))
         .await
         .unwrap()
         .try_into()
@@ -67,16 +67,16 @@ async fn migration_preserves_unadopted_declarations_and_predecessor_writer(pool:
     assert!(record.controller_state_version.is_none());
     assert!(record.deleted.is_none());
     assert!(find_ids(&pool).await.unwrap().is_empty());
-    assert!(find_snapshot(&pool, domain.id).await.unwrap().is_none());
+    assert!(find_snapshot(&pool, &domain.id).await.unwrap().is_none());
 
     let fresh = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         members: vec![],
         ..domain.clone()
     };
     let mut txn = pool.txn_begin().await.unwrap();
     super::super::create(&mut txn, &fresh).await.unwrap();
-    super::super::delete(&mut txn, domain.id).await.unwrap();
+    super::super::delete(&mut txn, &domain.id).await.unwrap();
     txn.commit().await.unwrap();
     assert_eq!(
         super::super::find_ids(&pool, None).await.unwrap(),
@@ -91,11 +91,11 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
     let mut txn = pool.txn_begin().await.unwrap();
     create(&mut txn, &domain).await.unwrap();
     txn.commit().await.unwrap();
-    let initial = find_snapshot(&pool, domain.id).await.unwrap().unwrap();
+    let initial = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
     assert_eq!(initial.domain, domain);
     assert_eq!(initial.controller_state.value, NvLinkDomainState::Created);
     assert_eq!(initial.config.value, NvLinkDomainConfig::default());
-    assert_eq!(find_ids(&pool).await.unwrap(), vec![domain.id]);
+    assert_eq!(find_ids(&pool).await.unwrap(), vec![domain.id.clone()]);
 
     let mut txn = pool.txn_begin().await.unwrap();
     let history = crate::state_history::for_object(
@@ -114,7 +114,7 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
     assert_eq!(
         try_update_controller_state(
             &mut txn,
-            domain.id,
+            &domain.id,
             initial.controller_state.version,
             next_version,
             &NvLinkDomainState::Discovering
@@ -126,7 +126,7 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
     assert_eq!(
         try_update_controller_state(
             &mut txn,
-            domain.id,
+            &domain.id,
             initial.controller_state.version,
             next_version,
             &NvLinkDomainState::Ready
@@ -136,12 +136,12 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
         ConditionalWrite::NotApplied(ControllerStateNotCurrent)
     );
     txn.commit().await.unwrap();
-    let discovering = find_snapshot(&pool, domain.id).await.unwrap().unwrap();
+    let discovering = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
 
     let mut txn = pool.txn_begin().await.unwrap();
-    super::super::delete(&mut txn, domain.id).await.unwrap();
+    super::super::delete(&mut txn, &domain.id).await.unwrap();
     txn.commit().await.unwrap();
-    let deleting = find_snapshot(&pool, domain.id).await.unwrap().unwrap();
+    let deleting = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
     assert!(deleting.deleted.is_some());
     assert_ne!(deleting.config.version, discovering.config.version);
     assert_eq!(
@@ -156,7 +156,7 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
     assert_eq!(
         try_update_controller_state(
             &mut txn,
-            domain.id,
+            &domain.id,
             discovering.controller_state.version,
             discovering.controller_state.version.increment(),
             &NvLinkDomainState::Ready
@@ -165,14 +165,14 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
         .unwrap(),
         ConditionalWrite::NotApplied(ControllerStateNotCurrent)
     );
-    super::super::delete(&mut txn, domain.id).await.unwrap();
+    super::super::delete(&mut txn, &domain.id).await.unwrap();
     txn.commit().await.unwrap();
-    let repeated = find_snapshot(&pool, domain.id).await.unwrap().unwrap();
+    let repeated = find_snapshot(&pool, &domain.id).await.unwrap().unwrap();
     assert_eq!(repeated.deleted, deleting.deleted);
     assert_eq!(repeated.config.version, deleting.config.version);
 
     let conflict = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         ..domain.clone()
     };
     let mut txn = pool.txn_begin().await.unwrap();
@@ -181,7 +181,7 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
         Err(DatabaseError::AlreadyFoundError { .. })
     ));
     txn.rollback().await.unwrap();
-    let [record]: [_; 1] = super::super::find_by_ids(&pool, &[domain.id])
+    let [record]: [_; 1] = super::super::find_by_ids(&pool, std::slice::from_ref(&domain.id))
         .await
         .unwrap()
         .try_into()

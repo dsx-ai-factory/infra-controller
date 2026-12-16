@@ -6,7 +6,6 @@
 use carbide_uuid::machine::{MachineIdSource, MachineType};
 use carbide_uuid::rack::RackGroupId;
 use carbide_uuid::switch::{SwitchIdSource, SwitchType};
-use uuid::Uuid;
 
 use super::*;
 use crate::TransactionVending as _;
@@ -26,7 +25,7 @@ async fn fixture(pool: &sqlx::PgPool) -> NvLinkDomain {
         INSERT INTO racks (id) VALUES ('rack-a'), ('rack-b');"#)
         .execute(pool).await.unwrap();
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: RackGroupId::new("group"),
         name: None,
         members: vec![
@@ -197,7 +196,7 @@ async fn rejects_ambiguous_inventory_and_invalid_rack_indexes(pool: sqlx::PgPool
 async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
     let resolvable = fixture(&pool).await;
     let declare = |members: Vec<NvLinkDomainMember>| NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: RackGroupId::new("group"),
         name: None,
         members,
@@ -224,7 +223,7 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
             .unwrap();
     }
     sqlx::query("UPDATE nvlink_domain_members SET rack_index = 99 WHERE domain_id = $1")
-        .bind(bad_index.id)
+        .bind(bad_index.id.clone())
         .execute(&mut *txn)
         .await
         .unwrap();
@@ -237,8 +236,12 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
 
     let mut reader = PgPoolReader::from(pool.clone());
     let all = resolve_all_domain_members(&mut reader).await.unwrap();
-    let resolved_ids: Vec<Uuid> = all.resolved.iter().map(|domain| domain.id).collect();
-    let mut expected_ids = vec![resolvable.id, undiscovered.id];
+    let resolved_ids: Vec<NvLinkDomainId> = all
+        .resolved
+        .iter()
+        .map(|domain| domain.id.clone())
+        .collect();
+    let mut expected_ids = vec![resolvable.id.clone(), undiscovered.id.clone()];
     expected_ids.sort();
     assert_eq!(resolved_ids, expected_ids, "resolved in UUID order");
     let first = all
@@ -290,14 +293,14 @@ async fn resolves_every_live_declaration_in_one_pass(pool: sqlx::PgPool) {
     assert_eq!(
         all.resolved
             .iter()
-            .map(|domain| domain.id)
+            .map(|domain| domain.id.clone())
             .collect::<Vec<_>>(),
         vec![undiscovered.id]
     );
     let mut unresolved: Vec<_> = all
         .unresolved
         .iter()
-        .map(|domain| (domain.id, domain.reason.as_str()))
+        .map(|domain| (domain.id.clone(), domain.reason.as_str()))
         .collect();
     unresolved.sort();
     assert_eq!(unresolved.len(), 2);

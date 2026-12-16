@@ -9,12 +9,12 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use carbide_uuid::rack::RackGroupId;
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use uuid::Uuid;
 
 use crate::controller_outcome::PersistentStateHandlerOutcome;
 use crate::expected_rack_group::ExpectedRackGroup;
@@ -26,7 +26,7 @@ use crate::rack_type::RackCapabilityType;
 #[derive(Clone, Debug, PartialEq, Eq, FromRow)]
 pub struct NvLinkDomain {
     /// Core-generated declaration identity, not an observed NMX-C domain UUID.
-    pub id: Uuid,
+    pub id: NvLinkDomainId,
     /// Physical inventory group containing the declared trays' racks.
     pub rack_group_id: RackGroupId,
     /// Optional operator-facing name; names need not be unique.

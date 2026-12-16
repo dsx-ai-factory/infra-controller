@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use db::TransactionVending as _;
 use model::nvlink_domain::{NvLinkDomainSnapshot, NvLinkDomainState};
 use sqlx::PgConnection;
@@ -10,7 +11,6 @@ use state_controller::CheckApplied;
 use state_controller::state_handler::{
     StateHandler, StateHandlerContext, StateHandlerError, StateHandlerOutcome,
 };
-use uuid::Uuid;
 
 use crate::NvLinkDomainStateHandlerContext;
 use crate::created::handle_created;
@@ -33,7 +33,7 @@ impl NvLinkDomainStateHandler {
         ctx: &mut StateHandlerContext<'_, NvLinkDomainStateHandlerContext>,
     ) -> Result<StateHandlerOutcome<NvLinkDomainState>, StateHandlerError> {
         if state.deleted.is_some() && !matches!(controller_state, NvLinkDomainState::Deleting) {
-            if db::nvlink_domain::lifecycle::delete_pre_hardware(txn, state.domain.id).await? {
+            if db::nvlink_domain::lifecycle::delete_pre_hardware(txn, &state.domain.id).await? {
                 return Ok(StateHandlerOutcome::deleted());
             }
             return Ok(StateHandlerOutcome::transition(NvLinkDomainState::Deleting));
@@ -56,14 +56,14 @@ impl NvLinkDomainStateHandler {
 
 #[async_trait::async_trait]
 impl StateHandler for NvLinkDomainStateHandler {
-    type ObjectId = Uuid;
+    type ObjectId = NvLinkDomainId;
     type State = NvLinkDomainSnapshot;
     type ControllerState = NvLinkDomainState;
     type ContextObjects = NvLinkDomainStateHandlerContext;
 
     async fn handle_object_state(
         &self,
-        _id: &Uuid,
+        _id: &NvLinkDomainId,
         state: &mut NvLinkDomainSnapshot,
         controller_state: &NvLinkDomainState,
         ctx: &mut StateHandlerContext<Self::ContextObjects>,

@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::{HostMachineId, MachineId};
-use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkLogicalPartitionId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{
+    NvLinkDomainId, NvLinkFabricId, NvLinkLogicalPartitionId, NvLinkPartitionId,
+};
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use chrono::Utc;
@@ -83,7 +85,6 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
-use uuid::Uuid;
 
 /// Default NMX-M instance identifier for credentials and client lookup when none is specified.
 pub const DEFAULT_NMX_M_NAME: &str = "default";
@@ -200,15 +201,15 @@ fn managed_host_chassis_serial(snapshot: &ManagedHostStateSnapshot) -> Option<St
 
 type ManagedHostsByChassisSerial<'a> = HashMap<String, Vec<&'a ManagedHostStateSnapshot>>;
 type ManagedHostsByRackId<'a> = HashMap<RackId, Vec<&'a ManagedHostStateSnapshot>>;
-type ManagedHostsByDomainId<'a> = HashMap<Uuid, Vec<&'a ManagedHostStateSnapshot>>;
+type ManagedHostsByDomainId<'a> = HashMap<NvLinkDomainId, Vec<&'a ManagedHostStateSnapshot>>;
 
 /// Managed hosts partitioned into disjoint NMX-C monitor groups.
 #[derive(Default)]
 struct ManagedHostGroups<'a> {
     by_chassis_serial: ManagedHostsByChassisSerial<'a>,
     by_rack_id: ManagedHostsByRackId<'a>,
-    /// Keyed by the declaration UUID of `nvlink_domains`, which is distinct
-    /// from the domain UUID NMX-C reports in Hello.
+    /// Keyed by the `nvlink_domains` ID, which is distinct from the fabric
+    /// UUID NMX-C reports in Hello.
     by_domain_id: ManagedHostsByDomainId<'a>,
 }
 
@@ -220,7 +221,7 @@ struct ManagedHostGroups<'a> {
 /// serial.
 fn group_managed_hosts_by_group_type<'a>(
     snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
-    declared_domains: &HashMap<HostMachineId, Uuid>,
+    declared_domains: &HashMap<HostMachineId, NvLinkDomainId>,
 ) -> ManagedHostGroups<'a> {
     snapshots.iter().fold(
         ManagedHostGroups::default(),
@@ -228,7 +229,7 @@ fn group_managed_hosts_by_group_type<'a>(
             if let Some(domain_id) = declared_domains.get(machine_id) {
                 groups
                     .by_domain_id
-                    .entry(*domain_id)
+                    .entry(domain_id.clone())
                     .or_default()
                     .push(snapshot);
             } else if let Some(rack_id) = snapshot.host_snapshot.rack_id.clone() {
@@ -245,10 +246,18 @@ fn group_managed_hosts_by_group_type<'a>(
     )
 }
 
-/// Maps each discovered host to the first declared Domain, in UUID order, that
+/// Monitor group ID of a declared Domain. The prefix keeps it apart from rack
+/// and chassis group IDs, since a Domain ID can equal a rack ID.
+fn domain_group_id(domain_id: &NvLinkDomainId) -> String {
+    format!("nvlink-domain:{domain_id}")
+}
+
+/// Maps each discovered host to the first declared Domain, in ID order, that
 /// claims its position. Overlapping declarations are logged and the later one
 /// does not group the host.
-fn declared_domain_by_host(domains: &[ResolvedNvLinkDomain]) -> HashMap<HostMachineId, Uuid> {
+fn declared_domain_by_host(
+    domains: &[ResolvedNvLinkDomain],
+) -> HashMap<HostMachineId, NvLinkDomainId> {
     let mut by_host = HashMap::new();
     for domain in domains {
         for machine_id in domain.host_machine_ids() {
@@ -261,7 +270,7 @@ fn declared_domain_by_host(domains: &[ResolvedNvLinkDomain]) -> HashMap<HostMach
                 );
                 continue;
             }
-            by_host.insert(machine_id, domain.id);
+            by_host.insert(machine_id, domain.id.clone());
         }
     }
     by_host
@@ -1965,7 +1974,7 @@ impl NvlPartitionMonitor {
                         .get(domain_id)
                         .map(|endpoint| &endpoint.rack_id);
                     domain_group_racks(endpoint_rack, snapshots)
-                        .map(|racks| (domain_id.to_string(), racks))
+                        .map(|racks| (domain_group_id(domain_id), racks))
                 })
                 .collect();
         record_stage(
@@ -2020,7 +2029,7 @@ impl NvlPartitionMonitor {
                         .map(|info| (s.host_snapshot.id, info))
                 })
                 .collect();
-            let group_id = domain_id.to_string();
+            let group_id = domain_group_id(domain_id);
             all_group_inputs.push(ProcessMachineGroupInput {
                 rack_id: domain_group_racks
                     .get(&group_id)
@@ -2338,7 +2347,7 @@ impl NvlPartitionMonitor {
     async fn resolve_declared_domain_endpoints(
         &self,
         domains: &[ResolvedNvLinkDomain],
-    ) -> NvLinkManagerResult<HashMap<Uuid, DeclaredDomainEndpoint>> {
+    ) -> NvLinkManagerResult<HashMap<NvLinkDomainId, DeclaredDomainEndpoint>> {
         let switch_ids: Vec<SwitchId> = domains
             .iter()
             .flat_map(ResolvedNvLinkDomain::switch_ids)
@@ -2360,7 +2369,7 @@ impl NvlPartitionMonitor {
                     .iter()
                     .find(|row| row.is_primary && members.contains(&row.switch_id))?;
                 Some((
-                    domain.id,
+                    domain.id.clone(),
                     DeclaredDomainEndpoint {
                         rack_id: row.rack_id.clone(),
                         endpoint_url: nmx_c_endpoint::nmx_c_endpoint_url_from_nvos_ip(
@@ -5886,7 +5895,7 @@ mod machine_group_tests {
     use carbide_test_support::{Check, check_values};
     use carbide_utils::test_support::test_meter::TestMeter;
     use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSource, MachineType};
-    use carbide_uuid::nvlink::NvLinkFabricId;
+    use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkFabricId};
     use carbide_uuid::rack::{RackId, RackProfileId};
     use db::TransactionVending as _;
     use db::test_support::power_shelf::create_seeded;
@@ -5925,8 +5934,8 @@ mod machine_group_tests {
         domains: BTreeMap<u8, BTreeSet<u8>>,
     }
 
-    fn domain_id(seed: u8) -> Uuid {
-        Uuid::from_u128(u128::from(seed))
+    fn domain_id(seed: u8) -> NvLinkDomainId {
+        NvLinkDomainId::new(seed.to_string())
     }
 
     fn machine_id(byte: u8) -> HostMachineId {
@@ -6010,7 +6019,7 @@ mod machine_group_tests {
             .map(|spec| (machine_id(spec.id_byte), spec.id_byte))
             .collect();
 
-        let declared_domains: HashMap<HostMachineId, Uuid> = hosts
+        let declared_domains: HashMap<HostMachineId, NvLinkDomainId> = hosts
             .iter()
             .filter_map(|spec| Some((machine_id(spec.id_byte), domain_id(spec.domain?))))
             .collect();
@@ -6027,7 +6036,7 @@ mod machine_group_tests {
                     .into_iter()
                     .map(|snapshot| id_bytes[&snapshot.host_snapshot.id])
                     .collect();
-                let seed = u8::try_from(domain.as_u128()).expect("test domain ids are seeds");
+                let seed: u8 = domain.as_str().parse().expect("test domain ids are seeds");
                 (seed, ids)
             })
             .collect();
@@ -7081,7 +7090,7 @@ mod machine_group_tests {
         ]
         .into_iter()
         .map(|members| NvLinkDomain {
-            id: Uuid::new_v4(),
+            id: NvLinkDomainId::new(Uuid::new_v4().to_string()),
             rack_group_id: RackGroupId::new("group"),
             name: None,
             members,
