@@ -344,6 +344,19 @@ async fn exercise_expected_machine_queries(
     };
     assert_machine(&create(&mut txn, expected.clone()).await?, &expected);
 
+    // A missing UUID must not redirect the write to the machine with the supplied MAC.
+    let missing_id = Uuid::new_v4();
+    let mut replacement = expected.clone();
+    replacement.id = Some(missing_id);
+    replacement.data.serial_number = "replacement".into();
+    let error = update(&mut txn, &replacement)
+        .await
+        .expect_err("the supplied UUID does not exist");
+    assert!(
+        matches!(&error, DatabaseError::NotFoundError { kind: "expected_machine", id } if id == &missing_id.to_string()),
+        "expected a missing machine for {missing_id}, got {error}"
+    );
+
     for found in [
         find_by_bmc_mac_address(&mut *txn, expected.bmc_mac_address).await?,
         find_by_id(&mut *txn, id).await?,
