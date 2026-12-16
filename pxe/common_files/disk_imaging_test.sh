@@ -734,7 +734,6 @@ stub_main_host_operations() {
 	curl_url() { :; }
 	sgdisk() { :; }
 	partprobe() { :; }
-	pvscan() { :; }
 	udevadm() { :; }
 	get_root_dev() { root_dev=/dev/test1; }
 	mount() { :; }
@@ -751,13 +750,18 @@ run_disk_cleanup_tests() (
 	local probe="partprobe $test_disk"
 	local wipe_steps="settle,$wipe,$probe,settle"
 	local cleanup="$wipe_steps,check-layout"
-	local offline="$deactivate,$cleanup,pvscan --cache 8:1,pvscan --cache 8:2"
+	local offline="$deactivate,$cleanup"
 	local refresh="write,$probe,settle"
 	local success="$offline,$refresh,$activate,settle,lookup"
-	local forget_function record="$temp_dir/0123456789abcdefghijklmnopqrstuv"
+	local forget_function lvm_dir="$temp_dir/lvm"
+	# The mock pvs report ends each PV UUID with 100000 plus the device minor.
+	local record_prefix="$lvm_dir/pvs_online/0123456789abcdefghijklmnop"
+	local disk_record="${record_prefix}100000" other_record="${record_prefix}100017"
+	local first_record="${record_prefix}100001" second_record="${record_prefix}100002"
 	stub_main_host_operations
-	forget_function=$(declare -f forget_whole_disk_pv)
-	eval "${forget_function//\/run\/lvm\/pvs_online/$temp_dir}"
+	mkdir -p "$lvm_dir"/{pvs_online,pvs_lookup}
+	forget_function=$(declare -f forget_target_pv)
+	eval "${forget_function//\/run\/lvm/$lvm_dir}"
 	# Preserve the full serial stream when the destination is a regular file.
 	tee() { command tee -a "$@"; }
 	read() {
@@ -775,6 +779,7 @@ run_disk_cleanup_tests() (
 				case "$scenario" in
 					oversized) echo '{"format":"qcow2","virtual-size":8192}' ;;
 					raw|invalid-raw) echo '{"format":"raw","virtual-size":4096}' ;;
+					unsupported) echo '{"format":"vdi","virtual-size":4096}' ;;
 					*) echo '{"format":"qcow2","virtual-size":4096}' ;;
 				esac
 				[[ $scenario != info ]] ;;
@@ -830,16 +835,16 @@ run_disk_cleanup_tests() (
 		jq -n --arg scenario "$scenario" --arg phase "$phase" '
 			def pv($minor; $vg; $count):
 				{pv_major:8, pv_minor:$minor, pv_name:"/dev/test\($minor)", vg_name:("vg-" + $vg), vg_uuid:$vg,
+				 pv_uuid:"012345-6789-abcd-efgh-ijkl-mnop-\(100000 + $minor)",
 				 pv_size:"4294967296", vg_size:($count * 4294967296 | tostring),
 				 pv_count:$count, vg_missing_pv_count:0, pv_in_use:1};
 			{report:[{pv:[
-				pv(17; "other"; 1),
+				(pv(17; "other"; 2) | .vg_name = "vg-local" | .vg_missing_pv_count = 1),
 				if $scenario == "blank" then empty
 				elif $phase == "new" then
 					if $scenario == "new-spanning" then pv(3; "image"; 2), pv(18; "image"; 2)
 					else pv(3; "image"; 1) end
-				elif $scenario | startswith("whole-") then
-					pv(0; "local"; 1) | .pv_uuid = "012345-6789-abcd-efgh-ijkl-mnop-qrstuv"
+				elif $scenario | startswith("whole-") then pv(0; "local"; 1)
 				elif $scenario == "spanning" then pv(1; "local"; 1), pv(2; "shared"; 2), pv(18; "shared"; 2)
 				elif $scenario == "missing" then (pv(1; "local"; 3), pv(2; "local"; 3)) | .vg_missing_pv_count = 1
 				elif $scenario == "unresolved" then pv(1; "local"; 1), pv(2; ""; 0)
@@ -864,11 +869,7 @@ run_disk_cleanup_tests() (
 		echo "vgchange $*" >>"$calls"
 		[[ $scenario != deactivate && ( $1 != -aay || $scenario != activate ) ]]
 	}
-	pvscan() {
-		echo "pvscan $*" >>"$calls"
-		echo "No device name found from $2." >&2
-		[[ $scenario != cache ]]
-	}
+	pvscan() { echo "pvscan $*" >>"$calls"; return 1; }
 	wipefs() { echo "wipefs $*" >>"$calls"; [[ $scenario != wipe ]]; }
 	partprobe() { echo "partprobe $*" >>"$calls"; [[ $scenario != probe* ]] || grep -qx write "$calls"; }
 	udevadm() {
@@ -883,7 +884,7 @@ run_disk_cleanup_tests() (
 	get_root_dev() { echo lookup >>"$calls"; root_dev=/dev/test1; }
 	expand_root_fs() { :; }
 	for row in \
-		'info|1|' 'corrupt|1|' 'oversized|1|' 'invalid-raw|1|' \
+		'info|1|' 'corrupt|1|' 'oversized|1|' 'invalid-raw|1|' 'unsupported|1|' \
 		'inventory|1|' 'spanning|1|' 'missing|1|' 'unreported|1|' 'unresolved|1|' \
 		"deactivate|1|$deactivate" \
 		"first-settle|1|$deactivate,settle" \
@@ -895,9 +896,9 @@ run_disk_cleanup_tests() (
 		"probe-retained|1|$deactivate,$cleanup" \
 		"layout-failed|1|$deactivate,$cleanup" \
 		"layout-empty|1|$deactivate,$cleanup" \
-		"cache|1|$deactivate,$cleanup,pvscan --cache 8:1" \
-		"whole-local|0|$deactivate,$cleanup,$refresh,$activate,settle,lookup" \
-		"whole-other|0|$deactivate,$cleanup,$refresh,$activate,settle,lookup" \
+		"record-error|1|$offline" \
+		"whole-local|0|$success" \
+		"whole-other|0|$success" \
 		"new-spanning|1|$offline,$refresh" \
 		"activate|1|$offline,$refresh,$activate" \
 		"blank|0|$cleanup,$refresh,settle,lookup" \
@@ -906,9 +907,15 @@ run_disk_cleanup_tests() (
 		"raw|0|$success" \
 		"success|0|$success"; do
 		IFS='|' builtin read -r scenario status expected <<<"$row"
+		echo '8:1' >"$first_record"
+		echo '8:2' >"$second_record"
 		case "$scenario" in
-			whole-local) echo '8:0' >"$record" ;;
-			whole-other) echo '8:17' >"$record" ;;
+			record-error) : >"$first_record" ;;
+			whole-local) echo '8:0' >"$disk_record" ;;
+			whole-other) echo '8:17' >"$disk_record" ;;
+			success)
+				echo '8:17' >"$other_record"
+				echo 'other' >"$lvm_dir/pvs_lookup/vg-local" ;;
 		esac
 		: >"$calls"
 		: >"$log_output"
@@ -923,24 +930,27 @@ run_disk_cleanup_tests() (
 				assert_log_contains "qemu-img exited 2" ;;
 			leaked) assert_log_contains "leaked clusters only, continuing" ;;
 			oversized) assert_log_contains "Invalid image size 8192 for disk capacity 4096 bytes" ;;
+			unsupported) assert_log_contains "Unsupported image format 'vdi'" ;;
 			spanning) assert_log_contains "Volume group vg-shared (UUID shared) is not entirely on $test_disk" ;;
 			new-spanning) assert_log_contains "Volume group vg-image (UUID image) is not entirely on $test_disk" ;;
 			unreported) assert_log_contains "Missing LVM inventory for 8:2" ;;
-			whole-local) [[ ! -e $record ]] || fail "stale whole-disk PV record retained" ;;
-			whole-other) [[ -f $record ]] || fail "unrelated PV record removed" ;;
+			whole-local) [[ ! -e $disk_record ]] || fail "stale whole-disk PV record retained" ;;
+			whole-other) [[ -f $disk_record ]] || fail "unrelated PV record removed" ;;
 			mounted|held) assert_log_contains "Cannot confirm that $test_disk is free of mounts and holders" ;;
 			retained|probe-retained|layout-failed|layout-empty)
 				assert_log_contains "Cannot confirm that all partitions and holders have been removed from $test_disk"
 				if grep -q "Disk cleanup completed" "$log_output"; then fail "reported cleanup after $scenario"; fi ;;
-			cache)
+			record-error)
 				assert_log_contains "Failed to clear LVM device record for 8:1"
-				assert_log_contains "No device name found from 8:1."
-				if grep -q "Disk cleanup completed" "$log_output"; then fail "reported cleanup after cache failure"; fi ;;
+				if grep -q "Disk cleanup completed" "$log_output"; then fail "reported cleanup after record failure"; fi ;;
 			blank)
 				assert_log_contains "No existing LVM storage detected on $test_disk"
 				assert_log_contains "No new LVM storage detected on $test_disk"
 				if grep -q "Clearing stale LVM" "$log_output"; then fail "reported clearing absent records"; fi ;;
 			success)
+				[[ ! -e $first_record && ! -e $second_record ]] || fail "stale partition PV record retained"
+				assert_eq "unrelated PV record" "8:17" "$(<"$other_record")"
+				assert_eq "same-name VG lookup" "other" "$(<"$lvm_dir/pvs_lookup/vg-local")"
 				assert_log_contains "Image validation passed"
 				assert_log_contains "Target disk $test_disk (16 GiB)"
 				assert_log_contains "Model   Test NVMe"
@@ -956,7 +966,7 @@ run_disk_cleanup_tests() (
 				assert_log_contains "Refreshing partition table"
 				assert_log_contains "Activating volume group vg-image"
 				assert_log_contains "LV  vg-image/root  768 MiB  active"
-				if grep -Eq 'vg-other|/dev/test17|No device name found' "$log_output"; then fail "unexpected storage diagnostic"; fi ;;
+				if grep -q '/dev/test17' "$log_output"; then fail "unexpected storage diagnostic"; fi ;;
 		esac
 	done
 )

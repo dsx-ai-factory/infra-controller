@@ -1599,6 +1599,10 @@ function validate_image() {
 			;;
 		# QEMU also identifies arbitrary downloads as raw.
 		raw) blkid -p "$image_path" >/dev/null ;;
+		*)
+			echo "Unsupported image format '$format'. Supported formats are qcow2 and raw." | tee "$log_output" >&2
+			return 1
+			;;
 	esac
 }
 
@@ -1621,7 +1625,7 @@ function target_lvm_inventory() {
 			| if .type == "lvm" then empty
 			  elif .type != "disk" and .type != "part" then error("Unsupported device \($dev) (\(.type))")
 			  elif .fstype == "LVM2_member" and $pvs[$dev] == null then error("Missing LVM inventory for \($dev)")
-			  else ($pvs[$dev] // empty) + {dev: $dev, type: .type} end
+			  else ($pvs[$dev] // empty) + {dev: $dev} end
 			| if .vg_missing_pv_count != 0 or
 			     (.vg_uuid | type) != "string" or (.vg_uuid == "" and .pv_in_use != 0)
 			  then error("Incomplete or ambiguous LVM membership on \($dev)")
@@ -1629,7 +1633,7 @@ function target_lvm_inventory() {
 		)
 		| {
 			disk: $target,
-			pvs: map({dev, type, pv_uuid, pv_name, pv_size}),
+			pvs: map({dev, pv_uuid, pv_name, pv_size}),
 			groups: (map(select(.vg_uuid != "")) | group_by(.vg_uuid) | map(
 				if length == .[0].pv_count then
 					{uuid: .[0].vg_uuid, name: .[0].vg_name, size: .[0].vg_size, devices: (map(.pv_name) | join(","))}
@@ -1673,12 +1677,10 @@ function log_target_storage() {
 	' <<< "$inventory"
 }
 
-# pvscan --cache removes an online record only when the device is gone.
-# A whole-disk PV loses its signature but the disk itself is still present.
-# Deactivation normally clears the VG marker, and lookup files are for
-# multi-PV groups. Explicit image activation needs neither. Another disk
-# could have a VG with the same name, so only remove the matching PV record.
-function forget_whole_disk_pv() {
+# For a removed partition, pvscan --cache also deletes the lookup file
+# by VG name. Another disk can have a different VG with the same name.
+# Remove only the online record matching both the target PV and device.
+function forget_target_pv() {
 	local dev=$1 pvid=${2//-/} record recorded_dev
 	[[ $pvid =~ ^[[:alnum:]!#]{32}$ ]] || return 1
 	record="/run/lvm/pvs_online/$pvid"
@@ -1691,7 +1693,7 @@ function forget_whole_disk_pv() {
 
 function release_existing_disk_state() (
 	set -o pipefail
-	local inventory layout uuid name dev type pvid diagnostics
+	local inventory layout uuid name dev pvid
 	inventory=$(target_lvm_inventory) || return 1
 	log_target_storage Existing "$inventory" || echo "WARNING: Could not display existing storage on $image_disk" >&2
 	echo "WARNING: Existing data on $image_disk will be lost"
@@ -1717,8 +1719,7 @@ function release_existing_disk_state() (
 	partprobe "$image_disk" || true
 	udevadm settle || return 1
 
-	# wipefs may already have removed the partitions. If any remain, pvscan
-	# can succeed while keeping the old PV online.
+	# Confirm the old partitions are gone before marking their PVs offline.
 	# Slurp the report so even empty output fails the check with jq 1.6.
 	if ! lsblk -Jlo TYPE "$image_disk" | jq -se 'map(.blockdevices[].type) == ["disk"]' >/dev/null; then
 		echo "Cannot confirm that all partitions and holders have been removed from $image_disk" >&2
@@ -1730,14 +1731,10 @@ function release_existing_disk_state() (
 	if jq -e '.pvs | length > 0' <<< "$inventory" >/dev/null; then
 		echo "Clearing stale LVM device records for $image_disk"
 	fi
-	jq -r '.pvs[] | [.dev, .type, .pv_uuid] | @tsv' <<< "$inventory" |
-		while IFS=$'\t' builtin read -r dev type pvid; do
-			# pvscan reports the expected missing partition even on success.
-			if [[ $type == disk ]]; then
-				forget_whole_disk_pv "$dev" "$pvid" || return 1
-			elif ! diagnostics=$(pvscan --cache "$dev" 2>&1); then
+	jq -r '.pvs[] | [.dev, .pv_uuid] | @tsv' <<< "$inventory" |
+		while IFS=$'\t' builtin read -r dev pvid; do
+			if ! forget_target_pv "$dev" "$pvid"; then
 				echo "Failed to clear LVM device record for $dev" >&2
-				printf '%s\n' "$diagnostics" >&2
 				return 1
 			fi
 		done || return 1
