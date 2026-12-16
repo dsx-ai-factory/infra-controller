@@ -726,6 +726,15 @@ func (mcgsc *MockCoreGrpcServiceClient) ListOsImage(ctx context.Context, in *cor
 	return out, nil
 }
 
+/* Operating System and iPXE Template mock methods */
+func (mcgsc *MockCoreGrpcServiceClient) FindOperatingSystemIds(ctx context.Context, in *corev1.OperatingSystemSearchFilter, opts ...grpc.CallOption) (*corev1.OperatingSystemIdList, error) {
+	return &corev1.OperatingSystemIdList{}, nil
+}
+
+func (mcgsc *MockCoreGrpcServiceClient) ListIpxeTemplates(ctx context.Context, in *corev1.ListIpxeTemplatesRequest, opts ...grpc.CallOption) (*corev1.IpxeTemplateList, error) {
+	return &corev1.IpxeTemplateList{}, nil
+}
+
 /* Tenant mock methods */
 func (mcgsc *MockCoreGrpcServiceClient) CreateTenant(ctx context.Context, in *corev1.CreateTenantRequest, opts ...grpc.CallOption) (*corev1.CreateTenantResponse, error) {
 	out := new(corev1.CreateTenantResponse)

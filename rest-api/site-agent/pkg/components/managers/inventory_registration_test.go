@@ -130,6 +130,9 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 	tests := []struct {
 		name     string
 		register func() error
+		// activity names the activity to run when the publisher registers more than one. Empty
+		// runs the last one registered.
+		activity string
 		// cloudWorkflow names the Cloud workflow that must receive a page reporting wantPageSize
 		// when the registered activity runs on an empty Site.
 		cloudWorkflow string
@@ -157,6 +160,10 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 		{name: "NVLinkLogicalPartition", register: manager.API.NVLinkLogicalPartition.RegisterPublisher, cloudWorkflow: "UpdateNVLinkLogicalPartitionInventory", wantPageSize: 40},
 		{name: "SpectrumXPartition", register: manager.API.SpectrumXPartition.RegisterPublisher, cloudWorkflow: "UpdateSpectrumXPartitionInventory", wantPageSize: 40},
 		{name: "DhcpOptionSet", register: manager.API.DhcpOptionSet.RegisterPublisher, cloudWorkflow: "UpdateDhcpOptionSetInventory", wantPageSize: 40},
+		// The Operating System manager registers three publishers, each built from its own configuration.
+		{name: "OsImage", register: manager.API.OperatingSystem.RegisterPublisher, activity: "DiscoverOsImageInventory", cloudWorkflow: "UpdateOsImageInventory", wantPageSize: 40},
+		{name: "OperatingSystem", register: manager.API.OperatingSystem.RegisterPublisher, activity: "DiscoverOperatingSystemInventory", cloudWorkflow: "UpdateOperatingSystemInventory", wantPageSize: 40},
+		{name: "IpxeTemplate", register: manager.API.OperatingSystem.RegisterPublisher, activity: "DiscoverIpxeTemplateInventory", cloudWorkflow: "UpdateIpxeTemplateInventory", wantPageSize: 40},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -182,8 +189,13 @@ func TestInventoryPublishers_RegisterPublisher(t *testing.T) {
 				})).Return(nil, nil).Once()
 			var suite testsuite.WorkflowTestSuite
 			env := suite.NewTestActivityEnvironment()
-			env.RegisterActivity(recorder.activity)
-			_, err := env.ExecuteActivity(recorder.activity)
+			activity := recorder.activity
+			if tt.activity != "" {
+				activity = recorder.activities[tt.activity]
+				require.NotNil(t, activity, "%s is not registered", tt.activity)
+			}
+			env.RegisterActivity(activity)
+			_, err := env.ExecuteActivity(activity)
 			require.NoError(t, err)
 			publisher.AssertExpectations(t)
 		})

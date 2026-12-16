@@ -13,7 +13,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	tClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 )
 
@@ -121,6 +120,10 @@ func TestManageExpectedSwitchInventory_DiscoverExpectedSwitchInventory(t *testin
 
 			err := manageInstance.DiscoverExpectedSwitchInventory(ctx)
 			assertItemIDsOnFinalPageOnly(t, tc.Calls, wantTotalItems)
+			// The ID is derived from the item type and the Site. An empty run sends one status page
+			// under the unnumbered ID.
+			assertPublishTargets(t, tc.Calls, "update-expectedswitch-inventory-"+tt.fields.siteID.String(),
+				tt.fields.temporalPublishQueue, wantTotalItems == 0)
 			require.NoError(t, err)
 			require.True(t, tc.AssertNumberOfCalls(t, "ExecuteWorkflow", len(tt.args.wantPageItems)))
 
@@ -129,12 +132,8 @@ func TestManageExpectedSwitchInventory_DiscoverExpectedSwitchInventory(t *testin
 				inventory, ok := tc.Calls[i].Arguments[4].(*corev1.ExpectedSwitchInventory)
 				require.True(t, ok)
 
-				// The workflow name is the one Cloud registers, and the ID is derived from the item
-				// type and the Site.
+				// The workflow name is the one Cloud registers.
 				assert.Equal(t, "UpdateExpectedSwitchInventory", tc.Calls[i].Arguments[2])
-				options, ok := tc.Calls[i].Arguments[1].(tClient.StartWorkflowOptions)
-				require.True(t, ok)
-				assert.Contains(t, options.ID, "update-expectedswitch-inventory-"+tt.fields.siteID.String())
 
 				assert.Equal(t, corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, inventory.InventoryStatus)
 				assert.Len(t, inventory.ExpectedSwitches, wantItems, "page %d Expected Switch count", i+1)

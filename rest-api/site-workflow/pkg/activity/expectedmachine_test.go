@@ -10,12 +10,13 @@ import (
 
 	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	cClient "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/grpc/client"
+	"github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/util"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	tClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestManageExpectedMachineInventory_DiscoverExpectedMachineInventory(t *testing.T) {
@@ -116,6 +117,23 @@ func TestManageExpectedMachineInventory_DiscoverExpectedMachineInventory(t *test
 			},
 		},
 		{
+			// These publishers start from 100 in production. At 21 KB an Expected Machine, 100 to
+			// a page exceeds the Temporal limit, 95 exceeds the budget, and 90 fits.
+			name: "test collecting and publishing expected machine inventory, publish page steps down from 100",
+			fields: fields{
+				siteID:               uuid.New(),
+				coreGrpcAtomicClient: coreGrpcAtomicClient,
+				temporalPublishQueue: "test-queue",
+				sitePageSize:         100,
+				cloudPageSize:        100,
+			},
+			args: args{
+				coreItems:       200,
+				padBytesPerItem: 21 * 1024,
+				wantPageItems:   []int{90, 90, 20},
+			},
+		},
+		{
 			// A failed linked call fails the run before any page goes out, so no Expected Machine
 			// is published without its linked record.
 			name: "test collecting and publishing expected machine inventory, linked call fails",
@@ -165,6 +183,10 @@ func TestManageExpectedMachineInventory_DiscoverExpectedMachineInventory(t *test
 
 			err := manageInstance.DiscoverExpectedMachineInventory(ctx)
 			assertItemIDsOnFinalPageOnly(t, tc.Calls, wantTotalItems)
+			// The ID is derived from the item type and the Site. An empty or failed run sends one
+			// status page under the unnumbered ID.
+			assertPublishTargets(t, tc.Calls, "update-expectedmachine-inventory-"+tt.fields.siteID.String(),
+				tt.fields.temporalPublishQueue, wantTotalItems == 0 || tt.args.linkedError != nil)
 			if tt.args.linkedError != nil {
 				require.ErrorIs(t, err, tt.args.linkedError)
 
@@ -185,12 +207,8 @@ func TestManageExpectedMachineInventory_DiscoverExpectedMachineInventory(t *test
 				inventory, ok := tc.Calls[i].Arguments[4].(*corev1.ExpectedMachineInventory)
 				require.True(t, ok)
 
-				// The workflow name is the one Cloud registers, and the ID is derived from the item
-				// type and the Site.
+				// The workflow name is the one Cloud registers.
 				assert.Equal(t, "UpdateExpectedMachineInventory", tc.Calls[i].Arguments[2])
-				options, ok := tc.Calls[i].Arguments[1].(tClient.StartWorkflowOptions)
-				require.True(t, ok)
-				assert.Contains(t, options.ID, "update-expectedmachine-inventory-"+tt.fields.siteID.String())
 
 				assert.Equal(t, corev1.InventoryStatus_INVENTORY_STATUS_SUCCESS, inventory.InventoryStatus)
 				assert.Len(t, inventory.ExpectedMachines, wantItems, "page %d Expected Machine count", i+1)
@@ -217,6 +235,10 @@ func TestManageExpectedMachineInventory_DiscoverExpectedMachineInventory(t *test
 				}
 
 				assert.Equal(t, wantItems, int(inventory.InventoryPage.PageSize), "page %d reported size", i+1)
+				// Temporal rejects workflow arguments over 2 MiB (limit.blobSize.error).
+				payloads, payloadErr := util.NewTemporalDataConverter().ToPayloads(tt.fields.siteID, inventory)
+				require.NoError(t, payloadErr)
+				assert.LessOrEqual(t, proto.Size(payloads), 2*1024*1024, "page %d serialized size", i+1)
 				if inventory.InventoryPage.CurrentPage == inventory.InventoryPage.TotalPages {
 					finalPages = append(finalPages, i+1)
 				}

@@ -24,11 +24,20 @@ import (
 type inventoryWorker struct {
 	worker.Worker
 	workflow any
+	// activity is the last activity registered.
 	activity any
+	// activities holds the latest registration of each activity by its Temporal name.
+	activities map[string]any
 }
 
 func (w *inventoryWorker) RegisterWorkflow(fn any) { w.workflow = fn }
-func (w *inventoryWorker) RegisterActivity(fn any) { w.activity = fn }
+func (w *inventoryWorker) RegisterActivity(fn any) {
+	w.activity = fn
+	if w.activities == nil {
+		w.activities = map[string]any{}
+	}
+	w.activities[temporalFunctionName(fn)] = fn
+}
 
 func TestSitePrefix_RegisterPublisher(t *testing.T) {
 	for _, tc := range []struct {
