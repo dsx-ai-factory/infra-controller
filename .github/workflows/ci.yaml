@@ -1886,7 +1886,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.4"
+          go-version: "1.27.5"
           cache: true
           cache-dependency-path: rest-api/go.sum
 

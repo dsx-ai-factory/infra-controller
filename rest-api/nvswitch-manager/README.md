@@ -12,6 +12,7 @@ NV-Switch Manager is a gRPC service for managing NVIDIA DGX GB200 NVLink Switch 
 6. Credentials: pkg/credentials (Vault KV or InMemory)
 
 ## Architecture Overview
+
 The service is layered with clear separation of responsibilities:
 
 1. API (gRPC) — internal/service
@@ -40,6 +41,7 @@ The service is layered with clear separation of responsibilities:
 This architecture emphasizes stateless orchestration at the service layer (driven by gRPC), separation of concerns for identity (device registry) and secrets (credential manager), firmware lifecycle management with background workers and upgrade strategies, and a clean boundary to device access through Redfish and SSH client wrappers. The design favors idempotency where possible, supports both in-memory and persistent backends, and treats firmware as a first-class workflow with update tracking and well-defined error semantics.
 
 ## gRPC API
+
 Service definition: internal/proto/v1/nvswitch-manager.proto
 
 ## Local Development
@@ -47,24 +49,27 @@ Service definition: internal/proto/v1/nvswitch-manager.proto
 This section provides a repeatable local development workflow using Docker Compose and helper scripts. It stands up Postgres, runs database migrations, starts the gRPC service, and verifies via grpcui. It is service-focused and assumes you are iterating on the NV-Switch Manager server.
 
 ### Prerequisites
+
 1. Docker and Docker Compose
-2. Go toolchain (1.26.4+)
+2. Go toolchain (1.27.5+)
 3. grpcui (optional) to exercise the gRPC API
 4. psql client (optional) for DB inspection
 
 ### 1. Start local infrastructure (Postgres)
-```
+
+```bash
 docker compose up -d
 ```
 
 ### 2. Build the service binary
 
-```
+```bash
 go build -o nvswitch-manager
 ```
 
 ### 3. Run DB migrations (create/drop tables)
-```
+
+```bash
 # create initial tables
 ./nvswitch-manager migrate --host localhost --port 5432 --dbname nsmdatabase --user nsmuser --password nsmpassword
 
@@ -73,9 +78,10 @@ go build -o nvswitch-manager
 ```
 
 ### 4. Start the NV-Switch Manager gRPC service
+
 Run with a persistent backend (Postgres + Vault):
 
-```
+```bash
 # minimal (defaults)
 ./nvswitch-manager serve -d Persistent
 
@@ -105,6 +111,7 @@ Run with a persistent backend (Postgres + Vault):
 ```
 
 ### 5. Exercise the API via grpcui
-```
+
+```bash
 grpcui -plaintext localhost:50051
 ```

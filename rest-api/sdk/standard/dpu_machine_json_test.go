@@ -26,7 +26,8 @@ func TestDpuMachineSummary_UnmarshalJSON(t *testing.T) {
 		"state":"",
 		"dpuNetworkConfig":null,
 		"lastRebooted":null,
-		"placementInRack":null
+		"placementInRack":null,
+		"lldpNeighbors":[]
 	}`)
 
 	t.Run("accepts and preserves required nulls", func(t *testing.T) {
