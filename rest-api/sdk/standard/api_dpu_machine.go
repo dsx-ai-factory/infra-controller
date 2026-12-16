@@ -613,9 +613,9 @@ Execute a power control action on a DPU Machine. The action applies to the DPU o
 
 When an Instance is attached to the DPU's host Machine, or that host Machine is not in the Site's Machine inventory, `acknowledgeAttachedInstance` must be `true`.
 
-REST has no completion status for the action. To follow a restart, watch `observedAt` on the `forge-dpu-agent` entry of the DPU Machine's health reports; it stops advancing while the DPU is down.
+This operation does not return a task or expose live DPU power state. To check progress, poll `GET /v2/org/{org}/nico/dpu/{dpuMachineId}/health-report` and inspect `observedAt` on the `forge-dpu-agent` entry: it stops advancing while the DPU is off or restarting (apart from a single `HeartbeatTimeout` alert written after extended silence) and advances again once the DPU is running and reporting.
 
-A `504` does not mean the command failed: Core may already have sent it. Check the DPU before sending another power command.
+A `504` response means the request timed out before confirmation, so the power action may still take effect. Check the DPU's health reports before retrying.
 
 User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
 

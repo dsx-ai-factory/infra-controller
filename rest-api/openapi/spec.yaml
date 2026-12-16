@@ -14650,9 +14650,9 @@ paths:
 
         When an Instance is attached to the DPU's host Machine, or that host Machine is not in the Site's Machine inventory, `acknowledgeAttachedInstance` must be `true`.
 
-        REST has no completion status for the action. To follow a restart, watch `observedAt` on the `forge-dpu-agent` entry of the DPU Machine's health reports; it stops advancing while the DPU is down.
+        This operation does not return a task or expose live DPU power state. To check progress, poll `GET /v2/org/{org}/nico/dpu/{dpuMachineId}/health-report` and inspect `observedAt` on the `forge-dpu-agent` entry: it stops advancing while the DPU is off or restarting (apart from a single `HeartbeatTimeout` alert written after extended silence) and advances again once the DPU is running and reporting.
 
-        A `504` does not mean the command failed: Core may already have sent it. Check the DPU before sending another power command.
+        A `504` response means the request timed out before confirmation, so the power action may still take effect. Check the DPU's health reports before retrying.
 
         User must have authorization role with `PROVIDER_ADMIN` suffix on the org that owns the Site.
       tags:
@@ -14676,7 +14676,7 @@ paths:
       responses:
         '202':
           description: |-
-            Core dispatched the power command to the DPU. REST does not track the command to completion and has no task or completion status for it. The message is empty unless Core returns a power-manager warning.
+            DPU Machine power control request was accepted. No task or completion status is tracked for this action. The message is empty unless a power-manager warning is returned.
           content:
             application/json:
               schema:
@@ -14693,7 +14693,7 @@ paths:
           $ref: '#/components/responses/NotFoundError'
         '412':
           description: |-
-            Core can decline the command before sending it if the DPU's BMC target changed, the DPU is attached to more than one host, a NIC firmware update is active on its host, or a queued instance reboot on its host is unfinished. The response message identifies the failed precondition.
+            The power action is declined before sending if the DPU's BMC target changed, the DPU is attached to more than one host, a NIC firmware update is active on its host or a queued Instance reboot on its host is unfinished. The response message identifies the failed precondition.
           content:
             application/json:
               schema:
