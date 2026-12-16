@@ -27,10 +27,11 @@ use bmc_drivers::CatalogError;
 use bmc_platform::{
     Accounts, Attestation, Bios, BiosSettings, BiosStatus, BmcControl, BootController,
     BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress, Capability, ClassifyBmcError,
-    Console, ConsoleSpec, ConsoleStatus, Dpu, DpuStatus, DriverOutcome, EvidenceProgress, Firmware,
-    FirmwareUpload, HostPrivilegeLevel, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope,
-    LockdownStatus, ManagerSettings, ManagerSettingsStatus, NicMode, OperationReference,
-    PlatformError, Power, RshimState, SecureBoot, SecureBootStatus, Storage, SuperNic, TimeStatus,
+    Console, ConsoleSpec, ConsoleStatus, CurrentBootOrder, Dpu, DpuStatus, DriverOutcome,
+    EvidenceProgress, Firmware, FirmwareUpload, HostPrivilegeLevel, ImageUpdate, Lockdown,
+    LockdownDesiredState, LockdownScope, LockdownStatus, ManagerSettings, ManagerSettingsStatus,
+    NicMode, OperationReference, PlatformError, Power, RshimState, SecureBoot, SecureBootStatus,
+    Storage, SuperNic, TimeStatus,
 };
 use nv_redfish::Bmc;
 use nv_redfish::account::ManagerAccountCreate;
@@ -212,6 +213,7 @@ capability_operations!(bmc_control: BmcControl {
 
 capability_operations!(boot_order: BootOrder {
     fn status(&self, boot_interface_selector: &BootInterfaceSelector) -> BootOrderStatus;
+    fn current(&self) -> CurrentBootOrder;
     fn set_override(&self, override_setting: &BootUpdate) -> DriverOutcome;
     fn configure(&self, boot_interface_selector: &BootInterfaceSelector) -> DriverOutcome;
 });

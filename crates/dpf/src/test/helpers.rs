@@ -109,7 +109,7 @@ impl WatcherMock {
     }
 
     pub(super) fn emit_dpu(&self, dpu: DPU) {
-        let _ = self.dpu_tx.send(dpu);
+        self.dpu_tx.send(dpu).ok();
     }
 
     pub(super) async fn wait_for_watchers(&self, n: usize) {
@@ -192,7 +192,7 @@ impl DpuRepository for WatcherMock {
                     _ = cancel.cancelled() => break,
                     item = stream.next() => {
                         let Some(dpu) = item else { break };
-                        let _ = handler(Arc::new(dpu)).await;
+                        handler(Arc::new(dpu)).await.ok();
                     }
                 }
             }

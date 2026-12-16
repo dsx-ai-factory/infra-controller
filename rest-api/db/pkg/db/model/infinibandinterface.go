@@ -137,6 +137,7 @@ type InfiniBandInterfaceFilterInput struct {
 	SiteIDs                []uuid.UUID
 	InfiniBandPartitionIDs []uuid.UUID
 	InstanceIDs            []uuid.UUID
+	TenantIDs              []uuid.UUID
 	Statuses               []string
 	Devices                []string
 	Vendors                []string
@@ -240,6 +241,11 @@ func (ibisd InfiniBandInterfaceSQLDAO) GetAll(ctx context.Context, tx *db.Tx, fi
 	}
 	if filter.InstanceIDs != nil {
 		query = query.Where("ibi.instance_id IN (?)", bun.In(filter.InstanceIDs))
+	}
+	if filter.TenantIDs != nil {
+		query = query.
+			Join("JOIN instance AS fi ON fi.id = ibi.instance_id AND fi.deleted IS NULL").
+			Where("fi.tenant_id IN (?)", bun.In(filter.TenantIDs))
 	}
 	if filter.SiteIDs != nil {
 		query = query.Where("ibi.site_id IN (?)", bun.In(filter.SiteIDs))

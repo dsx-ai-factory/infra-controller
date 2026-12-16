@@ -30,7 +30,7 @@ type FirmwareActionReadErrors struct {
 	Stored NullableFirmwareReadError `json:"stored"`
 	// Owning-rack read failure. Independent per-device records remain available.
 	RackContext NullableFirmwareReadError `json:"rackContext"`
-	// Backend evidence read failure, including disabled or unavailable access. `Unsupported` means the section was omitted or the backend reader does not support this component. A completed tracking reply can retain a local stage after a tracking failure.
+	// Backend evidence read failure, including disabled or unavailable access. `Unsupported` means the section was omitted or the backend reader does not support this component.
 	Backend NullableFirmwareReadError `json:"backend"`
 }
 

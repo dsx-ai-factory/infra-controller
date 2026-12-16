@@ -18,3 +18,6 @@ pxe/static/blobs/internal/*/.mkosi*
 # deliberately NOT excluded -- it is what the release-artifacts images COPY.
 pxe/mkosi.profiles/
 pxe/.scout-extras/
+
+bluefield/otel/.go-install.lock
+bluefield/otel/go-install.*/

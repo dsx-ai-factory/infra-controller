@@ -243,18 +243,20 @@ fn script(resolver: IpAddr, queries: &[&Query]) -> String {
         let dig = DIG.join(" ");
         // The subject is a validated name or an address; it is quoted all the same.
         if q.reverse {
-            let _ = writeln!(
+            writeln!(
                 s,
                 "echo '@@{i}'; dig @{resolver} -x '{}' {dig} +answer 2>&1",
                 q.subject
-            );
+            )
+            .ok();
         } else {
-            let _ = writeln!(
+            writeln!(
                 s,
                 "echo '@@{i}'; dig @{resolver} '{0}' A {dig} +answer 2>&1; \
 echo '@@{i}{V6}'; dig @{resolver} '{0}' AAAA {dig} +answer 2>&1",
                 q.subject
-            );
+            )
+            .ok();
         }
     }
     s

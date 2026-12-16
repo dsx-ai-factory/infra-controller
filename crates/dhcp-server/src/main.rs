@@ -87,8 +87,8 @@ async fn pause_ipv4_packet_task_for_test(source: SocketAddr) {
         }
     };
     if let Some(pause) = pause {
-        let _ = pause.started.send(());
-        let _ = pause.release.await;
+        pause.started.send(()).ok();
+        pause.release.await.ok();
     }
 }
 
@@ -3515,7 +3515,7 @@ mod test {
         // Clean up the spawned task.
         if let (Some(ct), Some(h)) = (cancel_token, dhcp_handle) {
             ct.cancel();
-            let _ = h.await;
+            h.await.ok();
         }
     }
 
@@ -4207,9 +4207,11 @@ mod test {
 
         // Try a read() to show that it will fail if the timestamps file
         // hasn't been initialized.
-        let _ = DhcpTimestamps::new(DhcpTimestampsFilePath::Test)
-            .read()
-            .unwrap_err();
+        assert!(
+            DhcpTimestamps::new(DhcpTimestampsFilePath::Test)
+                .read()
+                .is_err()
+        );
 
         let before_dhcp = Utc::now();
         let udp_socket_addr: SocketAddrV4 = "127.0.0.1:1236".parse().unwrap();

@@ -469,6 +469,9 @@ fn spawn_generic_redfish_collectors(
                             request_concurrency: ctx.bmc_request_concurrency,
                             gpu_inventory: sse_gpu_inventory,
                             close_timeout: sse_cfg.close_timeout,
+                            subscription_idle_interval: sse_cfg.subscription_idle_interval,
+                            subscription_verification_timeout: sse_cfg
+                                .subscription_verification_timeout,
                             reap_on_cap: sse_cfg.reap_on_cap,
                         },
                         data_sink,
@@ -555,6 +558,9 @@ fn spawn_generic_redfish_collectors(
                             request_concurrency: ctx.bmc_request_concurrency,
                             gpu_inventory: sse_gpu_inventory,
                             close_timeout: sse_cfg.close_timeout,
+                            subscription_idle_interval: sse_cfg.subscription_idle_interval,
+                            subscription_verification_timeout: sse_cfg
+                                .subscription_verification_timeout,
                             reap_on_cap: sse_cfg.reap_on_cap,
                         },
                         tracked_data_sink,

@@ -347,7 +347,7 @@ mod tests {
             packet[24..32].copy_from_slice(&request[40..48]);
             packet[32..40].copy_from_slice(&stamp(now));
             packet[40..48].copy_from_slice(&stamp(now));
-            let _ = socket.send_to(&packet, from);
+            socket.send_to(&packet, from).ok();
         });
         port
     }

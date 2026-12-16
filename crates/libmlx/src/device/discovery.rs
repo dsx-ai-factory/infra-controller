@@ -529,7 +529,7 @@ async fn read_pci_metadata<T: Send + 'static>(
                 Ok(read())
             };
             // A timed-out caller has dropped the receiver; finishing still releases the permit.
-            let _ = send.send(result);
+            send.send(result).ok();
         })?;
     tokio::time::timeout_at(deadline, receive)
         .await
@@ -1726,7 +1726,7 @@ mod tests {
         let deadline = || tokio::time::Instant::now() + QUERY_TIMEOUT;
         let first = tokio::spawn(read_pci_metadata(deadline(), &WORKERS, move || {
             started.send(()).unwrap();
-            let _ = blocked.recv();
+            blocked.recv().ok();
         }));
         tokio::time::timeout(Duration::from_secs(5), reading)
             .await
@@ -1766,7 +1766,7 @@ mod tests {
             tokio::time::Instant::now() + QUERY_TIMEOUT,
             &WORKERS,
             move || {
-                let _ = started.send(());
+                started.send(()).ok();
             },
         );
         tokio::pin!(read);

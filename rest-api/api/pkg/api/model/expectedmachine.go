@@ -389,6 +389,11 @@ func NewAPIHostLifecycleProfile(p cdbm.HostLifecycleProfile) *APIHostLifecyclePr
 	}
 }
 
+// APIExpectedMachineRemovalOptions holds the query options for operations that remove Expected Machines.
+type APIExpectedMachineRemovalOptions struct {
+	AllowDeleteWithActualInventory bool `query:"allowDeleteWithActualInventory"`
+}
+
 // APIExpectedMachineCreateRequest is the data structure to capture instance request to create a new ExpectedMachine
 type APIExpectedMachineCreateRequest struct {
 	// SiteID is the ID of the Site

@@ -38,6 +38,9 @@ use crate::collectors::CANCELLED_CONNECT_GRACE;
 use crate::metrics::BmcLatencyAttribute;
 
 const MAX_GNMI_RECONCILE_INTERVAL: Duration = Duration::from_secs(366 * 24 * 60 * 60);
+const MIN_SSE_SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_SSE_SUBSCRIPTION_IDLE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const MAX_SSE_SUBSCRIPTION_VERIFICATION_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_BMC_REQUEST_CONCURRENCY: NonZeroUsize = NonZeroUsize::MIN.saturating_add(3);
 const ENDPOINT_SOURCES_CONFIG_KEY: &str = "endpoint_sources";
 const NICO_API_CONFIG_KEY: &str = "nico_api";
@@ -82,9 +85,10 @@ pub struct Config {
 
     pub sinks: SinksConfig,
 
-    /// Global token bucket that every collector iteration waits on before it
-    /// runs. Disabled by default; a `[rate_limit]` table enables it, with
-    /// defaults for any omitted field.
+    /// Shared token bucket for polling iterations. TCP reachability probes
+    /// use their configured interval. SSE verification uses its idle timer.
+    /// A `[rate_limit]` table enables the bucket and applies defaults to
+    /// omitted fields.
     pub rate_limit: Configurable<RateLimitConfig>,
 
     pub collectors: CollectorsConfig,
@@ -1246,6 +1250,9 @@ pub enum ReachabilityLogMode {
 /// remains the source of truth for whether its target and port exist. Each
 /// completed probe is sent to configured metric sinks; configured log sinks
 /// receive policy-selected records.
+/// Each probe reports both reachability and elapsed seconds, including time
+/// spent waiting for a refusal or timeout. Filter by reachable state 1 to
+/// measure successful connections only.
 /// Results never create health reports. It is disabled by default.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1657,6 +1664,19 @@ pub struct SseLogConfig {
     #[serde(with = "humantime_serde")]
     pub close_timeout: Duration,
 
+    /// Time before checking an identified subscription. The timer starts when
+    /// the collector accepts the stream and resets after a payload or a check
+    /// that leaves the stream open. Defaults to 5 minutes. The allowed range is
+    /// 1 second to 1 hour.
+    #[serde(with = "humantime_serde")]
+    pub subscription_idle_interval: Duration,
+
+    /// Deadline for one verification GET, including waits for a request slot
+    /// and a read lock on the installed credentials. Defaults to 10 seconds
+    /// and must be positive and at most 60 seconds.
+    #[serde(with = "humantime_serde")]
+    pub subscription_verification_timeout: Duration,
+
     /// Delete every SSE destination on a BMC at its cap. Enable only where
     /// hw-health is the BMC's sole SSE consumer. Has no effect on BMCs that drop
     /// a capped SSE open without an HTTP response (LiteOn). Disabled by default.
@@ -1674,6 +1694,8 @@ impl Default for SseLogConfig {
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
             close_timeout: Duration::from_secs(5),
+            subscription_idle_interval: Duration::from_secs(300),
+            subscription_verification_timeout: Duration::from_secs(10),
             reap_on_cap: false,
         }
     }
@@ -1698,6 +1720,36 @@ impl SseLogConfig {
 
         if self.close_timeout.is_zero() {
             return Err("[collectors.logs.sse].close_timeout must be greater than 0".to_string());
+        }
+
+        Self::validate_subscription_timers(
+            self.subscription_idle_interval,
+            self.subscription_verification_timeout,
+        )
+    }
+
+    /// Validate the timer bounds before enabling subscription verification.
+    pub(crate) fn validate_subscription_timers(
+        idle_interval: Duration,
+        verification_timeout: Duration,
+    ) -> Result<(), String> {
+        if !(MIN_SSE_SUBSCRIPTION_IDLE_INTERVAL..=MAX_SSE_SUBSCRIPTION_IDLE_INTERVAL)
+            .contains(&idle_interval)
+        {
+            return Err(format!(
+                "[collectors.logs.sse].subscription_idle_interval must be between {}s and {}s",
+                MIN_SSE_SUBSCRIPTION_IDLE_INTERVAL.as_secs(),
+                MAX_SSE_SUBSCRIPTION_IDLE_INTERVAL.as_secs()
+            ));
+        }
+
+        if verification_timeout.is_zero()
+            || verification_timeout > MAX_SSE_SUBSCRIPTION_VERIFICATION_TIMEOUT
+        {
+            return Err(format!(
+                "[collectors.logs.sse].subscription_verification_timeout must be greater than 0 and at most {}s",
+                MAX_SSE_SUBSCRIPTION_VERIFICATION_TIMEOUT.as_secs()
+            ));
         }
 
         Ok(())
@@ -7074,6 +7126,46 @@ switch = { serial = "SN-SW-001", physical_slot_number = 7, compute_tray_index = 
                 ),
             }
 
+            "subscription verification duration limits" {
+                SseLogConfig {
+                    subscription_idle_interval: Duration::from_secs(3600),
+                    subscription_verification_timeout: Duration::from_secs(60),
+                    ..SseLogConfig::default()
+                } => Yields(()),
+
+                SseLogConfig {
+                    subscription_idle_interval: Duration::from_secs(3601),
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_idle_interval must be between 1s and 3600s"
+                        .to_string()
+                ),
+
+                SseLogConfig {
+                    subscription_idle_interval: Duration::from_millis(1),
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_idle_interval must be between 1s and 3600s"
+                        .to_string()
+                ),
+
+                SseLogConfig {
+                    subscription_verification_timeout: Duration::ZERO,
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_verification_timeout must be greater than 0 and at most 60s"
+                        .to_string()
+                ),
+
+                SseLogConfig {
+                    subscription_verification_timeout: Duration::from_secs(61),
+                    ..SseLogConfig::default()
+                } => FailsWith(
+                    "[collectors.logs.sse].subscription_verification_timeout must be greater than 0 and at most 60s"
+                        .to_string()
+                ),
+            }
+
             "zero close timeout" {
                 SseLogConfig {
                     close_timeout: Duration::ZERO,
@@ -7484,12 +7576,16 @@ mode = "sse"
 [sse]
 initial_backoff = "2s"
 max_backoff = "1m"
+subscription_idle_interval = "1s"
+subscription_verification_timeout = "500ms"
 "# => Yields(LogsConfigProjection {
                     mode: LogCollectionMode::Sse,
                     validation: Ok(()),
                     configured_sse: Some(SseLogConfig {
                         initial_backoff: Duration::from_secs(2),
                         max_backoff: Duration::from_secs(60),
+                        subscription_idle_interval: Duration::from_secs(1),
+                        subscription_verification_timeout: Duration::from_millis(500),
                         ..SseLogConfig::default()
                     }),
                     configured_periodic: None,
@@ -7497,6 +7593,8 @@ max_backoff = "1m"
                     effective_sse: SseLogConfig {
                         initial_backoff: Duration::from_secs(2),
                         max_backoff: Duration::from_secs(60),
+                        subscription_idle_interval: Duration::from_secs(1),
+                        subscription_verification_timeout: Duration::from_millis(500),
                         ..SseLogConfig::default()
                     },
                     effective_periodic: PeriodicLogConfig::default(),
@@ -7616,6 +7714,16 @@ max_backoff = "45s"
 
         assert_eq!(defaults.initial_backoff, Duration::from_secs(1));
         assert_eq!(defaults.max_backoff, Duration::from_secs(30));
+
+        assert_eq!(
+            defaults.subscription_idle_interval,
+            Duration::from_secs(300)
+        );
+
+        assert_eq!(
+            defaults.subscription_verification_timeout,
+            Duration::from_secs(10)
+        );
     }
 
     #[test]

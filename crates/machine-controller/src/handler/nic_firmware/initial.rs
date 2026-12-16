@@ -6,6 +6,7 @@
 
 use db::TransactionVending as _;
 use db::nic_firmware::initial::{Check, assess, recheck_qualified_cards};
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::{
     InitialNicFirmwareStage, NicFirmwarePreparation, merge_verified_card_selectors,
 };
@@ -194,6 +195,11 @@ pub(in crate::handler) async fn lifecycle_transition(
     // release. Run that existing workflow first, without exposing Ready to an
     // allocator or dropping the NIC check that must follow it. Read through the
     // outcome transaction: reprovision completion may have just cleared it.
+    // Both the host and attached-DPU snapshots join the SKU catalog. A
+    // replacement may already own it while waiting for this host's row.
+    if !db::sku::try_lock_for_machine_snapshot(&mut txn).await? {
+        return wait_for_sku_replacement(txn).await;
+    }
     let current = db::machine::find_one(&mut *txn, &host.id, Default::default())
         .await?
         .ok_or_else(|| StateHandlerError::MissingData {
@@ -267,6 +273,20 @@ fn checking(preparation: NicFirmwarePreparation) -> Outcome {
     })
 }
 
+/// Release the host and any work in the outcome transaction so the catalog
+/// writer can finish and the controller can retry the same saved state.
+///
+/// # Arguments
+/// * `txn` - Preparation transaction in which the SKU lock was unavailable.
+async fn wait_for_sku_replacement(txn: db::Transaction<'_>) -> Result<Outcome, StateHandlerError> {
+    txn.rollback()
+        .await
+        .map_err(StateHandlerError::from_transaction)?;
+    Ok(Outcome::wait(
+        "waiting for SKU replacement before checking NIC firmware".into(),
+    ))
+}
+
 /// Compare current host inventory and policy under the same state version as
 /// the transition. Waiting for a slot never reserves capacity or writes a card.
 pub(in crate::handler) async fn check(
@@ -289,6 +309,9 @@ pub(in crate::handler) async fn check(
     db::machine::prepare_nic_firmware_completion(&mut txn, &host.id, host.state.version, &purpose)
         .await?
         .check_applied()?;
+    if !db::sku::try_lock_for_machine_snapshot(&mut txn).await? {
+        return wait_for_sku_replacement(txn).await;
+    }
     let host = db::machine::find_one(&mut *txn, &host.id, Default::default())
         .await?
         .ok_or_else(|| StateHandlerError::MissingData {
@@ -374,6 +397,12 @@ pub(in crate::handler) async fn check(
         Check::Current(current) => {
             let boot = pending_ready_boot_config_state(&host);
             db::nic_firmware::baseline::update(&mut txn, host.id, |baseline| {
+                if boot.is_none()
+                    && matches!(baseline.idle_update, Some(NicFirmwareIdleUpdate::Started))
+                {
+                    // Firmware verification and boot configuration are complete; release the slot.
+                    baseline.idle_update = None;
+                }
                 baseline.initial_preparation = boot.as_ref().map(|_| {
                     let mut cards = retained.to_vec();
                     merge_verified_card_selectors(

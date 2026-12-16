@@ -1507,9 +1507,21 @@ function parse_kernel_cmdline_argument() {
 		image_distro_release=*)
 			distro_release=${argument#image_distro_release=}
 			;;
-		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
-			cloud_init_url=${argument#*;s=}
-			cloud_init_url=${cloud_init_url%%;*}
+		"ds=nocloud;"*|"ds=nocloud-net;"*)
+			local nocloud_options="${argument#*;};" nocloud_option seed_url=
+			while [ -n "$nocloud_options" ]; do
+				nocloud_option=${nocloud_options%%;*}
+				nocloud_options=${nocloud_options#*;}
+				case "$nocloud_option" in
+					s=*|seedfrom=*)
+						seed_url=${nocloud_option#*=}
+						;;
+				esac
+			done
+			if [ -z "$seed_url" ]; then
+				return 1
+			fi
+			cloud_init_url=$seed_url
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}
@@ -1663,7 +1675,12 @@ function main() {
 		get_root_dev || return 1
 		echo "Root device [$root_dev]" | tee $log_output
 		if [ -b "$root_dev" ]; then
-			mount "$root_dev" /mnt 2>&1 | tee $log_output
+			mount "$root_dev" /mnt 2>&1 | tee "$log_output"
+			status=${PIPESTATUS[0]}
+			if [[ "$status" -ne 0 ]]; then
+				echo "Failed to mount root filesystem $root_dev on /mnt (mount exited $status)" | tee "$log_output"
+				return 1
+			fi
 			if [ "${update_grub_template}" == "yes" ]; then
 				echo "Updating grub template" | tee $log_output
 				modify_grub_template

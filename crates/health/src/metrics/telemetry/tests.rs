@@ -16,9 +16,7 @@ use crate::metrics::{CollectorRegistry, GaugeReading, MetricLabel, export_regist
 #[test]
 fn direct_and_gzip_match_complete_registry_output_across_namespaces() {
     let manager = MetricsManager::new("test").unwrap();
-    let mut owners = Vec::new();
-
-    for namespace in 0..2 {
+    let _owners = [0, 1].map(|namespace| {
         let owner = manager
             .create_telemetry_collector_registry(format!("owner_{namespace}"), "test")
             .unwrap();
@@ -69,8 +67,8 @@ fn direct_and_gzip_match_complete_registry_output_across_namespaces() {
             );
         }
 
-        owners.push(owner);
-    }
+        owner
+    });
 
     let expected = export_registry(&manager.telemetry_registry).unwrap();
     let direct = manager.export_telemetry().unwrap();
@@ -362,7 +360,7 @@ impl From<RegistryReadingString> for String {
             let gauge = IntGauge::new("from_conversion", "Conversion callback").unwrap();
             gauge.set(7);
             owner.registry().register(Box::new(gauge)).unwrap();
-            let _ = completed_tx.send(());
+            completed_tx.send(()).ok();
         });
 
         let completed = completed_rx.recv_timeout(Duration::from_secs(5)).is_ok();

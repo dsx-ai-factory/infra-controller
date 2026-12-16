@@ -17,9 +17,11 @@
 use ::rpc::forge::ForgeAgentControlResponse;
 use ::rpc::model::machine::get_action_for_dpu_state;
 use ::rpc::{forge as rpc, forge_agent_control_response as fac, scout_firmware_upgrade as sfu};
+use carbide_libmlx_model::firmware::FirmwareDeliveryMode;
 use carbide_machine_controller::handler::FIRMWARE_UPGRADE_SCOUT_DELIVERY_TIMEOUT;
 use carbide_uuid::machine::{DpuMachineId, HostOrDpuId, MachineId, MachineIdSubtype};
 use model::machine::machine_search_config::MachineSearchConfig;
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::{
     BomValidating, CleanupContext, CleanupState, DecommissioningState, DeconfiguringHostState,
@@ -267,6 +269,69 @@ pub(crate) async fn forge_agent_control_with_firmware_clock(
                 != host_machine.current_version();
 
         match state {
+            ManagedHostState::Ready
+                if api
+                    .runtime_config
+                    .firmware_global
+                    .nic_firmware_updates_enabled =>
+            {
+                // The contact write holds the same row used to reserve maintenance
+                // or withdraw a pending request when allocation wins.
+                let pending = db::nic_firmware::baseline::find(&mut txn, host_machine.id)
+                    .await?
+                    .and_then(|baseline| baseline.idle_update);
+                let action = if let Some(NicFirmwareIdleUpdate::Pending {
+                    mut preparation,
+                    scout,
+                }) = pending
+                {
+                    use super::nic_firmware_operation::initial;
+
+                    check_scout_handout_identity()?;
+                    // machine-a-tron can report contact but cannot advertise the
+                    // physical Scout's transport or answer its lockdown handout.
+                    if crate::auth::authenticated_machine_id(&request)?.is_some() {
+                        let support = request.get_ref().nic_firmware_site_cache_supported;
+                        initial::record_idle_scout_contact(
+                            api,
+                            &mut txn,
+                            host_machine.id,
+                            &mut preparation,
+                            scout,
+                            support,
+                        )
+                        .await?;
+                        if !state_version_changed
+                            && (support
+                                || api
+                                    .runtime_config
+                                    .firmware_global
+                                    .nic_firmware_delivery_mode
+                                    == FirmwareDeliveryMode::Direct)
+                            && let Some(host) =
+                                initial::idle_preflight_host(api, &mut txn, host_machine.id).await?
+                        {
+                            match initial::action(&host, &preparation) {
+                                Action::MlxDeviceInfoReport(inventory)
+                                    if api.runtime_config.is_ewethers_enabled()
+                                        && api.runtime_config.is_svpc_enabled() =>
+                                {
+                                    // A normal SuperNIC report also registers SPX allocation inputs.
+                                    Action::IdleMlxDeviceInfoReport(inventory)
+                                }
+                                action => action,
+                            }
+                        } else {
+                            Action::noop()
+                        }
+                    } else {
+                        Action::noop()
+                    }
+                } else {
+                    Action::noop()
+                };
+                (action, Some(txn))
+            }
             ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware { preparation },
             } => {

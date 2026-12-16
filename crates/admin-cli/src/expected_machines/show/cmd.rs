@@ -285,6 +285,7 @@ mod tests {
     #[tokio::test]
     async fn table_renders_host_lifecycle_profile_columns() {
         let machines = ::rpc::forge::ExpectedMachineList {
+            allow_delete_with_actual_inventory: false,
             expected_machines: vec![
                 ::rpc::forge::ExpectedMachine {
                     chassis_serial_number: "SN-SET".into(),

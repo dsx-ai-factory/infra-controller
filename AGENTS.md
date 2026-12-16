@@ -212,6 +212,9 @@ production APIs just for tests or to silence dead-code warnings; see
 Use `DbReader` for read-only database functions. See
 [read-only database queries](STYLE_GUIDE.md#read-only-database-queries).
 
+Follow the [failure policy](STYLE_GUIDE.md#choose-the-failure-policy-before-the-syntax)
+instead of discarding `#[must_use]` values with `let _ = ...`.
+
 REST response fields preserve empty values. Use `omitempty` only for date-gated
 attribute removal or opt-in `includeRelation` expansions; see the scoped REST
 guide for those contracts. Paginated operations must order results before slicing
@@ -382,6 +385,10 @@ including conditions and failure paths.
   wide tables, Mermaid, and components: the CI Fern preview, GitHub for CLI pages, or
   `make rest-api/preview-openapi` for REST. Local `fern docs dev` omits the NVIDIA
   theme without a token. Lint is not rendered verification.
+- Keep FNN unexpanded in NICo documentation, even on first use. Do not guess
+  what the letters stand for or use expansions from historical references or
+  AI-generated suggestions. For reader context, describe what FNN does using
+  the [glossary entry](docs/glossary.md#fnn).
 
 If a hosted Fern preview must be created manually, create it and remove it after
 review:

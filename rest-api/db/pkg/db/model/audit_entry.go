@@ -141,7 +141,6 @@ func (aed AuditEntrySQLDAO) Update(ctx context.Context, tx *db.Tx, input AuditEn
 	if input.StatusMessage != nil {
 		entry.StatusMessage = *input.StatusMessage
 		updatedFields = append(updatedFields, "status_message")
-		cotel.SetAttribute(daoSpan, attribute.String("status_message", *input.StatusMessage))
 	}
 
 	if input.Body != nil {

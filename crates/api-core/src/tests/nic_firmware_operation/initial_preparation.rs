@@ -6,6 +6,7 @@ use carbide_machine_controller::config::firmware_global::NicFirmwarePlatform;
 use carbide_utils::test_support::test_meter::TestMeter;
 use model::hardware_info::HardwareInfo;
 use model::machine::nic_firmware::NicFirmwareExecutionOptions;
+use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
 use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
 use model::machine::{MachineValidatingState, ValidationState};
 use model::test_support::ManagedHostConfig;
@@ -24,29 +25,104 @@ async fn initial_preparation_applies_selected_firmware_before_ready(pool: sqlx::
     Box::pin(discover_host_with_selected_firmware(pool)).await;
 }
 
-/// An empty report from before the firmware cutoff cannot erase current inventory.
-async fn reject_early_empty_inventory(
+/// A stale scan is invalid. Return the fresh scan's collection time so the
+/// caller can retry it after SKU replacement releases the catalog.
+///
+/// # Arguments
+/// * `env` - API and database for the enrolled host.
+/// * `id` - Host with an active whole-inventory request.
+/// * `cutoff` - A qualifying collection must be strictly later than this time.
+async fn reject_unqualified_empty_inventory(
     env: &TestEnv,
     id: HostMachineId,
-    observed_at: chrono::DateTime<Utc>,
-) {
+    cutoff: chrono::DateTime<Utc>,
+) -> chrono::DateTime<Utc> {
     let before = machine(env, id).await.status.mlx_device_observation;
-    let error = env
-        .api
-        .publish_mlx_device_report(authenticated(
-            pb::PublishMlxDeviceReportRequest {
-                report: Some(pb::MlxDeviceReport {
-                    timestamp: Some(observed_at.into()),
-                    ..Default::default()
-                }),
-                is_partial: false,
-            },
-            id.into(),
-        ))
-        .await
-        .unwrap_err();
-    assert_eq!(error.code(), Code::InvalidArgument);
+    let publish_at = |at| {
+        env.api
+            .publish_mlx_device_report(empty_inventory_report(id, at))
+    };
+    assert_eq!(
+        publish_at(cutoff).await.unwrap_err().code(),
+        Code::InvalidArgument
+    );
     assert_eq!(machine(env, id).await.status.mlx_device_observation, before);
+
+    // Replacement takes the catalog before marking assigned hosts. Even a
+    // fresh empty report must yield while the snapshot cannot prove eligibility.
+    let mut replacing = env.db_txn().await;
+    sqlx::query("LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE")
+        .execute(replacing.as_mut())
+        .await
+        .unwrap();
+    let collected = Utc::now();
+    assert_eq!(
+        publish_at(collected).await.unwrap_err().code(),
+        Code::Unavailable
+    );
+    db::machine::lock_managed_host_state(&mut replacing, &id)
+        .await
+        .unwrap();
+    replacing.commit().await.unwrap();
+    assert_eq!(machine(env, id).await.status.mlx_device_observation, before);
+    collected
+}
+
+/// Insert a replacement between Scout's initial read and its locked status
+/// write. The writer must still be able to lock the host, and the same read
+/// must remain available when Scout retries.
+///
+/// # Arguments
+/// * `env` - API and database for the enrolled host.
+/// * `id` - Host with an outstanding lockdown status request.
+/// * `card` - Physical target of that read.
+async fn retry_status_after_sku_replacement(
+    env: &TestEnv,
+    id: HostMachineId,
+    card: &NicFirmwareTarget,
+) -> fac::MlxDeviceLockdown {
+    let request = lockdown_action(env, id).await;
+    let before = machine(env, id).await;
+    let mut row = env.db_txn().await;
+    db::machine::lock_by_id_for_update(row.as_mut(), &id.into())
+        .await
+        .unwrap();
+    let row_pid = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(row.as_mut())
+        .await
+        .unwrap();
+    let report = publish(
+        env,
+        id,
+        lockdown_observation(&request, card, status(card, false)),
+    );
+    tokio::pin!(report);
+    crate::tests::common::postgres::pending_at(
+        report.as_mut(),
+        &env.pool,
+        row_pid,
+        "AND controller_state_version = $2 FOR UPDATE",
+    )
+    .await;
+    let mut replacing = env.db_txn().await;
+    sqlx::query("LOCK TABLE machine_skus IN ACCESS EXCLUSIVE MODE NOWAIT")
+        .execute(replacing.as_mut())
+        .await
+        .unwrap();
+    row.commit().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), report)
+        .await
+        .expect("Scout must yield while the catalog is locked");
+    db::machine::lock_managed_host_state(&mut replacing, &id)
+        .await
+        .unwrap();
+    replacing.commit().await.unwrap();
+    let after = machine(env, id).await;
+    assert_eq!(after.state.value, before.state.value);
+    assert_eq!(after.state.version, before.state.version);
+    let retry = report_lockdown(env, id, card, status(card, false)).await;
+    assert_eq!(retry, request);
+    retry
 }
 
 async fn discover_host_with_selected_firmware(pool: sqlx::PgPool) {
@@ -177,7 +253,12 @@ async fn discover_host_with_selected_firmware(pool: sqlx::PgPool) {
     else {
         panic!("expected the initial firmware preflight")
     };
-    reject_early_empty_inventory(&env, id, preparation.requested_at).await;
+    let collected = reject_unqualified_empty_inventory(&env, id, preparation.requested_at).await;
+    inventory_at(&env, id, Vec::new(), collected).await;
+    assert_eq!(
+        stored_inventory(&env.pool, id).await.unwrap().observed_at,
+        collected
+    );
     inventory(&env, id, vec![old.clone(), dpu.clone()]).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
@@ -216,7 +297,7 @@ async fn discover_host_with_selected_firmware(pool: sqlx::PgPool) {
     assert!(after.targets.iter().all(|target| target.lockdown.is_none()));
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
-    let preflight = report_lockdown(&env, id, &card, status(&card, false)).await;
+    let preflight = retry_status_after_sku_replacement(&env, id, &card).await;
     assert!(matches!(
         preflight.request,
         Some(LockdownRequest::Status(_))
@@ -440,13 +521,12 @@ async fn discover_host_with_selected_firmware(pool: sqlx::PgPool) {
     ));
     // An active operation can request replacement inventory. Its saved state
     // cutoff still rejects an old collection, but later polls must not move it.
-    reject_early_empty_inventory(
+    let collected_at = reject_unqualified_empty_inventory(
         &recovery,
         id,
         machine(&recovery, id).await.current_version().timestamp(),
     )
     .await;
-    let collected_at = Utc::now();
     assert!(matches!(
         action(&recovery, id).await,
         fac::Action::MlxDeviceInfoReport(_)
@@ -971,7 +1051,7 @@ async fn initial_preparation_without_updates_needs_no_update_slot(pool: sqlx::Pg
 /// hardware cannot use it, through the public host-state response as well as storage.
 #[crate::sqlx_test]
 async fn initial_preparation_exposes_incompatible_selection(pool: sqlx::PgPool) {
-    let (env, [id, _]) = initial_nic_update_candidates(pool).await;
+    let (env, [id, _]) = initial_nic_update_candidates::<2>(pool).await;
     let card = fixtures::target();
     let before = machine(&env, id).await;
     let mut txn = env.db_txn().await;
@@ -1039,7 +1119,7 @@ async fn initial_preparation_exposes_incompatible_selection(pool: sqlx::PgPool) 
 async fn initial_preparation_retains_locked_card_policy_after_disable(pool: sqlx::PgPool) {
     use db::credential_rotation::CredentialRotationType;
 
-    let (env, [id, _]) = initial_nic_update_candidates(pool).await;
+    let (env, [id, _]) = initial_nic_update_candidates::<2>(pool).await;
     let card = fixtures::target();
     let NicFirmwareCardSelector::Mac(mac_address) = &card.selector else {
         panic!("the fixture supplies the card's base MAC")
@@ -1137,13 +1217,15 @@ async fn initial_preparation_retains_locked_card_policy_after_disable(pool: sqlx
 }
 
 /// Force deletion preserves unresolved writes, including a GUID learned for a
-/// MAC target. Once safe, retirement must survive an external cleanup failure.
+/// MAC target. Once safe, retirement releases its idle slot even if external
+/// cleanup fails, without removing the saved firmware approvals.
 #[crate::sqlx_test]
 async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(pool: sqlx::PgPool) {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use carbide_machine_controller::dpf::MockDpfOperations;
+    use model::machine::nic_firmware::initial::NicFirmwarePreparation;
     use model::machine::{
         FailureCause, FailureDetails, FailureSource, MachineMaintenanceOperation,
     };
@@ -1152,8 +1234,9 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
     let mut dpf = MockDpfOperations::new();
     let attempts = calls.clone();
     dpf.expect_force_delete_host()
-        .times(6)
+        .times(8)
         .returning(move |_, _| {
+            // Each host commits retirement before external cleanup fails once.
             if attempts.fetch_add(1, Ordering::SeqCst).is_multiple_of(2) {
                 Err(carbide_dpf::DpfError::InvalidState(
                     "injected cleanup failure".into(),
@@ -1163,7 +1246,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             }
         });
     dpf.expect_delete_host_bmc_credential_secrets()
-        .times(3)
+        .times(4)
         .returning(|_, _| Ok(true));
     let mut config = get_config();
     config.ewethers_config = None;
@@ -1198,7 +1281,7 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             Some(ManagedHostState::NicFirmwareUpdating {
                 operation: failed.clone(),
             }),
-            requalifying,
+            Some(requalifying),
         ),
         // Operator maintenance must not strand otherwise completed NIC checks.
         (
@@ -1207,18 +1290,24 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
                 operation: MachineMaintenanceOperation::Reset { graceful: false },
                 request: None,
             }),
-            InitialNicFirmwareStage::Checked {
+            Some(InitialNicFirmwareStage::Checked {
                 cards: vec![card.selector.clone()],
-            },
+            }),
         ),
         // A later boot failure must still preserve an unresolved write. Its Failed
         // state is constructed below because it contains the newly created host ID.
         (
             "boot configuration failed after firmware checks",
             None,
-            InitialNicFirmwareStage::Checked {
+            Some(InitialNicFirmwareStage::Checked {
                 cards: vec![card.selector.clone()],
-            },
+            }),
+        ),
+        // Unreserved Ready work has no initial stage to trigger retirement.
+        (
+            "pending idle preparation",
+            Some(ManagedHostState::Ready),
+            None,
         ),
     ] {
         let host = create_managed_host(&env).await;
@@ -1238,12 +1327,38 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             state,
             ManagedHostState::Failed { .. } | ManagedHostState::NicFirmwareUpdating { .. }
         );
+        // Keep the maintenance case initial-only: retirement must not require
+        // an idle reservation to clear an already-completed NIC check.
+        let idle_update = match state {
+            ManagedHostState::Ready => Some(NicFirmwareIdleUpdate::Pending {
+                preparation: NicFirmwarePreparation {
+                    requested_at: Utc::now(),
+                    retry_inventory_after: None,
+                    preflight_inventory_received_at: None,
+                    diagnostic: None,
+                    targets: vec![],
+                    observed_dispatch: None,
+                },
+                scout: None,
+            }),
+            ManagedHostState::Maintenance { .. } => None,
+            _ => Some(NicFirmwareIdleUpdate::Started),
+        };
+        let approved = model::machine::nic_firmware::baseline::VerifiedNicFirmware::from_inventory(
+            &card,
+            identity.clone(),
+            &observed,
+            Utc::now(),
+            Utc::now(),
+        );
         let mut txn = env.db_txn().await;
         db::machine::update_state(&mut txn, &id, &state)
             .await
             .unwrap();
         db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
-            baseline.initial_preparation = Some(stage);
+            baseline.initial_preparation = stage;
+            baseline.idle_update = idle_update;
+            baseline.cards.push(approved.clone());
             if unresolved {
                 baseline.record_submission(
                     &failed.operation_id,
@@ -1383,7 +1498,16 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
         );
         let retired = saved_baseline(&env, id).await;
         assert_eq!(retired.initial_preparation, None, "{scenario}");
+        assert_eq!(retired.idle_update, None, "{scenario}");
+        assert_eq!(retired.cards, vec![approved.clone()], "{scenario}");
         assert!(retired.writes.is_empty(), "{scenario}");
+        assert!(
+            !db::nic_firmware::idle::in_progress(&env.pool)
+                .await
+                .unwrap()
+                .contains(&id),
+            "{scenario}: terminal cleanup must not retain an update slot"
+        );
         assert!(
             env.api
                 .admin_force_delete_machine(request())
@@ -1401,12 +1525,12 @@ async fn initial_preparation_force_delete_retains_writes_and_retries_cleanup(poo
             "{scenario}"
         );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    assert_eq!(calls.load(Ordering::SeqCst), 8);
 }
 
 /// Finish the initial check before these tests install a NIC policy. The
 /// ordinary Ready fixture expects Discovered to finish in one iteration.
-async fn create_ready_host_with_initial_nic_checks(env: &TestEnv) -> TestManagedHost {
+pub(super) async fn create_ready_host_with_initial_nic_checks(env: &TestEnv) -> TestManagedHost {
     let host = create_managed_host_with_config(
         env,
         ManagedHostConfig {
@@ -1872,6 +1996,7 @@ async fn initial_preparation_survives_maintenance_completion(pool: sqlx::PgPool)
 
 /// A GUID learned after the flash replaces its MAC-only readiness obligation.
 /// Later GUID-only inventory must still complete the saved check after boot setup.
+/// Reaching the intermediate Checked stage must keep the idle slot occupied.
 #[crate::sqlx_test]
 async fn initial_preparation_keeps_one_obligation_when_guid_appears(
     pool: sqlx::PgPool,
@@ -1996,6 +2121,8 @@ async fn initial_preparation_keeps_one_obligation_when_guid_appears(
         }
         db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
             baseline.cards = vec![old_approval.clone()];
+            // An idle update owns its slot until the final boot and NIC checks finish.
+            baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
             baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
                 cards: vec![card.selector.clone()],
                 submitted: vec![card.selector.clone()],
@@ -2040,6 +2167,14 @@ async fn initial_preparation_keeps_one_obligation_when_guid_appears(
             ManagedHostState::BootConfiguring { .. }
         ));
         let checked = saved_baseline(env, id).await;
+        // Boot configuration still owns the host, so qualifying the card by GUID
+        // cannot make its slot available to the next idle candidate yet.
+        assert_eq!(checked.idle_update, Some(NicFirmwareIdleUpdate::Started));
+        assert!(
+            db::nic_firmware::idle::in_progress(&env.pool)
+                .await?
+                .contains(&id)
+        );
         assert_eq!(
             checked.initial_preparation,
             Some(InitialNicFirmwareStage::Checked {
@@ -2134,6 +2269,12 @@ async fn initial_preparation_keeps_one_obligation_when_guid_appears(
         );
         let verified = saved_baseline(env, id).await;
         assert_eq!(verified.initial_preparation, None);
+        assert!(verified.idle_update.is_none());
+        assert!(
+            !db::nic_firmware::idle::in_progress(&env.pool)
+                .await?
+                .contains(&id)
+        );
         assert!(verified.writes.is_empty());
         assert_eq!(verified.cards.len(), 2);
         assert!(verified.cards.contains(&old_approval));
@@ -2147,7 +2288,7 @@ async fn initial_preparation_keeps_one_obligation_when_guid_appears(
 /// was complete. A fresh status read then permits the intended profile revision.
 #[crate::sqlx_test]
 async fn initial_manager_rechecks_selection_and_inventory_before_starting(pool: sqlx::PgPool) {
-    let (env, [policy_id, inventory_id]) = initial_nic_update_candidates(pool).await;
+    let (env, [policy_id, inventory_id]) = initial_nic_update_candidates::<2>(pool).await;
     let card = fixtures::target();
     let mut changed_entry = card.resolution.entry.clone();
     changed_entry.firmware.version = "2.0.0".into();
@@ -2258,7 +2399,7 @@ async fn initial_manager_rechecks_selection_and_inventory_before_starting(pool: 
 /// manager pass retries the original candidate after its row lock is released.
 #[crate::sqlx_test]
 async fn initial_manager_retries_busy_host_after_starting_peer(pool: sqlx::PgPool) {
-    let (env, [busy_id, peer_id]) = initial_nic_update_candidates(pool).await;
+    let (env, [busy_id, peer_id]) = initial_nic_update_candidates::<2>(pool).await;
     let card = fixtures::target();
     let firmware = &card.resolution.entry.firmware;
     let before = machine(&env, busy_id).await;
@@ -2379,7 +2520,7 @@ async fn initial_manager_retries_busy_host_after_starting_peer(pool: sqlx::PgPoo
 /// Releasing the reader lets the next pass publish both frozen artifact references.
 #[crate::sqlx_test]
 async fn initial_manager_retries_after_shared_retention_contention(pool: sqlx::PgPool) {
-    let (env, ids) = initial_nic_update_candidates(pool).await;
+    let (env, ids) = initial_nic_update_candidates::<2>(pool).await;
     let mut before = Vec::new();
     for id in ids {
         before.push((machine(&env, id).await, saved_baseline(&env, id).await));
@@ -2514,11 +2655,199 @@ async fn initial_manager_retries_after_shared_retention_contention(pool: sqlx::P
     writer_pool.close().await;
 }
 
-/// Build two eligible hosts through the real preflight and Scout report handlers.
+/// A reset can finish between manager passes, leaving unreserved idle intent
+/// beside a new ingestion check. Initial admission must not inherit an idle slot.
+#[crate::sqlx_test]
+async fn initial_admission_discards_pending_idle_intent(pool: sqlx::PgPool) {
+    let (env, [id]) = initial_nic_update_candidates::<1>(pool).await;
+    let before = machine(&env, id).await;
+    let ManagedHostState::HostInit {
+        machine_state: MachineState::CheckingNicFirmware { preparation },
+    } = before.current_state()
+    else {
+        panic!("initial fixture must have completed preflight");
+    };
+    let mut stale_idle = preparation.clone();
+    stale_idle.requested_at -= chrono::Duration::hours(1);
+    stale_idle.targets.clear();
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        // The manager missed Reset, so its old request survived into HostInit.
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Pending {
+            preparation: stale_idle,
+            scout: None,
+        });
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    let meter = TestMeter::default();
+    let manager = MachineUpdateManager::new(
+        env.pool.clone(),
+        env.config.clone(),
+        meter.meter(),
+        env.api.work_lock_manager_handle.clone(),
+        None,
+        env.api.instrumentation.clone(),
+    );
+    manager.run_single_iteration().await.unwrap();
+    let admitted = operation(&env, id).await;
+    assert_eq!(admitted.targets.len(), 1);
+    assert_eq!(
+        admitted.targets[0].resolution,
+        preparation.targets[0].resolution
+    );
+    let saved = saved_baseline(&env, id).await;
+    assert!(saved.idle_update.is_none());
+    assert!(matches!(
+        saved.initial_preparation,
+        Some(InitialNicFirmwareStage::Requalifying { .. })
+    ));
+}
+
+/// Each available slot goes to the oldest prepared host across idle and ingestion requests.
+#[crate::sqlx_test]
+async fn manager_admits_idle_and_ingestion_requests_in_fifo_order(pool: sqlx::PgPool) {
+    let (env, [first, idle, _last]) = initial_nic_update_candidates::<3>(pool).await;
+    let host = machine(&env, idle).await;
+    let ManagedHostState::HostInit {
+        machine_state: MachineState::CheckingNicFirmware { preparation },
+    } = host.current_state()
+    else {
+        panic!("fixture must have completed preflight");
+    };
+    // Keep the middle request's original timestamp while giving it the Ready
+    // source. An unconditional preference for either source will lose FIFO.
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(&mut txn, &idle, &ManagedHostState::Ready)
+        .await
+        .unwrap();
+    db::nic_firmware::baseline::update(&mut txn, idle, |baseline| {
+        baseline.initial_preparation = None;
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Pending {
+            preparation: preparation.clone(),
+            scout: None,
+        });
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    crate::tests::common::api_fixtures::network_configured(
+        &env,
+        &host.associated_dpu_machine_ids(),
+    )
+    .await;
+    let meter = TestMeter::default();
+    let manager = |limit| {
+        let mut config = (*env.config).clone();
+        config
+            .machine_updater
+            .max_concurrent_machine_updates_absolute = Some(limit);
+        MachineUpdateManager::new(
+            env.pool.clone(),
+            std::sync::Arc::new(config),
+            meter.meter(),
+            env.api.work_lock_manager_handle.clone(),
+            None,
+            env.api.instrumentation.clone(),
+        )
+    };
+    // Finish fresh physical Scout preflight before any candidate can take a slot.
+    assert!(matches!(
+        action(&env, idle).await,
+        fac::Action::MlxDeviceInfoReport(_)
+    ));
+    let devices = host.status.mlx_device_observation.unwrap().devices;
+    inventory(&env, idle, devices.into_iter().map(Into::into).collect()).await;
+    manager(0).run_single_iteration().await.unwrap();
+    let card = fixtures::target();
+    report_lockdown(&env, idle, &card, status(&card, false)).await;
+
+    for (limit, expected) in [(1, vec![first]), (2, vec![first, idle])] {
+        // Each pass has one new slot. The existing operation keeps the first slot.
+        manager(limit).run_single_iteration().await.unwrap();
+        let started = db::machine::find_host_nic_firmware_operations(&env.pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(started, expected.into_iter().collect());
+    }
+}
+
+/// A lower limit stops new hosts, but every previously reserved host must be
+/// able to finish another required flash without needing an additional slot.
+#[crate::sqlx_test]
+async fn idle_continuations_share_the_manager_pass_at_zero_capacity(pool: sqlx::PgPool) {
+    let (env, [first, second, peer]) = initial_nic_update_candidates::<3>(pool).await;
+    let mut txn = env.db_txn().await;
+    for id in [first, second] {
+        let host = machine(&env, id).await;
+        let ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        } = host.current_state()
+        else {
+            panic!("continuing fixture must have completed preflight");
+        };
+        db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            // Rediscovery retained ownership, then found another required flash.
+            baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+            baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+                cards: preparation
+                    .targets
+                    .iter()
+                    .map(|target| target.selector.clone())
+                    .collect(),
+                submitted: Vec::new(),
+            });
+        })
+        .await
+        .unwrap();
+    }
+    txn.commit().await.unwrap();
+    let peer_before = machine(&env, peer).await.state;
+    let peer_baseline = saved_baseline(&env, peer).await;
+    let mut config = (*env.config).clone();
+    config
+        .machine_updater
+        .max_concurrent_machine_updates_absolute = Some(0);
+    let meter = TestMeter::default();
+    let manager = MachineUpdateManager::new(
+        env.pool.clone(),
+        std::sync::Arc::new(config),
+        meter.meter(),
+        env.api.work_lock_manager_handle.clone(),
+        None,
+        env.api.instrumentation.clone(),
+    );
+    manager.run_single_iteration().await.unwrap();
+    for id in [first, second] {
+        let admitted = operation(&env, id).await;
+        assert_eq!(
+            admitted.targets.len(),
+            1,
+            "{id}: both reserved hosts must progress"
+        );
+        assert_eq!(
+            saved_baseline(&env, id).await.idle_update,
+            Some(NicFirmwareIdleUpdate::Started)
+        );
+    }
+    let peer_after = machine(&env, peer).await;
+    assert_eq!(peer_after.state.value, peer_before.value);
+    assert_eq!(peer_after.state.version, peer_before.version);
+    assert_eq!(saved_baseline(&env, peer).await, peer_baseline);
+}
+
+/// Build eligible hosts through the real preflight and Scout report handlers.
 ///
 /// # Arguments
 /// * `pool` - Isolated database shared by the manager and its contention fixture.
-async fn initial_nic_update_candidates(pool: sqlx::PgPool) -> (TestEnv, [HostMachineId; 2]) {
+/// * `N` - Candidate count, also used as the fixture's initial update limit.
+async fn initial_nic_update_candidates<const N: usize>(
+    pool: sqlx::PgPool,
+) -> (TestEnv, [HostMachineId; N]) {
     let card = fixtures::target();
     let firmware = &card.resolution.entry.firmware;
     let dmi = HardwareInfo::from(&ManagedHostConfig::default())
@@ -2532,7 +2861,7 @@ async fn initial_nic_update_candidates(pool: sqlx::PgPool) -> (TestEnv, [HostMac
         .dpu_nic_firmware_reprovision_update_enabled = false;
     config
         .machine_updater
-        .max_concurrent_machine_updates_absolute = Some(2);
+        .max_concurrent_machine_updates_absolute = Some(N as i32);
     config
         .machine_updater
         .max_concurrent_machine_updates_percent = None;
@@ -2554,10 +2883,11 @@ async fn initial_nic_update_candidates(pool: sqlx::PgPool) -> (TestEnv, [HostMac
         },
     }];
     let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
-    let busy = create_ready_host_with_initial_nic_checks(&env).await;
-    let peer = create_ready_host_with_initial_nic_checks(&env).await;
-    let busy_id = *busy.id;
-    let peer_id = *peer.id;
+    let mut ids = Vec::with_capacity(N);
+    for _ in 0..N {
+        ids.push(*create_ready_host_with_initial_nic_checks(&env).await.id);
+    }
+    let ids: [HostMachineId; N] = ids.try_into().unwrap();
     let mut setup = env.db_txn().await;
     db::nic_firmware::create(
         &mut setup,
@@ -2582,8 +2912,8 @@ async fn initial_nic_update_candidates(pool: sqlx::PgPool) -> (TestEnv, [HostMac
     setup.commit().await.unwrap();
 
     // Seed only the lifecycle entry; the real controller and Scout report
-    // handlers collect both candidates' preflight evidence. Return their FIFO order.
-    for (index, id) in [busy_id, peer_id].into_iter().enumerate() {
+    // handlers collect every candidate's preflight evidence. Return their FIFO order.
+    for (index, id) in ids.into_iter().enumerate() {
         let mut txn = env.db_txn().await;
         db::machine::update_state(
             &mut txn,
@@ -2591,7 +2921,7 @@ async fn initial_nic_update_candidates(pool: sqlx::PgPool) -> (TestEnv, [HostMac
             &ManagedHostState::HostInit {
                 machine_state: MachineState::CheckingNicFirmware {
                     preparation: model::machine::nic_firmware::initial::NicFirmwarePreparation {
-                        requested_at: Utc::now() - chrono::Duration::minutes(2 - index as i64),
+                        requested_at: Utc::now() - chrono::Duration::minutes((N - index) as i64),
                         retry_inventory_after: None,
                         preflight_inventory_received_at: None,
                         diagnostic: None,
@@ -2619,8 +2949,8 @@ async fn initial_nic_update_candidates(pool: sqlx::PgPool) -> (TestEnv, [HostMac
     }
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
-    for id in [busy_id, peer_id] {
+    for id in ids {
         report_lockdown(&env, id, &card, status(&card, false)).await;
     }
-    (env, [busy_id, peer_id])
+    (env, ids)
 }
