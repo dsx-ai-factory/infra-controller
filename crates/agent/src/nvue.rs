@@ -2171,10 +2171,13 @@ struct TmplVni {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::BTreeSet;
 
     use carbide_test_support::Outcome::Yields;
-    use carbide_test_support::{Check, check_values, scenarios, value_scenarios};
+    use carbide_test_support::{
+        Case, Check, check_cases, check_values, scenarios, value_scenarios,
+    };
     use nvue_client::config::NvueConfigWithHeader;
     use nvue_client::validator::{ConfigValidator, NvueImplementation};
 
@@ -2628,44 +2631,72 @@ mod tests {
 
     #[test]
     fn test_build_etv_no_ipv6_acls_even_with_ipv6_data() {
-        // ETV templates do not support IPv6 ACLs. Even when IPv6 prefix data
-        // is provided, the ETV template should not emit any IPv6 ACL blocks.
-        let mut conf = minimal_nvue_config();
-        conf.use_vpc_isolation = true;
-        conf.deny_prefixes = vec!["192.0.2.0/24".into(), "2001:db8:dead::/48".into()];
-        conf.site_fabric_prefixes = vec!["10.0.0.0/16".into(), "fd00::/48".into()];
-        conf.ct_port_configs = vec![PortConfig {
-            interface_name: "pf0vf0_if".into(),
-            vlan: 100,
-            host_ip: "10.0.1.2".into(),
-            host_route: "10.0.1.0/24".into(),
-            host_ipv6: None,
-            host_ipv6_route: None,
-            vni: Some(1000),
-            l3_vni: Some(100),
-            gateway_cidrs: vec!["10.0.1.1/24".into()],
-            vpc_prefixes: vec!["10.0.1.0/24".into(), "2001:db8:1::/48".into()],
-            vpc_peer_prefixes: vec!["10.0.2.0/24".into(), "2001:db8:2::/48".into()],
-            vpc_peer_vnis: vec![],
-            svi_ip: None,
-            tenant_vrf_loopback_ip: None,
-            is_l2_segment: true,
-            is_phy: false,
-            is_service: false,
-            network_security_group_id: None,
-            routing_profile: None,
-            interface_routing_profile: None,
-            ipv6_port_config: None,
-        }];
-        conf.ct_access_vlans = vec![VlanConfig {
-            vlan_id: 100,
-            network: "10.0.1.0/24".into(),
-            ip: "10.0.1.2".into(),
-            ipv6_vlan_config: None,
-        }];
-        assert_build_matches_golden(
-            conf,
-            include_str!("../templates/tests/nvue_build_etv_ipv6_data.yaml.expected"),
+        fn case_config(hbn_version: Option<&str>) -> NvueConfig {
+            // ETV templates do not support IPv6 ACLs. Even when IPv6 prefix data
+            // is provided, the ETV template should not emit any IPv6 ACL blocks.
+            let mut conf = minimal_nvue_config();
+            conf.use_vpc_isolation = true;
+            conf.deny_prefixes = vec!["192.0.2.0/24".into(), "2001:db8:dead::/48".into()];
+            conf.site_fabric_prefixes = vec!["10.0.0.0/16".into(), "fd00::/48".into()];
+            conf.ct_port_configs = vec![PortConfig {
+                interface_name: "pf0vf0_if".into(),
+                vlan: 100,
+                host_ip: "10.0.1.2".into(),
+                host_route: "10.0.1.0/24".into(),
+                host_ipv6: None,
+                host_ipv6_route: None,
+                vni: Some(1000),
+                l3_vni: Some(100),
+                gateway_cidrs: vec!["10.0.1.1/24".into()],
+                vpc_prefixes: vec!["10.0.1.0/24".into(), "2001:db8:1::/48".into()],
+                vpc_peer_prefixes: vec!["10.0.2.0/24".into(), "2001:db8:2::/48".into()],
+                vpc_peer_vnis: vec![],
+                svi_ip: None,
+                tenant_vrf_loopback_ip: None,
+                is_l2_segment: true,
+                is_phy: false,
+                is_service: false,
+                network_security_group_id: None,
+                routing_profile: None,
+                interface_routing_profile: None,
+                ipv6_port_config: None,
+            }];
+            conf.ct_access_vlans = vec![VlanConfig {
+                vlan_id: 100,
+                network: "10.0.1.0/24".into(),
+                ip: "10.0.1.2".into(),
+                ipv6_vlan_config: None,
+            }];
+            conf.hbn_version = hbn_version.map(String::from);
+            conf
+        }
+
+        check_cases(
+            [
+                Case {
+                    scenario: "legacy template",
+                    input: None,
+                    expect: Yields(
+                        include_str!("../templates/tests/nvue_build_etv_ipv6_data.yaml.expected")
+                            .into(),
+                    ),
+                },
+                Case {
+                    scenario: "HBN 4 template",
+                    input: Some("4.0.0"),
+                    expect: Yields(
+                        include_str!(
+                            "../templates/tests/hbn-4/nvue_build_etv_ipv6_data.yaml.expected"
+                        )
+                        .into(),
+                    ),
+                },
+            ],
+            |hbn_version| {
+                build(case_config(hbn_version))
+                    .map(Cow::Owned)
+                    .map_err(|error| error.to_string())
+            },
         );
     }
 
@@ -3549,14 +3580,44 @@ type: ipv6
 
     #[test]
     fn test_build_fnn_dual_stack_interface() {
-        let mut conf = dual_stack_fnn_config();
-        conf.ct_routing_profile
-            .as_mut()
-            .expect("fixture should have a routing profile")
-            .leak_tenant_host_routes_to_underlay = true;
-        assert_build_matches_golden(
-            conf,
-            include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected"),
+        fn case_config(hbn_version: Option<&str>) -> NvueConfig {
+            let mut conf = dual_stack_fnn_config();
+            conf.ct_routing_profile
+                .as_mut()
+                .expect("fixture should have a routing profile")
+                .leak_tenant_host_routes_to_underlay = true;
+            conf.hbn_version = hbn_version.map(String::from);
+            conf
+        }
+
+        check_cases(
+            [
+                Case {
+                    scenario: "legacy template",
+                    input: None,
+                    expect: Yields(
+                        include_str!("../templates/tests/nvue_build_fnn_dual_stack.yaml.expected")
+                            .trim_end_matches('\n')
+                            .into(),
+                    ),
+                },
+                Case {
+                    scenario: "HBN 4 template",
+                    input: Some("4.0.0"),
+                    expect: Yields(
+                        include_str!(
+                            "../templates/tests/hbn-4/nvue_build_fnn_dual_stack.yaml.expected"
+                        )
+                        .trim_end_matches('\n')
+                        .into(),
+                    ),
+                },
+            ],
+            |hbn_version| {
+                build(case_config(hbn_version))
+                    .map(|output| Cow::Owned(output.trim_end_matches('\n').to_owned()))
+                    .map_err(|error| error.to_string())
+            },
         );
     }
 
