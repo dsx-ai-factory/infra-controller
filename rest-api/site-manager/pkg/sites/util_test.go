@@ -22,11 +22,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testOTPDuration = 24 * time.Hour
+
 // testUtils simulates a Site Manager service.
 type testUtils struct {
 	l        net.Listener
 	srv      *httptest.Server
 	forceErr bool
+	// noExpiry serves Sites with a null OTP expiry, to cover error cases
+	noExpiry bool
+	currTime time.Time
 	sites    map[string]*types.SiteGetResponse
 }
 
@@ -35,6 +40,7 @@ func (util *testUtils) setup(t *testing.T) {
 	l, err := net.Listen("tcp", "localhost:0")
 	require.NoError(t, err)
 	util.l = l
+	util.currTime = time.Now()
 
 	rtr := http.NewServeMux()
 
@@ -51,10 +57,12 @@ func (util *testUtils) setup(t *testing.T) {
 		err = json.Unmarshal(content, &req)
 		require.NoError(t, err)
 		// Return an OTP and expiry
-		util.sites[req.SiteUUID] = &types.SiteGetResponse{
-			OTP:       "test-otp",
-			OTPExpiry: time.Now().Add(24 * time.Hour).Format("2006-01-02 15:04:05.999999999 -0700 MST"),
+		site := &types.SiteGetResponse{OTP: "test-otp"}
+		if !util.noExpiry {
+			expiry := time.Now().Add(testOTPDuration)
+			site.OTPExpiry = &expiry
 		}
+		util.sites[req.SiteUUID] = site
 	})
 
 	// GET /v1/site/{id} returns a site's OTP information.
@@ -86,11 +94,14 @@ func (util *testUtils) setup(t *testing.T) {
 	})
 
 	// POST /v1/site/roll/{id} rolls a site.
-	rtr.HandleFunc("POST /v1/site/roll/{id}", func(w http.ResponseWriter, _ *http.Request) {
+	rtr.HandleFunc("POST /v1/site/roll/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if util.forceErr {
 			http.Error(w, "forced error", http.StatusNotFound)
 			return
 		}
+		siteID := r.PathValue("id")
+		expiry := util.currTime.Add(testOTPDuration)
+		util.sites[siteID].OTPExpiry = &expiry
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -127,13 +138,16 @@ func TestUtils(t *testing.T) {
 	assert.NoError(t, err)
 
 	// Roll the site.
+	siteManager.currTime = time.Now().Add(240 * time.Hour)
 	err = RollSite(context.Background(), logger, siteUUID, siteName, url)
 	assert.NoError(t, err)
 
 	// Retrieve OTP for the site.
-	otp, _, err := GetSiteOTP(context.Background(), logger, siteUUID, url)
+	otp, expr, err := GetSiteOTP(context.Background(), logger, siteUUID, url)
 	assert.NoError(t, err)
 	assert.NotNil(t, otp)
+	want := siteManager.currTime.Add(testOTPDuration)
+	assert.True(t, expr.Equal(want), "expected %v, got %v", expr, want)
 
 	// Delete the site.
 	err = DeleteSite(context.Background(), logger, siteUUID, url)
@@ -154,6 +168,27 @@ func TestUtils(t *testing.T) {
 	err = DeleteSite(context.Background(), logger, siteUUID, url)
 	// When DELETE receives a forced error, our helper returns ErrSiteNotFound.
 	assert.Equal(t, ErrSiteNotFound, err)
+}
+
+// TestGetSiteOTPWithoutExpiry checks that a null OTP expiry is an error, even
+// though the rest of the response decodes.
+func TestGetSiteOTPWithoutExpiry(t *testing.T) {
+	siteManager := &testUtils{noExpiry: true}
+	siteManager.setup(t)
+	defer siteManager.teardown()
+
+	url := siteManager.getURL()
+	logger := log.With().Str("Test", "Site Manager").Logger()
+	siteUUID := uuid.New().String()
+
+	err := CreateSite(context.Background(), logger, siteUUID, "testSite", "testProvider", "testOrg", url)
+	require.NoError(t, err)
+
+	otp, exp, err := GetSiteOTP(context.Background(), logger, siteUUID, url)
+	// The message distinguishes a missing expiry from a response that failed to decode.
+	assert.ErrorContains(t, err, "no OTP expiration in Site Manager response")
+	assert.Nil(t, otp)
+	assert.Nil(t, exp)
 }
 
 // TestSiteManagerClient_GetSiteURL checks that Site routes resolve relative

@@ -1379,3 +1379,7 @@ func (s *mockTaskStore) ListTasksForReconciliation(context.Context, taskcommon.E
 func (s *mockTaskStore) FinishTaskExecution(context.Context, *taskdef.Task, *taskdef.ExecutionStatus) (bool, error) {
 	panic("unexpected FinishTaskExecution")
 }
+
+func (*mockTaskManager) PreviewTask(context.Context, *operation.Request) ([]taskmanager.TaskPreview, error) {
+	return nil, nil
+}

@@ -163,6 +163,32 @@ impl FileCredentialsConfig {
 /// thread, where blocking on the channel is not allowed.
 type WatchEventSender = mpsc::Sender<notify::Event>;
 
+impl WatchEventDelivery {
+    fn handler(
+        self,
+        tx: WatchEventSender,
+        instrumentation: Instrumentation,
+    ) -> impl FnMut(notify::Result<notify::Event>) {
+        move |result| match result {
+            Ok(event)
+                if matches!(self, Self::Poll)
+                    || event.kind.is_create()
+                    || event.kind.is_modify() =>
+            {
+                forward_watch_event(self, &tx, event);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let error = error.to_string();
+                instrumentation.emit(match self {
+                    Self::Primary => StaticCredentialWatcherFailed::PrimaryWatch { error },
+                    Self::Poll => StaticCredentialWatcherFailed::PollWatch { error },
+                });
+            }
+        }
+    }
+}
+
 /// Arms the kernel-backed watcher that forwards create and modify events for
 /// `path` to `tx` as they happen.
 fn start_primary_watcher(
@@ -171,17 +197,7 @@ fn start_primary_watcher(
     instrumentation: Instrumentation,
 ) -> notify::Result<RecommendedWatcher> {
     let mut primary = RecommendedWatcher::new(
-        move |res: notify::Result<notify::Event>| match res {
-            Ok(event) if event.kind.is_create() || event.kind.is_modify() => {
-                forward_watch_event(WatchEventDelivery::Primary, &tx, event);
-            }
-            Ok(_) => {}
-            Err(err) => {
-                instrumentation.emit(StaticCredentialWatcherFailed::PrimaryWatch {
-                    error: err.to_string(),
-                });
-            }
-        },
+        WatchEventDelivery::Primary.handler(tx, instrumentation),
         notify::Config::default(),
     )?;
     primary.watch(path, RecursiveMode::NonRecursive)?;
@@ -253,15 +269,9 @@ impl<T: DeserializeOwned + Send + Sync + 'static> StructuredCredentialReader<T> 
         let (tx, mut rx) = mpsc::channel(4);
 
         let primary = start_primary(&path, tx.clone(), instrumentation.clone());
-        let poll_instrumentation = instrumentation.clone();
 
         let mut secondary = PollWatcher::new(
-            move |res: notify::Result<notify::Event>| match res {
-                Ok(event) => forward_watch_event(WatchEventDelivery::Poll, &tx, event),
-                Err(err) => poll_instrumentation.emit(StaticCredentialWatcherFailed::PollWatch {
-                    error: err.to_string(),
-                }),
-            },
+            WatchEventDelivery::Poll.handler(tx, instrumentation.clone()),
             notify::Config::default()
                 .with_poll_interval(poll_interval)
                 .with_compare_contents(true),
@@ -1048,7 +1058,7 @@ mod tests {
 
     #[test]
     fn closed_receiver_warnings_do_not_count_as_live_watcher_failures() {
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
 
         check_values(
             [
@@ -1087,7 +1097,10 @@ mod tests {
                 let (tx, rx) = mpsc::channel(1);
                 drop(rx);
                 let logs = capture_logs(|| {
-                    forward_watch_event(case.delivery, &tx, notify::Event::default());
+                    let mut handle = case.delivery.handler(tx, metrics.instrumentation().clone());
+                    handle(Ok(notify::Event::new(notify::EventKind::Create(
+                        notify::event::CreateKind::File,
+                    ))));
                 });
                 let matching_logs = logs
                     .into_iter()

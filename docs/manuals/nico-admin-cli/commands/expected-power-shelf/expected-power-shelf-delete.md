@@ -10,8 +10,7 @@ nico-admin-cli-expected-power-shelf-delete - Delete expected power shelf
 
 ```text
 nico-admin-cli expected-power-shelf delete [--id]
-[--extended] [--sort-by] [-h|--help]
-[BMC_MAC_ADDRESS]
+[-h|--help] [BMC_MAC_ADDRESS]
 ```
 
 ## DESCRIPTION
@@ -24,24 +23,6 @@ Delete expected power shelf
 
 ID (UUID) of the expected power shelf to delete. Provide exactly one of
 this ID or the BMC MAC address.
-
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
 
 `-h, --help`
 

@@ -26,7 +26,7 @@ use model::dpu_remediation::{
 };
 
 use super::{ColumnInfo, FilterableQueryBuilder, ObjectColumnFilter};
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 #[cfg(test)]
@@ -136,20 +136,27 @@ pub async fn find_remediations_by<'a, C: ColumnInfo<'a, TableType = Remediation>
         .map_err(|e| DatabaseError::new(query.sql(), e))
 }
 
-pub async fn find_next_remediation_for_machine<DB>(
+/// Returns an enabled remediation for this DPU, or `None` if none are eligible.
+/// A successful latest attempt, an exhausted retry budget, or a negative budget
+/// makes a remediation ineligible. `retries` excludes the initial attempt.
+/// Eligible remediations have no priority order.
+///
+/// Each query borrows the supplied [`AsDbReader`]; this does not start a
+/// transaction or make pool reads a shared snapshot. Query and decoding errors
+/// propagate as [`DatabaseError`].
+pub async fn find_next_remediation_for_machine<DB: AsDbReader>(
     conn: &mut DB,
     machine_id: DpuMachineId,
-) -> Result<Option<Remediation>, DatabaseError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    for remediation in
-        find_remediations_by(&mut *conn, ObjectColumnFilter::List(EnabledColumn, &[true]))
-            .await?
-            .into_iter()
+) -> Result<Option<Remediation>, DatabaseError> {
+    for remediation in find_remediations_by(
+        conn.as_db_reader(),
+        ObjectColumnFilter::List(EnabledColumn, &[true]),
+    )
+    .await?
+    .into_iter()
     {
         let remediations_applied = find_remediations_by_remediation_id_and_machine(
-            &mut *conn,
+            conn.as_db_reader(),
             remediation.id,
             &machine_id,
         )
@@ -187,7 +194,7 @@ pub async fn remediation_applied(
     let metadata = status.metadata.unwrap_or_default();
 
     let new_applied_remediation = NewAppliedRemediation {
-        dpu_machine_id: machine_id.to_string(),
+        dpu_machine_id: machine_id,
         id: remediation_id,
         succeeded: status.succeeded,
         status: metadata.labels,
@@ -211,7 +218,7 @@ pub async fn persist_applied_remediation(
 
     sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
         .bind(value.id)
-        .bind(&value.dpu_machine_id)
+        .bind(value.dpu_machine_id)
         .bind(value.attempt)
         .bind(value.succeeded)
         .bind(sqlx::types::Json(&value.status))

@@ -27,6 +27,8 @@ use crate::db_read::DbReader;
 /// History of health for a single Object
 #[derive(Debug, Clone)]
 struct DbHealthHistoryRecord {
+    id: i64,
+
     /// The ID of the object associated with the health record
     pub object_id: String,
 
@@ -40,6 +42,7 @@ struct DbHealthHistoryRecord {
 impl<'r> FromRow<'r, PgRow> for DbHealthHistoryRecord {
     fn from_row(row: &'r PgRow) -> Result<Self, sqlx::Error> {
         Ok(DbHealthHistoryRecord {
+            id: row.try_get("id")?,
             object_id: row.try_get("object_id")?,
             health: row
                 .try_get::<sqlx::types::Json<health_report::HealthReport>, _>("health")?
@@ -91,16 +94,46 @@ pub async fn find_by_object_ids(
     start_time: Option<DateTime<Utc>>,
     end_time: Option<DateTime<Utc>>,
 ) -> Result<std::collections::HashMap<String, Vec<HealthHistoryRecord>>, DatabaseError> {
-    let mut qb = sqlx::QueryBuilder::new("SELECT object_id, health, time FROM ");
-    qb.push(table_id.sql_table());
-    qb.push(" WHERE object_id IN");
+    Ok(
+        find_page_by_object_ids(conn, table_id, ids, start_time, end_time, None)
+            .await?
+            .histories,
+    )
+}
 
-    qb.push(" (");
-    let mut separated = qb.separated(", ");
-    for id in ids {
-        separated.push_bind(sqlx::types::Text(id));
-    }
-    qb.push(")");
+/// Cursor for reading older matching records in descending history ID order.
+#[derive(Debug, Clone, Copy)]
+pub struct HistoryPageRequest {
+    /// Maximum total records across the requested objects.
+    pub size: std::num::NonZeroU32,
+    /// Exclusive upper bound on record IDs, absent on the first page.
+    pub before_id: Option<i64>,
+}
+
+/// One read across all matching objects. The final page has no continuation ID.
+#[derive(Debug)]
+pub struct HistoryPage {
+    /// Records grouped by object ID, newest record ID first within each group.
+    pub histories: std::collections::HashMap<String, Vec<HealthHistoryRecord>>,
+    /// Last included ID when more matching records exist.
+    pub next_before_id: Option<i64>,
+}
+
+/// Read matching records within the inclusive time bounds across the requested objects.
+/// Omitting the page returns the full history.
+pub async fn find_page_by_object_ids(
+    conn: impl DbReader<'_>,
+    table_id: HealthHistoryTableId,
+    ids: &[impl std::fmt::Display],
+    start_time: Option<DateTime<Utc>>,
+    end_time: Option<DateTime<Utc>>,
+    page: Option<HistoryPageRequest>,
+) -> Result<HistoryPage, DatabaseError> {
+    let mut qb = sqlx::QueryBuilder::new("SELECT id, object_id, health, time FROM ");
+    qb.push(table_id.sql_table());
+    qb.push(" WHERE object_id = ANY(")
+        .push_bind(ids.iter().map(ToString::to_string).collect::<Vec<_>>())
+        .push(")");
 
     if let Some(start_time) = start_time {
         qb.push(" AND time >= ");
@@ -111,13 +144,29 @@ pub async fn find_by_object_ids(
         qb.push_bind(end_time);
     }
 
+    if let Some(before_id) = page.and_then(|p| p.before_id) {
+        qb.push(" AND id < ").push_bind(before_id);
+    }
     qb.push(" ORDER BY id DESC");
+    if let Some(page) = page {
+        qb.push(" LIMIT ").push_bind(i64::from(page.size.get()) + 1);
+    }
 
     let query = qb.build_query_as();
-    let query_results: Vec<DbHealthHistoryRecord> = query
+    let mut query_results: Vec<DbHealthHistoryRecord> = query
         .fetch_all(conn)
         .await
         .map_err(|e| DatabaseError::query("find_health_history", e))?;
+
+    // The extra row tells us whether to return a continuation without a separate count.
+    let next_before_id = page.and_then(|page| {
+        let size = page.size.get() as usize;
+        if query_results.len() <= size {
+            return None;
+        }
+        query_results.truncate(size);
+        query_results.last().map(|record| record.id)
+    });
 
     let mut histories = std::collections::HashMap::new();
     for result in query_results.into_iter() {
@@ -125,7 +174,10 @@ pub async fn find_by_object_ids(
             histories.entry(result.object_id.clone()).or_default();
         records.push(result.into());
     }
-    Ok(histories)
+    Ok(HistoryPage {
+        histories,
+        next_before_id,
+    })
 }
 
 /// Compile-time SQL template for [`persist`]. The table name is spliced into a

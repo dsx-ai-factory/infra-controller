@@ -760,7 +760,7 @@ func TestManageSite_CheckOTPExpirationAndRenewForAllSites(t *testing.T) {
 	site2 := util.TestBuildSite(t, dbSession, ip, "test-site-2", cdbm.SiteStatusRegistered, nil, ipu)
 	siteIDs := []uuid.UUID{site1.ID, site2.ID}
 
-	almostExpired := time.Now().Add(-23 * time.Hour).Format("2006-01-02 15:04:05 -0700 MST")
+	almostExpired := time.Now().Add(-23 * time.Hour).Format(time.RFC3339)
 
 	tests := []struct {
 		name          string
@@ -886,7 +886,7 @@ func TestManageSite_CheckOTPExpirationAndRenewForAllSites_MoreThanDefaultPageSiz
 		site := util.TestBuildSite(t, dbSession, ip, fmt.Sprintf("test-site-%d", i), cdbm.SiteStatusRegistered, nil, ipu)
 		siteIDs = append(siteIDs, site.ID)
 	}
-	almostExpiredTime := time.Now().Add(24 * time.Hour).Format("2006-01-02 15:04:05 -0700 MST")
+	almostExpiredTime := time.Now().Add(24 * time.Hour).Format(time.RFC3339)
 
 	requestCount := 0
 	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

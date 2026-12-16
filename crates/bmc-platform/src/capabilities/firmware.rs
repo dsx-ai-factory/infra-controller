@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,7 +23,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use nv_redfish::core::{Bmc, DataStream, UploadReader};
 use nv_redfish::schema::software_inventory::SoftwareInventory;
-use nv_redfish::schema::update_service::UpdateServiceSimpleUpdateAction;
+use tokio::fs::File;
+use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
 use crate::{DriverOutcome, OpCx, PlatformError};
 
@@ -41,6 +43,8 @@ pub enum FirmwareComponent {
     PcieSwitch(u32),
     PcieRetimer(u32),
     HgxBmc,
+    /// The OS of a DPU, installed from a BFB image.
+    DpuOs,
     /// The image itself names what it updates.
     Unknown,
 }
@@ -54,6 +58,50 @@ pub struct FirmwareUpload {
     /// on BMCs that let the caller choose.
     pub apply_immediately: bool,
     pub timeout: Duration,
+}
+
+/// A firmware image the BMC fetches from `image_uri` through
+/// `UpdateService.SimpleUpdate`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImageUpdate {
+    pub image_uri: String,
+    /// What the image updates. The standard driver sends only
+    /// [`FirmwareComponent::Unknown`], leaving the target to the image; a
+    /// BlueField also sends [`FirmwareComponent::DpuOs`] over HTTP to its
+    /// `DPU_OS` target. A driver refuses any other component with
+    /// [`PlatformError::Unsupported`] before sending a request.
+    pub component: FirmwareComponent,
+}
+
+/// A firmware artifact on disk and how to upload it. Unlike a
+/// [`FirmwareUpload`], whose stream one upload consumes, it can be kept,
+/// cloned, and opened again for each upload.
+#[derive(Clone, Debug)]
+pub struct FirmwareFile {
+    pub path: PathBuf,
+    pub component: FirmwareComponent,
+    pub apply_immediately: bool,
+    pub timeout: Duration,
+}
+
+impl FirmwareFile {
+    /// Opens the file as an upload of its whole length.
+    pub async fn open(&self) -> std::io::Result<FirmwareUpload> {
+        let file = File::open(&self.path).await?;
+        let length = file.metadata().await?.len();
+        let name = self
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let reader: Pin<Box<dyn UploadReader>> = Box::pin(file.compat());
+        Ok(FirmwareUpload {
+            image: DataStream::new(name, reader).with_content_length(length),
+            component: self.component,
+            apply_immediately: self.apply_immediately,
+            timeout: self.timeout,
+        })
+    }
 }
 
 /// Firmware inventory and update operations.
@@ -84,11 +132,46 @@ pub trait Firmware<B: Bmc>: Send + Sync {
         self.standard().multipart_update(cx, upload).await
     }
 
+    /// Has the BMC fetch and install `update`, returning the Task it started.
+    /// See [`ImageUpdate::component`] for the components a driver accepts.
     async fn simple_update(
         &self,
         cx: &OpCx<'_, B>,
-        request: &UpdateServiceSimpleUpdateAction,
+        update: &ImageUpdate,
     ) -> Result<DriverOutcome, PlatformError> {
-        self.standard().simple_update(cx, request).await
+        self.standard().simple_update(cx, update).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_firmware_file_uploads_under_its_name_and_length() {
+        let mut image = tempfile::Builder::new()
+            .prefix("bmc-image-")
+            .suffix(".fwpkg")
+            .tempfile()
+            .expect("temp file");
+        image.write_all(b"firmware image").expect("write image");
+        let file = FirmwareFile {
+            path: image.path().to_path_buf(),
+            component: FirmwareComponent::Bmc,
+            apply_immediately: true,
+            timeout: Duration::from_secs(5),
+        };
+
+        let upload = file.open().await.expect("opens");
+
+        assert_eq!(
+            Some(upload.image.name.as_str()),
+            image.path().file_name().and_then(|name| name.to_str())
+        );
+        assert_eq!(upload.image.content_length, Some(14));
+        assert_eq!(upload.component, FirmwareComponent::Bmc);
+        assert!(upload.apply_immediately);
     }
 }

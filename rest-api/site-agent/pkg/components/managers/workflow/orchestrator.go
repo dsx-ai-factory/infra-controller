@@ -177,7 +177,7 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	}
 	var err error
 	// Initialize client for publish namespace
-	tLogger := logur.LoggerToKV(zlogadapter.New(zerolog.New(os.Stderr)))
+	tLogger := logur.LoggerToKV(zlogadapter.New(zerolog.New(os.Stderr).With().Timestamp().Logger()))
 
 	host := ManagerAccess.Conf.EB.Temporal.Host
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
@@ -282,6 +282,12 @@ func workflowOrchestrator() (*workflowtypes.WorkerStatus, error) {
 	err = ManagerAccess.API.SpectrumXPartition.RegisterPublisher()
 	if err != nil {
 		ManagerAccess.Data.EB.Log.Error().Err(err).Msg("SpectrumXPartition: failed to register inventory publisher")
+	}
+
+	// Inventory only: DhcpOptionSet CRUD goes through the generic Core gRPC proxy.
+	err = ManagerAccess.API.DhcpOptionSet.RegisterPublisher()
+	if err != nil {
+		ManagerAccess.Data.EB.Log.Error().Err(err).Msg("DhcpOptionSet: failed to register inventory publisher")
 	}
 
 	logRegistrationError("Subnet subscriber", ManagerAccess.API.Subnet.RegisterSubscriber())

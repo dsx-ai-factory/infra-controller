@@ -44,6 +44,14 @@ pub(crate) struct RuntimeConfig {
     pub(crate) sort_by: SortField,
 }
 
+impl RuntimeConfig {
+    /// Deadline for one complete page read, including connection and response body.
+    /// Use the Core client's 300-second default when no override is configured.
+    pub(crate) fn page_read_timeout(&self) -> Duration {
+        self.request_timeout.unwrap_or(Duration::from_secs(300))
+    }
+}
+
 impl RuntimeContext {
     pub(crate) fn assert_cloud_unsafe_op_message(&self) -> Result<&str, CarbideCliError> {
         self.config

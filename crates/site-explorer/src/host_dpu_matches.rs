@@ -15,12 +15,12 @@
  * limitations under the License.
  */
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use carbide_hw_identification::host_bluefield::{DpuProduct, HostBlueFieldRules, InventorySource};
 use itertools::Itertools;
 use model::expected_machine::{ExpectedMachine, HostDpuPolicy};
-use model::site_explorer::{BlueFieldOperatingMode, ExploredEndpoint};
+use model::site_explorer::{BlueFieldOperatingMode, DpuEndpointsBySerial, ExploredEndpoint};
 
 use crate::endpoint_exploration_report_ext::{DeviceIdentifiers, EndpointExplorationReportExt};
 use crate::errors::SiteExplorerError;
@@ -35,6 +35,18 @@ pub(super) struct HostDpuMatches<'a> {
 }
 
 impl<'a> HostDpuMatches<'a> {
+    pub(super) fn index_dpus(
+        dpus: impl IntoIterator<Item = &'a ExploredEndpoint>,
+    ) -> DpuEndpointsBySerial<'a> {
+        dpus.into_iter()
+            .filter_map(|ep| {
+                ep.report
+                    .dpu_pairing_serial_number()
+                    .map(|serial| (serial, Some(ep)))
+            })
+            .collect()
+    }
+
     /// Matches inventory devices and configured DPU serials against explored BMCs.
     ///
     /// Host inventory part numbers take precedence; missing part numbers use
@@ -43,7 +55,7 @@ impl<'a> HostDpuMatches<'a> {
     /// They can replace unmatched inventory serials without adding another slot.
     pub(super) fn new(
         ep: &ExploredEndpoint,
-        dpu_sn_to_endpoint: &HashMap<&str, &'a ExploredEndpoint>,
+        dpu_sn_to_endpoint: &DpuEndpointsBySerial<'a>,
         expected_machine: Option<&'a ExpectedMachine>,
         host_dpu_policy: HostDpuPolicy,
         rules: &HostBlueFieldRules,
@@ -65,13 +77,13 @@ impl<'a> HostDpuMatches<'a> {
             .unique()
             .collect::<Vec<_>>();
 
-        // Count reported devices identified as DPUs by part number or serial.
+        // An ambiguous DPU serial still identifies an occupied inventory slot.
         let reported_total = inventory_devices
             .iter()
             .filter(|device| {
                 device.is_bluefield()
                     || InventorySerial::from_device(device).is_some_and(|serial| {
-                        serial.find_explored_dpu(dpu_sn_to_endpoint).is_some()
+                        dpu_sn_to_endpoint.contains_key(serial.0)
                             || configured_serials
                                 .iter()
                                 .any(|configured| configured.matches_inventory(serial))
@@ -149,9 +161,9 @@ impl<'a> InventorySerial<'a> {
 
     fn find_explored_dpu<'e>(
         self,
-        endpoints: &HashMap<&str, &'e ExploredEndpoint>,
+        endpoints: &DpuEndpointsBySerial<'e>,
     ) -> Option<&'e ExploredEndpoint> {
-        endpoints.get(self.0).copied()
+        endpoints.get(self.0).copied().flatten()
     }
 }
 
@@ -175,9 +187,9 @@ impl<'a> ConfiguredDpuSerial<'a> {
 
     fn find_explored_dpu<'e>(
         self,
-        endpoints: &HashMap<&str, &'e ExploredEndpoint>,
+        endpoints: &DpuEndpointsBySerial<'e>,
     ) -> Option<&'e ExploredEndpoint> {
-        endpoints.get(self.0).copied()
+        endpoints.get(self.0).copied().flatten()
     }
 }
 
@@ -203,7 +215,7 @@ enum DpuMatchSource<'a> {
 impl<'a> MatchedDpu<'a> {
     fn from_inventory(
         device: DeviceIdentifiers<'_>,
-        endpoints: &HashMap<&str, &'a ExploredEndpoint>,
+        endpoints: &DpuEndpointsBySerial<'a>,
         policy: HostDpuPolicy,
         rules: &HostBlueFieldRules,
     ) -> Option<Self> {
@@ -225,7 +237,7 @@ impl<'a> MatchedDpu<'a> {
 
     fn from_configured(
         serial: ConfiguredDpuSerial<'a>,
-        endpoints: &HashMap<&str, &'a ExploredEndpoint>,
+        endpoints: &DpuEndpointsBySerial<'a>,
         policy: HostDpuPolicy,
         rules: &HostBlueFieldRules,
     ) -> Option<Self> {
@@ -320,7 +332,7 @@ mod tests {
         ];
         let endpoints = endpoint_rows
             .iter()
-            .map(|(serial, endpoint)| (serial.as_str(), endpoint))
+            .map(|(serial, endpoint)| (serial.as_str(), Some(endpoint)))
             .collect();
         let expected_machine = ExpectedMachine {
             id: None,
@@ -371,7 +383,7 @@ mod tests {
             ..DpuConfig::default()
         };
         let endpoint = explored_endpoint(dpu.clone().into());
-        let endpoints = HashMap::from([(dpu.serial.as_str(), &endpoint)]);
+        let endpoints = DpuEndpointsBySerial::from([(dpu.serial.as_str(), Some(&endpoint))]);
         let rules = HostBlueFieldRules::default();
 
         check_values(
@@ -415,7 +427,7 @@ mod tests {
         )];
         let endpoints = endpoint_rows
             .iter()
-            .map(|(serial, endpoint)| (serial.as_str(), endpoint))
+            .map(|(serial, endpoint)| (serial.as_str(), Some(endpoint)))
             .collect();
         let matches = {
             let host_report: EndpointExplorationReport = ManagedHostConfig::default()
@@ -490,7 +502,7 @@ mod tests {
         ];
         let endpoints = endpoint_rows
             .iter()
-            .map(|(serial, endpoint)| (serial.as_str(), endpoint))
+            .map(|(serial, endpoint)| (serial.as_str(), Some(endpoint)))
             .collect();
         let expected_machine = ExpectedMachine {
             id: None,
@@ -554,7 +566,7 @@ mod tests {
         )];
         let endpoints = endpoint_rows
             .iter()
-            .map(|(serial, endpoint)| (serial.as_str(), endpoint))
+            .map(|(serial, endpoint)| (serial.as_str(), Some(endpoint)))
             .collect();
         let expected_machine = ExpectedMachine {
             id: None,
@@ -669,7 +681,7 @@ mod tests {
         ];
         let endpoints = endpoint_rows
             .iter()
-            .map(|(serial, endpoint)| (serial.as_str(), endpoint))
+            .map(|(serial, endpoint)| (serial.as_str(), Some(endpoint)))
             .collect();
         check_values(
             [

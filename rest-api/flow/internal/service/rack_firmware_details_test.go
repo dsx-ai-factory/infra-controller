@@ -73,6 +73,7 @@ func TestAssembleRackFirmwareDetails(t *testing.T) {
 	removedTask.WaitingContext = &pb.FirmwareTaskWaitingContext{ActiveConflicts: []*pb.TaskBrief{{
 		Id: protobuf.UUIDTo(uuid.UUID{14: 9}), Kind: pb.TaskKind_TASK_KIND_POWER_CONTROL, Status: pb.TaskStatus_TASK_STATUS_RUNNING,
 	}}}
+	linkedComputeID := uuid.UUID{0: 1, 15: 1}
 	unlinkedTask := proto.Clone(shared).(*pb.FirmwareTaskDetails)
 	unlinkedTask.Targets = protobuf.ComponentsByTypeTo(map[devicetypes.ComponentType][]uuid.UUID{
 		compute.Type: {{15: 4}}, devicetypes.ComponentTypeUMS: {{15: 7}},
@@ -160,7 +161,7 @@ func TestAssembleRackFirmwareDetails(t *testing.T) {
 			name: "unlinked missing and unsupported members",
 			members: []component.Component{
 				{Type: devicetypes.ComponentTypeUMS, Info: deviceinfo.DeviceInfo{ID: uuid.UUID{15: 7}}},
-				{Type: compute.Type, Info: deviceinfo.DeviceInfo{ID: uuid.UUID{15: 6}}, ComponentID: "linked-without-result"},
+				{Type: compute.Type, Info: deviceinfo.DeviceInfo{ID: linkedComputeID}, ComponentID: "linked-without-result"},
 				{Type: compute.Type, Info: deviceinfo.DeviceInfo{ID: uuid.UUID{15: 5}}},
 				{Type: compute.Type, Info: deviceinfo.DeviceInfo{ID: uuid.UUID{15: 4}}},
 			},
@@ -176,7 +177,7 @@ func TestAssembleRackFirmwareDetails(t *testing.T) {
 					pb.FirmwareDetailsReadError_FIRMWARE_DETAILS_READ_ERROR_UNSUPPORTED,
 				} {
 					member := got.components[i]
-					require.Equal(t, uuid.UUID{15: byte(i + 4)}, member.internalComponentID)
+					require.Equal(t, []uuid.UUID{{15: 4}, {15: 5}, linkedComputeID, {15: 7}}[i], member.internalComponentID)
 					require.Equal(t, code, member.actual.GetError())
 					require.Equal(t, code, member.desired.GetError())
 					require.Equal(t, code, member.actions.GetError())

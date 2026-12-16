@@ -255,6 +255,9 @@ func testGeneratedBodyFormRequiredBodyDoesNotOfferNone(t *testing.T) {
 	assert.Equal(t, "guided", prompter.choiceDefaults[0])
 }
 
+// TestGeneratedCommandInfosExposeBodyFormSchema verifies real request schemas
+// retain required fields, array items, and enums so guided forms can construct
+// supported requests.
 func TestGeneratedCommandInfosExposeBodyFormSchema(t *testing.T) {
 	byName := make(map[string]appcli.GeneratedCommandInfo, len(embeddedGeneratedCommandInfos))
 	for _, info := range embeddedGeneratedCommandInfos {
@@ -280,6 +283,76 @@ func TestGeneratedCommandInfosExposeBodyFormSchema(t *testing.T) {
 		"On", "Off", "Cycle", "ForceOff", "ForceCycle", "ACPowerCycle",
 		"on", "off", "cycle", "forceoff", "forcecycle", "acpowercycle",
 	}, state.Enum)
+
+	for _, commandName := range []string{
+		// Creation must guide the requested interface's address family.
+		"dpu-extension-service create",
+		// Updates must guide the complete replacement list using their own schema.
+		"dpu-extension-service update",
+	} {
+		t.Run(commandName, func(t *testing.T) {
+			// Read the interface field from the actual embedded request schema.
+			info := byName[commandName]
+			interfaces := requireGeneratedBodyFormField(t, info, "serviceVpcInterfaces")
+
+			// Preserve object items and their required enum for guided array input.
+			assert.False(t, interfaces.Required)
+			assert.Equal(t, appcli.SchemaType("array"), interfaces.Type)
+			assert.Equal(t, appcli.SchemaType("object"), interfaces.ItemType)
+			family := requireNestedGeneratedBodyFormField(t, interfaces, "addressFamily")
+			assert.True(t, family.Required)
+			assert.Equal(t, appcli.SchemaType("string"), family.Type)
+			assert.Equal(t, []string{"IPv4", "IPv6"}, family.Enum)
+		})
+	}
+}
+
+// TestPromptGeneratedBodyField keeps read-only firmware types out of both write
+// command names without changing shared metadata used by other operations.
+// It also resolves nested service and VPC selections in guided deployment items.
+func TestPromptGeneratedBodyField(t *testing.T) {
+	firmware := generatedCommandInfoByName(t, "host-firmware-config update")
+	otherOperation := firmware
+	otherOperation.Name = "example update"
+	otherOperation.OperationID = "example-update"
+	writableChoices := []string{
+		"BMC", "CEC", "UEFI", "NIC", "CpldMb", "CpldPdb", "HgxBmc",
+		"CombinedBmcUefi", "GPU", "Cx7", "Drive",
+	}
+
+	cases := []struct {
+		name      string
+		info      appcli.GeneratedCommandInfo
+		selection string
+	}{
+		// The concise alias and original generated command share one write policy.
+		{name: "configuration alias", info: firmware, selection: "BMC"},
+		{name: "original configuration command", info: generatedCommandInfoByName(t, "host-firmware-config or-update create"), selection: "BMC"},
+		// A different operation keeps the same shared schema, including read-only values.
+		{name: "other operation", info: otherOperation, selection: "Cx8"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			components := requireGeneratedBodyFormField(t, tc.info, "components")
+			componentType := requireNestedGeneratedBodyFormField(t, components, "type")
+			sharedChoices := append([]string(nil), componentType.Enum...)
+			require.Contains(t, sharedChoices, "Cx8")
+			wantChoices := writableChoices
+			if tc.info.OperationID == otherOperation.OperationID {
+				wantChoices = sharedChoices
+			}
+			prompter := &queuedGeneratedBodyPrompter{choices: []string{tc.selection}}
+
+			value, supplied, err := promptGeneratedBodyField(&Session{}, tc.info, componentType, nil, prompter)
+
+			require.NoError(t, err)
+			assert.True(t, supplied)
+			assert.Equal(t, tc.selection, value)
+			assert.Equal(t, [][]string{wantChoices}, prompter.choiceOptions)
+			assert.Equal(t, sharedChoices, componentType.Enum)
+		})
+	}
+	t.Run("nested deployment service and VPC selectors", testGeneratedBodyFormRealSchemaResolvesNestedServiceAndVPCIDs)
 }
 
 func testGeneratedBodyFormRealSchemaPersistsSiteBeforeVPCSelectors(t *testing.T) {
@@ -387,23 +460,34 @@ func testGeneratedTUICommandGuidedBodyResolvesNamesToIDs(t *testing.T) {
 	assert.Empty(t, session.Scope.VpcID)
 }
 
-func TestGeneratedBodyFormRealSchemaResolvesNestedServiceID(t *testing.T) {
+// testGeneratedBodyFormRealSchemaResolvesNestedServiceAndVPCIDs verifies that
+// guided batch-create resolves service and VPC IDs from the real request schema,
+// preventing serviceVpcIds from silently falling back to raw text.
+func testGeneratedBodyFormRealSchemaResolvesNestedServiceAndVPCIDs(t *testing.T) {
+	t.Helper()
+	// Load the deployment fields from the batch-create schema to exercise nested selectors.
 	info := generatedCommandInfoByName(t, "instance batch-create")
 	deployments := requireGeneratedBodyFormField(t, info, "dpuExtensionServiceDeployments")
 	require.Equal(t, appcli.SchemaType("object"), deployments.ItemType)
 	require.NotEmpty(t, deployments.Properties)
 
+	// Provide one service and one VPC so each resource can be selected without terminal input.
 	cache := NewCache()
 	resolver := NewResolver(cache)
 	resolver.RegisterFetcher("dpu-extension-service", func(context.Context) ([]NamedItem, error) {
 		return []NamedItem{{Name: "telemetry", ID: "service-1"}}, nil
 	})
+	resolver.RegisterFetcher("vpc", func(context.Context) ([]NamedItem, error) {
+		return []NamedItem{{Name: "service-vpc", ID: "service-vpc-1"}}, nil
+	})
+	// Opt in to the service VPC selection and finish after one deployment.
 	prompter := &queuedGeneratedBodyPrompter{
 		choices:  []string{"guided"},
 		confirms: []bool{true, false},
-		texts:    []string{""},
+		texts:    []string{"V1-T1761856992374052"},
 	}
 
+	// Build a deployment through guided input to exercise both registered fetchers.
 	value, set, err := promptGeneratedBodyField(
 		&Session{Cache: cache, Resolver: resolver},
 		info,
@@ -411,10 +495,13 @@ func TestGeneratedBodyFormRealSchemaResolvesNestedServiceID(t *testing.T) {
 		map[string]string{"siteId": "site-1"},
 		prompter,
 	)
+	// Verify both selected resource IDs and the entered version reach the deployment item.
 	require.NoError(t, err)
 	require.True(t, set)
 	assert.Equal(t, []map[string]interface{}{{
 		"dpuExtensionServiceId": "service-1",
+		"serviceVpcIds":         []string{"service-vpc-1"},
+		"version":               "V1-T1761856992374052",
 	}}, value)
 }
 

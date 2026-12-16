@@ -256,6 +256,14 @@ mod tests {
                 true,
                 true,
             ),
+            (
+                HardwareType::SupermicroX13,
+                Some("Supermicro"),
+                Some("Super Server"),
+                "1.17.0",
+                true,
+                true,
+            ),
         ] {
             check_root(
                 host_info(hardware),

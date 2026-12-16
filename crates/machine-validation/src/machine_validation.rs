@@ -478,9 +478,9 @@ fn bounded_plugin_output(output: String) -> String {
 
 impl MachineValidation {
     pub(crate) async fn get_container_auth_config(self) -> Result<(), MachineValidationError> {
-        let file_name = "/root/.docker/config.json".to_string();
+        let file_name = "/root/.docker/config.json";
         match self
-            .get_external_config(file_name.clone(), Some("container_auth".to_string()))
+            .get_external_config(file_name, Some("container_auth".to_string()))
             .await
         {
             Ok(()) => trace!(
@@ -496,7 +496,7 @@ impl MachineValidation {
     }
     pub(crate) async fn get_external_config(
         self,
-        external_config_file: String,
+        external_config_file: &str,
         external_config_name: Option<String>,
     ) -> Result<(), MachineValidationError> {
         tracing::info!(
@@ -507,7 +507,7 @@ impl MachineValidation {
         let name = if let Some(name) = external_config_name {
             name
         } else {
-            let path = Path::new(&external_config_file);
+            let path = Path::new(external_config_file);
             path.file_name().unwrap().to_str().unwrap().to_string()
         };
 
@@ -525,13 +525,13 @@ impl MachineValidation {
             }
         };
         let config = response.into_inner().config.unwrap().config;
-        let mut file = File::create(external_config_file.clone()).map_err(|e| {
-            MachineValidationError::File(external_config_file.clone(), e.to_string())
+        let mut file = File::create(external_config_file).map_err(|e| {
+            MachineValidationError::File(external_config_file.to_owned(), e.to_string())
         })?;
         let s = String::from_utf8(config)
             .map_err(|e| MachineValidationError::Generic(e.to_string()))?;
         file.write_all(s.as_bytes()).map_err(|e| {
-            MachineValidationError::File(external_config_file.clone(), e.to_string())
+            MachineValidationError::File(external_config_file.to_owned(), e.to_string())
         })?;
         Ok(())
     }
@@ -913,8 +913,8 @@ impl MachineValidation {
                         }
                         Err(_) => {
                             error!(%registry, "nerdctl login timed out");
-                            let _ = child.kill().await;
-                            let _ = child.wait().await;
+                            child.kill().await.ok();
+                            child.wait().await.ok();
                         }
                     }
                 }
@@ -1022,13 +1022,8 @@ impl MachineValidation {
                 test.test_id.clone(),
                 instrumentation.clone(),
             ));
-        if test.external_config_file.is_some() {
-            let file_name = test.external_config_file.clone().unwrap_or_default();
-            match self
-                .clone()
-                .get_external_config(file_name.clone(), None)
-                .await
-            {
+        if let Some(file_name) = test.external_config_file.as_deref() {
+            match self.clone().get_external_config(file_name, None).await {
                 Ok(()) => trace!(
                     external_config_file = %file_name,
                     "Fetched external machine validation config",
@@ -1086,9 +1081,9 @@ impl MachineValidation {
                 // Execute command in host
                 command_string = format!("chroot /host /bin/bash -c \"{command_string}\"");
             }
-            let _ = self
-                .pull_container(test.img_name.as_deref().unwrap_or_default())
-                .await;
+            self.pull_container(test.img_name.as_deref().unwrap_or_default())
+                .await
+                .ok();
             let ctr_arg = test.container_arg.as_deref().unwrap_or_default();
             command_string = format!(
                 "ctr run --rm --privileged --no-pivot \
@@ -1104,7 +1099,7 @@ impl MachineValidation {
             "Executing machine validation command",
         );
 
-        let _ = std::fs::remove_file("/tmp/forge_env_variables");
+        std::fs::remove_file("/tmp/forge_env_variables").ok();
         match File::create("/tmp/forge_env_variables") {
             Ok(mut file) => {
                 let mut envs = HashMap::new();
@@ -1142,23 +1137,15 @@ impl MachineValidation {
             Ok(result) => {
                 let mut stdout_str = result.stdout;
                 let mut stderr_str = result.stderr;
-                if test.extra_output_file.is_some() {
-                    let message: String = match tokio::fs::read_to_string(
-                        test.extra_output_file.clone().unwrap_or_default(),
-                    )
-                    .await
-                    {
+                if let Some(path) = test.extra_output_file.as_deref() {
+                    let message: String = match tokio::fs::read_to_string(path).await {
                         Ok(data) => data,
                         Err(_) => "".to_owned(),
                     };
                     stdout_str += message.as_str();
                 }
-                if test.extra_err_file.is_some() {
-                    let message: String = match tokio::fs::read_to_string(
-                        test.extra_err_file.clone().unwrap_or_default(),
-                    )
-                    .await
-                    {
+                if let Some(path) = test.extra_err_file.as_deref() {
+                    let message: String = match tokio::fs::read_to_string(path).await {
                         Ok(data) => data,
                         Err(_) => "".to_owned(),
                     };
@@ -1679,7 +1666,7 @@ mod tests {
     impl Drop for TaskDropNotifier {
         fn drop(&mut self) {
             if let Some(sender) = self.0.take() {
-                let _ = sender.send(());
+                sender.send(()).ok();
             }
         }
     }
@@ -2103,7 +2090,7 @@ mod tests {
         let (stopped_sender, stopped_receiver) = oneshot::channel();
         let task = tokio::spawn(async move {
             let _notifier = TaskDropNotifier(Some(stopped_sender));
-            let _ = started_sender.send(());
+            started_sender.send(()).ok();
             std::future::pending::<()>().await;
         });
 

@@ -23,12 +23,15 @@ use common::api_fixtures::{
 };
 use db::TransactionVending as _;
 use ipnetwork::IpNetwork;
+use model::address_selection_strategy::AddressSelectionStrategy;
 use model::expected_machine::ExpectedMachineData;
 use model::instance::config::network::{
     InstanceNetworkConfig, InstanceNetworkConfigUpdate, InterfaceFunctionId,
 };
 use model::machine::{InstanceState, ManagedHostState, SpdmMeasuringState};
 use model::machine_interface::InterfaceType;
+use model::machine_interface_address::MachineInterfaceAssociation;
+use model::network_segment::NetworkSegmentType;
 use model::test_support::ManagedHostConfig;
 use rpc::forge::forge_server::Forge;
 use tonic::{Code, IntoRequest};
@@ -668,6 +671,7 @@ async fn test_zero_dpu_cloud_init_prefers_instance_when_ip_matches_host_interfac
             cloud_init.discovery_instructions.is_some(),
             "Should get discovery instructions when machine is in PreAssignedMeasuring"
         );
+        assert!(cloud_init.physical_interface_mac_addresses.is_empty());
     }
 
     let stored_mac: Option<String> = sqlx::query_scalar(
@@ -752,6 +756,10 @@ async fn test_zero_dpu_cloud_init_prefers_instance_when_ip_matches_host_interfac
             cloud_init.discovery_instructions.is_none(),
             "tenant cloud-init must not render discovery instructions for the shared zero-DPU IP"
         );
+        assert!(
+            cloud_init.physical_interface_mac_addresses.is_empty(),
+            "a legacy config without the HostInband MAC keeps carbide-pxe's name-based default"
+        );
         assert_eq!(
             cloud_init
                 .metadata
@@ -763,7 +771,7 @@ async fn test_zero_dpu_cloud_init_prefers_instance_when_ip_matches_host_interfac
 }
 
 #[crate::sqlx_test]
-async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPool) {
+async fn test_zero_dpu_tenant_cloud_init_from_secondary_interface(pool: sqlx::PgPool) {
     let env = create_test_env_with_overrides(
         pool,
         TestEnvOverrides {
@@ -793,9 +801,10 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
     let host_interfaces = db::machine_interface::find_by_machine_ids(&env.pool, &[mh.host().id])
         .await
         .unwrap();
-    let host_ip = host_interfaces[&mh.host().id][0].addresses[0];
+    let primary_mac = host_interfaces[&mh.host().id][0].mac_address;
 
     let instance_name = "worker-0";
+    let tenant_user_data = "#cloud-config\n";
     let instance = env
         .api
         .allocate_instance(tonic::Request::new(rpc::InstanceAllocationRequest {
@@ -807,7 +816,10 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
                     tenant_keyset_ids: vec![],
                     hostname: None,
                 }),
-                os: Some(default_os_config()),
+                os: Some(rpc::forge::InstanceOperatingSystemConfig {
+                    user_data: Some(tenant_user_data.to_string()),
+                    ..default_os_config()
+                }),
                 network: Some(rpc::forge::InstanceNetworkConfig {
                     interfaces: vec![],
                     #[allow(deprecated)]
@@ -837,7 +849,58 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
         .into_inner();
     let instance_id = instance.id.expect("allocated instance should have an ID");
 
-    // Advance to Assigned/Ready so the Instance path is taken
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    let admin_segments = db::network_segment::for_segment_type_all(
+        &mut txn,
+        &[FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY.ip()],
+        NetworkSegmentType::Admin,
+    )
+    .await
+    .unwrap();
+    let secondary_nic = db::machine_interface::create(
+        txn.as_mut(),
+        &admin_segments,
+        &"9a:9b:9c:9d:9e:b2".parse().unwrap(),
+        false,
+        AddressSelectionStrategy::NextAvailableIp,
+        None,
+    )
+    .await
+    .unwrap();
+    db::machine_interface::associate_interface_with_machine(
+        &secondary_nic.id,
+        MachineInterfaceAssociation::Machine(mh.id.into()),
+        &mut txn,
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    let secondary_ip = secondary_nic.addresses[0];
+    assert!(
+        db::instance_address::find_all_by_address(&env.pool, secondary_ip)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the secondary NIC's DHCP address must have no instance-address match"
+    );
+
+    let fetch_cloud_init = async || {
+        env.api
+            .get_cloud_init_instructions(
+                rpc::forge::CloudInitInstructionsRequest {
+                    ip: secondary_ip.to_string(),
+                }
+                .into_request(),
+            )
+            .await
+            .expect("get_cloud_init_instructions returned an error")
+            .into_inner()
+    };
+
+    let before_ready = fetch_cloud_init().await;
+    assert!(before_ready.custom_cloud_init.is_none());
+    assert!(before_ready.discovery_instructions.is_some());
+
     env.run_machine_state_controller_iteration_until_state_matches(
         &mh.host().id,
         10,
@@ -847,17 +910,17 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
     )
     .await;
 
-    let cloud_init = env
-        .api
-        .get_cloud_init_instructions(tonic::Request::new(
-            rpc::forge::CloudInitInstructionsRequest {
-                ip: host_ip.to_string(),
-            },
-        ))
-        .await
-        .expect("get_cloud_init_instructions returned an error")
-        .into_inner();
-
+    let cloud_init = fetch_cloud_init().await;
+    assert_eq!(
+        cloud_init.custom_cloud_init.as_deref(),
+        Some(tenant_user_data)
+    );
+    assert!(cloud_init.discovery_instructions.is_none());
+    assert_eq!(
+        cloud_init.physical_interface_mac_addresses,
+        [primary_mac.to_string()],
+        "the default network-config should DHCP the instance's HostInband NIC"
+    );
     let meta = cloud_init
         .metadata
         .expect("tenant cloud-init should include metadata");
@@ -867,6 +930,29 @@ async fn test_cloud_init_local_hostname_set_from_instance_name(pool: sqlx::PgPoo
         Some(instance_name),
         "local_hostname must match the instance name so cloud-init sets the OS hostname"
     );
+
+    // Release marks the instance deleted before the controller advances the host.
+    env.api
+        .release_instance(tonic::Request::new(rpc::InstanceReleaseRequest {
+            id: Some(instance_id),
+            issue: None,
+            is_repair_tenant: None,
+            delete_attribution: None,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(
+        db::machine::lookup_managed_host_state(&env.pool, mh.id.into())
+            .await
+            .unwrap(),
+        Some(ManagedHostState::Assigned {
+            instance_state: InstanceState::Ready,
+        })
+    );
+    let releasing = fetch_cloud_init().await;
+    assert!(releasing.custom_cloud_init.is_none());
+    assert!(releasing.discovery_instructions.is_some());
+    assert_eq!(releasing.metadata.unwrap().instance_id, mh.id.to_string());
 }
 
 #[crate::sqlx_test]

@@ -519,6 +519,7 @@ fn comparison_interface(id: &str, vlan_id: u32, vni: u32) -> rpc::FlatInterfaceC
         prefix: Some("10.0.0.0/24".to_string()),
         fqdn: format!("{id}.example.test"),
         booturl: Some("http://boot.example.test/ipxe".to_string()),
+        tenant_dhcp_options: None,
         vpc_vni: vni + 1_000,
         svi_ip: Some("10.0.0.1".to_string()),
         tenant_vrf_loopback_ip: Some("10.0.0.3".to_string()),
@@ -1733,6 +1734,43 @@ fn service_vpc_observation_replaces_same_slot_membership_after_obsolete_skip() {
             "40000000-0000-0000-0000-000000000003",
         ]
     );
+}
+
+/// `FmdsInstanceConfigVersion` acknowledges an instance config only after FMDS accepted its push.
+/// A failed push keeps the version FMDS last accepted, or `ConfigVersion::invalid()` when FMDS
+/// has accepted nothing. With an instance present it is never `None`, which Core reports as
+/// synced.
+#[test]
+fn fmds_instance_config_version_acknowledges_only_accepted_pushes() {
+    let first: config_version::ConfigVersion = "V1-T1748645613333260".parse().unwrap();
+    let updated: config_version::ConfigVersion = "V2-T1748645613333270".parse().unwrap();
+    let next: config_version::ConfigVersion = "V1-T1748645613333280".parse().unwrap();
+    let unaccepted = Some(config_version::ConfigVersion::invalid());
+    let failed = || Err(eyre::eyre!("injected FMDS push failure"));
+    let mut version = FmdsInstanceConfigVersion::default();
+
+    // Without an instance there is nothing for Core to compare, so a failed push before FMDS
+    // accepted anything acknowledges nothing.
+    assert_eq!(version.record_push(None, &failed()), None);
+
+    // An instance whose first push fails is acknowledged as the version that matches no
+    // instance config. The retry FMDS accepts acknowledges the real version.
+    assert_eq!(version.record_push(Some(first), &failed()), unaccepted);
+    assert_eq!(version.record_push(Some(first), &Ok(())), Some(first));
+
+    // A failed push of an updated instance config keeps acknowledging the first version until
+    // FMDS accepts the retry.
+    assert_eq!(version.record_push(Some(updated), &failed()), Some(first));
+    assert_eq!(version.record_push(Some(updated), &Ok(())), Some(updated));
+
+    // Once the instance is gone, a failed push keeps the last accepted version and an accepted
+    // push clears it.
+    assert_eq!(version.record_push(None, &failed()), Some(updated));
+    assert_eq!(version.record_push(None, &Ok(())), None);
+
+    // The next instance starts from nothing accepted, so its failed push must not look synced.
+    assert_eq!(version.record_push(Some(next), &failed()), unaccepted);
+    assert_eq!(version.record_push(Some(next), &Ok(())), Some(next));
 }
 
 /// FNN L2 rendering derives the SVI's IPv6 VRR address from the authoritative

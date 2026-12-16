@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/extra/bundebug"
 	temporalEnums "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	tclient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	"go.temporal.io/sdk/temporal"
@@ -43,6 +44,51 @@ import (
 	flowv1 "github.com/NVIDIA/infra-controller/rest-api/proto/flow/gen/v1"
 	swe "github.com/NVIDIA/infra-controller/rest-api/site-workflow/pkg/error"
 )
+
+// TestTerminateWorkflowOnTimeOutError checks that explicit run IDs never fall
+// back to a later execution, while omission targets the current execution.
+func TestTerminateWorkflowOnTimeOutError(t *testing.T) {
+	originalError := context.DeadlineExceeded
+	for _, tc := range []struct {
+		name           string
+		runIDs         []string
+		wantRunID      *string
+		terminationErr error
+		wantMessage    string
+	}{
+		// A live original execution is the only permitted termination target.
+		{name: "terminate original run", runIDs: []string{"original-run"}, wantRunID: cutil.GetPtr("original-run"), wantMessage: "timeout occurred executing workflow on Site: context deadline exceeded"},
+		// Server expiry can close the original run before a retry starts a replacement.
+		{name: "original run already closed", runIDs: []string{"original-run"}, wantRunID: cutil.GetPtr("original-run"), terminationErr: fmt.Errorf("termination: %w", serviceerror.NewNotFound("run closed")), wantMessage: "timeout occurred executing workflow on Site: context deadline exceeded"},
+		// A missing namespace also uses gRPC NotFound but is a cleanup failure.
+		{name: "termination service failure", runIDs: []string{"original-run"}, wantRunID: cutil.GetPtr("original-run"), terminationErr: serviceerror.NewNamespaceNotFound("missing-namespace"), wantMessage: "Cloud and Site data may be de-synced: Namespace missing-namespace is not found."},
+		// An explicitly empty ID must not select Temporal's current execution.
+		{name: "empty run ID rejected without termination", runIDs: []string{""}, wantMessage: "missing workflow run ID"},
+		// Without a run ID, cleanup cannot identify which execution closed.
+		{name: "omitted run ID targets current execution", wantRunID: cutil.GetPtr(""), terminationErr: serviceerror.NewNotFound("run closed"), wantMessage: "Cloud and Site data may be de-synced: run closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &tmocks.Client{}
+			client.Test(t)
+			if tc.wantRunID != nil {
+				client.On("TerminateWorkflow", mock.MatchedBy(func(ctx context.Context) bool {
+					deadline, bounded := ctx.Deadline()
+					remaining := time.Until(deadline)
+					return bounded && ctx.Err() == nil && remaining > 0 && remaining <= cutil.WorkflowContextNewAfterTimeout
+				}), "same-workflow-id", *tc.wantRunID, "timeout occurred executing DeleteVpcPrefix workflow for VPCPrefix").Return(tc.terminationErr).Once()
+			}
+
+			result := TerminateWorkflowOnTimeOutError(zerolog.Nop(), client, "same-workflow-id", originalError, "VPCPrefix", "DeleteVpcPrefix", tc.runIDs...)
+
+			require.Equal(t, http.StatusInternalServerError, result.Code)
+			require.Contains(t, result.Message, tc.wantMessage)
+			client.AssertExpectations(t)
+			if tc.wantRunID == nil {
+				client.AssertNotCalled(t, "TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			}
+		})
+	}
+}
 
 func testCommonInitDB(t *testing.T) *cdb.Session {
 	dbSession := cdbu.GetTestDBSession(t, false)

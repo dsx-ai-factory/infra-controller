@@ -102,17 +102,10 @@ ingestion starts, do not replace or remove the local value: changing only the
 read source does not update BMC hardware or credential-convergence records.
 Instead, use
 [`credential rotate --type=bmc`](../manuals/nico-admin-cli/commands/credential/credential-rotate.md)
-to stage version 1 or later in the persistent backend and converge devices.
-Do not stage this rotation on DPF sites. New DPUDevices use per-DPU credential
-Secrets, while existing DPUDevices can retain a reference to the shared Secret.
-Devices that still use the shared Secret can lose BMC access if that Secret
-changes before their passwords converge. Refer to
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147) for the status of
-DPF credential rotation support. NICo creates the shared Secret only when it is
-absent and does not change an existing one. During a rolling update, a Core
-replica older than NICo 2.5
-([#9649](https://github.com/dsx-ai-factory/infra-controller/pull/9649)) can
-still overwrite the Secret with a newly staged target password.
+to stage version 1 or later in the persistent backend and converge devices. On
+DPF sites, meet the
+[shared credential rotation prerequisites](../manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target.
 
 ## Environment Source
 
@@ -198,12 +191,12 @@ current or the target cannot be resolved. `local_first` and `backend` mode may
 start while their credential is absent. Registration that uses the shared
 password waits until NICo publishes the shared Secret. Once created, the
 shared Secret retains its original value. If the local v0 entry is lost,
-restore the original value.
-On DPF sites, do not rotate while DPF manages any DPU; see
-[#6147](https://github.com/NVIDIA/infra-controller/issues/6147). Use a Secret,
-not a ConfigMap, for credential material. Once rotation advances the target to
-version 1 or later, NICo reads that versioned credential from a persistent
-backend because the local-file schema has no versioned BMC root key.
+restore the original value. Meet the
+[shared credential rotation prerequisites](../manuals/dpf.md#rotate-a-dpu-that-uses-the-shared-secret)
+before staging a new target. Use a Kubernetes Secret for credential material.
+Once rotation advances the target to version 1 or later, NICo reads that
+versioned credential from a persistent backend because the local-file schema
+has no versioned BMC root key.
 
 ### Legacy Variables
 

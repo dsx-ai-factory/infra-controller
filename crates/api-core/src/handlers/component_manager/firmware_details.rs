@@ -60,8 +60,9 @@ pub(super) fn host_expectations(
     })
 }
 
-/// Only selected target metadata crosses this boundary, never apply payloads,
-/// artifact URLs, scout task JSON, or diagnostics stored alongside the work.
+/// Selected saved target metadata, without apply payloads, scout task JSON, or
+/// diagnostics. Recorded object IDs can still contain artifact locations; the
+/// response conversion omits those IDs before returning actions to callers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum FirmwareWork {
     Host {

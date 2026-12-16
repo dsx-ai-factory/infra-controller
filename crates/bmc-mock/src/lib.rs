@@ -31,8 +31,10 @@
 //!
 //! `machine_info` selects profiles and supplies machine identity and caller-provided settings.
 //! `hw` owns the platform's inventory, resource IDs, initial values, and choice of supported
-//! protocol behavior. `redfish` owns resource schemas, builders, HTTP handling, and the state
-//! transitions of the configured features. `mock_machine_router` assembles configs, state,
+//! protocol behavior. `redfish` owns resource schemas, builders, and HTTP handling.
+//! `state` owns configured device state and transitions such as BlueField mode changes
+//! and iDRAC job completion on power-on.
+//! `mock_machine_router` assembles configs, state,
 //! callbacks, and routes before serving requests. See `hw/mod.rs` and `redfish/mod.rs` for
 //! the corresponding extension templates.
 //!
@@ -90,11 +92,16 @@ mod power_state;
 mod rack_info;
 mod redfish;
 mod sse;
+mod state;
 mod tar_router;
 pub mod test_support;
 pub mod tls;
 
 pub use bmc_state::{BmcEvent, BmcState};
+pub use state::virtual_media::{
+    DeviceConfig as VirtualMediaDeviceConfig, VirtualMediaContents, VirtualMediaDrive,
+    VirtualMediaGuard, VirtualMediaUpdate,
+};
 /// Builds the authority-based router from shared device routes.
 /// Registry wrappers can retain ownership metadata while exposing these routes.
 pub fn combined_router(
@@ -124,20 +131,16 @@ pub use nvue::{
 };
 pub use power_state::validate_power_reset;
 pub use rack_info::RackInfo;
-/// BMC account state and the credential snapshot type used to persist and
-/// restore rotated passwords across a mock rebuild.
-pub use redfish::account_service::AccountServiceState;
 pub use redfish::event_service::{
     EventServiceConfig, EventServiceError, EventServiceLimits, EventServiceState, EventServiceStats,
 };
-pub use redfish::update_service::{
-    BmcTaskState, DpuOsImage, DpuOsStatus, DpuOsStatusSource, UnknownBmcTaskState,
-};
-pub use redfish::virtual_media::{
-    DeviceConfig as VirtualMediaDeviceConfig, VirtualMediaContents, VirtualMediaDrive,
-    VirtualMediaGuard, VirtualMediaUpdate,
-};
 pub use sse::StreamStep;
+/// BMC account state and the credential snapshot type used to persist and
+/// restore rotated passwords across a mock rebuild.
+pub use state::accounts::AccountServiceState;
+pub use state::bluefield::bfb::{DpuOsImage, DpuOsStatus};
+pub use state::update::tasks::{BmcTaskState, UnknownBmcTaskState};
+pub use state::update::{DpuOsStatusSource, UpdateServiceState};
 
 pub const DUMMY_FACTORY_USERNAME: &str = "root";
 pub const DUMMY_FACTORY_PASSWORD: &str = "factory_password";
@@ -198,6 +201,11 @@ pub enum HardwareType {
     /// the `is_gb300()` gate keeps such a box classified as generic `Supermicro`.
     #[serde(rename = "generic_supermicro")]
     GenericSupermicro,
+    /// A Supermicro rack server whose system, manager and chassis are all "1", like a
+    /// real Supermicro BMC's: its manager carries the Supermicro OEM block and its
+    /// rack-mount chassis reports the system's serial.
+    #[serde(rename = "supermicro_x13")]
+    SupermicroX13,
 }
 
 impl fmt::Display for HardwareType {
@@ -218,6 +226,7 @@ impl fmt::Display for HardwareType {
             Self::GenericAmi => "Generic AMI Server".fmt(f),
             Self::HpeProliantDl380aGen11 => "HPE ProLiant DL380a Gen11".fmt(f),
             Self::GenericSupermicro => "Generic Supermicro Server".fmt(f),
+            Self::SupermicroX13 => "Supermicro X13".fmt(f),
         }
     }
 }
@@ -253,6 +262,7 @@ impl HardwareType {
             Self::GenericAmi => None,
             Self::HpeProliantDl380aGen11 => None,
             Self::GenericSupermicro => None,
+            Self::SupermicroX13 => None,
         }
     }
 
@@ -275,7 +285,8 @@ impl HardwareType {
             | Self::NvidiaSwitchN5700Ld
             | Self::NvidiaDgxH100
             | Self::GenericAmi
-            | Self::GenericSupermicro => true,
+            | Self::GenericSupermicro
+            | Self::SupermicroX13 => true,
         }
     }
 }

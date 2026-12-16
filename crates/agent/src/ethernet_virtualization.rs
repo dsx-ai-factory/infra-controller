@@ -175,34 +175,39 @@ fn dhcpv6_server_preference(
         .wrap_err("DHCPv6 server preference must be between 0 and 255")
 }
 
-/// Resolve site-configured DHCPv4 NTP and DNS-discovered DHCPv6 NTP options.
+/// Resolve DHCP NTP options, letting each valid site-configured family replace its service-discovered fallback.
 fn build_dhcp_ntp_servers(
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
 ) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
     // Start with the NTP servers from the service addresses, which is read from carbide-ntp.forge.
-    let (mut ntpservers_v4, ntpservers_v6) = split_addresses_by_family(&service_addrs.ntpservers);
+    let (mut ntpservers_v4, mut ntpservers_v6) =
+        split_addresses_by_family(&service_addrs.ntpservers);
 
-    // The site configuration contract is IPv4-only, so it replaces option 42
-    // without suppressing the DNS-derived DHCPv6 option 56 fallback.
+    // Site-configured addresses replace service-discovered addresses only for the same family.
     if !nc.ntp_servers.is_empty() {
-        let site_v4 = nc
+        let site_addrs: Vec<IpAddr> = nc
             .ntp_servers
             .iter()
-            .filter_map(|server| match Ipv4Addr::from_str(server) {
+            .filter_map(|server| match server.parse::<IpAddr>() {
                 Ok(address) => Some(address),
                 Err(error) => {
                     tracing::debug!(
                         ntp_server = %server,
                         error = %error,
-                        "Invalid IPv4 NTP server from ManagedHostNetworkConfigResponse, ignoring"
+                        "Invalid NTP server from ManagedHostNetworkConfigResponse, ignoring"
                     );
                     None
                 }
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let (site_v4, site_v6) = split_addresses_by_family(&site_addrs);
+
         if !site_v4.is_empty() {
             ntpservers_v4 = site_v4;
+        }
+        if !site_v6.is_empty() {
+            ntpservers_v6 = site_v6;
         }
     }
 
@@ -555,34 +560,28 @@ pub(super) fn tenant_vrf_loopback_ip(interface: &FlatInterfaceConfig) -> Option<
         .or(interface.tenant_vrf_loopback_ip.as_deref())
 }
 
-/// Update the NVUE network config, returning whether NVUE applied a change.
-/// With `StartupFile` and `skip_post`, only save the desired file and return
-/// whether that file was replaced. Startup-file YAML must fit within 10 MiB after
-/// supplemental merging unless an admin update replaces an existing file above 1 MiB.
-/// Errors from saving or applying the desired configuration are returned to the caller.
-/// `fmds_ipv6_gateway` is resolved from the local agent configuration, not
-/// the Core response, so both startup-file and REST updates use the same peer.
-// The fetcher projects `addresses` into these compatibility fields before rendering.
+struct NvuePlatform<F> {
+    hostname: F,
+    hbn_version: String,
+    device_names: HBNDeviceNames,
+    is_dpu_os: bool,
+}
+
 #[allow(deprecated)]
-pub(super) async fn update_nvue(
+fn render_nvue(
     vpc_virtualization_type: VpcVirtualizationType,
-    update_flavor: NvueUpdateFlavor<'_>,
     nc: &rpc::ManagedHostNetworkConfigResponse,
     service_addrs: &ServiceAddresses,
-    hbn_device_names: HBNDeviceNames,
+    platform: NvuePlatform<impl FnOnce() -> eyre::Result<Hostname>>,
     supplemental_config: Option<&str>,
     fmds_ipv6_gateway: Option<ipnetwork::Ipv6Network>,
-) -> eyre::Result<bool> {
-    let hbn_version = match update_flavor {
-        NvueUpdateFlavor::StartupFile { .. } => hbn::read_version().await?,
-        NvueUpdateFlavor::RestApi { ref nvue_context } => nvue_context
-            .nvue_client
-            .system_build_info()
-            .await
-            .map_err(|e| eyre::eyre!("couldn't get HBN version from NVUE: {e}"))
-            .and_then(|build_value| hbn::parse_nvue_build_as_hbn_version(&build_value))?,
-    };
-
+) -> eyre::Result<String> {
+    let NvuePlatform {
+        hostname,
+        hbn_version,
+        device_names: hbn_device_names,
+        is_dpu_os,
+    } = platform;
     let managed_host_config = nc
         .managed_host_config
         .as_ref()
@@ -834,8 +833,7 @@ pub(super) async fn update_nvue(
             .collect::<Result<Vec<NetworkSecurityGroupRule>, eyre::Error>>()?
     };
 
-    let hostname = hostname().wrap_err("gethostname error")?;
-    let is_dpu_os = matches!(update_flavor, NvueUpdateFlavor::StartupFile { .. });
+    let hostname = hostname()?;
     let dhcp_servers = nc
         .dhcp_servers
         .iter()
@@ -938,6 +936,51 @@ pub(super) async fn update_nvue(
         _ => next_contents,
     };
 
+    Ok(next_contents)
+}
+
+/// Update the NVUE network config, returning whether NVUE applied a change.
+/// With `StartupFile` and `skip_post`, only save the desired file and return
+/// whether that file was replaced. Startup-file YAML must fit within 10 MiB after
+/// supplemental merging unless an admin update replaces an existing file above 1 MiB.
+/// Errors from saving or applying the desired configuration are returned to the caller.
+/// `fmds_ipv6_gateway` is resolved from the local agent configuration, not
+/// the Core response, so both startup-file and REST updates use the same peer.
+// The fetcher projects `addresses` into these compatibility fields before rendering.
+#[allow(deprecated)]
+pub(super) async fn update_nvue(
+    vpc_virtualization_type: VpcVirtualizationType,
+    update_flavor: NvueUpdateFlavor<'_>,
+    nc: &rpc::ManagedHostNetworkConfigResponse,
+    service_addrs: &ServiceAddresses,
+    hbn_device_names: HBNDeviceNames,
+    supplemental_config: Option<&str>,
+    fmds_ipv6_gateway: Option<ipnetwork::Ipv6Network>,
+) -> eyre::Result<bool> {
+    let hbn_version = match update_flavor {
+        NvueUpdateFlavor::StartupFile { .. } => hbn::read_version().await?,
+        NvueUpdateFlavor::RestApi { ref nvue_context } => nvue_context
+            .nvue_client
+            .system_build_info()
+            .await
+            .map_err(|e| eyre::eyre!("couldn't get HBN version from NVUE: {e}"))
+            .and_then(|build_value| hbn::parse_nvue_build_as_hbn_version(&build_value))?,
+    };
+
+    let next_contents = render_nvue(
+        vpc_virtualization_type,
+        nc,
+        service_addrs,
+        NvuePlatform {
+            hostname: || hostname().wrap_err("gethostname error"),
+            hbn_version,
+            device_names: hbn_device_names,
+            is_dpu_os: matches!(update_flavor, NvueUpdateFlavor::StartupFile { .. }),
+        },
+        supplemental_config,
+        fmds_ipv6_gateway,
+    )?;
+
     match update_flavor {
         NvueUpdateFlavor::StartupFile {
             hbn_root,
@@ -969,9 +1012,12 @@ pub(super) async fn update_nvue(
             // Write the extra ACL config
             let path_acl = FPath(hbn_root.join(nvue::PATH_ACL));
             path_acl.cleanup();
-            let mut rules = NVUED_BLOCK_RULE.to_string();
-            rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
-            match write(rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false) {
+            let acl_write = {
+                let mut rules = NVUED_BLOCK_RULE.to_string();
+                rules.push_str(acl_rules::ARP_SUPPRESSION_RULE);
+                write(&rules, &path_acl, "NVUE ACL", MAX_DHCP_ACL_SIZE, false)
+            };
+            match acl_write {
                 Ok(true) => {
                     if !skip_post {
                         let cmd = acl_rules::RELOAD_CMD;
@@ -1007,8 +1053,9 @@ pub(super) async fn update_nvue(
             // Write the config we're going to apply
             let path = FPath(startup_path);
             path.cleanup();
-            let file_changed = write(next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
+            let file_changed = write(&next_contents, &path, "NVUE", MAX_EXPECTED_SIZE, force)
                 .wrap_err_with(|| format!("NVUE config at {path}"))?;
+            drop(next_contents);
 
             if !skip_post {
                 // The agent can restart after saving the file but before
@@ -1244,11 +1291,12 @@ fn build_dhcp_server_config(
             network_config.tenant_interfaces.as_slice()
         };
         // Explicit interface boot URLs do not use the discovered PXE address;
-        // an explicitly empty URL disables boot URL generation.
+        // an explicitly empty URL disables boot URL generation, and an interface with tenant
+        // DHCP options never generates one.
         // Keep requiring one if any interface still needs a generated URL.
         if interfaces
             .iter()
-            .any(|interface| interface.booturl.is_none())
+            .any(|interface| interface.booturl.is_none() && interface.tenant_dhcp_options.is_none())
         {
             eyre::bail!(
                 "PXE/UEFI HTTP boot server has no address usable by this DPU; resolved addresses: {:?}",
@@ -1812,6 +1860,59 @@ pub(super) async fn interfaces(
     factory_mac_address: MacAddress,
     nvue_client: Option<&NvueClient>,
 ) -> eyre::Result<Vec<rpc::InstanceInterfaceStatusObservation>> {
+    // Only load virtual interface details when reporting a tenant VF.
+    let fdb = if !network_config.use_admin_network
+        && network_config
+            .tenant_interfaces
+            .iter()
+            .any(|iface| iface.function_type == rpc::InterfaceFunctionType::Virtual as i32)
+    {
+        match nvue_client {
+            Some(nvue_client) => {
+                let mac_table = nvue_client.bridge_mac_table("br_default").await?;
+                vlan_fdb_map_from_nvue_mac_table(mac_table)
+            }
+            None => {
+                let fdb_json = hbn::run_in_container(
+                    &hbn::get_hbn_container_id().await?,
+                    &["bridge", "-j", "fdb", "show"],
+                    true,
+                )
+                .await?;
+                parse_fdb(&fdb_json)?
+            }
+        }
+    } else {
+        HashMap::new()
+    };
+    let fdb = &fdb;
+    build_interface_observations(network_config, factory_mac_address, |vlan_id| async move {
+        match fdb.get(&vlan_id) {
+            Some(vlan_fdb) => match tenant_vf_mac(vlan_fdb).await {
+                Ok(mac) => Some(mac.to_string()),
+                Err(err) => {
+                    tracing::error!(error = %err, vlan_id, "Error fetching tenant VF MAC");
+                    None
+                }
+            },
+            None => {
+                tracing::error!(vlan_id, "Missing fdb bridge info for vlan");
+                None
+            }
+        }
+    })
+    .await
+}
+
+#[allow(deprecated)]
+async fn build_interface_observations<F>(
+    network_config: &rpc::ManagedHostNetworkConfigResponse,
+    factory_mac_address: MacAddress,
+    virtual_mac: impl Fn(u32) -> F,
+) -> eyre::Result<Vec<rpc::InstanceInterfaceStatusObservation>>
+where
+    F: Future<Output = Option<String>> + Send,
+{
     let mut interfaces = vec![];
     if network_config.use_admin_network {
         let Some(iface) = network_config.admin_interface.as_ref() else {
@@ -1839,55 +1940,11 @@ pub(super) async fn interfaces(
             internal_uuid: iface.internal_uuid.clone(),
         });
     } else {
-        // Only load virtual interface details if there are any
-        let fdb = if network_config
-            .tenant_interfaces
-            .iter()
-            .any(|iface| iface.function_type == rpc::InterfaceFunctionType::Virtual as i32)
-        {
-            match nvue_client {
-                Some(nvue_client) => {
-                    let mac_table = nvue_client.bridge_mac_table("br_default").await?;
-                    vlan_fdb_map_from_nvue_mac_table(mac_table)
-                }
-                None => {
-                    let fdb_json = hbn::run_in_container(
-                        &hbn::get_hbn_container_id().await?,
-                        &["bridge", "-j", "fdb", "show"],
-                        true,
-                    )
-                    .await?;
-                    parse_fdb(&fdb_json)?
-                }
-            }
-        } else {
-            HashMap::new()
-        };
-
         for iface in network_config.tenant_interfaces.iter() {
             let mac = if iface.function_type == rpc::InterfaceFunctionType::Physical as i32 {
                 Some(factory_mac_address.to_string())
             } else {
-                match fdb.get(&iface.vlan_id) {
-                    Some(vlan_fdb) => match tenant_vf_mac(vlan_fdb).await {
-                        Ok(mac) => Some(mac.to_string()),
-                        Err(err) => {
-                            tracing::error!(
-                                error = %err,
-                                vlan_id = iface.vlan_id,
-                                "Error fetching tenant VF MAC"
-                            );
-                            None
-                        }
-                    },
-                    None => {
-                        tracing::error!(
-                            vlan_id = iface.vlan_id,
-                            "Missing fdb bridge info for vlan"
-                        );
-                        None
-                    }
-                }
+                virtual_mac(iface.vlan_id).await
             };
 
             let network_security_group =
@@ -1949,7 +2006,7 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     let mut post_actions = vec![];
     let dhcp_relay_path = FPath(hbn_root.join(dhcp::RELAY_PATH));
     match write(
-        dhcp::blank(),
+        &dhcp::blank(),
         &dhcp_relay_path,
         "DHCP relay",
         MAX_DHCP_ACL_SIZE,
@@ -1963,7 +2020,7 @@ pub(super) async fn reset(hbn_root: &Path, skip_post: bool) {
     }
     let dhcp_server_path = FPath(hbn_root.join(dhcp::SERVER_PATH));
     match write(
-        dhcp::blank(),
+        &dhcp::blank(),
         &dhcp_server_path,
         "DHCP server",
         MAX_DHCP_ACL_SIZE,
@@ -2188,7 +2245,7 @@ impl DhcpFileUpdate {
         match contents {
             Some(contents) => {
                 write(
-                    contents.to_owned(),
+                    contents,
                     &self.path,
                     "DHCP configuration",
                     MAX_DHCP_ACL_SIZE,
@@ -2211,7 +2268,7 @@ impl DhcpFileUpdate {
 // Returns true if the file has changes, false otherwise.
 fn write(
     // What to write into the file
-    next_contents: String,
+    next_contents: &str,
     // The file to write to
     path: &FPath,
     // Human readable description of the file, for error messages
@@ -2221,7 +2278,7 @@ fn write(
     force: bool,
 ) -> eyre::Result<bool> {
     let path_tmp = path.temp();
-    fs::write(&path_tmp, next_contents.clone())
+    fs::write(&path_tmp, next_contents)
         .wrap_err_with(|| format!("fs::write {}", path_tmp.display()))?;
 
     if !force {
@@ -2284,7 +2341,8 @@ impl From<nvue_client::types::MacTableEntry> for Fdb {
         Self {
             mac,
             ifname: interface,
-            state: entry_type,
+            // A missing `entry-type` is a dynamic (locally learned) entry.
+            state: entry_type.unwrap_or_default(),
             vlan,
         }
     }
@@ -2762,7 +2820,7 @@ mod tests {
         let server = tokio::spawn(async move {
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
-                    let _ = shutdown_received.await;
+                    shutdown_received.await.ok();
                 })
                 .await
                 .expect("NVUE server should stop cleanly");
@@ -3846,7 +3904,7 @@ mod tests {
         )
         .await;
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         assert!(submitted?, "secondary admin DPU must submit service DHCP");
 
         // Decode the request to distinguish omitted `host_config` from a present empty host
@@ -4066,7 +4124,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
 
         server.abort();
-        let _ = server.await;
+        server.await.ok();
         Ok(())
     }
 
@@ -4171,8 +4229,8 @@ mod tests {
 
     #[test]
     fn explicit_boot_urls_do_not_require_a_default_ipv6_provisioning_address() -> eyre::Result<()> {
-        for (scenario, use_admin_network, tenant_boot_urls, expected_success) in [
-            ("admin override", true, vec![], true),
+        for (scenario, use_admin_network, tenant_boot_urls, tenant_options, expected_success) in [
+            ("admin override", true, vec![], false, true),
             (
                 "every tenant interface has an override",
                 false,
@@ -4180,6 +4238,7 @@ mod tests {
                     Some("http://[2001:db8::80]/boot.efi"),
                     Some("http://[2001:db8::81]/boot.efi"),
                 ],
+                false,
                 true,
             ),
             (
@@ -4187,17 +4246,27 @@ mod tests {
                 false,
                 vec![Some("http://[2001:db8::80]/boot.efi"), None],
                 false,
+                false,
             ),
             (
                 "empty override disables boot URL generation",
                 false,
                 vec![Some("")],
+                false,
                 true,
             ),
             (
                 "no interfaces need a generated boot URL",
                 false,
                 vec![],
+                false,
+                true,
+            ),
+            (
+                "tenant DHCP options without an IPv6 boot URL never generate one",
+                false,
+                vec![None],
+                true,
                 true,
             ),
         ] {
@@ -4219,6 +4288,13 @@ mod tests {
                 .into_iter()
                 .map(|booturl| rpc::FlatInterfaceConfig {
                     booturl: booturl.map(str::to_string),
+                    tenant_dhcp_options: tenant_options.then(|| rpc::DhcpOptions {
+                        v4: Some(rpc::DhcpOptionsV4 {
+                            boot_url: Some("http://192.0.2.80/boot.efi".to_string()),
+                            ..Default::default()
+                        }),
+                        v6: None,
+                    }),
                     ..interface.clone()
                 })
                 .collect();
@@ -4793,7 +4869,7 @@ esac
         );
     }
 
-    /// Verifies IPv4 site NTP overrides do not suppress DNS-derived DHCPv6 NTP.
+    /// Verifies site NTP overrides replace service fallbacks per family independently.
     #[test]
     fn test_build_dhcp_ntp_servers() {
         use carbide_test_support::value_scenarios;
@@ -4820,6 +4896,16 @@ esac
                     vec![Ipv4Addr::from([198, 51, 100, 1])],
                     vec!["2001:db8::20".parse::<Ipv6Addr>().unwrap()],
                 ),
+                // The site IPv6 value replaces only its DHCPv6 fallback.
+                vec!["2001:db8::99".to_string()] => (
+                    vec![Ipv4Addr::from([192, 0, 2, 20])],
+                    vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()],
+                ),
+                // Both site families override their respective fallbacks.
+                vec!["198.51.100.1".to_string(), "2001:db8::99".to_string()] => (
+                    vec![Ipv4Addr::from([198, 51, 100, 1])],
+                    vec!["2001:db8::99".parse::<Ipv6Addr>().unwrap()],
+                ),
             }
             "empty configuration fallback" {
                 // With no site values, both service-provided families survive.
@@ -4829,7 +4915,7 @@ esac
                 ),
             }
             "invalid-address fallback" {
-                // An invalid site IPv4 value retains both service-provided families.
+                // An invalid site value retains both service-provided families.
                 vec!["not-an-ip".to_string()] => (
                     vec![Ipv4Addr::from([192, 0, 2, 20])],
                     vec!["2001:db8::20".parse::<Ipv6Addr>().unwrap()],
@@ -7637,6 +7723,7 @@ esac
             prefix: Some("10.217.5.123/28".to_string()),
             fqdn: "myhost.forge".to_string(),
             booturl: Some("test".to_string()),
+            tenant_dhcp_options: None,
             svi_ip: None,
             tenant_vrf_loopback_ip: Some("10.217.5.124".to_string()),
             is_l2_segment: true,
@@ -7684,6 +7771,7 @@ esac
                 prefix: Some("10.217.5.169/29".to_string()),
                 fqdn: "myhost.forge.1".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(
                     &Some(svi_ip1),
                     virtualization_type,
@@ -7746,6 +7834,7 @@ esac
                 prefix: Some("10.217.5.162/30".to_string()),
                 fqdn: "myhost.forge.2".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(
                     &Some(svi_ip2),
                     virtualization_type,
@@ -8108,6 +8197,24 @@ esac
             .wrap_err_with(|| format!("failed reading {dhcp_path:?}"))?;
         assert_eq!(dhcp_contents, crate::dhcp::TMPL_EMPTY);
         Ok(())
+    }
+
+    #[test]
+    fn nvue_mac_table_without_entry_type_is_kept_as_dynamic() {
+        let entry = |mac: &str, entry_type: Option<&str>| nvue_client::types::MacTableEntry {
+            mac: mac.to_string(),
+            interface: "pf0hpf_if".to_string(),
+            entry_type: entry_type.map(str::to_string),
+            vlan: Some(111),
+        };
+        let out = super::vlan_fdb_map_from_nvue_mac_table(vec![
+            entry("66:d0:c4:dc:8f:b9", None),
+            entry("aa:bb:cc:dd:ee:ff", Some("permanent")),
+        ]);
+        let vlan = out.get(&111).expect("VLAN 111 should have entries");
+        assert_eq!(vlan.len(), 1);
+        assert_eq!(vlan[0].mac, "66:d0:c4:dc:8f:b9");
+        assert!(!vlan[0].is_permanent());
     }
 
     #[test]
@@ -8672,6 +8779,7 @@ esac
             prefix: Some("10.217.5.123".to_string()),
             fqdn: "myhost.forge".to_string(),
             booturl: Some("test".to_string()),
+            tenant_dhcp_options: None,
             svi_ip: None,
             tenant_vrf_loopback_ip: Some("10.213.2.1".to_string()),
             is_l2_segment: true,
@@ -8726,6 +8834,7 @@ esac
                 prefix: Some("10.217.5.169/29".to_string()),
                 fqdn: "myhost.forge.1".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(&Some(svi_ip), VpcVirtualizationType::Fnn, true, 24)
                     .unwrap()
                     .map(|x| x.to_string()),
@@ -8754,6 +8863,7 @@ esac
                 prefix: Some("10.217.5.162/30".to_string()),
                 fqdn: "myhost.forge.2".to_string(),
                 booturl: None,
+                tenant_dhcp_options: None,
                 svi_ip: get_svi_ip(&Some(svi_ip), VpcVirtualizationType::Fnn, false, 24)
                     .unwrap()
                     .map(|x| x.to_string()),

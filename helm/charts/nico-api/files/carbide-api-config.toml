@@ -11,6 +11,9 @@ metrics_endpoint = "[::]:1080"
 alt_metric_prefix = "nico_"
 database_url = "postgres://replaced-by-env-var"
 ssh_console_url = "https://{{ .Values.sshConsole.serviceName }}.{{ include "nico-api.namespace" . }}.svc.cluster.local:{{ .Values.sshConsole.port }}"
+{{- with .Values.nicoPxeServiceUrl }}
+nico_pxe_service_url = {{ . | quote }}
+{{- end }}
 asn = 4294967000
 initial_dpu_agent_upgrade_policy = "up_only"
 max_concurrent_machine_updates = 10
@@ -148,6 +151,12 @@ failure_retry_time = "90m"
 {{- end }}
 [machine_state_controller.controller]
 max_concurrency = {{ .Values.machineStateController.maxConcurrency | int }}
+
+{{- if not (kindIs "bool" .Values.powerShelfStateController.rackFirmwareReprovisioningEnabled) }}
+{{- fail "nico-api.powerShelfStateController.rackFirmwareReprovisioningEnabled must be true or false" }}
+{{- end }}
+[power_shelf_state_controller]
+rack_firmware_reprovisioning_enabled = {{ .Values.powerShelfStateController.rackFirmwareReprovisioningEnabled }}
 
 {{- if not (kindIs "bool" .Values.apiAdmissionControl.enabled) }}
 {{- fail "nico-api.apiAdmissionControl.enabled must be true or false" }}

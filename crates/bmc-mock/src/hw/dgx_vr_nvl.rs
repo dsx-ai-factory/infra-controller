@@ -212,13 +212,10 @@ impl DgxVrNvl<'_> {
             serial_number: bf4.serial_number.clone(),
             network_adapters: Some(vec![self.bluefield_network_adapter()]),
             pcie_devices: Some(vec![
-                redfish::pcie_device::builder_from_nic(
-                    &redfish::pcie_device::chassis_resource(
-                        Self::BLUEFIELD_CHASSIS_ID,
-                        Self::BLUEFIELD_PCIE_DEVICE_ID,
-                    ),
-                    &bf4,
-                )
+                bf4.pcie_device_builder(&redfish::pcie_device::chassis_resource(
+                    Self::BLUEFIELD_CHASSIS_ID,
+                    Self::BLUEFIELD_PCIE_DEVICE_ID,
+                ))
                 .status(redfish::resource::Status::Ok.into())
                 .build(),
             ]),

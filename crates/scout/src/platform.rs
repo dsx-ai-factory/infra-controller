@@ -15,7 +15,130 @@
  * limitations under the License.
  */
 
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+
+use async_trait::async_trait;
+use carbide_host_support::lldp_collector::{LldpCollectorResult, LldpNeighbor};
+use carbide_instrument::Instrumentation;
+use carbide_uuid::machine::MachineId;
+use carbide_uuid::machine_validation::MachineValidationId;
+use rpc::forge::MachineCleanupInfo;
+use rpc::forge_agent_control_response::MachineValidation;
 use smbioslib::{SMBiosSystemInformation, table_load_from_device};
+
+use crate::cfg::Options;
+use crate::discovery::DiscoveryKind;
+use crate::service::{CloudInitOutcome, get_cloud_init_outcome, get_log_str};
+use crate::{CarbideClientResult, deprovision, machine_validation, tpm};
+
+const REBOOT_COMPLETED_PATH: &str = "/tmp/reboot_completed";
+
+/// OS operations used by Scout's service and standalone command dispatcher.
+#[async_trait]
+pub(super) trait ScoutPlatform: Send + Sync {
+    fn inventory(&self) -> CarbideClientResult<rpc::DiscoveryInfo>;
+    fn is_host(&self) -> bool;
+    fn has_tpm(&self, path: &str) -> bool;
+    fn reboot_reported(&self) -> bool;
+    fn mark_reboot_reported(&self) -> std::io::Result<()>;
+    fn log_tail(&self, max_bytes: usize) -> String;
+
+    async fn cloud_init_outcome(&self) -> CloudInitOutcome;
+    async fn lldp_neighbors(&self) -> LldpCollectorResult<Vec<LldpNeighbor>>;
+    async fn prepare_discovery(
+        &self,
+        tpm_path: &str,
+        kind: DiscoveryKind,
+    ) -> CarbideClientResult<()>;
+    async fn cleanup(
+        &self,
+        machine_id: &MachineId,
+        instrumentation: &Instrumentation,
+    ) -> CarbideClientResult<MachineCleanupInfo>;
+    async fn validate(
+        &self,
+        config: &Options,
+        machine_id: &MachineId,
+        validation_id: MachineValidationId,
+        task: MachineValidation,
+        instrumentation: &Instrumentation,
+    ) -> CarbideClientResult<()>;
+}
+
+pub(super) struct LinuxScout;
+
+#[async_trait]
+impl ScoutPlatform for LinuxScout {
+    fn inventory(&self) -> CarbideClientResult<rpc::DiscoveryInfo> {
+        Ok(carbide_host_support::hardware_enumeration::enumerate_hardware()?)
+    }
+
+    fn is_host(&self) -> bool {
+        is_host()
+    }
+
+    fn has_tpm(&self, path: &str) -> bool {
+        tpm::tpm_present(path)
+    }
+
+    fn reboot_reported(&self) -> bool {
+        Path::new(REBOOT_COMPLETED_PATH).exists()
+    }
+
+    fn mark_reboot_reported(&self) -> std::io::Result<()> {
+        let mut marker = File::create(REBOOT_COMPLETED_PATH).expect("creation failed");
+        marker.write_all(format!("Reboot completed at {}", chrono::Utc::now()).as_bytes())
+    }
+
+    fn log_tail(&self, max_bytes: usize) -> String {
+        get_log_str(max_bytes)
+    }
+
+    async fn cloud_init_outcome(&self) -> CloudInitOutcome {
+        get_cloud_init_outcome().await
+    }
+
+    async fn lldp_neighbors(&self) -> LldpCollectorResult<Vec<LldpNeighbor>> {
+        carbide_host_support::lldp_collector::collect_lldp_neighbors().await
+    }
+
+    async fn prepare_discovery(
+        &self,
+        tpm_path: &str,
+        kind: DiscoveryKind,
+    ) -> CarbideClientResult<()> {
+        deprovision::prepare_discovery(tpm_path, kind).await
+    }
+
+    async fn cleanup(
+        &self,
+        machine_id: &MachineId,
+        instrumentation: &Instrumentation,
+    ) -> CarbideClientResult<MachineCleanupInfo> {
+        deprovision::do_cleanup(machine_id, instrumentation).await
+    }
+
+    async fn validate(
+        &self,
+        config: &Options,
+        machine_id: &MachineId,
+        validation_id: MachineValidationId,
+        task: MachineValidation,
+        instrumentation: &Instrumentation,
+    ) -> CarbideClientResult<()> {
+        machine_validation::run(
+            config,
+            machine_id,
+            validation_id,
+            task.context,
+            task.filter.map(Into::into).unwrap_or_default(),
+            instrumentation,
+        )
+        .await
+    }
+}
 
 fn is_host_from_product_names<'a>(product_names: impl IntoIterator<Item = &'a str>) -> bool {
     !product_names

@@ -808,7 +808,10 @@ async fn test_vpc_peering_full(pool: PgPool) -> Result<(), Box<dyn std::error::E
         peer_vpc_id: Some(vpc_id_3),
         id: None,
     });
-    let _ = env.api.create_vpc_peering(vpc_peering_request_13).await;
+    env.api
+        .create_vpc_peering(vpc_peering_request_13)
+        .await
+        .ok();
 
     let vpc_peering_list = get_vpc_peerings(&env, vpc_id_1).await.unwrap().into_inner();
     assert_eq!(vpc_peering_list.vpc_peerings.len(), 2);

@@ -22,7 +22,7 @@ import (
 // checks if the HostFirmwareConfigCreateOrUpdateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &HostFirmwareConfigCreateOrUpdateRequest{}
 
-// HostFirmwareConfigCreateOrUpdateRequest Host firmware configuration upsert payload. Configurations are keyed by `(vendor, model)` on the Site's Core instance. On first create, `ordering` must list every component being configured. On update, newly added components must also appear in the new `ordering`.
+// HostFirmwareConfigCreateOrUpdateRequest Host firmware configuration upsert payload. Configurations are keyed by `(vendor, model)` on the Site's Core instance. On first create, `ordering` must list every component being configured. On update, newly added components must also appear in the new `ordering`. `Cx8` is read-only and is rejected in `components` and `ordering` with HTTP 400.
 type HostFirmwareConfigCreateOrUpdateRequest struct {
 	// ID of the Site where the host firmware config is stored.
 	SiteId string `json:"siteId"`
@@ -245,30 +245,6 @@ func (o HostFirmwareConfigCreateOrUpdateRequest) ToMap() (map[string]interface{}
 }
 
 func (o *HostFirmwareConfigCreateOrUpdateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"vendor",
-		"model",
-		"components",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varHostFirmwareConfigCreateOrUpdateRequest := _HostFirmwareConfigCreateOrUpdateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -281,6 +257,39 @@ func (o *HostFirmwareConfigCreateOrUpdateRequest) UnmarshalJSON(data []byte) (er
 	*o = HostFirmwareConfigCreateOrUpdateRequest(varHostFirmwareConfigCreateOrUpdateRequest)
 
 	return err
+}
+
+func (o *HostFirmwareConfigCreateOrUpdateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"vendor",
+		"model",
+		"components",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into HostFirmwareConfigCreateOrUpdateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varHostFirmwareConfigCreateOrUpdateRequest := _HostFirmwareConfigCreateOrUpdateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varHostFirmwareConfigCreateOrUpdateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = HostFirmwareConfigCreateOrUpdateRequest(varHostFirmwareConfigCreateOrUpdateRequest)
+	return nil
 }
 
 type NullableHostFirmwareConfigCreateOrUpdateRequest struct {

@@ -427,6 +427,7 @@ const (
 	Forge_GetDesiredFirmwareVersions_FullMethodName                         = "/forge.Forge/GetDesiredFirmwareVersions"
 	Forge_UpsertHostFirmwareConfig_FullMethodName                           = "/forge.Forge/UpsertHostFirmwareConfig"
 	Forge_DeleteHostFirmwareConfig_FullMethodName                           = "/forge.Forge/DeleteHostFirmwareConfig"
+	Forge_SetFirmwareBaseline_FullMethodName                                = "/forge.Forge/SetFirmwareBaseline"
 	Forge_CreateNicFirmwareProfile_FullMethodName                           = "/forge.Forge/CreateNicFirmwareProfile"
 	Forge_FindNicFirmwareProfileIds_FullMethodName                          = "/forge.Forge/FindNicFirmwareProfileIds"
 	Forge_FindNicFirmwareProfilesByIds_FullMethodName                       = "/forge.Forge/FindNicFirmwareProfilesByIds"
@@ -508,9 +509,12 @@ const (
 	Forge_TriggerMachineAttestation_FullMethodName                          = "/forge.Forge/TriggerMachineAttestation"
 	Forge_WaiveAttestation_FullMethodName                                   = "/forge.Forge/WaiveAttestation"
 	Forge_FailAttestation_FullMethodName                                    = "/forge.Forge/FailAttestation"
+	Forge_SetAttestationStandingWaiver_FullMethodName                       = "/forge.Forge/SetAttestationStandingWaiver"
+	Forge_ClearAttestationStandingWaiver_FullMethodName                     = "/forge.Forge/ClearAttestationStandingWaiver"
 	Forge_ListAttestation_FullMethodName                                    = "/forge.Forge/ListAttestation"
 	Forge_GetAttestation_FullMethodName                                     = "/forge.Forge/GetAttestation"
 	Forge_ListMachineAttestationStatuses_FullMethodName                     = "/forge.Forge/ListMachineAttestationStatuses"
+	Forge_GetMachineAttestationState_FullMethodName                         = "/forge.Forge/GetMachineAttestationState"
 	Forge_CreateAttestationProfile_FullMethodName                           = "/forge.Forge/CreateAttestationProfile"
 	Forge_UpdateAttestationProfile_FullMethodName                           = "/forge.Forge/UpdateAttestationProfile"
 	Forge_DeleteAttestationProfile_FullMethodName                           = "/forge.Forge/DeleteAttestationProfile"
@@ -598,6 +602,14 @@ const (
 // ForgeClient is the client API for Forge service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 type ForgeClient interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(ctx context.Context, in *VersionRequest, opts ...grpc.CallOption) (*BuildInfo, error)
@@ -628,8 +640,8 @@ type ForgeClient interface {
 	FindDomainLegacy(ctx context.Context, in *DomainSearchQueryLegacy, opts ...grpc.CallOption) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(ctx context.Context, in *VpcCreationRequest, opts ...grpc.CallOption) (*Vpc, error)
-	// Returns the committed VPC, or prevents this ID from being created and waits
-	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	// Deprecated: Do not use.
+	// DEPRECATED: VPC creation no longer persists cancellation tracking state.
 	CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error)
 	UpdateVpc(ctx context.Context, in *VpcUpdateRequest, opts ...grpc.CallOption) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
@@ -700,6 +712,8 @@ type ForgeClient interface {
 	// It does not configure site routing, router advertisements or DHCP relays.
 	AddNetworkSegmentPrefix(ctx context.Context, in *AddNetworkSegmentPrefixRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
 	AttachNetworkSegmentToVpc(ctx context.Context, in *AttachNetworkSegmentToVpcRequest, opts ...grpc.CallOption) (*NetworkSegment, error)
+	// Physical segments reject deletion with FAILED_PRECONDITION while DHCP
+	// holds their allocator lock. Retry after the allocation completes.
 	DeleteNetworkSegment(ctx context.Context, in *NetworkSegmentDeletionRequest, opts ...grpc.CallOption) (*NetworkSegmentDeletionResult, error)
 	// TODO: This functionality should get integrated into NetworkSegmentSearchFilter
 	NetworkSegmentsForVpc(ctx context.Context, in *VpcSearchQuery, opts ...grpc.CallOption) (*NetworkSegmentList, error)
@@ -981,6 +995,23 @@ type ForgeClient interface {
 	//
 	// AdminForceDeleteMachine is a lower level admin tool for cases where there is no
 	// appropriate customer-facing workflow available or where those workflows fail.
+	// Machine database preparation is limited to 300 seconds, or a shorter valid
+	// grpc-timeout measured from request receipt, including earlier queue waits.
+	// Detected row or advisory contention on Machine, history, interface, or
+	// network-group locks releases the attempt before waiting and rechecking
+	// host_query and deletion options. Relation-lock waits can still retain earlier
+	// locks until the preparation deadline. Cleanup requires current DPU row locks
+	// even when wait_for_instance_dpu=false; that flag controls acknowledgement.
+	// When the preparation timer expires, it returns DeadlineExceeded with
+	// NICO-API-504. Clients and admission middleware can impose an earlier limit
+	// on the whole request, including later cleanup, and can return DeadlineExceeded
+	// without that code. A commit already in flight can still succeed; inspect
+	// current state before retrying after a timeout.
+	// Preparation may mark an Instance deleted to request graceful service removal.
+	// Final Instance removal, external work, and resource cleanup follow commit.
+	// Those later steps are outside the preparation cap and can fail after
+	// ForceDeletion commits. This operation is not atomic across external work
+	// or API restarts.
 	AdminForceDeleteMachine(ctx context.Context, in *AdminForceDeleteMachineRequest, opts ...grpc.CallOption) (*AdminForceDeleteMachineResponse, error)
 	// List the IP addresses of parked reservations that outlived their interface,
 	// optionally filtered by owning MAC or by address. The IP addresses are ids for
@@ -993,7 +1024,11 @@ type ForgeClient interface {
 	// allocators again. Only parked reservations are affected; active interface
 	// addresses are never released.
 	AdminReleaseReservedAddresses(ctx context.Context, in *AdminReleaseReservedAddressesRequest, opts ...grpc.CallOption) (*AdminReleaseReservedAddressesResponse, error)
-	// Starts the managed host decommissioning workflow. The host must be Ready.
+	// Starts decommissioning an unassigned host and its attached DPUs.
+	// A host in ForceDeletion is ineligible.
+	// Every attached DPU must support Redfish BFB installation.
+	// A repeated request while the host is in Decommissioning preserves the current
+	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(ctx context.Context, in *DecommissionManagedHostRequest, opts ...grpc.CallOption) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
 	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
@@ -1122,7 +1157,11 @@ type ForgeClient interface {
 	// Expected Machine Management
 	// Add expected machine
 	AddExpectedMachine(ctx context.Context, in *ExpectedMachine, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Delete expected machine
+	// Delete one expected machine. Unless the request skips the guard, Core
+	// checks its BMC MAC once when handling the request. It returns
+	// FailedPrecondition if a machine owns an interface with that MAC or an
+	// explored endpoint is at an address currently assigned to an interface
+	// with that MAC.
 	DeleteExpectedMachine(ctx context.Context, in *ExpectedMachineRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Update the BMC credentials for a specific username/password
 	UpdateExpectedMachine(ctx context.Context, in *ExpectedMachine, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -1132,9 +1171,17 @@ type ForgeClient interface {
 	GetExpectedMachine(ctx context.Context, in *ExpectedMachineRequest, opts ...grpc.CallOption) (*ExpectedMachine, error)
 	// Get the BMC credentials for all expected machines
 	GetAllExpectedMachines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*ExpectedMachineList, error)
-	// Replace all expected machines in site
+	// Replace all expected machines in the site. Unless the request skips the
+	// guard, Core checks any omitted BMC MACs once when handling the request.
+	// It returns FailedPrecondition if a machine owns an interface with an
+	// omitted MAC or an explored endpoint is at an address currently assigned
+	// to an interface with that MAC.
+	// An empty list removes all expected machines, subject to the same guard.
 	ReplaceAllExpectedMachines(ctx context.Context, in *ExpectedMachineList, opts ...grpc.CallOption) (*emptypb.Empty, error)
-	// Delete all expected machines in site
+	// Delete all expected machines in the site. Core checks any BMC MACs in the
+	// set once when handling the request. It returns FailedPrecondition if a
+	// machine owns an interface with a checked MAC or an explored endpoint is
+	// at an address currently assigned to an interface with that MAC.
 	DeleteAllExpectedMachines(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Expected machines connected to Explored Endpoints and Machines
 	GetAllExpectedMachinesLinked(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*LinkedExpectedMachineList, error)
@@ -1211,7 +1258,6 @@ type ForgeClient interface {
 	CreateNvLinkDomain(ctx context.Context, in *CreateNvLinkDomainRequest, opts ...grpc.CallOption) (*NvLinkDomain, error)
 	// Declarations without controller state are removed immediately. In Created or Discovering,
 	// the controller removes the domain and releases its positions on reconciliation.
-	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
 	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
 	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -1238,6 +1284,8 @@ type ForgeClient interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(ctx context.Context, in *AttestQuoteRequest, opts ...grpc.CallOption) (*AttestQuoteResponse, error)
 	//
 	// InstanceType
@@ -1444,6 +1492,10 @@ type ForgeClient interface {
 	GetDesiredFirmwareVersions(ctx context.Context, in *GetDesiredFirmwareVersionsRequest, opts ...grpc.CallOption) (*GetDesiredFirmwareVersionsResponse, error)
 	UpsertHostFirmwareConfig(ctx context.Context, in *UpsertHostFirmwareConfigRequest, opts ...grpc.CallOption) (*HostFirmwareConfigResponse, error)
 	DeleteHostFirmwareConfig(ctx context.Context, in *DeleteHostFirmwareConfigRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Store a firmware baseline (one source-of-truth milestone) and assign it to
+	// a scope for each device type the scope covers that has a versioned board
+	// in the manifest.
+	SetFirmwareBaseline(ctx context.Context, in *SetFirmwareBaselineRequest, opts ...grpc.CallOption) (*SetFirmwareBaselineResponse, error)
 	// Operator-only NIC firmware profiles, scoped selections and desired firmware.
 	// These methods do not update devices or change machine readiness.
 	// NIC firmware selections require matching v2.4 Core and client schemas,
@@ -1585,10 +1637,21 @@ type ForgeClient interface {
 	WaiveAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// Records the latest failure target with the same cleanup and replacement semantics.
 	FailAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// Sets the machine's standing waiver, replacing any earlier one. While set, its
+	// attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+	// disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+	SetAttestationStandingWaiver(ctx context.Context, in *SetAttestationStandingWaiverRequest, opts ...grpc.CallOption) (*AttestationStandingWaiver, error)
+	// Clears the machine's standing waiver; a machine without one is left unchanged.
+	// Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+	ClearAttestationStandingWaiver(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	ListAttestation(ctx context.Context, in *SpdmListAttestationRequest, opts ...grpc.CallOption) (*SpdmListAttestationResponse, error)
 	GetAttestation(ctx context.Context, in *UUID, opts ...grpc.CallOption) (*SpdmGetAttestationResponse, error)
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
 	ListMachineAttestationStatuses(ctx context.Context, in *ListMachineAttestationStatusesRequest, opts ...grpc.CallOption) (*ListMachineAttestationStatusesResponse, error)
+	// Returns the machine's last attestation event message, from the database only.
+	// A machine with no message yet returns its state built from what is stored,
+	// with revision 0. Returns NOT_FOUND for an unknown or removed machine.
+	GetMachineAttestationState(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*MachineAttestationState, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(ctx context.Context, in *CreateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
 	UpdateAttestationProfile(ctx context.Context, in *UpdateAttestationProfileRequest, opts ...grpc.CallOption) (*AttestationProfile, error)
@@ -2021,6 +2084,7 @@ func (c *forgeClient) CreateVpc(ctx context.Context, in *VpcCreationRequest, opt
 	return out, nil
 }
 
+// Deprecated: Do not use.
 func (c *forgeClient) CancelVpcCreation(ctx context.Context, in *CancelVpcCreationRequest, opts ...grpc.CallOption) (*CancelVpcCreationResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(CancelVpcCreationResponse)
@@ -5934,6 +5998,16 @@ func (c *forgeClient) DeleteHostFirmwareConfig(ctx context.Context, in *DeleteHo
 	return out, nil
 }
 
+func (c *forgeClient) SetFirmwareBaseline(ctx context.Context, in *SetFirmwareBaselineRequest, opts ...grpc.CallOption) (*SetFirmwareBaselineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetFirmwareBaselineResponse)
+	err := c.cc.Invoke(ctx, Forge_SetFirmwareBaseline_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) CreateNicFirmwareProfile(ctx context.Context, in *CreateNicFirmwareProfileRequest, opts ...grpc.CallOption) (*NicFirmwareProfileResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(NicFirmwareProfileResponse)
@@ -6744,6 +6818,26 @@ func (c *forgeClient) FailAttestation(ctx context.Context, in *UUID, opts ...grp
 	return out, nil
 }
 
+func (c *forgeClient) SetAttestationStandingWaiver(ctx context.Context, in *SetAttestationStandingWaiverRequest, opts ...grpc.CallOption) (*AttestationStandingWaiver, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AttestationStandingWaiver)
+	err := c.cc.Invoke(ctx, Forge_SetAttestationStandingWaiver_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) ClearAttestationStandingWaiver(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, Forge_ClearAttestationStandingWaiver_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *forgeClient) ListAttestation(ctx context.Context, in *SpdmListAttestationRequest, opts ...grpc.CallOption) (*SpdmListAttestationResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(SpdmListAttestationResponse)
@@ -6768,6 +6862,16 @@ func (c *forgeClient) ListMachineAttestationStatuses(ctx context.Context, in *Li
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListMachineAttestationStatusesResponse)
 	err := c.cc.Invoke(ctx, Forge_ListMachineAttestationStatuses_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *forgeClient) GetMachineAttestationState(ctx context.Context, in *MachineId, opts ...grpc.CallOption) (*MachineAttestationState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(MachineAttestationState)
+	err := c.cc.Invoke(ctx, Forge_GetMachineAttestationState_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -7600,6 +7704,14 @@ func (c *forgeClient) RemoveExternalValidationHold(ctx context.Context, in *Remo
 // ForgeServer is the server API for Forge service.
 // All implementations should embed UnimplementedForgeServer
 // for forward compatibility.
+//
+// Errors can include an operator description in nico-error-text. Read an
+// unmarked value as plain text. When nico-error-text-encoding is "json",
+// decode the value once as a JSON string to recover the original description.
+// Core uses this encoding for characters outside printable ASCII, including
+// tabs and line breaks. For trailers-only responses, Core omits the encoded
+// description and its marker when the HTTP/2 header list would reach 8 KiB.
+// Clients can use the standard gRPC status message when the description is absent.
 type ForgeServer interface {
 	// What version of NICo is this service running? Matches `--version` command line.
 	Version(context.Context, *VersionRequest) (*BuildInfo, error)
@@ -7630,8 +7742,8 @@ type ForgeServer interface {
 	FindDomainLegacy(context.Context, *DomainSearchQueryLegacy) (*DomainListLegacy, error)
 	// VPC
 	CreateVpc(context.Context, *VpcCreationRequest) (*Vpc, error)
-	// Returns the committed VPC, or prevents this ID from being created and waits
-	// for unfinished allocation cleanup. Safe to repeat after a lost reply.
+	// Deprecated: Do not use.
+	// DEPRECATED: VPC creation no longer persists cancellation tracking state.
 	CancelVpcCreation(context.Context, *CancelVpcCreationRequest) (*CancelVpcCreationResponse, error)
 	UpdateVpc(context.Context, *VpcUpdateRequest) (*VpcUpdateResult, error)
 	// Changes an FNN VPC's named profile and active VNI while retaining the old
@@ -7702,6 +7814,8 @@ type ForgeServer interface {
 	// It does not configure site routing, router advertisements or DHCP relays.
 	AddNetworkSegmentPrefix(context.Context, *AddNetworkSegmentPrefixRequest) (*NetworkSegment, error)
 	AttachNetworkSegmentToVpc(context.Context, *AttachNetworkSegmentToVpcRequest) (*NetworkSegment, error)
+	// Physical segments reject deletion with FAILED_PRECONDITION while DHCP
+	// holds their allocator lock. Retry after the allocation completes.
 	DeleteNetworkSegment(context.Context, *NetworkSegmentDeletionRequest) (*NetworkSegmentDeletionResult, error)
 	// TODO: This functionality should get integrated into NetworkSegmentSearchFilter
 	NetworkSegmentsForVpc(context.Context, *VpcSearchQuery) (*NetworkSegmentList, error)
@@ -7983,6 +8097,23 @@ type ForgeServer interface {
 	//
 	// AdminForceDeleteMachine is a lower level admin tool for cases where there is no
 	// appropriate customer-facing workflow available or where those workflows fail.
+	// Machine database preparation is limited to 300 seconds, or a shorter valid
+	// grpc-timeout measured from request receipt, including earlier queue waits.
+	// Detected row or advisory contention on Machine, history, interface, or
+	// network-group locks releases the attempt before waiting and rechecking
+	// host_query and deletion options. Relation-lock waits can still retain earlier
+	// locks until the preparation deadline. Cleanup requires current DPU row locks
+	// even when wait_for_instance_dpu=false; that flag controls acknowledgement.
+	// When the preparation timer expires, it returns DeadlineExceeded with
+	// NICO-API-504. Clients and admission middleware can impose an earlier limit
+	// on the whole request, including later cleanup, and can return DeadlineExceeded
+	// without that code. A commit already in flight can still succeed; inspect
+	// current state before retrying after a timeout.
+	// Preparation may mark an Instance deleted to request graceful service removal.
+	// Final Instance removal, external work, and resource cleanup follow commit.
+	// Those later steps are outside the preparation cap and can fail after
+	// ForceDeletion commits. This operation is not atomic across external work
+	// or API restarts.
 	AdminForceDeleteMachine(context.Context, *AdminForceDeleteMachineRequest) (*AdminForceDeleteMachineResponse, error)
 	// List the IP addresses of parked reservations that outlived their interface,
 	// optionally filtered by owning MAC or by address. The IP addresses are ids for
@@ -7995,7 +8126,11 @@ type ForgeServer interface {
 	// allocators again. Only parked reservations are affected; active interface
 	// addresses are never released.
 	AdminReleaseReservedAddresses(context.Context, *AdminReleaseReservedAddressesRequest) (*AdminReleaseReservedAddressesResponse, error)
-	// Starts the managed host decommissioning workflow. The host must be Ready.
+	// Starts decommissioning an unassigned host and its attached DPUs.
+	// A host in ForceDeletion is ineligible.
+	// Every attached DPU must support Redfish BFB installation.
+	// A repeated request while the host is in Decommissioning preserves the current
+	// step. A new request from Failed starts again at SuppressingSiteExplorer.
 	DecommissionManagedHost(context.Context, *DecommissionManagedHostRequest) (*DecommissionManagedHostResponse, error)
 	// Lists local inventory counts and bounds, including IPv6 prefixes with their lengths.
 	// Any saved gRPC binding makes the whole call fail with FailedPrecondition;
@@ -8124,7 +8259,11 @@ type ForgeServer interface {
 	// Expected Machine Management
 	// Add expected machine
 	AddExpectedMachine(context.Context, *ExpectedMachine) (*emptypb.Empty, error)
-	// Delete expected machine
+	// Delete one expected machine. Unless the request skips the guard, Core
+	// checks its BMC MAC once when handling the request. It returns
+	// FailedPrecondition if a machine owns an interface with that MAC or an
+	// explored endpoint is at an address currently assigned to an interface
+	// with that MAC.
 	DeleteExpectedMachine(context.Context, *ExpectedMachineRequest) (*emptypb.Empty, error)
 	// Update the BMC credentials for a specific username/password
 	UpdateExpectedMachine(context.Context, *ExpectedMachine) (*emptypb.Empty, error)
@@ -8134,9 +8273,17 @@ type ForgeServer interface {
 	GetExpectedMachine(context.Context, *ExpectedMachineRequest) (*ExpectedMachine, error)
 	// Get the BMC credentials for all expected machines
 	GetAllExpectedMachines(context.Context, *emptypb.Empty) (*ExpectedMachineList, error)
-	// Replace all expected machines in site
+	// Replace all expected machines in the site. Unless the request skips the
+	// guard, Core checks any omitted BMC MACs once when handling the request.
+	// It returns FailedPrecondition if a machine owns an interface with an
+	// omitted MAC or an explored endpoint is at an address currently assigned
+	// to an interface with that MAC.
+	// An empty list removes all expected machines, subject to the same guard.
 	ReplaceAllExpectedMachines(context.Context, *ExpectedMachineList) (*emptypb.Empty, error)
-	// Delete all expected machines in site
+	// Delete all expected machines in the site. Core checks any BMC MACs in the
+	// set once when handling the request. It returns FailedPrecondition if a
+	// machine owns an interface with a checked MAC or an explored endpoint is
+	// at an address currently assigned to an interface with that MAC.
 	DeleteAllExpectedMachines(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Expected machines connected to Explored Endpoints and Machines
 	GetAllExpectedMachinesLinked(context.Context, *emptypb.Empty) (*LinkedExpectedMachineList, error)
@@ -8213,7 +8360,6 @@ type ForgeServer interface {
 	CreateNvLinkDomain(context.Context, *CreateNvLinkDomainRequest) (*NvLinkDomain, error)
 	// Declarations without controller state are removed immediately. In Created or Discovering,
 	// the controller removes the domain and releases its positions on reconciliation.
-	// From Maintenance onward, deletion enters Deleting and positions stay reserved pending teardown.
 	// Until removal, the declaration blocks changes to its group's racks, deletion of its group,
 	// and site-wide ExpectedRackGroup replacement or erase.
 	// Missing declarations return NOT_FOUND. Observed domains and health reports are untouched.
@@ -8240,6 +8386,8 @@ type ForgeServer interface {
 	// Fails with FAILED_PRECONDITION while any NVLink domain references a group.
 	DeleteAllExpectedRackGroups(context.Context, *emptypb.Empty) (*emptypb.Empty, error)
 	// Perform Attestation Procedure for Measured Boot
+	// ABORTED means the hardware profile could not be confirmed while saving the quote.
+	// No decision or certificate is issued. Restart discovery for a fresh challenge and quote.
 	AttestQuote(context.Context, *AttestQuoteRequest) (*AttestQuoteResponse, error)
 	//
 	// InstanceType
@@ -8446,6 +8594,10 @@ type ForgeServer interface {
 	GetDesiredFirmwareVersions(context.Context, *GetDesiredFirmwareVersionsRequest) (*GetDesiredFirmwareVersionsResponse, error)
 	UpsertHostFirmwareConfig(context.Context, *UpsertHostFirmwareConfigRequest) (*HostFirmwareConfigResponse, error)
 	DeleteHostFirmwareConfig(context.Context, *DeleteHostFirmwareConfigRequest) (*emptypb.Empty, error)
+	// Store a firmware baseline (one source-of-truth milestone) and assign it to
+	// a scope for each device type the scope covers that has a versioned board
+	// in the manifest.
+	SetFirmwareBaseline(context.Context, *SetFirmwareBaselineRequest) (*SetFirmwareBaselineResponse, error)
 	// Operator-only NIC firmware profiles, scoped selections and desired firmware.
 	// These methods do not update devices or change machine readiness.
 	// NIC firmware selections require matching v2.4 Core and client schemas,
@@ -8587,10 +8739,21 @@ type ForgeServer interface {
 	WaiveAttestation(context.Context, *UUID) (*emptypb.Empty, error)
 	// Records the latest failure target with the same cleanup and replacement semantics.
 	FailAttestation(context.Context, *UUID) (*emptypb.Empty, error)
+	// Sets the machine's standing waiver, replacing any earlier one. While set, its
+	// attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+	// disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+	SetAttestationStandingWaiver(context.Context, *SetAttestationStandingWaiverRequest) (*AttestationStandingWaiver, error)
+	// Clears the machine's standing waiver; a machine without one is left unchanged.
+	// Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+	ClearAttestationStandingWaiver(context.Context, *MachineId) (*emptypb.Empty, error)
 	ListAttestation(context.Context, *SpdmListAttestationRequest) (*SpdmListAttestationResponse, error)
 	GetAttestation(context.Context, *UUID) (*SpdmGetAttestationResponse, error)
 	// Lists fleet predictions in pages or assesses one machine using current attesters.
 	ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error)
+	// Returns the machine's last attestation event message, from the database only.
+	// A machine with no message yet returns its state built from what is stored,
+	// with revision 0. Returns NOT_FOUND for an unknown or removed machine.
+	GetMachineAttestationState(context.Context, *MachineId) (*MachineAttestationState, error)
 	// Attestation profiles APIs
 	CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error)
 	UpdateAttestationProfile(context.Context, *UpdateAttestationProfileRequest) (*AttestationProfile, error)
@@ -10091,6 +10254,9 @@ func (UnimplementedForgeServer) UpsertHostFirmwareConfig(context.Context, *Upser
 func (UnimplementedForgeServer) DeleteHostFirmwareConfig(context.Context, *DeleteHostFirmwareConfigRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteHostFirmwareConfig not implemented")
 }
+func (UnimplementedForgeServer) SetFirmwareBaseline(context.Context, *SetFirmwareBaselineRequest) (*SetFirmwareBaselineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetFirmwareBaseline not implemented")
+}
 func (UnimplementedForgeServer) CreateNicFirmwareProfile(context.Context, *CreateNicFirmwareProfileRequest) (*NicFirmwareProfileResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateNicFirmwareProfile not implemented")
 }
@@ -10334,6 +10500,12 @@ func (UnimplementedForgeServer) WaiveAttestation(context.Context, *UUID) (*empty
 func (UnimplementedForgeServer) FailAttestation(context.Context, *UUID) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method FailAttestation not implemented")
 }
+func (UnimplementedForgeServer) SetAttestationStandingWaiver(context.Context, *SetAttestationStandingWaiverRequest) (*AttestationStandingWaiver, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetAttestationStandingWaiver not implemented")
+}
+func (UnimplementedForgeServer) ClearAttestationStandingWaiver(context.Context, *MachineId) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method ClearAttestationStandingWaiver not implemented")
+}
 func (UnimplementedForgeServer) ListAttestation(context.Context, *SpdmListAttestationRequest) (*SpdmListAttestationResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListAttestation not implemented")
 }
@@ -10342,6 +10514,9 @@ func (UnimplementedForgeServer) GetAttestation(context.Context, *UUID) (*SpdmGet
 }
 func (UnimplementedForgeServer) ListMachineAttestationStatuses(context.Context, *ListMachineAttestationStatusesRequest) (*ListMachineAttestationStatusesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListMachineAttestationStatuses not implemented")
+}
+func (UnimplementedForgeServer) GetMachineAttestationState(context.Context, *MachineId) (*MachineAttestationState, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetMachineAttestationState not implemented")
 }
 func (UnimplementedForgeServer) CreateAttestationProfile(context.Context, *CreateAttestationProfileRequest) (*AttestationProfile, error) {
 	return nil, status.Error(codes.Unimplemented, "method CreateAttestationProfile not implemented")
@@ -17874,6 +18049,24 @@ func _Forge_DeleteHostFirmwareConfig_Handler(srv interface{}, ctx context.Contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetFirmwareBaseline_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetFirmwareBaselineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetFirmwareBaseline(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetFirmwareBaseline_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetFirmwareBaseline(ctx, req.(*SetFirmwareBaselineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_CreateNicFirmwareProfile_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CreateNicFirmwareProfileRequest)
 	if err := dec(in); err != nil {
@@ -19332,6 +19525,42 @@ func _Forge_FailAttestation_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Forge_SetAttestationStandingWaiver_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetAttestationStandingWaiverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).SetAttestationStandingWaiver(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_SetAttestationStandingWaiver_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).SetAttestationStandingWaiver(ctx, req.(*SetAttestationStandingWaiverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_ClearAttestationStandingWaiver_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineId)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).ClearAttestationStandingWaiver(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_ClearAttestationStandingWaiver_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).ClearAttestationStandingWaiver(ctx, req.(*MachineId))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _Forge_ListAttestation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SpdmListAttestationRequest)
 	if err := dec(in); err != nil {
@@ -19382,6 +19611,24 @@ func _Forge_ListMachineAttestationStatuses_Handler(srv interface{}, ctx context.
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ForgeServer).ListMachineAttestationStatuses(ctx, req.(*ListMachineAttestationStatusesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Forge_GetMachineAttestationState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(MachineId)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ForgeServer).GetMachineAttestationState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Forge_GetMachineAttestationState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ForgeServer).GetMachineAttestationState(ctx, req.(*MachineId))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -22471,6 +22718,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_DeleteHostFirmwareConfig_Handler,
 		},
 		{
+			MethodName: "SetFirmwareBaseline",
+			Handler:    _Forge_SetFirmwareBaseline_Handler,
+		},
+		{
 			MethodName: "CreateNicFirmwareProfile",
 			Handler:    _Forge_CreateNicFirmwareProfile_Handler,
 		},
@@ -22795,6 +23046,14 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Forge_FailAttestation_Handler,
 		},
 		{
+			MethodName: "SetAttestationStandingWaiver",
+			Handler:    _Forge_SetAttestationStandingWaiver_Handler,
+		},
+		{
+			MethodName: "ClearAttestationStandingWaiver",
+			Handler:    _Forge_ClearAttestationStandingWaiver_Handler,
+		},
+		{
 			MethodName: "ListAttestation",
 			Handler:    _Forge_ListAttestation_Handler,
 		},
@@ -22805,6 +23064,10 @@ var Forge_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListMachineAttestationStatuses",
 			Handler:    _Forge_ListMachineAttestationStatuses_Handler,
+		},
+		{
+			MethodName: "GetMachineAttestationState",
+			Handler:    _Forge_GetMachineAttestationState_Handler,
 		},
 		{
 			MethodName: "CreateAttestationProfile",

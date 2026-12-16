@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
 use carbide_uuid::machine::MachineId;
@@ -25,14 +25,15 @@ use mac_address::MacAddress;
 use model::firmware::FirmwareComponentType;
 use model::machine_boot_interface::MachineBootInterface;
 use model::site_explorer::{
-    EndpointExplorationReport, ExploredEndpoint, HardwareClassCount, InitialBmcResetPhase,
-    InitialResetPhase, PowerDrainState, PreingestionState, TimeSyncResetPhase,
+    EndpointExplorationReport, ExploredEndpoint, GPU_CHASSIS_ID_PREFIX, GpuChassisSku,
+    HardwareClassCount, InitialBmcResetPhase, InitialResetPhase, PowerDrainState,
+    PreingestionState, TimeSyncResetPhase,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{FromRow, PgConnection, Row};
 
 use crate::db_read::DbReader;
-use crate::{BIND_LIMIT, ConditionalWrite, DatabaseError};
+use crate::{ConditionalWrite, DatabaseError};
 
 #[cfg(test)]
 mod test_explicit_columns;
@@ -178,6 +179,33 @@ pub async fn find_by_ips(
         .map_err(|e| DatabaseError::new("explored_endpoints::find_by_ips", e))
 }
 
+/// Completed endpoint rows at `ips`, excluding missing and unfinished endpoints.
+/// Completion is checked before report decoding. Empty input performs no read;
+/// results have no defined order.
+pub async fn find_preingestion_complete_by_ips(
+    db: impl DbReader<'_>,
+    ips: &[IpAddr],
+) -> Result<Vec<ExploredEndpoint>, DatabaseError> {
+    if ips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query = "SELECT
+            address, exploration_report, version, preingestion_state,
+            waiting_for_explorer_refresh, exploration_requested, last_redfish_bmc_reset,
+            last_ipmitool_bmc_reset, last_redfish_reboot, last_redfish_powercycle,
+            pause_ingestion_and_poweron, pause_remediation, boot_interface_mac, boot_interface_id
+        FROM explored_endpoints
+        WHERE address = ANY($1) AND preingestion_state->'state' = '\"complete\"'";
+
+    sqlx::query_as::<_, DbExploredEndpoint>(query)
+        .bind(ips)
+        .fetch_all(db)
+        .await
+        .map(|endpoints| endpoints.into_iter().map(Into::into).collect())
+        .map_err(|e| DatabaseError::new("explored_endpoints::find_preingestion_complete_by_ips", e))
+}
+
 /// The exploration report recorded for the BMC at `ip`, or `None` before
 /// site explorer has explored it.
 pub async fn find_report_by_ip(
@@ -189,6 +217,52 @@ pub async fn find_report_by_ip(
         .into_iter()
         .next()
         .map(|endpoint| endpoint.report))
+}
+
+/// Serial numbers and Redfish SKUs of the GPU chassis, whose IDs start with
+/// [`GPU_CHASSIS_ID_PREFIX`], in the reports of the BMCs at `ips`, keyed by BMC
+/// address. A chassis without a usable SKU is returned without one, so a caller
+/// can tell that not every chassis with a serial reports a SKU. Chassis that
+/// [`GpuChassisSku::from_reported`] does not treat as GPUs are omitted, and so are
+/// BMCs without GPU chassis. Empty input performs no read.
+pub async fn find_gpu_chassis_skus_by_ips(
+    db: impl DbReader<'_>,
+    ips: &[IpAddr],
+) -> Result<HashMap<IpAddr, Vec<GpuChassisSku>>, DatabaseError> {
+    if ips.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    #[derive(FromRow)]
+    struct GpuChassisSkuRow {
+        address: IpAddr,
+        serial_number: Option<String>,
+        model: Option<String>,
+        sku: Option<String>,
+    }
+
+    let query = "SELECT ee.address, chassis->>'SerialNumber' AS serial_number,
+            chassis->>'Model' AS model, chassis->>'SKU' AS sku
+        FROM explored_endpoints ee
+        CROSS JOIN LATERAL jsonb_array_elements(ee.exploration_report->'Chassis') AS chassis
+        WHERE ee.address = ANY($1)
+          AND starts_with(chassis->>'Id', $2)";
+    let rows = sqlx::query_as::<_, GpuChassisSkuRow>(query)
+        .bind(ips)
+        .bind(GPU_CHASSIS_ID_PREFIX)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+
+    let mut skus_by_ip = HashMap::<IpAddr, Vec<GpuChassisSku>>::new();
+    for row in rows {
+        if let Some(gpu_chassis) =
+            GpuChassisSku::from_reported(row.serial_number, row.model.as_deref(), row.sku)
+        {
+            skus_by_ip.entry(row.address).or_default().push(gpu_chassis);
+        }
+    }
+    Ok(skus_by_ip)
 }
 
 // PostgreSQL's default trim removes only ASCII space. Match Rust's `str::trim`
@@ -434,6 +508,7 @@ pub struct ExploredBmcMetadata {
     pub vendor: Option<String>,
     pub ipmi_port: Option<u16>,
     pub serial_console_ssh_port: Option<u16>,
+    pub serial_console_ipmi_port: Option<u16>,
 }
 
 pub async fn lookup_bmc_metadata_by_ip(
@@ -442,25 +517,71 @@ pub async fn lookup_bmc_metadata_by_ip(
 ) -> Result<ExploredBmcMetadata, DatabaseError> {
     let query = "SELECT exploration_report ->> 'Vendor' AS vendor, \
                  exploration_report #>> '{Managers,0,IpmiPort}' AS ipmi_port, \
-                 exploration_report #>> '{Systems,0,SerialConsoleSshPort}' AS serial_console_ssh_port \
+                 exploration_report #>> '{Systems,0,SerialConsoleSshPort}' AS serial_console_ssh_port, \
+                 exploration_report #>> '{Systems,0,SerialConsoleIpmiPort}' AS serial_console_ipmi_port \
                  FROM explored_endpoints WHERE address = $1";
 
-    let metadata: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(query)
+    #[derive(FromRow)]
+    struct MetadataRow {
+        vendor: Option<String>,
+        ipmi_port: Option<String>,
+        serial_console_ssh_port: Option<String>,
+        serial_console_ipmi_port: Option<String>,
+    }
+    let metadata = sqlx::query_as::<_, MetadataRow>(query)
         .bind(address)
         .fetch_optional(db_reader)
         .await
         .map_err(|e| DatabaseError::new("explored_endpoints lookup_bmc_metadata_by_ip", e))?;
 
-    Ok(metadata.map_or_else(
-        ExploredBmcMetadata::default,
-        |(vendor, ipmi_port, serial_console_ssh_port)| ExploredBmcMetadata {
-            vendor,
-            ipmi_port: ipmi_port.and_then(|port| port.parse().ok()),
-            serial_console_ssh_port: serial_console_ssh_port
-                .and_then(|port| port.parse().ok())
-                .filter(|port| *port != 0),
-        },
-    ))
+    let console_port = |value: Option<String>| {
+        value
+            .and_then(|v| v.parse::<std::num::NonZeroU16>().ok())
+            .map(std::num::NonZeroU16::get)
+    };
+    Ok(
+        metadata.map_or_else(ExploredBmcMetadata::default, |row| ExploredBmcMetadata {
+            vendor: row.vendor,
+            ipmi_port: row.ipmi_port.and_then(|port| port.parse().ok()),
+            serial_console_ssh_port: console_port(row.serial_console_ssh_port),
+            serial_console_ipmi_port: console_port(row.serial_console_ipmi_port),
+        }),
+    )
+}
+
+#[derive(FromRow)]
+pub(crate) struct ExploredEndpointVendorModel {
+    pub address: IpAddr,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+}
+
+/// Projects only `Vendor` and `Model` from `exploration_report` for the given
+/// BMC addresses, avoiding full report deserialization. Site explorer populates
+/// `Model` via `EndpointExplorationReport::model()` before persisting for
+/// hosts, switches, and DPUs.
+pub(crate) async fn lookup_vendor_and_model_by_ips(
+    db: impl DbReader<'_>,
+    ips: &[IpAddr],
+) -> Result<Vec<ExploredEndpointVendorModel>, DatabaseError> {
+    if ips.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let query = r#"
+        SELECT
+            address,
+            exploration_report ->> 'Vendor' AS vendor,
+            exploration_report ->> 'Model' AS model
+        FROM explored_endpoints
+        WHERE address = ANY($1)
+    "#;
+
+    sqlx::query_as(query)
+        .bind(ips)
+        .fetch_all(db)
+        .await
+        .map_err(|e| DatabaseError::new("explored_endpoints lookup_vendor_and_model_by_ips", e))
 }
 
 /// Reads the hardware class recorded for an endpoint, distinguishing a class
@@ -1113,19 +1234,28 @@ pub async fn delete(txn: &mut PgConnection, address: IpAddr) -> Result<(), Datab
         .map_err(|e| DatabaseError::query(query, e))
 }
 
+/// Locks existing endpoints in IP order, matching Site Explorer's batch update
+/// lock order, then deletes them in bulk. The caller must use a transaction to
+/// retain the locks through deletion. Endpoints inserted after the locking
+/// query's snapshot are left for a later cleanup.
 pub async fn delete_many(
     txn: &mut PgConnection,
     addresses: &[IpAddr],
 ) -> Result<(), DatabaseError> {
-    for chunk in addresses.chunks(BIND_LIMIT) {
-        let query = r#"DELETE FROM explored_endpoints WHERE address=ANY($1)"#;
-        sqlx::query(query)
-            .bind(chunk)
-            .execute(&mut *txn)
-            .await
-            .map(|_| ())
-            .map_err(|e| DatabaseError::query(query, e))?
-    }
+    // A bulk DELETE with ANY does not guarantee row-lock order. Fully consume
+    // this query before deleting so every target row is already locked.
+    let query = "SELECT address FROM explored_endpoints WHERE address = ANY($1) ORDER BY address FOR UPDATE";
+    let locked_addresses: Vec<IpAddr> = sqlx::query_scalar(query)
+        .bind(addresses)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let query = "DELETE FROM explored_endpoints WHERE address = ANY($1)";
+    sqlx::query(query)
+        .bind(&locked_addresses)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
     Ok(())
 }
 
@@ -1273,6 +1403,143 @@ mod tests {
     use super::*;
     use crate::TransactionVending as _;
 
+    #[crate::sqlx_test]
+    async fn completed_endpoint_reads_filter_addresses_and_state_before_decoding(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let [ipv4, ipv6, unfinished, unrelated, missing] = [
+            "192.0.2.1",
+            "2001:db8::1",
+            "192.0.2.2",
+            "192.0.2.3",
+            "192.0.2.4",
+        ]
+        .map(|address| address.parse::<IpAddr>().unwrap());
+        let mut txn = pool.txn_begin().await?;
+        for address in [ipv4, ipv6, unfinished, unrelated] {
+            insert(address, &Default::default(), false, &mut txn).await?;
+        }
+        for address in [ipv4, ipv6, unrelated] {
+            set_preingestion_complete(address, &mut txn).await?;
+        }
+        // Neither a requested unfinished report nor an unrelated completed
+        // report may enter the decoder, even with an unreadable stored format.
+        sqlx::query(
+            "UPDATE explored_endpoints SET exploration_report = '[]' WHERE address = ANY($1)",
+        )
+        .bind([unfinished, unrelated].as_slice())
+        .execute(txn.as_mut())
+        .await?;
+        txn.commit().await?;
+
+        let found =
+            find_preingestion_complete_by_ips(&pool, &[ipv4, ipv6, unfinished, missing]).await?;
+        assert_eq!(
+            found
+                .iter()
+                .map(|endpoint| endpoint.address)
+                .collect::<HashSet<_>>(),
+            HashSet::from([ipv4, ipv6]),
+        );
+        assert_eq!(found.len(), 2);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn delete_many_follows_explorer_lock_order(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let low: IpAddr = "192.0.2.1".parse()?;
+        let high: IpAddr = "2001:db8::1".parse()?;
+        let late: IpAddr = "192.0.2.2".parse()?;
+        let mut setup = pool.txn_begin().await?;
+        // Reverse physical order as well as the deletion input order.
+        for address in [high, low] {
+            insert(address, &Default::default(), false, &mut setup).await?;
+        }
+        setup.commit().await?;
+
+        let mut explorer = pool.txn_begin().await?;
+        let explorer_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(explorer.as_mut())
+            .await?;
+        assert!(lock_by_address(&mut explorer, low).await?);
+        let mut observer = pool.acquire().await?;
+        let deletion = async {
+            let mut txn = pool.txn_begin().await?;
+            // Exercise a heap scan so a bulk DELETE cannot accidentally pass
+            // by using an index that happens to visit addresses in IP order.
+            sqlx::query("SET LOCAL enable_indexscan = off")
+                .execute(txn.as_mut())
+                .await?;
+            sqlx::query("SET LOCAL enable_bitmapscan = off")
+                .execute(txn.as_mut())
+                .await?;
+            delete_many(&mut txn, &[high, low, high, late]).await?;
+            txn.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let finish_exploration = async {
+            crate::test_support::postgres::wait_for_blocked_query(
+                &mut *observer,
+                explorer_pid,
+                "FROM explored_endpoints",
+            )
+            .await;
+            // The deletion must wait on low before acquiring high, allowing
+            // the explorer to finish its ascending batch without a deadlock.
+            let locked: Option<IpAddr> = sqlx::query_scalar(
+                "SELECT address FROM explored_endpoints WHERE address = $1 FOR UPDATE NOWAIT",
+            )
+            .bind(high)
+            .fetch_optional(explorer.as_mut())
+            .await?;
+            assert_eq!(locked, Some(high));
+            // This address was requested but absent from the locking snapshot.
+            // The bulk deletion must not acquire a new, unordered lock on it.
+            insert(late, &Default::default(), false, &mut explorer).await?;
+            explorer.commit().await?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (deleted, explored) = tokio::time::timeout(std::time::Duration::from_secs(40), async {
+            tokio::join!(deletion, finish_exploration)
+        })
+        .await?;
+        deleted?;
+        explored?;
+        assert!(find_by_ips(&pool, vec![low, high]).await?.is_empty());
+        assert_eq!(find_by_ips(&pool, vec![late]).await?.len(), 1);
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn endpoint_lock_order_matches_rust_ip_order(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut addresses: Vec<IpAddr> = [
+            "2001:db8::10",
+            "192.0.2.10",
+            "::ffff:192.0.2.1",
+            "::1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "192.0.2.2",
+            "2001:db8::2",
+        ]
+        .into_iter()
+        .map(str::parse)
+        .collect::<Result<_, _>>()?;
+        let database_order: Vec<IpAddr> = sqlx::query_scalar(
+            "SELECT address FROM unnest($1::inet[]) AS address ORDER BY address",
+        )
+        .bind(&addresses)
+        .fetch_all(&pool)
+        .await?;
+        addresses.sort_unstable();
+        assert_eq!(database_order, addresses);
+        Ok(())
+    }
+
     #[test]
     fn sql_serial_whitespace_matches_rust_trim() {
         let whitespace: String = (char::MIN..=char::MAX)
@@ -1411,6 +1678,71 @@ mod tests {
             cases.iter().filter(|c| c.candidate_expected).count()
         );
         assert_eq!(found.len(), cases.iter().filter(|c| c.expected).count());
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn gpu_chassis_sku_lookup_returns_requested_gpu_chassis(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        type ReportedChassis<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+        fn report(chassis: &[ReportedChassis<'_>]) -> EndpointExplorationReport {
+            EndpointExplorationReport {
+                endpoint_type: EndpointType::Bmc,
+                chassis: chassis
+                    .iter()
+                    .map(|(id, serial_number, model, sku)| Chassis {
+                        id: (*id).to_string(),
+                        serial_number: serial_number.map(str::to_string),
+                        model: model.map(str::to_string),
+                        sku: sku.map(str::to_string),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        }
+
+        let gpu_bmc: IpAddr = "192.0.2.1".parse()?;
+        let non_gpu_bmc: IpAddr = "192.0.2.2".parse()?;
+        let unrequested_bmc: IpAddr = "192.0.2.3".parse()?;
+        let gb300 = Some("NVIDIA GB300");
+        let mut txn = pool.txn_begin().await?;
+        let gpu_report = report(&[
+            ("HGX_GPU_0", Some("1653A"), gb300, Some("0x6C070000")),
+            ("HGX_GPU_1", Some("1653A"), gb300, Some("0x6D070000")),
+            ("HGX_GPU_2", None, gb300, Some("NA")),
+            ("HGX_GPU_3", Some("1653B"), None, Some("0x18000002")),
+            ("HGX_CPU_0", Some("1653A"), gb300, Some("0x00000001")),
+        ]);
+        insert(gpu_bmc, &gpu_report, false, &mut txn).await?;
+        let non_gpu_report = report(&[("Chassis_0", Some("1653A"), gb300, Some("0x6C070000"))]);
+        insert(non_gpu_bmc, &non_gpu_report, false, &mut txn).await?;
+        let unrequested_report = report(&[("HGX_GPU_0", Some("1653C"), gb300, Some("0x6D070000"))]);
+        insert(unrequested_bmc, &unrequested_report, false, &mut txn).await?;
+
+        let chassis = |serial_number: Option<&str>, sku: Option<&str>| GpuChassisSku {
+            serial_number: serial_number.map(str::to_string),
+            sku: sku.map(str::to_string),
+        };
+        // A chassis without a usable SKU or serial is still returned; one without
+        // a model is not a GPU.
+        assert_eq!(
+            find_gpu_chassis_skus_by_ips(&mut txn, &[gpu_bmc, non_gpu_bmc]).await?,
+            HashMap::from([(
+                gpu_bmc,
+                vec![
+                    chassis(Some("1653A"), Some("0x6C070000")),
+                    chassis(Some("1653A"), Some("0x6D070000")),
+                    chassis(None, None),
+                ],
+            )]),
+        );
+        assert!(
+            find_gpu_chassis_skus_by_ips(&mut txn, &[])
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 

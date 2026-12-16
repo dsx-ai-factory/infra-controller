@@ -249,7 +249,7 @@ pub async fn find_latest_by_machine_ids<ID: MachineIdSubtypeTrait>(
 
 pub async fn find_machine_id_by_bmc_ip(
     txn: impl DbReader<'_>,
-    address: &str,
+    address: IpAddr,
 ) -> Result<Option<MachineId>, DatabaseError> {
     let query = r#"
         SELECT mi.machine_id
@@ -257,7 +257,7 @@ pub async fn find_machine_id_by_bmc_ip(
         JOIN machine_interface_addresses mia ON mia.interface_id = mi.id
         WHERE mi.interface_type = 'Bmc'
             AND mi.machine_id IS NOT NULL
-            AND mia.address = $1::inet
+            AND mia.address = $1
     "#;
     sqlx::query_as(query)
         .bind(address)
@@ -507,7 +507,7 @@ mod tests {
         // (interface_type, owned by a machine, address)
         let rows = [
             ("Bmc", true, "192.0.2.1"),
-            ("Bmc", true, "192.0.2.2"),
+            ("Bmc", true, "2001:db8::2"),
             // Discovered but not yet ingested.
             ("Bmc", false, "192.0.2.3"),
             // An ingested machine's data interface is not a BMC endpoint.
@@ -561,8 +561,8 @@ mod tests {
         let batch = find_all_ingested_bmc_ips(txn.as_mut()).await?;
 
         for (_, _, address) in rows {
-            let single = find_machine_id_by_bmc_ip(txn.as_mut(), address).await?;
             let ip: IpAddr = address.parse()?;
+            let single = find_machine_id_by_bmc_ip(txn.as_mut(), ip).await?;
             assert_eq!(
                 batch.contains(&ip),
                 single.is_some(),

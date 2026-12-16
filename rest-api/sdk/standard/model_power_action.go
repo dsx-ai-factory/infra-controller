@@ -236,39 +236,6 @@ func (o PowerAction) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *PowerAction) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"status",
-		"operation",
-		"requested",
-		"initiator",
-		"graceful",
-		"chassisId",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	nullableRequiredProperties := map[string]struct{}{
-		"requested": {},
-		"initiator": {},
-		"graceful":  {},
-		"chassisId": {},
-	}
-	for _, requiredProperty := range requiredProperties {
-		_, nullable := nullableRequiredProperties[requiredProperty]
-		if value, exists := allProperties[requiredProperty]; !exists || (value == nil && !nullable) {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varPowerAction := _PowerAction{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -281,6 +248,49 @@ func (o *PowerAction) UnmarshalJSON(data []byte) (err error) {
 	*o = PowerAction(varPowerAction)
 
 	return err
+}
+
+func (o *PowerAction) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"status",
+		"operation",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into PowerAction")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["requested"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "requested")
+	}
+	if _, exists := allProperties["initiator"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "initiator")
+	}
+	if _, exists := allProperties["graceful"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "graceful")
+	}
+	if _, exists := allProperties["chassisId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "chassisId")
+	}
+
+	varPowerAction := _PowerAction{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varPowerAction)
+	if err != nil {
+		return err
+	}
+
+	*o = PowerAction(varPowerAction)
+	return nil
 }
 
 type NullablePowerAction struct {

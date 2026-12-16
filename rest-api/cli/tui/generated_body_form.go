@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -342,12 +343,21 @@ func promptGeneratedBodyField(
 	}
 }
 
+// applyGeneratedBodyFieldPolicy aligns guided input with operation-specific
+// validation while preserving shared schema metadata.
 func applyGeneratedBodyFieldPolicy(
 	info appcli.GeneratedCommandInfo,
 	field appcli.GeneratedCommandBodyFormField,
 ) appcli.GeneratedCommandBodyFormField {
 	if info.Name == "expected-machine batch-update" && field.JSONName == "id" {
 		field.Required = true
+	}
+	if info.OperationID == "create-or-update-host-firmware-config" && field.JSONName == "type" {
+		// The shared API enum includes read-only Cx8; keep it out of write choices.
+		// Clone because filtering overwrites the command metadata's shared backing array.
+		field.Enum = slices.DeleteFunc(slices.Clone(field.Enum), func(value string) bool {
+			return value == "Cx8"
+		})
 	}
 	return field
 }

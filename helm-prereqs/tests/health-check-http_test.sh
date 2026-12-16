@@ -16,11 +16,12 @@ extract_section() {
 }
 OUTPUT_HELPERS=$(extract_section 'set -uo pipefail' '# Preflight: kubectl accessible')
 HTTP_CHECK=$(extract_section '_http_check() {' '}')
-HARDWARE_CHECK=$(extract_section 'if kc get deployment -n "${NICO_NS}" nico-hardware-health &>/dev/null; then' 'fi')
+HARDWARE_CHECK=$(extract_section 'if kc get deployment -n "${NICO_NS}" nico-hardware-health &>/dev/null \\' 'fi')
 
 kubectl() {
     case "$*" in
-        'get deployment -n nico-system nico-hardware-health') return 0 ;;
+        'get deployment -n nico-system nico-hardware-health') return "${TEST_DEPLOYMENT_STATUS}" ;;
+        'get statefulset -n nico-system nico-hardware-health') return "${TEST_STATEFULSET_STATUS}" ;;
         'get pod -n nico-system -l app.kubernetes.io/name=nico-hardware-health --field-selector=status.phase=Running -o jsonpath={.items[0].metadata.name}')
             printf '%s' "${TEST_POD}"
             ;;
@@ -38,6 +39,7 @@ kubectl() {
 export -f kubectl
 export NICO_NS=nico-system
 export TEST_POD=hardware-health-0 TEST_COMMAND_STATUS=0
+export TEST_DEPLOYMENT_STATUS=0 TEST_STATEFULSET_STATUS=1
 
 while IFS='|' read -r name code exec_status expected message; do
     export TEST_CODE="${code}" TEST_EXEC_STATUS="${exec_status}"
@@ -87,5 +89,16 @@ hardware metrics wiring|hardware-health-0|0|PASS  nico-hardware-health metrics: 
 no pod||0|FAIL  nico-hardware-health metrics: no running pod found
 missing curl|hardware-health-0|1|SKIP  nico-hardware-health metrics: curl not available in pod/hardware-health-0
 CASES
+
+# With shards above 1 only the StatefulSet exists, and its metrics are still probed.
+export TEST_POD=hardware-health-0 TEST_COMMAND_STATUS=0
+export TEST_DEPLOYMENT_STATUS=1 TEST_STATEFULSET_STATUS=0
+output=$(bash -c "${OUTPUT_HELPERS}
+${HTTP_CHECK}
+${HARDWARE_CHECK}" 2>&1)
+if [[ "${output}" != *'PASS  nico-hardware-health metrics: HTTP 200'* ]]; then
+    printf 'statefulset metrics wiring: unexpected result\n%s\n' "${output}" >&2
+    exit 1
+fi
 
 echo 'health-check HTTP tests passed'

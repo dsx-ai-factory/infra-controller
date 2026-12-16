@@ -1,9 +1,9 @@
 # Machine Network Write Locks
 
-This reference describes network configuration persistence, Discovery, and IPv6
-loopback backfill. Each caller retains its locks until its transaction commits
-or rolls back. These protocols do not establish a global order for all Machine
-lifecycle operations.
+This reference covers network configuration persistence, VPC-DPU loopback
+rendering, Discovery, and IPv6 loopback backfill. Each caller retains its locks
+until its transaction commits or rolls back. These protocols do not establish a
+global order for all Machine lifecycle operations.
 
 ## Network Configuration Persistence
 
@@ -44,6 +44,79 @@ force-delete preparation, site-prefix changes, admin-interface repair, and
 quarantine updates. These callers share the persistence helper; this reference
 does not extend the nonblocking policy to host targets.
 
+## VPC-DPU Loopback Rendering
+
+`GetManagedHostNetworkConfig` takes the shared routing advisory before reading
+the DPU configuration. When a provider address is missing, Core tries the host
+and its DPUs in machine ID order with `FOR UPDATE SKIP LOCKED`. It captures the
+DPU's creation time and commits before calling the provider.
+
+After the provider replies, Core resolves the requesting DPU's non-BMC host link.
+It takes shared locks in ID order with `FOR SHARE SKIP LOCKED` on every interface
+owned by that host or attached to the requesting DPU, then tries the machine
+group using that exact host ID. The lock set includes unowned and BMC interfaces:
+changing only their ownership or type need not recheck an unchanged DPU foreign
+key. Core checks the complete interface ID set again, requires the non-BMC host
+link to remain present, and rejects another host attachment before reloading the
+snapshot by the locked host ID. Machine foreign-key locks prevent another row
+from entering the checked set after that check. This protects both
+the requesting DPU's host link and the address-bearing primary Admin interface,
+including a primary host NIC that is not DPU-backed. Address assignment and
+Discovery cannot move or replace those links through attachment.
+
+Both passes hold the shared routing advisory while reading the VPC configuration.
+Validation rejects directly forbidden overlaps first. For remaining overlap
+pairs, it locks the VPC rows to check routing isolation. It only checks and locks
+VNI ownership if the isolation check passes.
+The initial pass runs that check before trying the machine group. On a provider
+reload, Core holds the interface and machine locks first. A busy sibling DPU
+can therefore require a later poll. Inserting the loopback association also
+takes foreign-key locks on the DPU and VPC until commit. All replicas use the
+same saved backend binding for this pool. Switching a live binding would need
+a migration that accounts for these different lock orders.
+
+A tenant or service attachment also locks the Instance
+with `FOR SHARE SKIP LOCKED` and checks its deletion state, network configuration,
+and extension services. When an explicit tenant device locator selects the
+prepared pair, Core then tries a shared lock on the host's `machine_topologies`
+row and recomputes that DPU's locator with the rendered, locked interfaces.
+Insecure Discovery can replace NIC topology without an interface lock; this
+check rejects a changed locator and retains the topology through attachment.
+The host Machine lock prevents insertion of a missing topology row through its
+foreign key. These topology locks are nonblocking too. Integrated takes the
+Instance lock when allocating a missing service loopback. A busy group,
+topology, or changed Instance ends the attempt.
+
+Core rechecks the DPU's creation time before marking the allocation attached
+in the transaction that inserts the DPU-VPC association. If the first render
+sees the host or DPU in `ForceDeletion`, Core reloads the configuration under
+the machine locks before requesting an address. Both machines must be in
+`ForceDeletion`, the host must have selected Admin networking with
+`force_delete_requires_admin_ack` set to true, and this DPU must still owe an
+acknowledgement for the host configuration version.
+
+The DPU can need its Admin loopback for that acknowledgement. If the
+force-delete caller allowed orphaned DPF resources, a secondary DPU can still
+render a service port. If that port selects a new grant, Core locks the
+Instance and checks that the active attachment belongs to this DPU before
+requesting the address and again before attaching it. A port that reuses the
+Admin IPv4 address from the same render takes no additional Instance lock.
+Tenant interfaces cannot attach new
+provider grants during force deletion. Final cleanup removes every VPC-DPU
+association for that machine lifetime. Integrated frees each address in the deletion
+transaction. With a provider, recovery returns the grant after commit.
+
+Core sets the 30-second provider deadline at GET entry. The entire first
+render uses the ordinary transaction and caller deadline, including queries
+after it finds a missing pair. Once that render returns, provider preparation
+and reloads use the time left. A poll whose pairs are all saved takes no
+topology locks here.
+A PostgreSQL statement timeout during reload can return `Internal` before
+the request reaches its own deadline.
+The foreground lifetime is captured under the first preparation lock, rather
+than at RPC arrival. The reload must still render the pair on that captured
+lifetime before attachment.
+
 ## Discovery
 
 `handlers::machine_discovery::discover_machine` owns the outer transaction for
@@ -72,8 +145,8 @@ locks through the Discovery commit. It does not change Discovery's identity
 checks or the DPU set selected by `update_state`. An earlier host foreign-key
 check can still wait behind `FOR UPDATE` before these try-locks are reached.
 `update_state` also takes blocking row/history dependencies for attached DPUs.
-The retained standalone-DPU force-delete/history cycle belongs to
-[force-delete preparation](https://github.com/dsx-ai-factory/infra-controller/issues/8909);
+The standalone-DPU force-delete/history cycle is addressed by the
+[force-delete preparation protocol](#force-delete-machine-preparation);
 other Discovery/destructive-state interactions remain in
 [the separate lifecycle follow-up](https://github.com/dsx-ai-factory/infra-controller/issues/8788).
 These selected host checks do not establish nonblocking admission for every
@@ -160,3 +233,105 @@ without scheduling a later pass. A busy DPU can therefore remain without an
 IPv6 loopback until another startup, pool-growth request, or DPU rediscovery.
 This is best-effort reconciliation with bounded retries, without eventual-completion or
 fairness guarantees.
+
+## Force-Delete Machine Preparation
+
+`handlers::machine::prepare_force_delete_machine_phase` owns the private retry
+loop and Machine transaction. Each attempt takes the shared routing advisory,
+reruns `host_query`, and resolves the current host or orphan. A managed host
+retains a strong host row and all existing host interfaces, including `Bmc`.
+The host lock fences new owner references; interface locks stabilize existing
+attachment and classification. A mutable query is checked again after admission.
+For graceful service-network removal, the retained Instance is locked before
+the host, matching service activation.
+
+Conclusive host refusals precede admission of queried and unrelated DPU rows.
+When a host interface is busy, the host row lock protects the type, Instance,
+and DPF checks before refusal. Mutable selectors and a queried DPU's host link
+are checked again before returning that error. Attempts that continue admit and
+refresh the queried DPU before rechecking its type consent and alias. For deletion
+state transitions, that queried DPU is locked first with `FOR NO KEY UPDATE`;
+remaining distinct non-BMC DPUs follow in Machine ID order. Their state versions
+are reloaded, and the refreshed cohort is sorted again for history acquisition.
+A queried DPU that moved causes fresh selection. Only
+Machines that will advance to `ForceDeletion` need the history advisory;
+graceful removal and polls of terminal state do not write history.
+
+A terminal poll encountering a busy DPU can use the committed pending Admin
+observation when the host and all its DPUs are already in `ForceDeletion`, Admin
+networking is selected and the host has recorded its acknowledgement requirement.
+That attempt performs no DPU state or network write and returns pending even if
+an acknowledgement arrives later. Ordinary preparation bookkeeping still runs;
+final cleanup requires a later attempt that acquires the required DPU locks.
+Even when no Admin acknowledgement is required, cleanup must first admit the
+current DPU rows and confirm their state. A busy DPU can therefore delay cleanup
+or exhaust the preparation deadline with `wait_for_instance_dpu=false`. That flag
+controls waiting for an acknowledgement; it does not bypass database exclusion.
+
+This freezes the selected host's attachment set, not every reference to its DPUs.
+Another host's attachment FK can acquire compatible `KEY SHARE` on an admitted
+DPU. Discovery's existing-host path can add that reference without a DPU state
+write, and later cleanup clears all references to the deleted DPU. Cross-host
+ownership through cleanup requires a separate policy and fence across those
+writers; this protocol does not establish that guarantee or change Discovery's
+state-transition policy.
+
+An orphan DPU requires a strong row lock to fence new attachment references.
+`try_lock_dpu_attachment_interfaces` also locks existing references, including
+`Bmc`, before rechecking host ownership. First-association Discovery can retain
+that DPU row while preparing history; force deletion releases its other locks
+before waiting for the row. DPU-owned OOB/BMC cleanup remains a later phase;
+these attachment locks do not promise a frozen snapshot of all cleanup inputs.
+
+Service termination tries the strong locks for its current and retained endpoint
+DPUs once, then writes with those locks held. A busy row or lock upgrade rejects
+the whole attempt. Already terminating attachments need no new service-termination
+locks. Graceful removal leaves DPU admission to these write helpers, so a poll
+by host ID does not acquire DPU locks merely to return the pending response. An
+actual Admin-network write also admits the exact network group, including BMC-only
+peers outside the state-transition set.
+
+Detected row or advisory contention on a Machine, history, interface, Instance,
+or written network-group dependency causes full rollback, including pending state
+and configuration writes. Only then
+does `wait_for_force_delete_lock` wait for that one dependency in an isolated
+transaction. Non-key waits remain compatible with foreign-key `KEY SHARE`.
+Changed or missing dependencies restart selection and consent checks. A literal
+predicted ID selected before a wait returns `NotFound` if that key disappears:
+Discovery can rename it to a stable ID, so absence does not prove deletion.
+An initially absent target still returns successful completion. Routing,
+shared service selectors, suppression deletion and IB retirement still use their
+existing blocking operations under the preparation deadline. `SKIP LOCKED`
+avoids row waits, but its statement can still wait for a relation lock while
+retaining earlier locks; the preparation deadline also bounds that wait.
+
+Preparation is limited to 300 seconds from handler entry, or a shorter valid
+`grpc-timeout` measured from listener receipt, including earlier queue waits.
+Direct handler calls without the receipt extension start that clock at entry.
+The handler accepts one to eight decimal digits followed by `H`, `M`, `S`, `m`,
+`u`, or `n`, including zero; missing or malformed metadata keeps its preparation
+cap. This is the handler's policy: admission middleware and clients have their
+own parsing and whole-request limits, which can expire earlier or during cleanup.
+When the preparation timer wins, it returns `DeadlineExceeded` with `NICO-API-504`;
+an enclosing timeout can return a generic `DeadlineExceeded` without that code.
+An isolated lock wait's SQL cancellation delivered at or after the preparation
+deadline uses the same deadline status. Cancellation before that deadline and
+unrelated database errors retain their database error status.
+
+`DbSessionGuard` owns each preparation or wait connection before `BEGIN` and
+returns it after an answered commit or rollback, or through SQLx's queued rollback
+when a completed attempt found no target and made no changes. Cancellation discards the
+session and releases local pool capacity without waiting for SQLx cleanup.
+Each transaction caps subsequent statements using the remaining preparation
+budget, preserving a shorter nonzero operator limit. This is a per-statement
+server bound, not an absolute transaction timer. PostgreSQL may retain an
+abandoned session and its locks after local capacity is released; replacement
+connections can temporarily exceed the pool's configured connection count.
+A timed-out in-flight commit still has an ambiguous result.
+
+The Machine phase preserves creation identities, consent, Admin acknowledgement
+requirements, source-specific suppression cleanup and retired IB ownership.
+External, Instance and resource cleanup follow commit outside the preparation
+cap, but remain subject to their existing whole-request and operation limits.
+Inspect current state before retrying after an error. Later work and API restarts
+do not have an atomicity or exactly-once guarantee.

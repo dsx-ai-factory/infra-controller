@@ -196,12 +196,12 @@ configuration does not remove an address already assigned to the interface.
 For the coordinated FMDS and HBN settings in DPF, refer to
 [IPv6 Metadata Transport](../manuals/dpf.md#ipv6-metadata-transport).
 
-The existing Ethernet Virtualizer (ETV) and Forge Native Networking (FNN)
-attachments remain in use. FNN's HBN export filters
-exclude the metadata IPv6 prefix from EVPN IP-prefix export and underlay
-leaking. This transport option does not enable an IPv6-only DPU underlay or
-establish firmware boot support. Validate the deployed HBN and guest path before
-production use; these configuration instructions are not hardware qualification.
+The existing Ethernet Virtualizer (ETV) and [FNN](../glossary.md#fnn) attachments
+remain in use. FNN's HBN export filters exclude the metadata IPv6 prefix from
+EVPN IP-prefix export and underlay leaking. This transport option does not enable
+an IPv6-only DPU underlay or establish firmware boot support. Validate the
+deployed HBN and guest path before production use; these configuration
+instructions are not hardware qualification.
 
 ### HBN and Containerized Cumulus
 

@@ -56,7 +56,7 @@ pub(crate) const HOST_STATE_INCOMPLETE: &str = "host_state_incomplete";
 const OTHER: &str = "other";
 
 /// `NotAllocatableReason::code()` in nico-api.
-const ALLOCATION_REASONS: [&str; 9] = [
+const ALLOCATION_REASONS: [&str; 10] = [
     "invalid_state",
     "pending_instance_creation",
     "pending_decommission",
@@ -66,6 +66,7 @@ const ALLOCATION_REASONS: [&str; 9] = [
     "no_dpu_snapshots",
     "maintenance_mode",
     "health_alert",
+    "dpu_network_config_not_applied",
 ];
 
 /// `UpdateBlockingReason::code()` in nico-api.
@@ -830,6 +831,12 @@ mod tests {
                     scenario: "a pending force deletion retains its reason",
                     input: ("allocation", Some("pending_force_deletion")),
                     expect: "pending_force_deletion".into(),
+                },
+                // Distinguish a DPU that has not applied the network configuration.
+                Check {
+                    scenario: "the unapplied DPU network configuration code",
+                    input: ("allocation", Some("dpu_network_config_not_applied")),
+                    expect: "dpu_network_config_not_applied".into(),
                 },
                 // Keep future allocation codes bounded until the probe supports them.
                 Check {

@@ -46,18 +46,21 @@ impl ServiceVpcRegistrationConfig {
     /// activation.
     pub fn family_enabled(&self, family: ServiceVpcAddressFamily) -> bool {
         self.enabled_address_families
-            .iter()
-            .any(|(deployment, families)| {
-                *deployment != DpuDeploymentType::Bf4Astra && families.contains(&family)
-            })
+            .values()
+            .any(|families| families.contains(&family))
     }
 
     /// Returns whether registration reconciliation can create DPF resources for the declared
     /// family.
-    /// IPv4 is implemented, while IPv6 retains durable identity and waits without creating DPF
-    /// resources.
+    /// IPv4 uses DHCP CNI, while IPv6 uses the agent's static reservation IPAM.
+    ///
+    /// # Arguments
+    /// * `family` - Registered address family whose DPF and pod IPAM paths must be implemented.
     pub fn family_implemented(&self, family: ServiceVpcAddressFamily) -> bool {
-        matches!(family, ServiceVpcAddressFamily::Ipv4)
+        matches!(
+            family,
+            ServiceVpcAddressFamily::Ipv4 | ServiceVpcAddressFamily::Ipv6
+        )
     }
 }
 

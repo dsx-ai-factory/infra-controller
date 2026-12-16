@@ -82,9 +82,16 @@ message DhcpConfig {
     // .duid takes precedence, then the live config, then this request's identity.
     optional bytes dhcpv6_server_id = 16;
     // PXE service URL sent to hosts in DHCPv4 option 43, suboption 72.
-    // If the URL is absent or empty, only this suboption is omitted.
-    // Replies are rejected if the option 43 payload exceeds 255 bytes. This
-    // field does not change firmware filenames, service reservations, or DHCPv6.
+    // If the URL is absent or empty, suboption 72 is omitted.
+    // Replies are rejected if the option 43 payload exceeds 255 bytes.
+    // This field does not affect DHCPv6 or service-reservation replies.
+    //
+    // For HTTPClient requests, an explicit per-host `booturl` takes precedence.
+    // For the default filename on x86_64 and aarch64, DHCP trims trailing
+    // slashes from the base URL when appending
+    // `/public/blobs/internal/{x86_64,aarch64}/ipxe.efi`.
+    // If the service URL is absent or empty, or the resulting filename exceeds
+    // 255 bytes, DHCP uses `http://<provisioning-ipv4>:8080` as the base.
     optional string nico_pxe_service_url = 17;
 }
 
@@ -100,6 +107,14 @@ message InterfaceInfo {
     optional string booturl = 5;
     optional uint32 mtu = 6;
     optional InterfaceInfoV6 ipv6 = 7;
+    // Tenant boot URL for DHCPv4 replies; when unset, booturl is used, and an empty one sends none.
+    optional string booturl_v4 = 8;
+    // Tenant boot URL for DHCPv6 replies; when unset, booturl is used, and an empty one sends none.
+    optional string booturl_v6 = 9;
+    // Tenant DNS servers for DHCPv4 replies; empty uses the site's servers.
+    repeated string dns_servers_v4 = 10;
+    // Tenant DNS servers for DHCPv6 replies; empty uses the site's servers.
+    repeated string dns_servers_v6 = 11;
 }
 
 message InterfaceInfoV6 {

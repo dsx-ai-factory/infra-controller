@@ -1630,6 +1630,11 @@ scout_run_interval = "5s"
                         let declared = &group.racks[0];
                         eyre::ensure!(declared.rack_id.as_ref() == Some(&rack.rack_id));
                         eyre::ensure!(declared.members.len() == rack.members.len());
+                        for (member, device) in declared.members.iter().zip(&rack.members) {
+                            eyre::ensure!(
+                                member.position == Some(u32::from(device.placement.position()))
+                            );
+                        }
                         eyre::ensure!(
                             declared
                                 .members

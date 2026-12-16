@@ -23,6 +23,9 @@ use serde::{Deserialize, Serialize};
 use crate::infiniband::Guid;
 use crate::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
 use crate::redfish::update_service::UpdateServiceConfig;
+use crate::state::bluefield::BluefieldState;
+use crate::state::oem::OemState;
+use crate::state::update::UpdateModeConfig;
 use crate::{
     Callbacks, DUMMY_FACTORY_PASSWORD, DUMMY_FACTORY_USERNAME, DUMMY_NVOS_USERNAME, HardwareType,
     RackPlacement, hw, nvue, redfish,
@@ -95,7 +98,8 @@ impl HardwareTypeExt for HardwareType {
             | HardwareType::NvidiaSwitchN5700Ld
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => 0,
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroX13 => 0,
         }
     }
 }
@@ -230,7 +234,8 @@ impl DpuMachineInfo {
             | HardwareType::NvidiaDgxH100
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => hw::bluefield3::Mode::SuperNIC {
+            | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroX13 => hw::bluefield3::Mode::SuperNIC {
                 nic_mode: self.settings.nic_mode,
             },
             // GB-class cold-aisle DPU mode. Confirmed for GB200; for DGX/SMC GB300 the BF3
@@ -271,6 +276,7 @@ impl DpuMachineInfo {
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
             | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroX13
             | HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
             | HardwareType::NvidiaDgxGb300
@@ -300,6 +306,7 @@ impl DpuMachineInfo {
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
             | HardwareType::GenericSupermicro
+            | HardwareType::SupermicroX13
             | HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
             | HardwareType::NvidiaDgxGb300
@@ -355,7 +362,6 @@ impl DpuMachineInfo {
             DpuType::Bluefield3 => self.bluefield3().update_service_config(),
             DpuType::Bluefield4 => self.bluefield4().update_service_config(),
         };
-        config.dpu_os = true;
         self.append_configured_firmware_inventory(&mut config);
         config
     }
@@ -383,17 +389,13 @@ impl DpuMachineInfo {
         }
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.dpu_type() {
-            DpuType::Bluefield3 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf3(
-                    self.settings.nic_mode,
-                    self.host_mac_address,
-                ),
-            ),
-            DpuType::Bluefield4 => redfish::oem::State::NvidiaBluefield(
-                redfish::oem::nvidia::bluefield::BluefieldState::new_bf4(),
-            ),
+            DpuType::Bluefield3 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf3(
+                self.settings.nic_mode,
+                self.host_mac_address,
+            ))),
+            DpuType::Bluefield4 => OemState::NvidiaBluefield(Arc::new(BluefieldState::new_bf4())),
         }
     }
 }
@@ -487,10 +489,10 @@ impl HostMachineInfo {
             .collect()
     }
 
-    fn oem_state(&self) -> redfish::oem::State {
+    fn oem_state(&self) -> OemState {
         match self.hw_type {
             HardwareType::DellPowerEdgeR750 | HardwareType::DellPowerEdgeR760Bf4 => {
-                redfish::oem::State::DellIdrac(redfish::oem::dell::idrac::IdracState::default())
+                OemState::DellIdrac(Arc::default())
             }
             HardwareType::WiwynnGB200Nvl
             | HardwareType::LenovoGB300Nvl
@@ -503,10 +505,10 @@ impl HostMachineInfo {
             | HardwareType::NvidiaSwitchN5700Ld
             | HardwareType::GenericAmi
             | HardwareType::HpeProliantDl380aGen11
-            | HardwareType::GenericSupermicro => redfish::oem::State::Other,
-            HardwareType::SupermicroGb300Nvl => redfish::oem::State::Supermicro(
-                redfish::oem::supermicro::manager::SupermicroState::default(),
-            ),
+            | HardwareType::GenericSupermicro => OemState::Other,
+            HardwareType::SupermicroGb300Nvl | HardwareType::SupermicroX13 => {
+                OemState::Supermicro(Arc::default())
+            }
         }
     }
 
@@ -535,6 +537,7 @@ impl HostMachineInfo {
             HardwareType::GenericSupermicro => {
                 self.generic_server().supermicro_service_root_config()
             }
+            HardwareType::SupermicroX13 => self.supermicro_x13().service_root_config(),
             HardwareType::LiteOnPowerShelf => self.liteon_power_shelf().service_root_config(),
             HardwareType::DeltaPowerShelf => self.delta_power_shelf().service_root_config(),
         }
@@ -560,6 +563,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().manager_config()
             }
+            HardwareType::SupermicroX13 => self.supermicro_x13().manager_config(),
         }
     }
 
@@ -594,6 +598,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().system_config(callbacks)
             }
+            HardwareType::SupermicroX13 => self.supermicro_x13().system_config(callbacks),
         }
     }
 
@@ -617,6 +622,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().chassis_config()
             }
+            HardwareType::SupermicroX13 => self.supermicro_x13().chassis_config(),
         }
     }
 
@@ -646,6 +652,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().event_service_config()
             }
+            HardwareType::SupermicroX13 => self.supermicro_x13().event_service_config(),
         }
     }
 
@@ -675,6 +682,7 @@ impl HostMachineInfo {
             HardwareType::GenericAmi | HardwareType::GenericSupermicro => {
                 self.generic_server().update_service_config()
             }
+            HardwareType::SupermicroX13 => self.supermicro_x13().update_service_config(),
         };
 
         // Apply operator-supplied initial host firmware versions on top of the
@@ -698,25 +706,29 @@ impl HostMachineInfo {
         // when the upload request carries no explicit Targets — making component
         // identification deterministic even for multipart uploads.
         // IDs come from the platform-specific UpdateServiceConfig set above.
-        if let Some(ref fw) = self.desired_host_firmware {
-            if let (Some(id), Some(bmc)) = (&config.host_bmc_inventory_id, &fw.bmc) {
-                config.pending_upgrades.insert(id.clone(), bmc.clone());
+        if let Some(fw) = &self.desired_host_firmware
+            && let UpdateModeConfig::HostFirmware(targets) = &config.mode
+        {
+            if let Some(bmc) = &fw.bmc {
+                config
+                    .pending_upgrades
+                    .insert(targets.bmc_inventory_id.to_string(), bmc.clone());
             }
-            if let (Some(id), Some(uefi)) = (&config.host_uefi_inventory_id, &fw.uefi) {
-                config.pending_upgrades.insert(id.clone(), uefi.clone());
+            if let (Some(id), Some(uefi)) = (&targets.uefi_inventory_id, &fw.uefi) {
+                config.pending_upgrades.insert(id.to_string(), uefi.clone());
             }
         }
 
         config
     }
 
-    fn factory_default_account(&self) -> redfish::account_service::Account {
+    fn factory_default_account(&self) -> crate::state::accounts::Account {
         // TODO: need to be updated for each individual system.
         let id = match self.hw_type {
             HardwareType::NvidiaDgxH100 | HardwareType::GenericAmi => "2",
             _ => DUMMY_FACTORY_USERNAME,
         };
-        redfish::account_service::Account::administrator(
+        crate::state::accounts::Account::administrator(
             id,
             DUMMY_FACTORY_USERNAME,
             DUMMY_FACTORY_PASSWORD,
@@ -1138,6 +1150,27 @@ impl HostMachineInfo {
             nics,
         }
     }
+
+    fn supermicro_x13(&self) -> hw::supermicro_x13::SupermicroX13<'_> {
+        let nics = if self.dpus.is_empty() {
+            self.non_dpu_mac_address
+                .iter()
+                .enumerate()
+                .map(|(index, mac_address)| (index + 1, hw::nic::Nic::rooftop(*mac_address)))
+                .collect()
+        } else {
+            self.dpus
+                .iter()
+                .enumerate()
+                .map(|(index, dpu)| (index + 1, dpu.bluefield3().host_nic()))
+                .collect()
+        };
+        hw::supermicro_x13::SupermicroX13 {
+            bmc_mac_address: self.bmc_mac_address,
+            product_serial_number: Cow::Borrowed(&self.serial),
+            nics,
+        }
+    }
 }
 
 impl MachineInfo {
@@ -1151,7 +1184,8 @@ impl MachineInfo {
                 | HardwareType::NvidiaDgxVr
                 | HardwareType::NvidiaSwitchNd5200Ld
                 | HardwareType::NvidiaSwitchN5700Ld
-                | HardwareType::GenericSupermicro => true,
+                | HardwareType::GenericSupermicro
+                | HardwareType::SupermicroX13 => true,
                 HardwareType::DellPowerEdgeR750
                 | HardwareType::DellPowerEdgeR760Bf4
                 | HardwareType::LenovoGB300Nvl
@@ -1165,7 +1199,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn oem_state(&self) -> redfish::oem::State {
+    pub(super) fn oem_state(&self) -> OemState {
         match self {
             MachineInfo::Host(host) => host.oem_state(),
             MachineInfo::Dpu(dpu) => dpu.oem_state(),
@@ -1258,7 +1292,7 @@ impl MachineInfo {
         }
     }
 
-    pub(super) fn factory_default_account(&self) -> redfish::account_service::Account {
+    pub(super) fn factory_default_account(&self) -> crate::state::accounts::Account {
         match self {
             MachineInfo::Host(h) => h.factory_default_account(),
             MachineInfo::Dpu(d) => {
@@ -1267,7 +1301,7 @@ impl MachineInfo {
                     DpuType::Bluefield4 => "admin",
                 };
                 let password = "0penBmc";
-                redfish::account_service::Account::administrator(username, username, password)
+                crate::state::accounts::Account::administrator(username, username, password)
             }
         }
     }
@@ -1434,7 +1468,7 @@ mod tests {
                 DpuFirmwareVersions::default(),
             ));
             let accounts =
-                redfish::account_service::AccountServiceState::new(info.factory_default_account());
+                crate::state::accounts::AccountServiceState::new(info.factory_default_account());
             assert!(
                 accounts.is_factory_default_password(username, "0penBmc"),
                 "{hardware_type}"

@@ -24,7 +24,10 @@
 //! result.
 //!
 //! Use [`ResourcePoolRegistry::select_for_allocation`] when the allocation is
-//! required and the caller wants Integrated's normal missing-range error.
+//! required and the caller wants Integrated's normal missing-range error. For
+//! pools that reserve in the entity transaction,
+//! [`ResourcePoolWithBackend::allocate_in_transaction`] selects the value there.
+//! It returns an error if the backend requires preparation before that transaction.
 //! [`ResourcePoolRegistry::release_value`] releases an entity's exact value
 //! in the transaction that removes it.
 //!
@@ -66,8 +69,9 @@ pub mod value;
 
 use std::str::FromStr;
 
-pub use allocation::{Allocation, PreparedAllocationRequest};
+pub use allocation::{Allocation, FOREGROUND_ATTACHMENT_TIMEOUT, PreparedAllocationRequest};
 pub use cleanup::AllocationCleanup;
+pub use db::resource_pool::remote::cleanup_may_free_capacity;
 use db::resource_pool::{ResourcePoolAllocationNotOwned, ResourcePoolDatabaseError};
 use db::{ConditionalWrite, DatabaseError};
 pub use growth::ResourcePoolGrowthError;
@@ -121,6 +125,15 @@ where
 pub struct IntegratedResourcePoolBackend;
 
 impl ResourcePoolBackend {
+    /// Whether reserving a value requires work outside the caller's database
+    /// transaction. Callers can use this to decide when to prepare an allocation.
+    pub fn requires_external_preparation(&self) -> bool {
+        match self {
+            Self::Integrated(_) => false,
+            Self::Grpc(_) => true,
+        }
+    }
+
     /// `remote` returns the coordinator for calls made outside an entity transaction.
     /// `None` means allocation and release belong in the Integrated transaction.
     pub fn remote(&self) -> Option<&RemoteResourcePool> {
@@ -185,6 +198,7 @@ impl IntegratedResourcePoolBackend {
     /// could reach a later allocation for the same owner.
     pub async fn release<T>(
         &self,
+        instrumentation: &carbide_instrument::Instrumentation,
         pool: &ResourcePool<T>,
         txn: &mut PgConnection,
         value: T,
@@ -195,7 +209,7 @@ impl IntegratedResourcePoolBackend {
         T: ToString + FromStr + Send + Sync + 'static,
         T::Err: std::error::Error,
     {
-        db::resource_pool::release(pool, txn, value, owner_type, owner_id).await
+        db::resource_pool::release(instrumentation, pool, txn, value, owner_type, owner_id).await
     }
 }
 

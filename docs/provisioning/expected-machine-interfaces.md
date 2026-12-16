@@ -1,4 +1,4 @@
-# Configure Expected Machine Interfaces <Badge intent="info">v2.1</Badge>
+# Configure Expected Machine Interfaces
 
 Expected Machine interface declarations tell NICo how to allocate addresses for
 host, DPU OS, DPU BMC, and host BMC interfaces during ingestion, and reserve
@@ -28,7 +28,7 @@ for pool validation, matching, and lifecycle behavior.
 | `fixed_ip` | For `fixed` | Address that NICo reserves for this interface. NICo rejects an unspecified (`0.0.0.0` or `::`), multicast, or IPv4 limited-broadcast (`255.255.255.255`) address, including the IPv4-mapped IPv6 form of each. |
 | `network_segment_type` | No | Optional segment-type guard. Admin CLI manifest and RPC JSON values are Tenant `0`, Admin `1`, Underlay `2`, and HostInband `3`. The corresponding model names are `tenant`, `admin`, `underlay`, and `host_inband`. |
 | `primary` | No | Marks a `host` interface as the host boot interface. At most one `host` interface can set this to `true`. |
-| `nic_type` | No | Legacy segment hint. Use `network_segment_type` for new configurations. |
+| `nic_type` | No | Legacy segment hint. Use `network_segment_type` for segment selection in new configurations. On a BF4 host, an entry with exactly `"CX9"` (case-sensitive) also selects the Astra deployment. Adding the first or removing the last such entry on an existing DPF-ingested BF4 host is [unsupported](#change-bf4-deployment-class). |
 | `fixed_mask`, `fixed_gateway` | No | Compatibility metadata. These fields do not select the managed segment or allocate the address. |
 
 Names are stored in the existing JSONB interface inventory. An entry must supply
@@ -121,8 +121,8 @@ though the response contains no address.
 
 After lease expiry or explicit Static-address removal, NICo uses ordinary
 DHCP for subsequent pool allocation while the machine-interface record remains.
-It does not reapply Fixed or Retained configuration. Reserved segments still
-reject clients without reservations.
+It does not reapply Fixed or Retained configuration. On reserved segments,
+subsequent leases still require an address reservation.
 
 A retained address is not written back to the Expected Machine configuration.
 Deleting the interface record removes its addresses and per-family allocation
@@ -223,11 +223,20 @@ reserve_first = 5
 allocation_strategy = "reserved"
 ```
 
-On a reserved segment, configure a `fixed` Expected Machine reservation before
-the interface sends DHCP. `dynamic` and `retained` declarations cannot acquire
-their first address on a reserved segment because NICo does not create an
-address when no reservation exists. The default segment allocation strategy is
-`dynamic`.
+Before an interface can obtain a DHCP lease on a reserved segment, reserve an
+address in the requested family. A DHCPv6 INFORMATION-REQUEST can receive
+options without an IPv6 reservation; it does not request a lease.
+Use a `fixed` Expected Machine declaration before the interface's
+first allocation in that family, or assign a Static address directly to an
+existing interface with `machine-interfaces assign-address`. Neither `dynamic`
+nor `retained` draws from a pool on a reserved segment. The default segment
+allocation strategy is `dynamic`.
+
+A host BMC has [one Expected Machine reservation](#configure-host-bmc-allocation).
+To keep its fixed IPv4 declaration, leave the Expected Machine unchanged and
+assign the second family on the machine interface. For a non-production pilot
+adding IPv6 to an existing underlay, see
+[Reserve the First IPv6 Address for an IPv4-Fixed Host BMC](dhcpv6-deployment.md#reserve-the-first-ipv6-address-for-an-ipv4-fixed-host-bmc).
 
 ## Configure All Interface Roles
 
@@ -311,11 +320,21 @@ Keep the host BMC identity and credentials at the top level:
 - `bmc_password`
 - `bmc_retain_credentials`
 
-Use the matching `host_bmc` interface entry for its network allocation policy
-and optional segment guard. Existing top-level `bmc_ip_address` and
-`bmc_ip_allocation` fields remain supported. When both forms are present,
-explicit top-level BMC address and allocation values override the nested
-`host_bmc` values.
+The matching `host_bmc` entry supplies its network allocation policy and
+optional segment guard. Its `fixed_ip` and the top-level `bmc_ip_address`
+represent **one** fixed address, not one per family. NICo synchronizes the
+address and allocation policy across the two forms:
+
+- On creation, explicitly supplied top-level address and policy fields override
+  the corresponding nested values. When reading inconsistent stored forms,
+  NICo uses the top-level address and policy for the effective declaration.
+- In a PATCH, explicitly selected top-level fields override the nested values.
+  A patch that selects only `interfaces` can change the stored top-level
+  address by changing `host_bmc.fixed_ip`.
+- If a full update only echoes the stored top-level address and allocation
+  policy, NICo treats those fields as projections. A changed nested address can
+  then replace the stored address. Changing either top-level value can make
+  the supplied top-level fields override the nested entry.
 
 The top-level Auto compatibility policy selects Fixed when `bmc_ip_address` is
 present and Retained otherwise.
@@ -347,6 +366,8 @@ nico-admin-cli -a <api-url> em patch \
 or `null`, and clears it when `interfaces` is `[]`. `em replace-all` has no
 stored list to preserve, so omitted or `null` results in an empty list.
 
+For an existing DPF-ingested BF4 host, `em patch --interfaces`, `em update`, and `em replace-all` must preserve whether any entry has `nic_type` set to exactly `"CX9"`. NICo does not enforce this, and [changing the BF4 deployment class](#change-bf4-deployment-class) is unsupported.
+
 Within a replacement list, omitting `role` for a matching stored MAC preserves
 its physical-interface role. Preserving an omitted `dpu_loopback` role requires
 both the MAC and `fixed_ip` to match the stored loopback. When changing a
@@ -358,6 +379,24 @@ again. Omitting `network_segment_type` clears the stored segment guard.
 
 Clearing the nested interface list does not clear top-level Host BMC address or
 allocation fields.
+
+## Change BF4 Deployment Class
+
+For a DPF-ingested host whose DPU DMI product name NICo recognizes as BF4, NICo selects Astra when any entry in the Expected Machine `interfaces` array has `nic_type` set to exactly `"CX9"` (case-sensitive). Otherwise it selects generic BF4. NICo reads the current declaration each time it selects a deployment, including during DPF provisioning, DPU reprovisioning, and Instance allocation, not only at ingestion. Adding the first exact match changes this selection. Removing or changing the only remaining exact match, including changing its case, also changes it. Reordering entries, editing other metadata, or changing the number of CX9 entries does not reclassify the host while exact-match presence remains unchanged. Other interface-edit and maintenance requirements still apply.
+
+Changing an existing DPF-ingested BF4 host between generic BF4 and Astra is unsupported. NICo provides no qualified transition that covers NIC hardware configuration, persisted Astra DPA interfaces, DPF resources, and the allocation hold throughout the change. This support limit applies even when every `service_vpc_enabled_address_families` list is empty. Preserve exact `"CX9"` presence when editing that host's declaration. Expected Machine edit APIs read and store the declaration without enforcing this support limit. Astra requires a host with exactly one DPU.
+
+Managed-host reset recreates DPF resources but does not rerun Astra NIC initialization or reconcile persisted Astra DPA interfaces. Changing from generic BF4 to Astra can leave those interfaces absent. Changing from Astra to generic BF4 retains those interfaces and can continue sending DOCA Weave attachment configuration for them while `ewethers_config.enabled` and `ewethers_config.astra_enabled` remain `true`. Ordinary DPU reprovisioning, a NICo Core restart, or a discovery refresh also does not provide the required transition. DPF and host Ready status alone does not establish that the NIC hardware and Astra DPA interfaces match the target deployment.
+
+The supported [`Bf3` to `Bf3Gb200` migration](../operations/firmware-updates/dpu-firmware.md#eligibility-and-scheduling) still uses a host-level DPU reprovisioning request covering all attached DPUs. This BF4 support limit does not change that migration.
+
+### Hold a Host After an Already Started Change
+
+If an existing DPF-ingested BF4 host's declaration already gained its first or lost its last exact `"CX9"` entry, NICo provides no qualified way to complete or reverse the change. NICo does not perform or verify the NIC hardware configuration or Astra DPA interface work that the target deployment needs. Managed-host reset does not perform that work, and DPF and host Ready status do not establish it. Keep the host out of allocation:
+
+1. Enable [managed-host maintenance mode](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/managed-host/managed-host-maintenance-on.md), or keep it enabled if it is already on. Maintenance mode blocks allocation, including allocations with `allow_unhealthy_machine=true`.
+1. Drain and release the host's Instance, then wait for all active or terminating Service VPC interfaces to complete cleanup. Release also starts terminating the Instance's DPU extension services, and NICo rejects extension-service changes after release.
+1. Keep maintenance mode enabled. NICo documents no procedure or verification that returns this host to allocation.
 
 ## Backward Compatibility
 

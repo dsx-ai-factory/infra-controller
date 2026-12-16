@@ -22,7 +22,10 @@ pub(crate) struct RuntimeConfig {
     pub(super) internal_api_url: String,
     pub(super) client_facing_api_url: String,
     pub(super) pxe_url: String,
-    pub(super) static_pxe_url: String,
+    /// Configured base URL for boot artifacts. A per-host override wins.
+    /// A nonempty value takes precedence over DHCP discovery. Without discovery,
+    /// `None` falls back to `pxe_url` and `Some("")` keeps artifact URLs relative.
+    pub(super) static_pxe_url: Option<String>,
     /// CA bundle served to bootstrapping clients. When no dedicated bundle is
     /// configured, this remains the same file used for outbound API trust.
     pub(super) bootstrap_root_ca_path: String,
@@ -36,8 +39,6 @@ pub(crate) struct RuntimeConfig {
 
 impl RuntimeConfig {
     pub(crate) fn from_env() -> Result<Self, String> {
-        let carbide_pxe_url =
-            env::var("CARBIDE_PXE_URL").unwrap_or_else(|_| "http://carbide-pxe.forge".to_string());
         let forge_root_ca_path = env::var("FORGE_ROOT_CAFILE_PATH")
             .map_err(|_| "Could not extract FORGE_ROOT_CAFILE_PATH from environment".to_string())?;
         let bootstrap_root_ca_path = env::var("FORGE_BOOTSTRAP_ROOT_CAFILE_PATH")
@@ -50,8 +51,9 @@ impl RuntimeConfig {
             }),
             client_facing_api_url: env::var("CARBIDE_API_URL")
                 .unwrap_or_else(|_| "https://carbide-api.forge".to_string()),
-            pxe_url: carbide_pxe_url.clone(),
-            static_pxe_url: env::var("CARBIDE_STATIC_PXE_URL").unwrap_or(carbide_pxe_url),
+            pxe_url: env::var("CARBIDE_PXE_URL")
+                .unwrap_or_else(|_| "http://carbide-pxe.forge".to_string()),
+            static_pxe_url: env::var("CARBIDE_STATIC_PXE_URL").ok(),
             bootstrap_root_ca_path,
             forge_root_ca_path,
             server_cert_path: env::var("FORGE_CLIENT_CERT_PATH").map_err(|_| {
@@ -111,7 +113,7 @@ mod tests {
         internal_api_url: String,
         client_facing_api_url: String,
         pxe_url: String,
-        static_pxe_url: String,
+        static_pxe_url: Option<String>,
         bootstrap_root_ca_path: String,
         forge_root_ca_path: String,
         server_cert_path: String,
@@ -220,7 +222,7 @@ mod tests {
                     internal_api_url: "https://carbide-api.forge-system.svc.cluster.local:1079".to_string(),
                     client_facing_api_url: "https://carbide-api.forge".to_string(),
                     pxe_url: "http://carbide-pxe.forge".to_string(),
-                    static_pxe_url: "http://carbide-pxe.forge".to_string(),
+                    static_pxe_url: None,
                     bootstrap_root_ca_path: "/certs/root.pem".to_string(),
                     forge_root_ca_path: "/certs/root.pem".to_string(),
                     server_cert_path: "/certs/client.pem".to_string(),
@@ -233,6 +235,7 @@ mod tests {
                 ConfigEnv {
                     vars: &[
                         ("FORGE_BOOTSTRAP_ROOT_CAFILE_PATH", ""),
+                        ("CARBIDE_STATIC_PXE_URL", ""),
                         ("FORGE_ROOT_CAFILE_PATH", "/certs/root.pem"),
                         ("FORGE_CLIENT_CERT_PATH", "/certs/client.pem"),
                         ("FORGE_CLIENT_KEY_PATH", "/certs/client.key"),
@@ -241,7 +244,30 @@ mod tests {
                     internal_api_url: "https://carbide-api.forge-system.svc.cluster.local:1079".to_string(),
                     client_facing_api_url: "https://carbide-api.forge".to_string(),
                     pxe_url: "http://carbide-pxe.forge".to_string(),
-                    static_pxe_url: "http://carbide-pxe.forge".to_string(),
+                    static_pxe_url: Some(String::new()),
+                    bootstrap_root_ca_path: "/certs/root.pem".to_string(),
+                    forge_root_ca_path: "/certs/root.pem".to_string(),
+                    server_cert_path: "/certs/client.pem".to_string(),
+                    server_key_path: "/certs/client.key".to_string(),
+                    bind_address: "::".parse().unwrap(),
+                    bind_port: 8080,
+                    template_directory: "/opt/carbide/pxe/templates".to_string(),
+                }),
+            }
+
+            "custom PXE service URL without a static override" {
+                ConfigEnv {
+                    vars: &[
+                        ("CARBIDE_PXE_URL", "http://pxe.example.com"),
+                        ("FORGE_ROOT_CAFILE_PATH", "/certs/root.pem"),
+                        ("FORGE_CLIENT_CERT_PATH", "/certs/client.pem"),
+                        ("FORGE_CLIENT_KEY_PATH", "/certs/client.key"),
+                    ],
+                } => Yields(RuntimeConfigSummary {
+                    internal_api_url: "https://carbide-api.forge-system.svc.cluster.local:1079".to_string(),
+                    client_facing_api_url: "https://carbide-api.forge".to_string(),
+                    pxe_url: "http://pxe.example.com".to_string(),
+                    static_pxe_url: None,
                     bootstrap_root_ca_path: "/certs/root.pem".to_string(),
                     forge_root_ca_path: "/certs/root.pem".to_string(),
                     server_cert_path: "/certs/client.pem".to_string(),
@@ -271,7 +297,7 @@ mod tests {
                     internal_api_url: "https://internal.example.com".to_string(),
                     client_facing_api_url: "https://client.example.com".to_string(),
                     pxe_url: "http://pxe.example.com".to_string(),
-                    static_pxe_url: "http://static-pxe.example.com".to_string(),
+                    static_pxe_url: Some("http://static-pxe.example.com".to_string()),
                     bootstrap_root_ca_path: "/explicit/bootstrap-root.pem".to_string(),
                     forge_root_ca_path: "/explicit/root.pem".to_string(),
                     server_cert_path: "/explicit/client.pem".to_string(),

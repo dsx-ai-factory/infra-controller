@@ -26,8 +26,10 @@ repository = "https://github.com/dsx-ai-factory/infra-controller"
 
 [workspace.dependencies]
 clap = { version = "4", features = ["derive", "env"] }
-libredfish = { git = "https://github.com/NVIDIA/libredfish.git", tag = "v0.47.33" }
-librms = { git = "https://github.com/dsx-ai-factory/nv-rms-client.git", tag = "v0.11.0", features = ["server"] }
+libredfish = { git = "https://github.com/NVIDIA/libredfish.git", tag = "v0.48.7" }
+librms = { git = "https://github.com/dsx-ai-factory/nv-rms-client.git", tag = "v0.11.0", features = [
+  "server",
+] }
 ansi-to-html = "0.2.2"
 
 tokio = { version = "1", features = ["full", "tracing"] }
@@ -59,12 +61,13 @@ opentelemetry-semantic-conventions = "0.32.1"
 # tracing-opentelemetry 0.33.0 seems to correspond to opentelemetry 0.32, confusingly enough.
 tracing-opentelemetry = "0.33.0"
 
-# NV-Redfish
-nv-redfish = { version = "0.22.2" }
-nv-redfish-dispatcher = { version = "0.22.2" }
-nv-redfish-server-core = { version = "0.22.2" }
-nv-redfish-csdl-compiler = { version = "0.22.2" }
-nv-redfish-schema = { version = "0.22.2" }
+# Redfish and telemetry
+nv-redfish = { version = "0.25.0" }
+nv-redfish-dispatcher = { version = "0.25.0" }
+nv-redfish-server-core = { version = "0.25.0" }
+nv-redfish-csdl-compiler = { version = "0.25.0" }
+nv-redfish-schema = { version = "0.25.0" }
+nv-telemetry-redfish = { version = "0.3.0" }
 
 ########
 # MARK: - Pinned packages that we can't upgrade due to conflicts or just bugs
@@ -101,6 +104,7 @@ byte-unit = "5.1.6"
 cargo_metadata = "0.9.1"
 casbin = "2.0"
 chrono = "0.4"
+chrono-tz = "0.9"
 clap_complete = "4.5.58"
 clap_mangen = "0.3"
 colored = "3.1.1"
@@ -113,6 +117,7 @@ ctor = "1.0.14"
 dashmap = "6.1.0"
 data-encoding = "2.9.0"
 derive_builder = "0.20.2"
+derive_more = { version = "2.1.1", features = ["debug"] }
 dhcproto = "0.15.0"
 diff = "0.1"
 domain = "0.12.0"
@@ -164,6 +169,7 @@ lru = "0.18.0"
 mac_address = "1.1"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
+mimalloc = "0.1.52"
 mime = "0.3"
 mockall = "0.14.0"
 mockito = "1.7.0"
@@ -207,7 +213,7 @@ ringbuf = "0.5.0"
 rsa = "0.9.9"
 rtnetlink = "0.21"
 rumqttc = { default-features = false, version = "0.25" }
-russh = "0.65.0"
+russh = "0.66.1"
 rustc-hash = "2.1.1"
 rustls-pemfile = "2.2.0"
 schemars = { version = "1.2", features = ["chrono04"] }
@@ -216,6 +222,7 @@ serde = "1.0.228"
 serde_bytes = "0.11"
 serde_derive = "1"
 serde_json = "1.0"
+serde_path_to_error = "0.1.20"
 serde_regex = "1.1.0"
 serde_urlencoded = "0.7"
 serde_with = "3.12.0"
@@ -234,7 +241,7 @@ temp-dir = "0.2.0"
 tempfile = "3.8"
 tera = "1.20"
 thiserror = "2.0.14"
-time = "0.3.36"
+time = "0.3.46"
 tokio-socks = "0.5.1"
 tokio-test = "0.4"
 toml = "1.1.2"
@@ -264,7 +271,7 @@ wait-timeout = "0.2.1"
 walkdir = "2.5.0"
 x509-parser = "0.18.1"
 zeroize = { version = "1", features = ["derive"] }
-zip = { version = "9.0", default-features = false }
+zip = { version = "9.9.0", default-features = false }
 jsonpath-rust = "1.0.4"
 
 [profile.ci-tests]
@@ -292,3 +299,5 @@ redundant_clone = "warn"
 large_stack_arrays = "warn"
 unused_async = "warn"
 undocumented_unsafe_blocks = "deny"
+todo = "deny"
+let_underscore_must_use = "deny"

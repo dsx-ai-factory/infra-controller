@@ -4,14 +4,21 @@
 package activity
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
+	sdkactivity "go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/sdk/testsuite"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -54,6 +61,86 @@ func TestInvokeGRPCProxyOnSite(t *testing.T) {
 			require.ErrorAs(t, decoded, &applicationErr)
 			assert.Equal(t, tc.errType, applicationErr.Type())
 			assert.Equal(t, tc.nonRetryable, applicationErr.NonRetryable())
+		})
+	}
+
+	correlationCases := []struct {
+		name        string
+		spanContext trace.SpanContext
+		backendErr  error
+		outcome     string
+		level       string
+	}{
+		{
+			name: "traced failure joins the backend warning to the workflow",
+			spanContext: trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID: trace.TraceID{1},
+				SpanID:  trace.SpanID{2},
+			}),
+			backendErr: status.Error(codes.NotFound, "domain not found"),
+			outcome:    "Failed to proxy Core gRPC call",
+			level:      "warn",
+		},
+		{
+			name:    "untraced success still identifies the owning workflow",
+			outcome: "Completed activity",
+			level:   "info",
+		},
+	}
+	for _, tc := range correlationCases {
+		t.Run(tc.name, func(t *testing.T) {
+			const method = "/forge.Forge/Test"
+			const activityName = "InvokeCoreGRPCOnSite"
+			var logs bytes.Buffer
+			previousLogger := log.Logger
+			log.Logger = zerolog.New(zerolog.SyncWriter(&logs))
+			t.Cleanup(func() { log.Logger = previousLogger })
+
+			var workflowID, runID string
+			var attempt int32
+			runProxy := func(ctx context.Context) error {
+				info := sdkactivity.GetInfo(ctx)
+				workflowID, runID, attempt = info.WorkflowExecution.ID, info.WorkflowExecution.RunID, info.Attempt
+				if tc.spanContext.IsValid() {
+					ctx = trace.ContextWithSpanContext(ctx, tc.spanContext)
+				}
+				_, err := invokeGRPCProxyOnSite(ctx, grpcproxy.Core, activityName,
+					proxyErrorInvoker{err: tc.backendErr}, "", grpcproxy.Request{FullMethod: method})
+				return err
+			}
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestActivityEnvironment()
+			env.RegisterActivity(runProxy)
+			_, err := env.ExecuteActivity(runProxy)
+			if tc.backendErr != nil {
+				require.ErrorContains(t, err, tc.backendErr.Error())
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotEmpty(t, workflowID)
+			require.NotEmpty(t, runID)
+			require.Positive(t, attempt)
+
+			decoder := json.NewDecoder(&logs)
+			for _, want := range []struct{ msg, level string }{
+				{msg: "Starting activity", level: "info"},
+				{msg: tc.outcome, level: tc.level},
+			} {
+				var entry map[string]any
+				require.NoError(t, decoder.Decode(&entry))
+				assert.Equal(t, want.msg, entry["message"])
+				assert.Equal(t, want.level, entry["level"])
+				assert.Equal(t, activityName, entry["Activity"])
+				assert.Equal(t, method, entry["Method"])
+				assert.Equal(t, workflowID, entry["WorkflowID"])
+				assert.Equal(t, runID, entry["RunID"])
+				assert.EqualValues(t, attempt, entry["Attempt"])
+				if tc.spanContext.IsValid() {
+					assert.Equal(t, tc.spanContext.TraceID().String(), entry["trace_id"])
+				} else {
+					assert.NotContains(t, entry, "trace_id")
+				}
+			}
 		})
 	}
 }

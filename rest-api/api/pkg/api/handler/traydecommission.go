@@ -29,7 +29,7 @@ func NewDecommissionTrayHandler(dbSession *cdb.Session, scp *sc.ClientPool) Deco
 
 // Handle godoc
 // @Summary Decommission a Tray
-// @Description Start decommissioning a Ready managed tray through Core.
+// @Description Start decommissioning an unassigned compute tray, a Ready NVSwitch, or a Ready power shelf through Core.
 // @Tags Tray
 // @Accept json
 // @Produce json

@@ -147,6 +147,17 @@ pub async fn lock_checks(txn: &mut crate::Transaction<'_>) -> DatabaseResult<()>
         .map_err(|error| DatabaseError::query(query, error))
 }
 
+/// Try the routing writer lock once so a controller iteration can give its
+/// connection back while another writer is working.
+pub async fn try_lock_checks(txn: &mut crate::Transaction<'_>) -> DatabaseResult<bool> {
+    let query = "SELECT pg_try_advisory_xact_lock(\
+            hashtextextended('tenant_prefix_overlap:checks', 0))";
+    sqlx::query_scalar(query)
+        .fetch_one(&mut **txn)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
 /// `lock_config` keeps routing writers out while configuration is checked and
 /// rendered, but allows unrelated DPU requests to run together. Take it before
 /// resource locks, just like [`lock_checks`]; never upgrade it to a writer lock.

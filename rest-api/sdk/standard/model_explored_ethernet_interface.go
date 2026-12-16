@@ -14,7 +14,9 @@ API version: 2.0.0
 package standard
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 )
 
 // checks if the ExploredEthernetInterface type satisfies the MappedNullable interface at compile time
@@ -22,19 +24,26 @@ var _ MappedNullable = &ExploredEthernetInterface{}
 
 // ExploredEthernetInterface Redfish EthernetInterface reported during exploration.
 type ExploredEthernetInterface struct {
-	Id               NullableString `json:"id,omitempty"`
-	Description      NullableString `json:"description,omitempty"`
-	InterfaceEnabled NullableBool   `json:"interfaceEnabled,omitempty"`
-	MacAddress       NullableString `json:"macAddress,omitempty"`
-	LinkStatus       NullableString `json:"linkStatus,omitempty"`
+	Id               NullableString `json:"id"`
+	Description      NullableString `json:"description"`
+	InterfaceEnabled NullableBool   `json:"interfaceEnabled"`
+	MacAddress       NullableString `json:"macAddress"`
+	LinkStatus       NullableString `json:"linkStatus"`
 }
+
+type _ExploredEthernetInterface ExploredEthernetInterface
 
 // NewExploredEthernetInterface instantiates a new ExploredEthernetInterface object
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewExploredEthernetInterface() *ExploredEthernetInterface {
+func NewExploredEthernetInterface(id NullableString, description NullableString, interfaceEnabled NullableBool, macAddress NullableString, linkStatus NullableString) *ExploredEthernetInterface {
 	this := ExploredEthernetInterface{}
+	this.Id = id
+	this.Description = description
+	this.InterfaceEnabled = interfaceEnabled
+	this.MacAddress = macAddress
+	this.LinkStatus = linkStatus
 	return &this
 }
 
@@ -46,16 +55,18 @@ func NewExploredEthernetInterfaceWithDefaults() *ExploredEthernetInterface {
 	return &this
 }
 
-// GetId returns the Id field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetId returns the Id field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredEthernetInterface) GetId() string {
-	if o == nil || IsNil(o.Id.Get()) {
+	if o == nil || o.Id.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Id.Get()
 }
 
-// GetIdOk returns a tuple with the Id field value if set, nil otherwise
+// GetIdOk returns a tuple with the Id field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredEthernetInterface) GetIdOk() (*string, bool) {
@@ -65,40 +76,23 @@ func (o *ExploredEthernetInterface) GetIdOk() (*string, bool) {
 	return o.Id.Get(), o.Id.IsSet()
 }
 
-// HasId returns a boolean if a field has been set.
-func (o *ExploredEthernetInterface) HasId() bool {
-	if o != nil && o.Id.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetId gets a reference to the given NullableString and assigns it to the Id field.
+// SetId sets field value
 func (o *ExploredEthernetInterface) SetId(v string) {
 	o.Id.Set(&v)
 }
 
-// SetIdNil sets the value for Id to be an explicit nil
-func (o *ExploredEthernetInterface) SetIdNil() {
-	o.Id.Set(nil)
-}
-
-// UnsetId ensures that no value is present for Id, not even an explicit nil
-func (o *ExploredEthernetInterface) UnsetId() {
-	o.Id.Unset()
-}
-
-// GetDescription returns the Description field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetDescription returns the Description field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredEthernetInterface) GetDescription() string {
-	if o == nil || IsNil(o.Description.Get()) {
+	if o == nil || o.Description.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.Description.Get()
 }
 
-// GetDescriptionOk returns a tuple with the Description field value if set, nil otherwise
+// GetDescriptionOk returns a tuple with the Description field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredEthernetInterface) GetDescriptionOk() (*string, bool) {
@@ -108,40 +102,23 @@ func (o *ExploredEthernetInterface) GetDescriptionOk() (*string, bool) {
 	return o.Description.Get(), o.Description.IsSet()
 }
 
-// HasDescription returns a boolean if a field has been set.
-func (o *ExploredEthernetInterface) HasDescription() bool {
-	if o != nil && o.Description.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetDescription gets a reference to the given NullableString and assigns it to the Description field.
+// SetDescription sets field value
 func (o *ExploredEthernetInterface) SetDescription(v string) {
 	o.Description.Set(&v)
 }
 
-// SetDescriptionNil sets the value for Description to be an explicit nil
-func (o *ExploredEthernetInterface) SetDescriptionNil() {
-	o.Description.Set(nil)
-}
-
-// UnsetDescription ensures that no value is present for Description, not even an explicit nil
-func (o *ExploredEthernetInterface) UnsetDescription() {
-	o.Description.Unset()
-}
-
-// GetInterfaceEnabled returns the InterfaceEnabled field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetInterfaceEnabled returns the InterfaceEnabled field value
+// If the value is explicit nil, the zero value for bool will be returned
 func (o *ExploredEthernetInterface) GetInterfaceEnabled() bool {
-	if o == nil || IsNil(o.InterfaceEnabled.Get()) {
+	if o == nil || o.InterfaceEnabled.Get() == nil {
 		var ret bool
 		return ret
 	}
+
 	return *o.InterfaceEnabled.Get()
 }
 
-// GetInterfaceEnabledOk returns a tuple with the InterfaceEnabled field value if set, nil otherwise
+// GetInterfaceEnabledOk returns a tuple with the InterfaceEnabled field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredEthernetInterface) GetInterfaceEnabledOk() (*bool, bool) {
@@ -151,40 +128,23 @@ func (o *ExploredEthernetInterface) GetInterfaceEnabledOk() (*bool, bool) {
 	return o.InterfaceEnabled.Get(), o.InterfaceEnabled.IsSet()
 }
 
-// HasInterfaceEnabled returns a boolean if a field has been set.
-func (o *ExploredEthernetInterface) HasInterfaceEnabled() bool {
-	if o != nil && o.InterfaceEnabled.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetInterfaceEnabled gets a reference to the given NullableBool and assigns it to the InterfaceEnabled field.
+// SetInterfaceEnabled sets field value
 func (o *ExploredEthernetInterface) SetInterfaceEnabled(v bool) {
 	o.InterfaceEnabled.Set(&v)
 }
 
-// SetInterfaceEnabledNil sets the value for InterfaceEnabled to be an explicit nil
-func (o *ExploredEthernetInterface) SetInterfaceEnabledNil() {
-	o.InterfaceEnabled.Set(nil)
-}
-
-// UnsetInterfaceEnabled ensures that no value is present for InterfaceEnabled, not even an explicit nil
-func (o *ExploredEthernetInterface) UnsetInterfaceEnabled() {
-	o.InterfaceEnabled.Unset()
-}
-
-// GetMacAddress returns the MacAddress field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetMacAddress returns the MacAddress field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredEthernetInterface) GetMacAddress() string {
-	if o == nil || IsNil(o.MacAddress.Get()) {
+	if o == nil || o.MacAddress.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.MacAddress.Get()
 }
 
-// GetMacAddressOk returns a tuple with the MacAddress field value if set, nil otherwise
+// GetMacAddressOk returns a tuple with the MacAddress field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredEthernetInterface) GetMacAddressOk() (*string, bool) {
@@ -194,40 +154,23 @@ func (o *ExploredEthernetInterface) GetMacAddressOk() (*string, bool) {
 	return o.MacAddress.Get(), o.MacAddress.IsSet()
 }
 
-// HasMacAddress returns a boolean if a field has been set.
-func (o *ExploredEthernetInterface) HasMacAddress() bool {
-	if o != nil && o.MacAddress.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetMacAddress gets a reference to the given NullableString and assigns it to the MacAddress field.
+// SetMacAddress sets field value
 func (o *ExploredEthernetInterface) SetMacAddress(v string) {
 	o.MacAddress.Set(&v)
 }
 
-// SetMacAddressNil sets the value for MacAddress to be an explicit nil
-func (o *ExploredEthernetInterface) SetMacAddressNil() {
-	o.MacAddress.Set(nil)
-}
-
-// UnsetMacAddress ensures that no value is present for MacAddress, not even an explicit nil
-func (o *ExploredEthernetInterface) UnsetMacAddress() {
-	o.MacAddress.Unset()
-}
-
-// GetLinkStatus returns the LinkStatus field value if set, zero value otherwise (both if not set or set to explicit null).
+// GetLinkStatus returns the LinkStatus field value
+// If the value is explicit nil, the zero value for string will be returned
 func (o *ExploredEthernetInterface) GetLinkStatus() string {
-	if o == nil || IsNil(o.LinkStatus.Get()) {
+	if o == nil || o.LinkStatus.Get() == nil {
 		var ret string
 		return ret
 	}
+
 	return *o.LinkStatus.Get()
 }
 
-// GetLinkStatusOk returns a tuple with the LinkStatus field value if set, nil otherwise
+// GetLinkStatusOk returns a tuple with the LinkStatus field value
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *ExploredEthernetInterface) GetLinkStatusOk() (*string, bool) {
@@ -237,28 +180,9 @@ func (o *ExploredEthernetInterface) GetLinkStatusOk() (*string, bool) {
 	return o.LinkStatus.Get(), o.LinkStatus.IsSet()
 }
 
-// HasLinkStatus returns a boolean if a field has been set.
-func (o *ExploredEthernetInterface) HasLinkStatus() bool {
-	if o != nil && o.LinkStatus.IsSet() {
-		return true
-	}
-
-	return false
-}
-
-// SetLinkStatus gets a reference to the given NullableString and assigns it to the LinkStatus field.
+// SetLinkStatus sets field value
 func (o *ExploredEthernetInterface) SetLinkStatus(v string) {
 	o.LinkStatus.Set(&v)
-}
-
-// SetLinkStatusNil sets the value for LinkStatus to be an explicit nil
-func (o *ExploredEthernetInterface) SetLinkStatusNil() {
-	o.LinkStatus.Set(nil)
-}
-
-// UnsetLinkStatus ensures that no value is present for LinkStatus, not even an explicit nil
-func (o *ExploredEthernetInterface) UnsetLinkStatus() {
-	o.LinkStatus.Unset()
 }
 
 func (o ExploredEthernetInterface) MarshalJSON() ([]byte, error) {
@@ -271,22 +195,70 @@ func (o ExploredEthernetInterface) MarshalJSON() ([]byte, error) {
 
 func (o ExploredEthernetInterface) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
-	if o.Id.IsSet() {
-		toSerialize["id"] = o.Id.Get()
-	}
-	if o.Description.IsSet() {
-		toSerialize["description"] = o.Description.Get()
-	}
-	if o.InterfaceEnabled.IsSet() {
-		toSerialize["interfaceEnabled"] = o.InterfaceEnabled.Get()
-	}
-	if o.MacAddress.IsSet() {
-		toSerialize["macAddress"] = o.MacAddress.Get()
-	}
-	if o.LinkStatus.IsSet() {
-		toSerialize["linkStatus"] = o.LinkStatus.Get()
-	}
+	toSerialize["id"] = o.Id.Get()
+	toSerialize["description"] = o.Description.Get()
+	toSerialize["interfaceEnabled"] = o.InterfaceEnabled.Get()
+	toSerialize["macAddress"] = o.MacAddress.Get()
+	toSerialize["linkStatus"] = o.LinkStatus.Get()
 	return toSerialize, nil
+}
+
+func (o *ExploredEthernetInterface) UnmarshalJSON(data []byte) (err error) {
+	varExploredEthernetInterface := _ExploredEthernetInterface{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varExploredEthernetInterface)
+
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredEthernetInterface(varExploredEthernetInterface)
+
+	return err
+}
+
+func (o *ExploredEthernetInterface) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into ExploredEthernetInterface")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["id"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "id")
+	}
+	if _, exists := allProperties["description"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "description")
+	}
+	if _, exists := allProperties["interfaceEnabled"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "interfaceEnabled")
+	}
+	if _, exists := allProperties["macAddress"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "macAddress")
+	}
+	if _, exists := allProperties["linkStatus"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "linkStatus")
+	}
+
+	varExploredEthernetInterface := _ExploredEthernetInterface{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varExploredEthernetInterface)
+	if err != nil {
+		return err
+	}
+
+	*o = ExploredEthernetInterface(varExploredEthernetInterface)
+	return nil
 }
 
 type NullableExploredEthernetInterface struct {

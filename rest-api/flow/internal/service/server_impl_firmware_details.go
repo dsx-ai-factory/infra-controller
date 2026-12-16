@@ -13,7 +13,9 @@ import (
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	cutil "github.com/NVIDIA/infra-controller/rest-api/common/pkg/util"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/converter/protobuf"
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	taskdef "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/task"
@@ -154,9 +156,36 @@ func coreFirmwareDetailsSections(entry *corev1.ComponentFirmwareDetails) (*pb.Fi
 		desired.Result = &pb.FirmwareDesiredDetails_Value{Value: entry.Desired}
 	}
 	if entry.GetActions().GetStored() != nil && entry.GetActions().GetBackend() != nil {
-		actions.Result = &pb.FirmwareActionDetails_Value{Value: entry.Actions}
+		// Keep this filter while supporting Core builds predating
+		// https://github.com/dsx-ai-factory/infra-controller/pull/10009, which
+		// can return artifact locations as object IDs.
+		// Filter before the site proxy records its response in Temporal history.
+		// Clone the evidence so display filtering cannot alter the source response.
+		value := proto.Clone(entry.Actions).(*corev1.ComponentFirmwareActions)
+		for _, work := range value.Stored.Current {
+			withholdUnsafeFirmwareObjectID(work.GetTarget())
+		}
+		for _, request := range value.Stored.OutstandingRequests {
+			withholdUnsafeFirmwareObjectID(request.GetTarget())
+		}
+		actions.Result = &pb.FirmwareActionDetails_Value{Value: value}
 	}
 	return actual, desired, actions
+}
+
+// withholdUnsafeFirmwareObjectID removes only an unsafe object ID from a cloned
+// display target. Its kind, NVOS version and surrounding action remain available.
+func withholdUnsafeFirmwareObjectID(target *corev1.ComponentFirmwareWorkTarget) {
+	switch value := target.GetTarget().(type) {
+	case *corev1.ComponentFirmwareWorkTarget_FirmwareObject:
+		if value.FirmwareObject != nil && !cutil.IsDisplayableFirmwareObjectID(value.FirmwareObject.GetObjectId()) {
+			value.FirmwareObject.ObjectId = nil
+		}
+	case *corev1.ComponentFirmwareWorkTarget_Nvos:
+		if value.Nvos != nil && !cutil.IsDisplayableFirmwareObjectID(value.Nvos.GetObjectId()) {
+			value.Nvos.ObjectId = nil
+		}
+	}
 }
 
 // unavailableCoreFirmwareDetails fills every Core slot so one later successful

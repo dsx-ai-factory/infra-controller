@@ -641,9 +641,13 @@ async fn create_client(
         request_type: rpc::forge::BmcRequestType::Ipmi.into(),
     };
 
-    let metadata =
-        crate::handlers::bmc_metadata::get_inner(bmc_metadata_request, pool, credential_reader)
-            .await?;
+    let metadata = crate::handlers::bmc_metadata::get_inner(
+        bmc_metadata_request,
+        pool,
+        credential_reader,
+        None,
+    )
+    .await?;
 
     let proxy_address = bmc_proxy.load();
     let (new_authority, add_custom_header) =

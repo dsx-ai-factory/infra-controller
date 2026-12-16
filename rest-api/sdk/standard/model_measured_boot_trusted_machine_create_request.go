@@ -30,7 +30,7 @@ type MeasuredBootTrustedMachineCreateRequest struct {
 	MachineId string `json:"machineId"`
 	// Whether the approval is consumed once or persists for future reports.
 	ApprovalType string `json:"approvalType"`
-	// Optional comma-separated PCR register selector. All registers are used when omitted.
+	// Comma-separated PCR indices or inclusive ranges (for example, `0,2-4`). Use indices from 0 to 32767 without spaces. Each range must end at or above its start. Omitting the selector or sending an empty string selects every reported PCR. An invalid selector returns HTTP 400 when creating the approval.
 	PcrRegisters *string `json:"pcrRegisters,omitempty"`
 	// Optional operator comments about the approval.
 	Comments *string `json:"comments,omitempty"`
@@ -217,29 +217,6 @@ func (o MeasuredBootTrustedMachineCreateRequest) ToMap() (map[string]interface{}
 }
 
 func (o *MeasuredBootTrustedMachineCreateRequest) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"siteId",
-		"machineId",
-		"approvalType",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-
 	varMeasuredBootTrustedMachineCreateRequest := _MeasuredBootTrustedMachineCreateRequest{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -252,6 +229,38 @@ func (o *MeasuredBootTrustedMachineCreateRequest) UnmarshalJSON(data []byte) (er
 	*o = MeasuredBootTrustedMachineCreateRequest(varMeasuredBootTrustedMachineCreateRequest)
 
 	return err
+}
+
+func (o *MeasuredBootTrustedMachineCreateRequest) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"siteId",
+		"machineId",
+		"approvalType",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into MeasuredBootTrustedMachineCreateRequest")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varMeasuredBootTrustedMachineCreateRequest := _MeasuredBootTrustedMachineCreateRequest{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varMeasuredBootTrustedMachineCreateRequest)
+	if err != nil {
+		return err
+	}
+
+	*o = MeasuredBootTrustedMachineCreateRequest(varMeasuredBootTrustedMachineCreateRequest)
+	return nil
 }
 
 type NullableMeasuredBootTrustedMachineCreateRequest struct {

@@ -25,9 +25,10 @@ use std::collections::HashMap;
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::{MeasurementBundleId, MeasurementSystemProfileId};
 use carbide_uuid::{DbPrimaryUuid, DbTable};
+use measured_boot::profile::MeasurementSystemProfile;
 use measured_boot::records::{MeasurementSystemProfileAttrRecord, MeasurementSystemProfileRecord};
 use sqlx::query_builder::QueryBuilder;
-use sqlx::{PgConnection, Postgres};
+use sqlx::{FromRow, PgConnection, Postgres, Row};
 
 use crate::DatabaseError;
 use crate::db_read::DbReader;
@@ -137,6 +138,48 @@ pub async fn get_all_measurement_profile_records(
     common::get_all_objects(txn)
         .await
         .map_err(|e| e.with_op_name("get_all_measurement_profile_records"))
+}
+
+/// `get_all_measurement_profiles` loads every profile with its attributes in one statement.
+pub(in crate::measured_boot) async fn get_all_measurement_profiles(
+    conn: impl DbReader<'_>,
+) -> Result<Vec<MeasurementSystemProfile>, DatabaseError> {
+    let query = format!(
+        "SELECT {},
+            ARRAY(
+                SELECT ROW(a.attribute_id, a.profile_id, a.key, a.value, a.ts)
+                FROM measurement_system_profiles_attrs a
+                WHERE a.profile_id = p.profile_id
+            ) AS attrs
+            FROM measurement_system_profiles p",
+        MeasurementSystemProfileRecord::db_table_columns(),
+    );
+
+    sqlx::query::<Postgres>(sqlx::AssertSqlSafe(query))
+        .try_map(|row| {
+            let info = MeasurementSystemProfileRecord::from_row(&row)?;
+            let attrs: Vec<_> = row.try_get("attrs")?;
+            Ok(MeasurementSystemProfile {
+                profile_id: info.profile_id,
+                name: info.name,
+                ts: info.ts,
+                attrs: attrs
+                    .into_iter()
+                    .map(|(attribute_id, profile_id, key, value, ts)| {
+                        MeasurementSystemProfileAttrRecord {
+                            attribute_id,
+                            profile_id,
+                            key,
+                            value,
+                            ts,
+                        }
+                    })
+                    .collect(),
+            })
+        })
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::new("get_all_measurement_profiles", e))
 }
 
 /// get_measurement_profile_record_by_id returns a populated

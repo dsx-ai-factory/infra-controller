@@ -452,8 +452,13 @@ tilt:
   # helm-prereqs' vault-config-job instead.
   vaultDpfPostStart: |
     vault auth list | grep -q '^kubernetes/' || vault auth enable kubernetes
+    # Kubernetes supplies a bare Service IP; IPv6 needs brackets before the URL port.
+    APISERVER_HOST="${KUBERNETES_SERVICE_HOST}"
+    case "${APISERVER_HOST}" in
+      *:*) APISERVER_HOST="[${APISERVER_HOST}]" ;;
+    esac
     vault write auth/kubernetes/config \
-      kubernetes_host="https://${KUBERNETES_SERVICE_HOST}:${KUBERNETES_SERVICE_PORT}" >/dev/null
+      kubernetes_host="https://${APISERVER_HOST}:${KUBERNETES_SERVICE_PORT}" >/dev/null
     printf 'path "*" {\n  capabilities = ["create", "read", "update", "patch", "delete", "list", "sudo"]\n}\n' | \
       vault policy write nico-dev-admin - >/dev/null
     vault write auth/kubernetes/role/nico-api \

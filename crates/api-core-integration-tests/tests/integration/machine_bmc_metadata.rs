@@ -119,6 +119,7 @@ async fn fetch_bmc_credentials(pool: PgPool) {
         assert_eq!(metadata.ip, host_bmc_ip);
         assert_eq!(metadata.port, None);
         assert_eq!(metadata.serial_console_ssh_port, None);
+        assert_eq!(metadata.serial_console_ipmi_port, None);
         assert_eq!(metadata.ipmi_port, None);
         assert_eq!(metadata.mac, host_bmc_mac.to_string());
         assert!(!metadata.password.is_empty());
@@ -223,7 +224,8 @@ async fn test_fetch_ipmi_metadata(pool: PgPool) {
     let mut txn = env.db_txn().await;
     sqlx::query(
         "UPDATE explored_endpoints SET exploration_report = \
-         jsonb_set(exploration_report, '{Managers,0,IpmiPort}', '1623'::jsonb, true) \
+         jsonb_set(jsonb_set(exploration_report, '{Managers,0,IpmiPort}', '1623'::jsonb, true), \
+                   '{Systems,0,SerialConsoleIpmiPort}', '2623'::jsonb, true) \
          WHERE address = $1",
     )
     .bind(IpAddr::from_str(&host_bmc_ip).expect("invalid host IP"))
@@ -246,6 +248,7 @@ async fn test_fetch_ipmi_metadata(pool: PgPool) {
     assert_eq!(metadata.ip, host_bmc_ip);
     assert_eq!(metadata.port, None);
     assert_eq!(metadata.ipmi_port, Some(1623));
+    assert_eq!(metadata.serial_console_ipmi_port, Some(2623));
     assert_eq!(metadata.mac, host_bmc_mac.to_string());
     assert!(!metadata.password.is_empty());
     assert!(!metadata.user.is_empty());
@@ -263,15 +266,25 @@ async fn test_fetch_ipmi_metadata_ignores_invalid_ports(pool: PgPool) {
         .expect("Host BMC IP must be available");
     let host_bmc_ip = IpAddr::from_str(&host_bmc_ip).expect("invalid host IP");
 
-    for invalid_port in [r#""not-a-port""#, "65536", "2147483648"] {
+    for (manager, sol, expected_manager) in [
+        ("1623", "null", Some(1623)),
+        ("1623", "0", Some(1623)),
+        ("1623", "-1", Some(1623)),
+        ("1623", "65536", Some(1623)),
+        (r#""not-a-port""#, "null", None),
+        ("65536", "null", None),
+        ("2147483648", "null", None),
+    ] {
         let mut txn = env.db_txn().await;
         sqlx::query(
             "UPDATE explored_endpoints SET exploration_report = \
-             jsonb_set(exploration_report, '{Managers,0,IpmiPort}', $2::jsonb, true) \
+             jsonb_set(jsonb_set(exploration_report, '{Managers,0,IpmiPort}', $2::jsonb, true), \
+                       '{Systems,0,SerialConsoleIpmiPort}', $3::jsonb, true) \
              WHERE address = $1",
         )
         .bind(host_bmc_ip)
-        .bind(invalid_port)
+        .bind(manager)
+        .bind(sol)
         .execute(txn.as_mut())
         .await
         .unwrap();
@@ -289,7 +302,14 @@ async fn test_fetch_ipmi_metadata_ignores_invalid_ports(pool: PgPool) {
             .unwrap()
             .into_inner();
 
-        assert_eq!(metadata.ipmi_port, None, "stored port: {invalid_port}");
+        assert_eq!(
+            metadata.ipmi_port, expected_manager,
+            "manager={manager} sol={sol}"
+        );
+        assert_eq!(
+            metadata.serial_console_ipmi_port, None,
+            "stored SOL port: {sol}"
+        );
         assert!(metadata.vendor.is_some_and(|vendor| !vendor.is_empty()));
     }
 }

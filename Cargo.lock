@@ -24,7 +24,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d122413f284cf2d62fb1b7db97e02edb8cda96d769b16e443a4f6195e35662b0"
 dependencies = [
  "crypto-common 0.1.7",
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -236,9 +236,9 @@ dependencies = [
 
 [[package]]
 name = "argon2"
-version = "0.6.0-rc.8"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7af50940b73bf4e16c15c448a2b121c63f2d68e3e54b6a8731673cb4aa0cdff5"
+checksum = "134c52ddac6d63c576bef8168db10c83c49c26444ecbc68060fef078925a901c"
 dependencies = [
  "base64ct",
  "blake2",
@@ -730,9 +730,9 @@ dependencies = [
 
 [[package]]
 name = "blake2"
-version = "0.11.0-rc.6"
+version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "061f1a09225e328e1ffbb378d2d49923c0ca5fee19fb5ac1cc9c1e9d52b93690"
+checksum = "5b5d4d889834ee8ecfc0f8426ad30faf7cdcb10f741a8e6d7224d95325479f6f"
 dependencies = [
  "digest 0.11.3",
 ]
@@ -747,7 +747,7 @@ dependencies = [
  "arrayvec",
  "cc",
  "cfg-if",
- "constant_time_eq",
+ "constant_time_eq 0.4.2",
  "cpufeatures 0.3.0",
 ]
 
@@ -757,7 +757,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -802,12 +802,15 @@ dependencies = [
  "carbide-secrets",
  "carbide-test-support",
  "carbide-utils",
+ "hex",
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "serde_json",
+ "time",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -830,7 +833,7 @@ dependencies = [
  "futures",
  "libc",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "rand 0.10.1",
  "serde",
  "serde_json",
@@ -850,15 +853,18 @@ dependencies = [
  "bmc-platform",
  "carbide-test-support",
  "carbide-utils",
+ "futures",
  "hex",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "serde",
  "serde_json",
  "strum",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "toml 1.1.2+spec-1.1.0",
+ "tracing",
  "url",
 ]
 
@@ -879,7 +885,7 @@ dependencies = [
  "itertools 0.14.0",
  "lazy_static",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "regex",
  "serde_json",
  "tokio",
@@ -929,9 +935,9 @@ dependencies = [
  "lazy_static",
  "mac_address",
  "nix 0.31.3",
- "nv-redfish",
- "nv-redfish-csdl-compiler",
- "nv-redfish-schema",
+ "nv-redfish 0.25.0",
+ "nv-redfish-csdl-compiler 0.25.0",
+ "nv-redfish-schema 0.25.0",
  "nv-redfish-server-core",
  "quick-xml 0.39.4",
  "rand 0.10.1",
@@ -963,13 +969,15 @@ dependencies = [
  "async-trait",
  "carbide-test-support",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "serde",
  "serde_json",
  "strum",
  "strum_macros",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "tokio-util",
  "version-compare 0.2.1",
 ]
 
@@ -992,7 +1000,7 @@ dependencies = [
  "carbide-utils",
  "eyre",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1208,6 +1216,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
@@ -1372,7 +1381,7 @@ dependencies = [
  "mqttea",
  "nras",
  "num_cpus",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "nv-redfish-dispatcher",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -1520,6 +1529,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "thiserror 2.0.18",
  "time",
  "tokio",
@@ -1606,6 +1616,7 @@ dependencies = [
  "chrono",
  "config-version",
  "criterion",
+ "derive_more",
  "dns-record",
  "duration-str",
  "eyre",
@@ -1937,6 +1948,7 @@ dependencies = [
  "prometheus",
  "prost",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -2305,6 +2317,8 @@ dependencies = [
  "reqwest-middleware",
  "reqwest-tracing",
  "serde",
+ "serde_json",
+ "serde_path_to_error",
  "sha2 0.11.0",
  "sqlx",
  "temp-dir",
@@ -2384,11 +2398,13 @@ dependencies = [
  "carbide-uuid",
  "carbide-version",
  "chrono",
+ "chrono-tz",
  "criterion",
  "dashmap",
  "figment",
  "flate2",
  "futures",
+ "glob",
  "http",
  "http-body-util",
  "humantime",
@@ -2399,7 +2415,9 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish",
+ "mimalloc",
+ "nv-redfish 0.25.0",
+ "nv-telemetry-redfish",
  "opentelemetry",
  "opentelemetry-proto",
  "prometheus",
@@ -2593,7 +2611,6 @@ dependencies = [
  "carbide-instrument",
  "carbide-instrument-macros",
  "carbide-test-support",
- "ctor",
  "dashmap",
  "futures-util",
  "logfmt",
@@ -2818,7 +2835,7 @@ dependencies = [
  "logfmt",
  "mac_address",
  "metrics-endpoint",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "prost",
  "rand 0.10.1",
  "reqwest 0.13.4",
@@ -2866,6 +2883,7 @@ dependencies = [
  "carbide-measured-boot",
  "carbide-proto-compiler",
  "carbide-redfish",
+ "carbide-resource-pool",
  "carbide-secrets",
  "carbide-state-controller-common",
  "carbide-test-harness",
@@ -2882,11 +2900,10 @@ dependencies = [
  "futures-util",
  "hex",
  "itertools 0.14.0",
- "lazy_static",
  "libredfish",
  "mac_address",
  "mockall",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "opentelemetry",
  "prometheus",
  "prost",
@@ -3077,6 +3094,8 @@ dependencies = [
  "async-trait",
  "carbide-api-db",
  "carbide-api-model",
+ "carbide-instrument",
+ "carbide-resource-pool",
  "carbide-test-support",
  "carbide-utils",
  "carbide-uuid",
@@ -3116,11 +3135,14 @@ dependencies = [
  "carbide-instrument",
  "carbide-macros",
  "carbide-sqlx-testing",
+ "carbide-uuid",
+ "chrono",
  "config-version",
  "sqlx",
  "state-controller",
  "tokio",
  "tokio-util",
+ "tracing",
  "uuid",
 ]
 
@@ -3248,9 +3270,9 @@ dependencies = [
  "time",
  "tokio",
  "tokio-util",
+ "toml 1.1.2+spec-1.1.0",
  "tonic",
  "tracing",
- "version-compare 0.2.1",
 ]
 
 [[package]]
@@ -3421,7 +3443,7 @@ dependencies = [
  "http",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "rcgen",
  "reqwest 0.13.4",
  "rustls",
@@ -3672,6 +3694,7 @@ dependencies = [
 name = "carbide-scout"
 version = "0.0.1"
 dependencies = [
+ "async-trait",
  "axum",
  "carbide-host-support",
  "carbide-instrument",
@@ -3693,7 +3716,9 @@ dependencies = [
  "http",
  "lazy_static",
  "metrics-endpoint",
+ "nix 0.31.3",
  "once_cell",
+ "prost",
  "rcgen",
  "regex",
  "reqwest 0.13.4",
@@ -3797,7 +3822,7 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "mac_address",
- "nv-redfish",
+ "nv-redfish 0.25.0",
  "opentelemetry",
  "opentelemetry-prometheus",
  "opentelemetry_sdk",
@@ -3875,7 +3900,9 @@ name = "carbide-spdm-controller"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "base64",
  "bmc-backend",
+ "bmc-platform",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-health-report",
@@ -3891,7 +3918,9 @@ dependencies = [
  "itertools 0.14.0",
  "libredfish",
  "nras",
+ "nv-redfish 0.25.0",
  "opentelemetry",
+ "serde_json",
  "sqlx",
  "state-controller",
  "tracing",
@@ -4045,7 +4074,6 @@ dependencies = [
  "component-manager",
  "config-version",
  "eyre",
- "libredfish",
  "librms",
  "mac_address",
  "opentelemetry",
@@ -4697,6 +4725,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "containerd-client"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4714,9 +4751,9 @@ dependencies = [
 
 [[package]]
 name = "cookie"
-version = "0.18.1"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ddef33a339a91ea89fb53151bd0a4689cfce27055c291dfa69945475d22c747"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64",
@@ -4915,7 +4952,7 @@ version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0dc92fb57ca44df6db8059111ab3af99a63d5d0f8375d9972e319a379c6bab76"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "rand_core 0.6.4",
  "subtle",
  "zeroize",
@@ -4923,9 +4960,9 @@ dependencies = [
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.5"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a52aa3fcda4e6302a9f48734f234d35d4721b96f8fe07d073f07ce9df4f0271"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -4944,7 +4981,7 @@ version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
  "rand_core 0.6.4",
  "typenum",
 ]
@@ -4966,7 +5003,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21f41f23de7d24cdbda7f0c4d9c0351f99a4ceb258ef30e5c1927af8987ffe5a"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "libm",
  "rand_core 0.10.1",
 ]
@@ -5022,9 +5059,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.2"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d5515a3834141de9eafb9717ad39eea8247b5674e6066c404e8c4b365d2a29e"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -5187,9 +5224,9 @@ dependencies = [
 
 [[package]]
 name = "der"
-version = "0.8.0"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71fd89660b2dc699704064e59e9dba0147b903e85319429e131620d022be411b"
+checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid 0.10.2",
  "pem-rfc7468 1.0.0",
@@ -5270,6 +5307,7 @@ dependencies = [
  "quote",
  "rustc_version",
  "syn 2.0.117",
+ "unicode-xid",
 ]
 
 [[package]]
@@ -5339,6 +5377,7 @@ dependencies = [
  "const-oid 0.10.2",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -5479,12 +5518,12 @@ version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
 dependencies = [
- "der 0.8.0",
+ "der 0.8.3",
  "digest 0.11.3",
  "elliptic-curve 0.14.1",
  "rfc6979 0.6.0",
  "signature 3.0.0",
- "spki 0.8.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -5584,7 +5623,7 @@ dependencies = [
  "crypto-bigint 0.5.5",
  "digest 0.10.7",
  "ff 0.13.1",
- "generic-array 0.14.7",
+ "generic-array",
  "group 0.13.0",
  "hkdf 0.12.4",
  "pem-rfc7468 0.7.0",
@@ -5602,7 +5641,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d65aa39b3a5c1c9c1b745c9a019234bb7a21b77abcb4f4d266d706e2d577d65"
 dependencies = [
  "base16ct 1.0.0",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "digest 0.11.3",
  "ff 0.14.0",
@@ -6060,16 +6099,6 @@ dependencies = [
  "typenum",
  "version_check",
  "zeroize",
-]
-
-[[package]]
-name = "generic-array"
-version = "1.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dab9e9188e97a93276e1fe7b56401b851e2b45a46d045ca658100c1303ada649"
-dependencies = [
- "rustversion",
- "typenum",
 ]
 
 [[package]]
@@ -6958,7 +6987,7 @@ version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
 dependencies = [
- "generic-array 0.14.7",
+ "generic-array",
 ]
 
 [[package]]
@@ -7477,6 +7506,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libnmxc"
 version = "0.1.0"
 dependencies = [
@@ -7521,7 +7559,7 @@ dependencies = [
 [[package]]
 name = "libredfish"
 version = "0.0.0"
-source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.47.33#905cdc808c700c6b93ae9046e1061c558a2e182c"
+source = "git+https://github.com/NVIDIA/libredfish.git?tag=v0.48.7#348f5dc8bc0bb402cff23b97777493af59d208a9"
 dependencies = [
  "chrono",
  "clap",
@@ -7854,6 +7892,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7908,6 +7955,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38e28827319205698f363692c269e81a627ed8a4817b0e2e94e26a062c39614f"
+dependencies = [
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
 name = "ml-kem"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7919,6 +7982,7 @@ dependencies = [
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sha3 0.11.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -7974,13 +8038,14 @@ dependencies = [
 
 [[package]]
 name = "module-lattice"
-version = "0.2.3"
+version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c61b87c9683ab7cb1c6871d261ad5479b6b10ceb52c4352aaca3b5d35a8febe"
+checksum = "c396ab437b035a3a853cb605424c527a62400ce0388cdd6391c2167b3e1e54b4"
 dependencies = [
  "ctutils",
  "hybrid-array",
  "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -8384,10 +8449,12 @@ dependencies = [
  "async-trait",
  "base64",
  "carbide-instrument",
+ "carbide-test-support",
  "clap",
  "fmt",
  "jsonwebtoken",
  "mockito",
+ "rcgen",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",
@@ -8527,11 +8594,27 @@ checksum = "d1e4a7bf9a7ea269a5d7a3bdf27b935638c77297c442e744d0d849449370186c"
 dependencies = [
  "futures-core",
  "futures-util",
+ "nv-redfish-core 0.22.2",
+ "nv-redfish-csdl-compiler 0.22.2",
+ "nv-redfish-quirks 0.22.2",
+ "nv-redfish-schema 0.22.2",
+ "serde",
+ "serde_json",
+ "tagged-types",
+]
+
+[[package]]
+name = "nv-redfish"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "600fbfe7cd328a88cd433faa632931df552d22cb48afa52ba4a100a08735b1c2"
+dependencies = [
+ "futures-util",
  "nv-redfish-bmc-http",
- "nv-redfish-core",
- "nv-redfish-csdl-compiler",
- "nv-redfish-quirks",
- "nv-redfish-schema",
+ "nv-redfish-core 0.25.0",
+ "nv-redfish-csdl-compiler 0.25.0",
+ "nv-redfish-quirks 0.25.0",
+ "nv-redfish-schema 0.25.0",
  "serde",
  "serde_json",
  "tagged-types",
@@ -8539,25 +8622,24 @@ dependencies = [
 
 [[package]]
 name = "nv-redfish-bmc-http"
-version = "0.22.2"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e187e123ee1df480fdc7722e86efd39e84539c5548e4eae295c6abad45003ff9"
+checksum = "980e6d886bd41503779921bf138601cf6f7eacdd3595868c9fa61a4ef43a32d7"
 dependencies = [
  "bytes",
- "futures-core",
  "futures-util",
  "http",
- "nv-redfish-core",
- "reqwest 0.12.28",
+ "nv-redfish-core 0.25.0",
+ "percent-encoding",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "sse-stream",
- "time",
  "tokio",
  "tokio-util",
  "url",
- "uuid",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -8565,6 +8647,22 @@ name = "nv-redfish-core"
 version = "0.22.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eccb48644cc42e3e5c6bb49e3e3892ebdf93887e7690283123c3b806069f1ca6"
+dependencies = [
+ "futures-core",
+ "futures-io",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-redfish-core"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b9121a4c78afd160af793dab0e381d3353019d2ee32035bc145cbc67e275789f"
 dependencies = [
  "futures-core",
  "futures-io",
@@ -8595,10 +8693,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "nv-redfish-dispatcher"
-version = "0.22.2"
+name = "nv-redfish-csdl-compiler"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0348da99833843c3ef79ac634b10e566606fd4ccfa27bfa26035fa979e010c9b"
+checksum = "ee054fbbc1957359bc39a8a9f2ed1d724a42b6e2dc3dee37df628abda747efa6"
+dependencies = [
+ "clap",
+ "prettyplease",
+ "proc-macro2",
+ "quick-xml 0.42.0",
+ "quote",
+ "serde",
+ "syn 2.0.117",
+ "tagged-types",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "nv-redfish-dispatcher"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e701bea143019da0a9b61f3e207dc4faaa1838a0e9d2e5a6c6205c667fc9ad3"
 dependencies = [
  "futures-core",
  "futures-util",
@@ -8611,7 +8726,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3013caab4f3aa20144e7d8e87eaa87eb7730da4aa904add6940da5f61b3cc3ac"
 dependencies = [
  "futures-util",
- "nv-redfish-core",
+ "nv-redfish-core 0.22.2",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+]
+
+[[package]]
+name = "nv-redfish-quirks"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "367912075962696f114513f22e1ec9425c8a6d004f60250fc8409cb1f97c2a69"
+dependencies = [
+ "futures-util",
+ "nv-redfish-core 0.25.0",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -8627,14 +8755,58 @@ dependencies = [
 ]
 
 [[package]]
-name = "nv-redfish-server-core"
-version = "0.22.2"
+name = "nv-redfish-schema"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d7df3130441a8b4521c8a481beac08b16e4f8e54eb78b30e98dddbf6deb65ee"
+checksum = "26ccd4d752d02dd7bd9276ab0f52aec18eb43c2588969a06d92963b9464c294e"
+dependencies = [
+ "glob",
+]
+
+[[package]]
+name = "nv-redfish-server-core"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66cb7595f187cc26f46af9f16dcbce8bd1e9510c16410a146d64abbab6a216cd"
 dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-model"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "583eb439e5aaacdea4baea5b2deaa09f9aa4e33b8d4599026faa8cb59b01ace8"
+dependencies = [
+ "prost",
+]
+
+[[package]]
+name = "nv-telemetry-redfish"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb56ffad1f820b38a0698ece885f355c1f45cef6344e228305e956bd4c29411b"
+dependencies = [
+ "futures-timer",
+ "futures-util",
+ "nv-redfish 0.22.2",
+ "nv-telemetry-model",
+ "nv-telemetry-source",
+ "serde",
+ "serde_json",
+ "time",
+ "uuid",
+]
+
+[[package]]
+name = "nv-telemetry-source"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "904a06695ea7198bc03f015cdda08e59c7e54b540808251eef09635a34abfefb"
+dependencies = [
+ "nv-telemetry-model",
 ]
 
 [[package]]
@@ -9270,12 +9442,12 @@ dependencies = [
 
 [[package]]
 name = "pkcs1"
-version = "0.8.0-rc.4"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "986d2e952779af96ea048f160fd9194e1751b4faea78bcf3ceb456efe008088e"
+checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
- "der 0.8.0",
- "spki 0.8.0",
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -9286,12 +9458,12 @@ checksum = "279a91971a1d8eb1260a30938eae3be9cb67b472dffecb222fbbbe2fd2dc1453"
 dependencies = [
  "aes 0.9.1",
  "cbc",
- "der 0.8.0",
+ "der 0.8.3",
  "pbkdf2",
  "rand_core 0.10.1",
  "scrypt",
  "sha2 0.11.0",
- "spki 0.8.0",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -9310,10 +9482,10 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
- "der 0.8.0",
+ "der 0.8.3",
  "pkcs5",
  "rand_core 0.10.1",
- "spki 0.8.0",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -9540,7 +9712,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c555a6e4eb7d4e158fcb028c835c3b8642206ddc279b5c6b202ef9a8bdb592f4"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "crypto-common 0.2.2",
  "ff 0.14.0",
  "rand_core 0.10.1",
@@ -9820,6 +9992,16 @@ name = "quick-xml"
 version = "0.39.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdcc8dd4e2f670d309a5f0e83fe36dfdc05af317008fea29144da1a2ac858e5e"
+dependencies = [
+ "memchr",
+ "serde",
+]
+
+[[package]]
+name = "quick-xml"
+version = "0.42.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
  "serde",
@@ -10276,7 +10458,7 @@ version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4a459cddafb3fe76b31fd8f1108007566c40301feb64dc7b54656eb7388172b"
 dependencies = [
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "hmac 0.13.0",
 ]
 
@@ -10410,20 +10592,22 @@ dependencies = [
 
 [[package]]
 name = "rsa"
-version = "0.10.0-rc.18"
+version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30b2aa4ba0d89f73d1e332df05be0eeab8840351c36ca5654341dfdb57bb3caf"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
 dependencies = [
  "const-oid 0.10.2",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
+ "crypto-common 0.2.2",
  "crypto-primes",
  "digest 0.11.3",
- "pkcs1 0.8.0-rc.4",
+ "hmac 0.13.0",
+ "pkcs1 0.8.0",
  "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sha2 0.11.0",
  "signature 3.0.0",
- "spki 0.8.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -10464,9 +10648,9 @@ dependencies = [
 
 [[package]]
 name = "russh"
-version = "0.65.1"
+version = "0.66.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94be3d86c71b9ed220a675c405e35c7a02565a009bf8da2e9cc13a700320a5c5"
+checksum = "05a1adeb032888903134d04e957178e8a961aa1978d9d964133712097e339563"
 dependencies = [
  "aes 0.9.1",
  "aws-lc-rs",
@@ -10476,12 +10660,12 @@ dependencies = [
  "bytes",
  "cbc",
  "cipher 0.5.2",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "ctr 0.10.1",
  "curve25519-dalek 5.0.0",
  "data-encoding",
  "delegate",
- "der 0.8.0",
+ "der 0.8.3",
  "digest 0.11.3",
  "ecdsa 0.17.0",
  "ed25519-dalek 3.0.0",
@@ -10489,7 +10673,6 @@ dependencies = [
  "enum_dispatch",
  "flate2",
  "futures",
- "generic-array 1.4.1",
  "getrandom 0.4.2",
  "ghash 0.6.0",
  "hex-literal",
@@ -10506,13 +10689,13 @@ dependencies = [
  "p521",
  "pageant",
  "pbkdf2",
- "pkcs1 0.8.0-rc.4",
+ "pkcs1 0.8.0",
  "pkcs5",
  "pkcs8 0.11.0",
  "polyval 0.7.1",
  "rand 0.10.1",
  "rand_core 0.10.1",
- "rsa 0.10.0-rc.18",
+ "rsa 0.10.0",
  "russh-cryptovec",
  "russh-util",
  "salsa20",
@@ -10522,7 +10705,7 @@ dependencies = [
  "sha2 0.11.0",
  "sha3 0.12.0",
  "signature 3.0.0",
- "spki 0.8.0",
+ "spki 0.8.1",
  "ssh-encoding",
  "ssh-key",
  "subtle",
@@ -10535,9 +10718,9 @@ dependencies = [
 
 [[package]]
 name = "russh-cryptovec"
-version = "0.62.0"
+version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3aec6cb630dbe85d72ffd7bcd95f07e1bd69f9f270ee8adfa1afe443a6331438"
+checksum = "2268368917138c15d6f4105abe15662d9cf4faf02cafa72c0690ddea7e9f0351"
 dependencies = [
  "log",
  "nix 0.31.3",
@@ -10547,14 +10730,14 @@ dependencies = [
 
 [[package]]
 name = "russh-util"
-version = "0.52.0"
+version = "0.66.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "668424a5dde0bcb45b55ba7de8476b93831b4aa2fa6947e145f3b053e22c60b6"
+checksum = "39f57502a1b07a682f5591d8b3d89cccbd88c7d0984cc777d5f12295cad55603"
 dependencies = [
- "chrono",
  "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "web-time",
 ]
 
 [[package]]
@@ -10868,7 +11051,7 @@ checksum = "d3e97a565f76233a6003f9f5c54be1d9c5bdfa3eccfb189469f11ec4901c47dc"
 dependencies = [
  "base16ct 0.2.0",
  "der 0.7.10",
- "generic-array 0.14.7",
+ "generic-array",
  "pkcs8 0.10.2",
  "subtle",
  "zeroize",
@@ -10882,7 +11065,7 @@ checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
 dependencies = [
  "base16ct 1.0.0",
  "ctutils",
- "der 0.8.0",
+ "der 0.8.3",
  "hybrid-array",
  "subtle",
  "zeroize",
@@ -11224,6 +11407,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "shake"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09057cb2149ad4cbd2da1e26b351f9a4c354219421229c69c3063e6f61947c4a"
+dependencies = [
+ "digest 0.11.3",
+ "keccak",
+ "sponge-cursor",
+]
+
+[[package]]
 name = "sharded-slab"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11445,12 +11639,12 @@ dependencies = [
 
 [[package]]
 name = "spki"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d9efca8738c78ee9484207732f728b1ef517bbb1833d6fc0879ca898a522f6f"
+checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
- "der 0.8.0",
+ "der 0.8.3",
 ]
 
 [[package]]
@@ -11458,6 +11652,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "sqlx"
@@ -11567,7 +11764,7 @@ dependencies = [
  "either",
  "futures-core",
  "futures-util",
- "generic-array 0.14.7",
+ "generic-array",
  "log",
  "percent-encoding",
  "serde",
@@ -11671,9 +11868,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-cipher"
-version = "0.3.0"
+version = "0.4.0-rc.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d801accda99469cde6d73da741422610fdf6508a72d9a69d1b55cb241c720597"
+checksum = "10ea83b52338eaa0a55ee94b6bbb09d37c578f2d81879b4e9a80f759e11d415e"
 dependencies = [
  "aead 0.6.1",
  "aes 0.9.1",
@@ -11689,13 +11886,13 @@ dependencies = [
 
 [[package]]
 name = "ssh-encoding"
-version = "0.3.0"
+version = "0.4.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b54d0ed0498daf3f78d82e00e28c8eec9d75a067c4cfbcc7a0f7d0f4077749e"
+checksum = "eba1ca56f98e11d505435cff13941addebb68aa2a324e74cb17101897bc4db6e"
 dependencies = [
  "base64ct",
  "bytes",
- "crypto-bigint 0.7.5",
+ "crypto-bigint 0.7.12",
  "ctutils",
  "digest 0.11.3",
  "pem-rfc7468 1.0.0",
@@ -11704,9 +11901,9 @@ dependencies = [
 
 [[package]]
 name = "ssh-key"
-version = "0.7.0-rc.11"
+version = "0.7.0-rc.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9a32fae177b74a22aa9c5b01bf7e68b33545be32d9e381e248058d2adc15ce3"
+checksum = "2ab2552014ed24ac5428e40ff546eb8eab78bd5107899295de1811fde40823da"
 dependencies = [
  "argon2",
  "bcrypt-pbkdf",
@@ -11714,11 +11911,12 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
  "hmac 0.13.0",
+ "ml-dsa",
  "p256 0.14.0",
  "p384 0.14.0",
  "p521",
  "rand_core 0.10.1",
- "rsa 0.10.0-rc.18",
+ "rsa 0.10.0",
  "sec1 0.8.1",
  "sha1 0.11.0",
  "sha2 0.11.0",
@@ -13272,9 +13470,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.11"
+version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -13930,18 +14128,21 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.1.3"
+version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1156b39d142a34b999c2310a50455e0cb3760bf7efad0122f796d813bee26ccb"
+checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
 dependencies = [
+ "constant_time_eq 0.6.2",
  "crc32fast",
  "flate2",
  "getrandom 0.4.2",
  "indexmap 2.14.0",
+ "libc",
  "memchr",
  "nix 0.31.3",
  "typed-path",
  "windows-sys 0.61.2",
+ "zeroize",
  "zopfli",
 ]
 

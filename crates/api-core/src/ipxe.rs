@@ -205,32 +205,37 @@ impl PxeInstructions {
             mac_address = %mac_address,
             "machine network boot parameters",
         );
-        match arch {
-            rpc::MachineArchitecture::Arm => {
-                if machine_type == MachineType::Host || machine_type == MachineType::PredictedHost {
-                    InstructionGenerator {
-                        kernel: "${base-url}/internal/aarch64/scout.efi".to_string(),
-                        command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url] ds=nocloud;s=${{scout-cloudinit-url}}"),
-                        initrd: None,
-                    }
+        let artifact_arch = match arch {
+            rpc::MachineArchitecture::Arm
+                if !matches!(machine_type, MachineType::Host | MachineType::PredictedHost) =>
+            {
+                // For the DPUs, bfks => BlueField Kick Start script
+                return InstructionGenerator {
+                    kernel: "${base-url}/internal/aarch64/carbide.efi".to_string(),
+                    command_line: format!("console=tty0 console=ttyS0,115200 console=ttyAMA0 console=hvc0 ip=dhcp cli_cmd=auto-detect bfnet=oob_net0:dhcp bfks=${{dpu-cloudinit-url}}/user-data machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url]"),
+                    initrd: Some("${base-url}/internal/aarch64/carbide.root".to_string()),
                 }
-                else {
-                     // For the DPUs, bfks => BlueField Kick Start script
-                     InstructionGenerator {
-                        kernel: "${base-url}/internal/aarch64/carbide.efi".to_string(),
-                        command_line: format!("console=tty0 console=ttyS0,115200 console=ttyAMA0 console=hvc0 ip=dhcp cli_cmd=auto-detect bfnet=oob_net0:dhcp bfks=${{dpu-cloudinit-url}}/user-data machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url]"),
-                        initrd: Some("${base-url}/internal/aarch64/carbide.root".to_string()),
-                    }
-                }
+                .serialize_pxe_instructions();
             }
-            rpc::MachineArchitecture::X86 => {
-                InstructionGenerator {
-                    kernel: "${base-url}/internal/x86_64/scout.efi".to_string(),
-                    command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=[pxe_url] ds=nocloud;s=${{scout-cloudinit-url}}"),
-                    initrd: None,
-                }
-            }
-        }.serialize_pxe_instructions()
+            rpc::MachineArchitecture::Arm => "aarch64",
+            rpc::MachineArchitecture::X86 => "x86_64",
+        };
+        let instructions = InstructionGenerator {
+            kernel: format!("${{base-url}}/internal/{artifact_arch}/scout.efi"),
+            command_line: format!("mac={mac_address} console=tty0 console={console},115200 pci=realloc=off iommu=off cli_cmd=auto-detect machine_id={machine_interface_id} server_uri=[api_url] pxe_uri=${{nico-service-url}} ds=nocloud;s=${{scout-cloudinit-url}} ${{scout-rootfs-argument}}"),
+            initrd: None,
+        }
+        .serialize_pxe_instructions();
+
+        // Older PXE services substitute `[pxe_url]` but their wrappers leave
+        // `nico-service-url` unset.
+        format!(
+            r#"
+set nico-service-url [pxe_url]
+isset ${{nico-discovered-pxe-url}} && set nico-service-url ${{nico-discovered-pxe-url}} ||
+clear scout-rootfs-argument ||
+isset ${{nico-discovered-pxe-url}} && set scout-rootfs-argument newrootfs=${{base-url}}internal/{artifact_arch}/scout.squashfs ||{instructions}"#
+        )
     }
 
     /// Render an IpxeScript definition using the template-based renderer
@@ -270,6 +275,23 @@ impl PxeInstructions {
         renderer
             .render(ipxeos, &reserved_params)
             .map_err(|e| CarbideError::internal(format!("failed to render iPXE script: {}", e)))
+    }
+
+    /// Adds the host's serial console to a tenant iPXE script, unless the
+    /// script already names that console. The baud rate matches the Scout and
+    /// imager command lines; without one, Linux uses its 9600 baud default.
+    fn add_vendor_serial_console(mut tenant_ipxe: String, console: &str) -> String {
+        let vendor_serial_console = format!(" console={console}");
+        if !tenant_ipxe.contains(&vendor_serial_console) {
+            let idx = tenant_ipxe.find(" console=");
+            if let Some(x) = idx {
+                // insert correct serial console into custom ipxe before any other console=tty* specified
+                tenant_ipxe.insert_str(x, &format!("{vendor_serial_console},115200"));
+            } else {
+                // this is a strange ipxe script with no console=tty defined, leave it as is
+            }
+        }
+        tenant_ipxe
     }
 
     pub(crate) async fn get_pxe_instructions(
@@ -569,18 +591,7 @@ exit ||
 
                         let provisioning_script = match instance.config.os.variant {
                             model::os::OperatingSystemVariant::Ipxe(ipxe) => {
-                                let mut tenant_ipxe = ipxe.ipxe_script;
-                                let vendor_serial_console = format!(" console={console}");
-                                if !tenant_ipxe.contains(&vendor_serial_console) {
-                                    let idx = tenant_ipxe.find(" console=");
-                                    if let Some(x) = idx {
-                                        // insert correct serial console into custom ipxe before any other console=tty* specified
-                                        tenant_ipxe.insert_str(x, &vendor_serial_console);
-                                    } else {
-                                        // this is a strange ipxe script with no console=tty defined, leave it as is
-                                    }
-                                }
-                                tenant_ipxe
+                                Self::add_vendor_serial_console(ipxe.ipxe_script, console)
                             }
                             model::os::OperatingSystemVariant::OperatingSystemId(os_id) => {
                                 let row = db::operating_system::get(txn, os_id).await?;
@@ -643,6 +654,13 @@ exit ||
                                     qcow_imaging_ipxe
                                 }
                             }
+                            // The DHCP option set's boot URL replaces NICo's iPXE, so a host that still
+                            // reaches NICo boots from disk.
+                            model::os::OperatingSystemVariant::External(_) => exit_instructions(
+                                machine_id,
+                                target.interface_id,
+                                machine.current_state(),
+                            ),
                         };
 
                         if retry_on_failure {
@@ -680,6 +698,52 @@ exit ||
 mod tests {
     use mac_address::MacAddress;
 
+    use super::{MachineInterfaceId, MachineType, PxeInstructions, rpc};
+
+    #[test]
+    fn default_host_scout_rootfs_requires_discovery() {
+        let interface_id: MachineInterfaceId =
+            "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let mac_address: MacAddress = "02:00:00:00:00:01".parse().unwrap();
+        for (arch, artifact_arch) in [
+            (rpc::MachineArchitecture::Arm, "aarch64"),
+            (rpc::MachineArchitecture::X86, "x86_64"),
+        ] {
+            let script = PxeInstructions::get_pxe_instruction_for_arch(
+                arch,
+                interface_id,
+                mac_address,
+                "ttyS0",
+                MachineType::Host,
+            );
+            let default = format!(
+                "isset ${{nico-discovered-pxe-url}} && set scout-rootfs-argument newrootfs=${{base-url}}internal/{artifact_arch}/scout.squashfs ||"
+            );
+            let mut lines = script.lines().filter(|line| {
+                line.contains("scout-rootfs-argument") || line.starts_with("kernel ")
+            });
+            assert_eq!(
+                lines.next(),
+                Some("clear scout-rootfs-argument ||"),
+                "{script}",
+            );
+            assert_eq!(lines.next(), Some(default.as_str()), "{script}");
+            let kernel = lines.next().unwrap();
+            assert!(
+                kernel.starts_with(&format!(
+                    "kernel ${{base-url}}/internal/{artifact_arch}/scout.efi "
+                )),
+                "{script}",
+            );
+            assert_eq!(
+                kernel.matches("${scout-rootfs-argument}").count(),
+                1,
+                "{script}",
+            );
+            assert_eq!(script.matches("newrootfs=").count(), 1, "{script}");
+        }
+    }
+
     #[test]
     /// test_formatted_mac_for_instruction_generator makes sure the MAC address
     /// does what we want/expect as part of how we pass it to the instruction
@@ -688,5 +752,26 @@ mod tests {
         // also confirm lower -> upper while we're at it
         let mac_address: MacAddress = "aa:bb:cc:dd:ee:ff".parse().unwrap();
         assert_eq!("AA:BB:CC:DD:EE:FF".to_string(), format!("{mac_address}"));
+    }
+
+    #[test]
+    fn tenant_ipxe_vendor_serial_console() {
+        carbide_test_support::value_scenarios!(
+            run = |script: &str| super::PxeInstructions::add_vendor_serial_console(
+                script.to_string(),
+                "ttyS1",
+            );
+            "vendor console is inserted with a baud rate before the first console" {
+                "kernel imager.efi loglevel=7 console=ttyS0,115200 console=tty0" =>
+                    "kernel imager.efi loglevel=7 console=ttyS1,115200 console=ttyS0,115200 console=tty0".to_string(),
+            }
+            "a script that names the vendor console keeps its own options" {
+                "kernel imager.efi console=tty0 console=ttyS1,9600" =>
+                    "kernel imager.efi console=tty0 console=ttyS1,9600".to_string(),
+            }
+            "a script without a console is left as it is" {
+                "kernel imager.efi loglevel=7" => "kernel imager.efi loglevel=7".to_string(),
+            }
+        );
     }
 }

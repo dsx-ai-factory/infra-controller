@@ -80,6 +80,19 @@ func (bcih BatchCreateInstanceHandler) buildBatchInstanceCreateRequestOsConfig(c
 			return nil, nil, cutil.NewAPIError(http.StatusBadRequest, "Failed to validate OperatingSystem data", err)
 		}
 
+		if apiRequest.DhcpOptionSetID != nil {
+			return &corev1.InstanceOperatingSystemConfig{
+				RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
+				PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
+				Variant: &corev1.InstanceOperatingSystemConfig_External{
+					External: &corev1.ExternalBoot{
+						DhcpOptionSetId: &corev1.DhcpOptionSetId{Value: *apiRequest.DhcpOptionSetID},
+					},
+				},
+				UserData: apiRequest.UserData,
+			}, nil, nil
+		}
+
 		return &corev1.InstanceOperatingSystemConfig{
 			RunProvisioningInstructionsOnEveryBoot: *apiRequest.AlwaysBootWithCustomIpxe, // Set by the earlier call to ValidateAndSetOperatingSystemData
 			PhoneHomeEnabled:                       *apiRequest.PhoneHomeEnabled,         // Set by the earlier call to ValidateAndSetOperatingSystemData
@@ -549,8 +562,10 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 	// crossTenantInterfaceCreation
 	// at the Site. Check it before validating the selectors, so the errors can't reveal another
 	// Tenant's VPC state.
+	hasCrossTenantInterfaceCreation := false
 	if model.HasCrossTenantInterface(apiRequest.Interfaces, tenant.ID, interfaceVpcIDMap, vpcPrefixIDMap) {
-		hasCrossTenantInterfaceCreation, capErr := cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, bcih.dbSession, tenant, site.ID)
+		var capErr error
+		hasCrossTenantInterfaceCreation, capErr = cdbm.TenantHasCrossTenantInterfaceCreation(ctx, nil, bcih.dbSession, tenant, site.ID)
 		if capErr != nil {
 			logger.Error().Err(capErr).Msg("failed to resolve crossTenantInterfaceCreation capability")
 			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to resolve crossTenantInterfaceCreation capability, DB error", nil)
@@ -920,6 +935,11 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 		}
 	}
 
+	serviceVpcErr := validateDpuExtensionServiceVpcs(ctx, &logger, bcih.dbSession, nil, apiRequest.DpuExtensionServiceDeployments, site.ID, tenant, nil, hasCrossTenantInterfaceCreation)
+	if serviceVpcErr != nil {
+		return cutil.NewAPIErrorResponse(c, serviceVpcErr.Code, serviceVpcErr.Message, nil)
+	}
+
 	logger.Info().Int("dpuExtensionServiceCount", len(apiRequest.DpuExtensionServiceDeployments)).
 		Msg("validated DPU Extension Service Deployments")
 
@@ -957,6 +977,16 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 
 		logger.Info().Str("nsgID", *apiRequest.NetworkSecurityGroupID).
 			Msg("validated Network Security Group")
+	}
+
+	// Validate DHCP Option Set if specified (shared across all instances)
+	var dhcpOptionSetID *uuid.UUID
+	if apiRequest.DhcpOptionSetID != nil {
+		id, apiErr := getDhcpOptionSetIDForInstance(ctx, logger, bcih.dbSession, *apiRequest.DhcpOptionSetID, site.ID, tenant.ID)
+		if apiErr != nil {
+			return cutil.NewAPIErrorResponse(c, apiErr.Code, apiErr.Message, nil)
+		}
+		dhcpOptionSetID = id
 	}
 
 	// Validate and load SSH key groups (shared across all instances)
@@ -1468,6 +1498,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 				MachineID:                cutil.GetPtr(machine.ID),
 				OperatingSystemID:        osID,
 				IpxeScript:               apiRequest.IpxeScript,
+				DhcpOptionSetID:          dhcpOptionSetID,
 				AlwaysBootWithCustomIpxe: *apiRequest.AlwaysBootWithCustomIpxe,
 				PhoneHomeEnabled:         *apiRequest.PhoneHomeEnabled,
 				UserData:                 apiRequest.UserData,
@@ -1648,6 +1679,7 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 						InstanceID:            inst.ID,
 						DpuExtensionServiceID: desdID,
 						Version:               apiRequest.DpuExtensionServiceDeployments[j].Version,
+						ServiceVpcIDs:         apiRequest.DpuExtensionServiceDeployments[j].ServiceVpcIDs,
 						Status:                cdbm.DpuExtensionServiceDeploymentStatusPending,
 						CreatedBy:             dbUser.ID,
 					})
@@ -1813,8 +1845,9 @@ func (bcih BatchCreateInstanceHandler) Handle(c echo.Context) error {
 
 			// Build temporal workflow config
 			desdConfig := &corev1.InstanceDpuExtensionServiceConfig{
-				ServiceId: desd.DpuExtensionServiceID.String(),
-				Version:   desd.Version,
+				ServiceId:     desd.DpuExtensionServiceID.String(),
+				Version:       desd.Version,
+				ServiceVpcIds: desd.ServiceVpcIDs.ToProto(),
 			}
 			createdInstancesData[idx].desdConfigs = append(createdInstancesData[idx].desdConfigs, desdConfig)
 		}

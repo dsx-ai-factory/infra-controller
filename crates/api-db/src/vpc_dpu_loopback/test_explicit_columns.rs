@@ -22,17 +22,13 @@ use carbide_uuid::instance::InstanceId;
 use carbide_uuid::machine::{MachineId, MachineIdSource, MachineType};
 use config_version::ConfigVersion;
 use model::resource_pool::common::{self, CommonPools, EthernetPools, IbPools, VPC_DPU_LOOPBACK};
-use model::resource_pool::{
-    Range, ResourcePool, ResourcePoolDef, ResourcePoolEntryState, ResourcePoolType, ValueType,
-};
+use model::resource_pool::{Range, ResourcePool, ResourcePoolDef, ResourcePoolType, ValueType};
 use sqlx::{Connection, PgPool};
 
 use super::*;
 use crate::TransactionVending as _;
 
-/// Verifies loopback queries tolerate additive columns and release only DPU/VPC allocations absent
-/// from both host and service memberships, keeping each resource-pool allocation consistent with
-/// its `vpc_dpu_loopbacks` row.
+/// Verify that adding columns preserves the exact rows returned to the caller for pool release.
 #[crate::sqlx_test]
 async fn loopback_queries_survive_added_columns(
     pool: PgPool,
@@ -156,7 +152,7 @@ async fn exercise_loopback_queries(
     .bind(ConfigVersion::initial())
     .execute(&mut *txn)
     .await?;
-    assert_loopback_allocations(
+    assert_loopback_rows(
         &mut txn,
         &loopbacks,
         &[admin_vpc_id, selected_vpc_id, other_vpc_id],
@@ -186,11 +182,15 @@ async fn exercise_loopback_queries(
         .await?
         .expect("loopback owner remains lockable");
 
-    // Retain only the unrelated host membership while releasing unretained candidate loopbacks.
-    let candidate_memberships = HashSet::from([(dpu_id, selected_vpc_id), (dpu_id, other_vpc_id)]);
+    // Admin still needs its pair after the Instance stops using it. The other
+    // retained pair belongs to a surviving host interface.
+    let candidate_memberships = HashSet::from([
+        (dpu_id, admin_vpc_id),
+        (dpu_id, selected_vpc_id),
+        (dpu_id, other_vpc_id),
+    ]);
     let retained_host_memberships = HashSet::from([(dpu_id, other_vpc_id)]);
-    release_unretained_instance_loopbacks(
-        &common_pools,
+    let removed = delete_unretained_instance_loopbacks(
         &mut txn,
         instance_id,
         &candidate_memberships,
@@ -198,15 +198,20 @@ async fn exercise_loopback_queries(
     )
     .await?;
 
-    // The selected DPU/VPC row and pool allocation are released while the Admin and retained host
-    // DPU/VPC rows and allocations remain.
-    assert_loopback_allocations(&mut txn, &loopbacks, &[admin_vpc_id, other_vpc_id]).await?;
+    assert_eq!(removed, loopbacks[1..2]);
+    assert_loopback_rows(&mut txn, &loopbacks, &[admin_vpc_id, other_vpc_id]).await?;
 
-    delete_and_deallocate(&common_pools, &dpu_id, &mut txn, false).await?;
-    assert_loopback_allocations(&mut txn, &loopbacks, &[admin_vpc_id]).await?;
+    assert_eq!(
+        delete_for_dpu(&dpu_id, &mut txn, false).await?,
+        loopbacks[2..3]
+    );
+    assert_loopback_rows(&mut txn, &loopbacks, &[admin_vpc_id]).await?;
 
-    delete_and_deallocate(&common_pools, &dpu_id, &mut txn, true).await?;
-    assert_loopback_allocations(&mut txn, &loopbacks, &[]).await?;
+    assert_eq!(
+        delete_for_dpu(&dpu_id, &mut txn, true).await?,
+        loopbacks[0..1]
+    );
+    assert_loopback_rows(&mut txn, &loopbacks, &[]).await?;
 
     // Roll back the fixture so both passes allocate from the same pool.
     // The connection retains its prepared statements after the rollback.
@@ -214,7 +219,7 @@ async fn exercise_loopback_queries(
     Ok(())
 }
 
-async fn assert_loopback_allocations(
+async fn assert_loopback_rows(
     connection: &mut PgConnection,
     loopbacks: &[VpcDpuLoopback],
     retained_vpc_ids: &[VpcId],
@@ -222,32 +227,7 @@ async fn assert_loopback_allocations(
     for expected in loopbacks {
         let retained = retained_vpc_ids.contains(&expected.vpc_id);
         let found = find(&mut *connection, &expected.dpu_id, &expected.vpc_id).await?;
-        assert_eq!(found.is_some(), retained, "{}", expected.vpc_id);
-        if let Some(found) = found {
-            assert_eq!(found.dpu_id, expected.dpu_id);
-            assert_eq!(found.vpc_id, expected.vpc_id);
-            assert_eq!(found.loopback_ip, expected.loopback_ip);
-        }
-
-        let entries =
-            crate::resource_pool::find_value(&mut *connection, &expected.loopback_ip.to_string())
-                .await?;
-        assert_eq!(entries.len(), 1);
-        let entry = &entries[0];
-        assert_eq!(entry.pool_name, VPC_DPU_LOOPBACK);
-        let expected_state = if retained {
-            ResourcePoolEntryState::Allocated {
-                owner: expected.dpu_id.to_string(),
-                owner_type: OwnerType::Machine.to_string(),
-            }
-        } else {
-            ResourcePoolEntryState::Free
-        };
-        assert_eq!(entry.state.0, expected_state, "{}", expected.loopback_ip);
-        assert_eq!(entry.allocated.is_some(), retained);
+        assert_eq!(found.as_ref(), retained.then_some(expected));
     }
-    let stats = crate::resource_pool::stats(connection, VPC_DPU_LOOPBACK).await?;
-    assert_eq!(stats.used, retained_vpc_ids.len());
-    assert_eq!(stats.free, loopbacks.len() - retained_vpc_ids.len());
     Ok(())
 }

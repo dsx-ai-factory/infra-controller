@@ -43,15 +43,8 @@ func (v *VpcPrefixStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := VpcPrefixStatus(value)
-	for _, existing := range AllowedVpcPrefixStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid VpcPrefixStatus", value)
+	*v = VpcPrefixStatus(value)
+	return nil
 }
 
 // NewVpcPrefixStatusFromValue returns a pointer to a valid VpcPrefixStatus

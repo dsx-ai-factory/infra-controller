@@ -18,3 +18,4 @@
 mod config;
 mod desired_firmware_versions;
 mod downloader;
+mod firmware_baseline;

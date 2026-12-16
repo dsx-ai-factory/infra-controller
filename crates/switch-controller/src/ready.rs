@@ -92,8 +92,11 @@ pub async fn handle_ready(
                 .map_err(StateHandlerError::from_transaction)?;
             db_switch::clear_switch_reprovisioning_requested(txn.as_mut(), *switch_id).await?;
             return Ok(
-                StateHandlerOutcome::transition(SwitchControllerState::Error { cause })
-                    .with_txn(txn),
+                StateHandlerOutcome::transition(SwitchControllerState::Error {
+                    cause,
+                    resume_bring_up: false,
+                })
+                .with_txn(txn),
             );
         }
 

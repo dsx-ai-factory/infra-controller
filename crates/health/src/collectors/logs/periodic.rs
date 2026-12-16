@@ -2078,8 +2078,8 @@ mod tests {
             let (ready, started) = tokio::sync::oneshot::channel();
 
             tokio::task::spawn_blocking(move || {
-                let _ = ready.send(());
-                let _ = wait.recv();
+                ready.send(()).ok();
+                wait.recv().ok();
             });
 
             started.await?;

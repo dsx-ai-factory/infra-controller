@@ -406,6 +406,7 @@ impl MachineCreator {
                 tokio::join!(
                     loopback,
                     PreparedDpuAsn::prepare(
+                        &self.instrumentation,
                         pool,
                         &self.resource_pool_registry,
                         &self.common_pools,
@@ -1053,7 +1054,7 @@ impl MachineCreator {
         );
         _ = db::machine::create(
             txn,
-            Some(&self.common_pools),
+            Some((&self.common_pools, &self.instrumentation)),
             predicted_machine_id,
             ManagedHostState::Created,
             machine_data,
@@ -1102,7 +1103,10 @@ impl MachineCreator {
     // TODO(txn_held_across_await):
     // There's a false positive with the way the function is rewritten by the tracing::instrument
     // macro, the lint needs fixing to detect this.
-    #[allow(txn_held_across_await)]
+    #[allow(
+        txn_held_across_await,
+        reason = "false positive from tracing::instrument macro rewrite; tracked in TODO above"
+    )]
     #[tracing::instrument(skip_all, name = "ingest_dpu")]
     // Prepared loopbacks and ASN attach after all host interfaces exist.
     // An existing row needs no insertion.
@@ -1300,7 +1304,7 @@ impl MachineCreator {
         record_machine_identity(&predicted_machine_id, explored_host.bmc_info().ip);
         let _host_machine = db::machine::create(
             txn,
-            Some(&self.common_pools),
+            Some((&self.common_pools, &self.instrumentation)),
             &predicted_machine_id,
             ManagedHostState::Created,
             machine_data,

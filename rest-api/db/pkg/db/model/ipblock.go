@@ -21,6 +21,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 
+	corev1 "github.com/NVIDIA/infra-controller/rest-api/proto/core/gen/v1"
 	"github.com/uptrace/bun"
 )
 
@@ -78,6 +79,18 @@ var (
 	}
 )
 
+// TenantIPBlockLockID coordinates prefix creation, inventory recovery, and
+// grant removal for one tenant IP Block. Callers choose how to acquire the lock.
+func TenantIPBlockLockID(tenantID, ipBlockID uuid.UUID) uint64 {
+	return db.GetAdvisoryLockIDFromString(fmt.Sprintf("%s-%s", tenantID, ipBlockID))
+}
+
+// SitePrefixIPBlockLockID coordinates a tenant mutation with inventory for one
+// globally unique Core prefix. Inventory takes this guard before any Site-wide or row locks.
+func SitePrefixIPBlockLockID(prefixID uuid.UUID) uint64 {
+	return db.GetAdvisoryLockIDFromString("site-prefix-ip-block:" + prefixID.String())
+}
+
 // SiteFabricIPBlockLockID returns the advisory lock shared by root IP Block
 // creation and SitePrefix inventory reconciliation for one Site.
 // The key keeps its DatacenterOnly suffix, so an upgrade doesn't change the ID
@@ -128,6 +141,7 @@ type IPBlock struct {
 	// Bun's default tag replaces zero values with the SQL default, so default:true
 	// would override explicit false inserts. Create supplies the default instead.
 	Managed         bool       `bun:"managed,notnull"`
+	Labels          Labels     `bun:"labels,type:jsonb,notnull,default:'{}'"`
 	RoutingType     string     `bun:"routing_type,notnull"`
 	Prefix          string     `bun:"prefix,notnull"`
 	PrefixLength    int        `bun:"prefix_length,notnull"`
@@ -187,6 +201,17 @@ func (ipb *IPBlock) ValidateChildPrefixLength(length int) error {
 	return nil
 }
 
+// ToDeletionRequestProto builds a tenant retirement request for a Core-linked block.
+// The caller validates SitePrefixID and tenant ownership before conversion.
+func (ipb *IPBlock) ToDeletionRequestProto(tenantOrg string) *corev1.SitePrefixDeletionRequest {
+	return &corev1.SitePrefixDeletionRequest{Id: &corev1.SitePrefixId{Value: ipb.SitePrefixID.String()}, TenantOrganizationId: tenantOrg}
+}
+
+// ToSitePrefixesByIdsRequest selects the authoritative Core snapshot of a linked block.
+func (ipb *IPBlock) ToSitePrefixesByIdsRequest() *corev1.SitePrefixesByIdsRequest {
+	return &corev1.SitePrefixesByIdsRequest{SitePrefixIds: []*corev1.SitePrefixId{{Value: ipb.SitePrefixID.String()}}}
+}
+
 // IPBlockCreateInput input parameters for Create method
 type IPBlockCreateInput struct {
 	IPBlockID                *uuid.UUID
@@ -200,6 +225,7 @@ type IPBlockCreateInput struct {
 	SitePrefixID *uuid.UUID
 	// Managed defaults to true. Tenant-created IP Blocks explicitly set false.
 	Managed         *bool
+	Labels          map[string]string
 	RoutingType     string
 	Prefix          string
 	PrefixLength    int
@@ -217,12 +243,14 @@ type IPBlockUpdateInput struct {
 	SiteID                   *uuid.UUID
 	InfrastructureProviderID *uuid.UUID
 	TenantID                 *uuid.UUID
-	RoutingType              *string
-	Prefix                   *string
-	PrefixLength             *int
-	ProtocolVersion          *string
-	FullGrant                *bool
-	Status                   *string
+	// Labels replaces the stored labels when non-nil; an empty map clears them.
+	Labels          map[string]string
+	RoutingType     *string
+	Prefix          *string
+	PrefixLength    *int
+	ProtocolVersion *string
+	FullGrant       *bool
+	Status          *string
 }
 
 // IPBlockClearInput input parameters for Clear method
@@ -350,6 +378,10 @@ func (ipbsd IPBlockSQLDAO) Create(ctx context.Context, tx *db.Tx, input IPBlockC
 	if input.Managed != nil {
 		managed = *input.Managed
 	}
+	labels := Labels(input.Labels)
+	if labels == nil {
+		labels = Labels{}
+	}
 
 	ipb := &IPBlock{
 		ID:                       id,
@@ -360,6 +392,7 @@ func (ipbsd IPBlockSQLDAO) Create(ctx context.Context, tx *db.Tx, input IPBlockC
 		TenantID:                 input.TenantID,
 		SitePrefixID:             input.SitePrefixID,
 		Managed:                  managed,
+		Labels:                   labels,
 		RoutingType:              input.RoutingType,
 		Prefix:                   input.Prefix,
 		PrefixLength:             input.PrefixLength,
@@ -568,10 +601,11 @@ func (ipbsd IPBlockSQLDAO) setQueryWithFilter(query *bun.SelectQuery, filter IPB
 	if ok {
 		query = query.WhereGroup(" AND ", func(q *bun.SelectQuery) *bun.SelectQuery {
 			return q.
-				Where("to_tsvector('english', (coalesce(ipb.name, ' ') || ' ' || coalesce(ipb.description, ' ') || ' ' || coalesce(ipb.status, ' '))) @@ to_tsquery('english', ?)", *searchTokens).
+				Where("to_tsvector('english', (coalesce(ipb.name, ' ') || ' ' || coalesce(ipb.description, ' ') || ' ' || coalesce(ipb.status, ' ') || ' ' || coalesce(ipb.labels::text, ' '))) @@ to_tsquery('english', ?)", *searchTokens).
 				WhereOr("ipb.name ILIKE ?", "%"+searchQuery+"%").
 				WhereOr("ipb.description ILIKE ?", "%"+searchQuery+"%").
-				WhereOr("ipb.status ILIKE ?", "%"+searchQuery+"%")
+				WhereOr("ipb.status ILIKE ?", "%"+searchQuery+"%").
+				WhereOr("ipb.labels::text ILIKE ?", "%"+searchQuery+"%")
 		})
 		cotel.SetAttribute(span, attribute.String("search_query", searchQuery))
 	}
@@ -614,7 +648,7 @@ func (ipbsd IPBlockSQLDAO) GetAll(ctx context.Context, tx *db.Tx, filter IPBlock
 		return nil, 0, err
 	}
 
-	err = paginator.Query.Limit(paginator.Limit).Offset(paginator.Offset).Scan(ctx)
+	err = paginator.Query.OrderExpr("ipb.id ASC").Limit(paginator.Limit).Offset(paginator.Offset).Scan(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -659,6 +693,10 @@ func (ipbsd IPBlockSQLDAO) Update(ctx context.Context, tx *db.Tx, input IPBlockU
 	if input.TenantID != nil {
 		ipb.TenantID = input.TenantID
 		updatedFields = append(updatedFields, "tenant_id")
+	}
+	if input.Labels != nil {
+		ipb.Labels = input.Labels
+		updatedFields = append(updatedFields, "labels")
 	}
 	if input.RoutingType != nil {
 		ipb.RoutingType = *input.RoutingType

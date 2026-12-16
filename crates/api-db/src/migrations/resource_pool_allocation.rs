@@ -210,7 +210,15 @@ async fn allocation_migration_backfills_existing_allocations(pool: PgPool) -> ey
     assert_eq!(*allocated_at, Some("2026-10-01T12:00:00Z".parse()?));
     let mut connection = pool.acquire().await?;
     assert_eq!(
-        resource_pool::release(&inventory, &mut connection, 73, OwnerType::Vpc, "vpc-a").await?,
+        resource_pool::release(
+            &carbide_instrument::Instrumentation::noop(),
+            &inventory,
+            &mut connection,
+            73,
+            OwnerType::Vpc,
+            "vpc-a"
+        )
+        .await?,
         Applied(())
     );
     assert_eq!(allocation::load(&pool, original.allocation_id).await?, None);

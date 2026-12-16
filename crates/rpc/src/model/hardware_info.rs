@@ -428,6 +428,7 @@ impl TryFrom<Gpu> for rpc::machine_discovery::Gpu {
             pci_bus_id: gpu.pci_bus_id,
             pci_device_id: gpu.pci_device_id,
             platform_info,
+            sku: None,
         })
     }
 }
@@ -1414,6 +1415,7 @@ mod tests {
                     pci_bus_id: "0000:01:00.0".to_string(),
                     pci_device_id: "0x2330".to_string(),
                     platform_info: None,
+                    sku: None,
                 },
                 rpc::machine_discovery::Gpu {
                     name: "GPU with platform".to_string(),
@@ -1433,6 +1435,7 @@ mod tests {
                         module_id: 8,
                         fabric_guid: "fabric-guid".to_string(),
                     }),
+                    sku: None,
                 },
             ],
             #[allow(deprecated)]

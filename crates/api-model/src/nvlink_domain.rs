@@ -5,19 +5,22 @@
 
 //! Administrator-owned declarations, independent of NMX-C observed domain identities.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
 use carbide_uuid::rack::RackGroupId;
 use chrono::{DateTime, Utc};
-use config_version::Versioned;
+use config_version::{ConfigVersion, Versioned};
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::controller_outcome::PersistentStateHandlerOutcome;
+use crate::expected_rack_group::ExpectedRackGroup;
 // These Rack subtypes also define persisted Domain JSON; preserve its decoding compatibility.
 use crate::rack::{MaintenanceScope, RackMaintenanceState, RackValidationState};
+use crate::rack_type::RackCapabilityType;
 
 /// An immutable declaration of compute and NVSwitch tray membership.
 #[derive(Clone, Debug, PartialEq, Eq, FromRow)]
@@ -33,6 +36,24 @@ pub struct NvLinkDomain {
     pub members: Vec<NvLinkDomainMember>,
 }
 
+/// Administrator declaration with its persisted controller observations.
+#[derive(Debug, FromRow)]
+pub struct NvLinkDomainRecord {
+    /// Declared identity and member positions.
+    #[sqlx(flatten)]
+    pub domain: NvLinkDomain,
+    /// Absent for declarations predating controller adoption.
+    #[sqlx(json(nullable))]
+    pub controller_state: Option<NvLinkDomainState>,
+    /// Version of the persisted lifecycle state.
+    pub controller_state_version: Option<ConfigVersion>,
+    /// Last controller iteration outcome.
+    #[sqlx(json(nullable))]
+    pub controller_state_outcome: Option<PersistentStateHandlerOutcome>,
+    /// Time deletion was requested.
+    pub deleted: Option<DateTime<Utc>>,
+}
+
 /// A tray position within the domain's rack group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NvLinkDomainMember {
@@ -44,9 +65,81 @@ pub struct NvLinkDomainMember {
     pub component_type: NvLinkDomainMemberType,
 }
 
+/// Map each rack's lowest compute rack-unit position to slot 1, preserving physical offsets.
+pub fn derive_managed_members(
+    group: &ExpectedRackGroup,
+) -> Result<Vec<NvLinkDomainMember>, String> {
+    let mut positions = Vec::new();
+    for (index, rack) in group.racks.iter().enumerate() {
+        let Some(first) = rack
+            .members
+            .iter()
+            .filter(|member| member.device_type == RackCapabilityType::Compute)
+            .min_by_key(|member| member.position)
+        else {
+            if rack
+                .members
+                .iter()
+                .any(|member| member.device_type == RackCapabilityType::Switch)
+            {
+                return Err(format!(
+                    "rack {} has a switch but no compute position to anchor slot 1",
+                    rack.rack_id
+                ));
+            }
+            continue;
+        };
+        let position = |member: &crate::expected_rack_group::ExpectedRackGroupMember| {
+            member.position.ok_or_else(|| {
+                format!(
+                    "rack {} member {} has no rack-unit position",
+                    rack.rack_id, member.id
+                )
+            })
+        };
+        let base = position(first)?;
+        let rack_index =
+            u32::try_from(index).map_err(|_| format!("rack index {index} exceeds u32"))?;
+        let mut occupied = HashSet::new();
+        for member in &rack.members {
+            let component_type = match member.device_type {
+                RackCapabilityType::Compute => NvLinkDomainMemberType::Compute,
+                RackCapabilityType::Switch => NvLinkDomainMemberType::Switch,
+                RackCapabilityType::PowerShelf => continue,
+            };
+            let member_position = position(member)?;
+            let slot_index = slot_index_from_position(member_position, base).ok_or_else(|| {
+                format!(
+                    "rack {} position {member_position} relative to base {base} exceeds slot range",
+                    rack.rack_id
+                )
+            })?;
+            if !occupied.insert((slot_index, component_type.clone())) {
+                return Err(format!(
+                    "rack {} declares multiple {component_type} members at slot {slot_index}",
+                    rack.rack_id
+                ));
+            }
+            positions.push(NvLinkDomainMember {
+                rack_index,
+                slot_index,
+                component_type,
+            });
+        }
+    }
+    Ok(positions)
+}
+
+fn slot_index_from_position(position: u32, base: u32) -> Option<u32> {
+    position
+        .checked_sub(base)?
+        .checked_add(1)
+        .filter(|slot| i32::try_from(*slot).is_ok())
+}
+
 /// Component types that can participate in an NVLink Domain.
 /// Parsing and serialization use the case-sensitive names Compute and Switch.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NvLinkDomainMemberType {
     /// A compute tray.
     Compute,
@@ -62,12 +155,19 @@ impl FromStr for NvLinkDomainMemberType {
     }
 }
 
+impl NvLinkDomainMemberType {
+    /// Returns the case-sensitive name used in storage and RPC payloads.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Compute => "Compute",
+            Self::Switch => "Switch",
+        }
+    }
+}
+
 impl fmt::Display for NvLinkDomainMemberType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Compute => f.write_str("Compute"),
-            Self::Switch => f.write_str("Switch"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -101,9 +201,28 @@ pub enum NvLinkDomainState {
     Deleting,
 }
 
+impl fmt::Display for NvLinkDomainState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Created => f.write_str("Created"),
+            Self::Discovering => f.write_str("Discovering"),
+            Self::Validating { validating_state } => write!(f, "Validating({validating_state})"),
+            Self::Maintenance { maintenance_state } => {
+                write!(f, "Maintenance({maintenance_state})")
+            }
+            Self::Ready => f.write_str("Ready"),
+            Self::Error { cause } => write!(f, "Error({cause})"),
+            Self::Deleting => f.write_str("Deleting"),
+        }
+    }
+}
+
 /// Persisted requests consumed by the Domain lifecycle controller.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NvLinkDomainConfig {
+    /// Derive default Domain membership from its rack group during initialization.
+    #[serde(default)]
+    pub managed: bool,
     /// Requested member-scoped maintenance; omission means no pending request.
     #[serde(default)]
     pub maintenance_requested: Option<MaintenanceScope>,

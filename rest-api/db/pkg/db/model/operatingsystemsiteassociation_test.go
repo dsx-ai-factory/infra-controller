@@ -12,6 +12,7 @@ import (
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 	"github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/paginator"
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	otrace "go.opentelemetry.io/otel/trace"
@@ -516,9 +517,15 @@ func TestOperatingSystemSiteAssociationSQLDAO_Update(t *testing.T) {
 			verifyChildSpanner: true,
 		},
 		{
-			desc:        "error when ID not found",
+			desc:        "lookup without fields when ID not found",
 			id:          uuid.New(),
 			expectError: true,
+		},
+		{
+			desc:         "error when ID not found",
+			id:           uuid.New(),
+			paramVersion: cutil.GetPtr("1234"),
+			expectError:  true,
 		},
 	}
 	for _, tc := range tests {
@@ -532,6 +539,10 @@ func TestOperatingSystemSiteAssociationSQLDAO_Update(t *testing.T) {
 				IsMissingOnSite:                  tc.IsMissingOnSite,
 			})
 			assert.Equal(t, tc.expectError, err != nil)
+			if tc.expectError {
+				require.ErrorIs(t, err, db.ErrDoesNotExist)
+				return
+			}
 			if err == nil {
 				assert.Equal(t, *tc.expectedOperatingSystemID, got.OperatingSystemID)
 				assert.Equal(t, tc.expectedVersion, got.Version)
@@ -543,6 +554,141 @@ func TestOperatingSystemSiteAssociationSQLDAO_Update(t *testing.T) {
 				span := otrace.SpanFromContext(ctx)
 				assert.True(t, span.SpanContext().IsValid())
 			}
+		})
+	}
+
+	// Each case creates a fresh association in a rolled-back transaction.
+	// Rejected writes and calls without fields must preserve its stored state.
+	preconditionTests := []struct {
+		name          string
+		input         OperatingSystemSiteAssociationUpdateInput
+		missing       bool
+		softDelete    bool
+		withoutFields bool
+		wantErr       error
+	}{
+		{
+			name: "matching status",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus: cutil.GetPtr(OperatingSystemSiteAssociationStatusSyncing),
+			},
+			missing: true,
+		},
+		{
+			name: "matching false missing flag",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedIsMissingOnSite: cutil.GetPtr(false),
+			},
+		},
+		{
+			name: "both preconditions match",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus:          cutil.GetPtr(OperatingSystemSiteAssociationStatusSyncing),
+				ExpectedIsMissingOnSite: cutil.GetPtr(true),
+			},
+			missing: true,
+		},
+		{
+			name: "stale status with matching missing flag",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus:          cutil.GetPtr(OperatingSystemSiteAssociationStatusDeleting),
+				ExpectedIsMissingOnSite: cutil.GetPtr(false),
+			},
+			wantErr: db.ErrDoesNotExist,
+		},
+		{
+			name: "stale missing flag with matching status",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus:          cutil.GetPtr(OperatingSystemSiteAssociationStatusSyncing),
+				ExpectedIsMissingOnSite: cutil.GetPtr(true),
+			},
+			wantErr: db.ErrDoesNotExist,
+		},
+		{
+			name: "stale status without a missing flag precondition",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus: cutil.GetPtr(OperatingSystemSiteAssociationStatusDeleting),
+			},
+			wantErr: db.ErrDoesNotExist,
+		},
+		{
+			name: "explicit false precondition rejects a missing association",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedIsMissingOnSite: cutil.GetPtr(false),
+			},
+			missing: true,
+			wantErr: db.ErrDoesNotExist,
+		},
+		{
+			name: "stale preconditions without fields return the stored row",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus:          cutil.GetPtr(OperatingSystemSiteAssociationStatusDeleting),
+				ExpectedIsMissingOnSite: cutil.GetPtr(true),
+			},
+			withoutFields: true,
+		},
+		{
+			name: "soft-deleted association with matching preconditions",
+			input: OperatingSystemSiteAssociationUpdateInput{
+				ExpectedStatus:          cutil.GetPtr(OperatingSystemSiteAssociationStatusSyncing),
+				ExpectedIsMissingOnSite: cutil.GetPtr(false),
+			},
+			softDelete: true,
+			wantErr:    db.ErrDoesNotExist,
+		},
+	}
+	for _, tc := range preconditionTests {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := db.BeginTx(ctx, dbSession, nil)
+			require.NoError(t, err)
+			defer tx.RollbackWithLog(ctx, log.Logger)
+			original, err := osasd.Create(ctx, tx, OperatingSystemSiteAssociationCreateInput{
+				OperatingSystemID: OperatingSystem1.ID, SiteID: site.ID,
+				Status: OperatingSystemSiteAssociationStatusSyncing, CreatedBy: user.ID,
+			})
+			require.NoError(t, err)
+			if tc.missing {
+				original, err = osasd.Update(ctx, tx, OperatingSystemSiteAssociationUpdateInput{
+					OperatingSystemSiteAssociationID: original.ID, IsMissingOnSite: cutil.GetPtr(true),
+				})
+				require.NoError(t, err)
+			}
+			if tc.softDelete {
+				require.NoError(t, osasd.Delete(ctx, tx, original.ID))
+			}
+			input := tc.input
+			input.OperatingSystemSiteAssociationID = original.ID
+			if !tc.withoutFields {
+				input.Status = cutil.GetPtr(OperatingSystemSiteAssociationStatusError)
+				input.IsMissingOnSite = cutil.GetPtr(!tc.missing)
+			}
+
+			got, err := osasd.Update(ctx, tx, input)
+
+			stored := &OperatingSystemSiteAssociation{}
+			require.NoError(t, tx.GetBunTx().NewSelect().Model(stored).Where("ossa.id = ?", original.ID).WhereAllWithDeleted().Scan(ctx))
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				assert.Nil(t, got)
+				assert.Equal(t, original.Status, stored.Status)
+				assert.Equal(t, original.IsMissingOnSite, stored.IsMissingOnSite)
+				assert.Equal(t, original.Updated, stored.Updated)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			if tc.withoutFields {
+				assert.Equal(t, original.Status, stored.Status)
+				assert.Equal(t, original.IsMissingOnSite, stored.IsMissingOnSite)
+				assert.Equal(t, original.Updated, stored.Updated)
+				assert.Equal(t, stored.Status, got.Status)
+				return
+			}
+			assert.True(t, stored.Updated.After(original.Updated))
+			assert.Equal(t, *input.Status, stored.Status)
+			assert.Equal(t, *input.IsMissingOnSite, stored.IsMissingOnSite)
+			assert.Equal(t, stored.Status, got.Status)
+			assert.Equal(t, stored.IsMissingOnSite, got.IsMissingOnSite)
 		})
 	}
 }

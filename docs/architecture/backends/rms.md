@@ -1,4 +1,4 @@
-# Rack Management Service (RMS) Backend <Badge intent="info">v2.2</Badge> <Badge intent="launch" minimal>New</Badge>
+# Rack Management Service (RMS) Backend <Badge intent="info">v2.2</Badge>
 
 NICo delegates rack-level hardware operations to the **Rack Management Service (RMS)**, a
 separate service that owns the protocols each device class speaks. NICo decides *what* should
@@ -59,8 +59,10 @@ RMS runs as its own Deployment in its own namespace, alongside NICo rather than 
   `/etc/rms/config.toml`.
 - **Persistence** uses a database and user separate from NICo's on the same PostgreSQL cluster,
   which keeps RMS migrations, permissions, and restore decisions independent of NICo's.
-- **Certificates** come from the same cert-manager issuer that signs NICo's own certificate,
-  which is what lets the two services complete mutual TLS without extra configuration.
+- **Certificates** are issued by cert-manager from the same certificate authority that signs
+  NICo's own certificate, which is what lets the two services complete mutual TLS without
+  extra configuration. The reference installation issues the RMS certificate from the
+  `site-issuer` ClusterIssuer, with or without Vault.
 
 ### Transport and Trust
 
@@ -80,8 +82,8 @@ differs by hop:
 
 NICo does not need a dedicated RMS client certificate. The RMS client library discovers
 NICo's own SPIFFE certificate mount and presents it to RMS, and because the RMS server
-certificate is minted from the same issuer, both directions verify. Supplying explicit
-certificate paths is an override for sites that want different material.
+certificate is signed by the same certificate authority, both directions verify. Supplying
+explicit certificate paths is an override for sites that want different material.
 
 ### RMS APIs NICo Calls
 
@@ -163,9 +165,9 @@ status are independent observations; one does not confirm another.
 #### Switch Update Polling
 
 Poll `GetComponentFirmwareStatus` with the switch BMC MAC against the
-`nico-api` instance that submitted the NVOS job, and avoid overlapping caller
-polls. These practices do not establish whole-update or installed-firmware
-completion.
+`nico-api` instance that submitted the NVOS job. For the CLI selector, see
+[Switch firmware update status](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/manuals/nico-admin-cli/commands/component-manager/component-manager-get-firmware-update-status-switch.md).
+Polling does not establish installed-firmware completion.
 
 For switches, `get_firmware_jobs` only observes known work. The updater's `get_firmware_status`
 poll can submit a queued firmware-object update after its NVOS image job completes.
@@ -174,9 +176,12 @@ That polling must reach the `nico-api` instance that submitted the NVOS job.
 The queued phase exists only in that instance's memory; restarting it before
 firmware-object submission loses the phase. A poll after restart or through another
 instance can report completion from the persisted NVOS job alone.
-Overlapping `get_firmware_status` polls can also report completion from the NVOS job alone
-while the firmware-object job is still running. A poll can retain the earlier job list after
-another poll submits that phase and removes its in-memory marker.
+
+A concurrent poll adds an in-progress observation while another poll submits
+the firmware-object phase or when the current snapshot lacks a newly tracked
+follow-up job. A tracked failure or cancellation takes precedence in the
+aggregate status. Continue polling through the firmware-object phase. The
+completed NVOS job alone only confirms that phase finished.
 
 Firmware-object polling sends the tracked job ID to `get_job_status` with
 `include_child_job_states=false`. NICo requires exactly one response record whose `job_id`

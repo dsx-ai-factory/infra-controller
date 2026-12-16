@@ -22,7 +22,7 @@
 //! Decrypt uses the `key_id` embedded in each ciphertext envelope. Encrypt uses site
 //! `[machine_identity].current_encryption_key_id`.
 
-use carbide_instrument::{Event, LabelValue, emit};
+use carbide_instrument::{Event, Instrumentation, LabelValue};
 use carbide_secrets::credentials::{CredentialKey, CredentialReader, Credentials};
 use carbide_secrets::key_encryption;
 use model::tenant::{
@@ -73,13 +73,14 @@ pub(crate) enum MachineIdentityStoredSecretDecryptionFailed {
 }
 
 fn emit_stored_secret_decryption_failed(
+    instrumentation: &Instrumentation,
     secret_kind: StoredMachineIdentitySecretKind,
     organization_id: &str,
     error: &Status,
 ) {
     let organization_id = organization_id.to_string();
     let error = error.message().to_string();
-    emit(match secret_kind {
+    instrumentation.emit(match secret_kind {
         StoredMachineIdentitySecretKind::SigningKey => {
             MachineIdentityStoredSecretDecryptionFailed::SigningKey {
                 organization_id,
@@ -148,14 +149,20 @@ pub(crate) enum ReencryptBlobOutcome {
     Reencrypted(String),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReencryptTarget<'a> {
+    pub key_id: &'a EncryptionKeyId,
+    pub aes: &'a key_encryption::Aes256Key,
+}
+
 /// Re-wraps `ciphertext` when envelope `key_id` differs from `target_key_id`.
 pub(crate) async fn reencrypt_ciphertext_if_needed(
     credentials: &dyn CredentialReader,
+    instrumentation: &Instrumentation,
     ciphertext: &str,
     secret_kind: StoredMachineIdentitySecretKind,
     organization_id: &str,
-    target_key_id: &EncryptionKeyId,
-    target_aes: &key_encryption::Aes256Key,
+    target: ReencryptTarget<'_>,
     dry_run: bool,
 ) -> Result<ReencryptBlobOutcome, Status> {
     let current_key_id = key_encryption::envelope_key_id(ciphertext)
@@ -163,20 +170,30 @@ pub(crate) async fn reencrypt_ciphertext_if_needed(
             CarbideError::internal(format!("stored ciphertext envelope is invalid: {e}")).into()
         })
         .inspect_err(|error| {
-            emit_stored_secret_decryption_failed(secret_kind, organization_id, error);
+            emit_stored_secret_decryption_failed(
+                instrumentation,
+                secret_kind,
+                organization_id,
+                error,
+            );
         })?;
-    if current_key_id == target_key_id.as_str() {
+    if current_key_id == target.key_id.as_str() {
         return Ok(ReencryptBlobOutcome::SkippedOnTarget);
     }
     let plaintext = decrypt_machine_identity_ciphertext(credentials, ciphertext)
         .await
         .inspect_err(|error| {
-            emit_stored_secret_decryption_failed(secret_kind, organization_id, error);
+            emit_stored_secret_decryption_failed(
+                instrumentation,
+                secret_kind,
+                organization_id,
+                error,
+            );
         })?;
     if dry_run {
         return Ok(ReencryptBlobOutcome::DryRunWouldReencrypt);
     }
-    let reencrypted = key_encryption::encrypt(&plaintext, target_aes, target_key_id.as_str())
+    let reencrypted = key_encryption::encrypt(&plaintext, target.aes, target.key_id.as_str())
         .map_err(|e| CarbideError::internal(format!("failed to reencrypt ciphertext: {e}")))?;
     Ok(ReencryptBlobOutcome::Reencrypted(reencrypted))
 }
@@ -311,7 +328,7 @@ mod tests {
                 },
             ],
             |secret_kind| {
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -340,11 +357,14 @@ mod tests {
                 let logs = capture_logs(|| {
                     rewrap_result = Some(runtime.block_on(reencrypt_ciphertext_if_needed(
                         &credentials,
+                        metrics.instrumentation(),
                         &ciphertext,
                         secret_kind,
                         "tenant-org",
-                        &target_key_id,
-                        &target_aes,
+                        ReencryptTarget {
+                            key_id: &target_key_id,
+                            aes: &target_aes,
+                        },
                         false,
                     )));
                 });
@@ -421,6 +441,7 @@ mod tests {
     async fn reencrypt_ciphertext_if_needed_skips_on_target_and_rewraps() {
         let key_v1 = "key-v1";
         let key_v2 = "key-v2";
+        let instrumentation = Instrumentation::noop();
         let credentials = test_credentials_with_keys(key_v1, key_v2).await;
         let aes_v1 = key_encryption::aes256_key_from_stored_secret(&stored_secret(1)).unwrap();
         let aes_v2 = key_encryption::aes256_key_from_stored_secret(&stored_secret(2)).unwrap();
@@ -434,11 +455,14 @@ mod tests {
         assert!(matches!(
             reencrypt_ciphertext_if_needed(
                 &credentials,
+                &instrumentation,
                 &ciphertext,
                 StoredMachineIdentitySecretKind::SigningKey,
                 "tenant-org",
-                &target_v1,
-                &aes_v1,
+                ReencryptTarget {
+                    key_id: &target_v1,
+                    aes: &aes_v1
+                },
                 false,
             )
             .await
@@ -449,11 +473,14 @@ mod tests {
         assert!(matches!(
             reencrypt_ciphertext_if_needed(
                 &credentials,
+                &instrumentation,
                 &ciphertext,
                 StoredMachineIdentitySecretKind::SigningKey,
                 "tenant-org",
-                &target_v2,
-                &aes_v2,
+                ReencryptTarget {
+                    key_id: &target_v2,
+                    aes: &aes_v2
+                },
                 true,
             )
             .await
@@ -463,11 +490,14 @@ mod tests {
 
         let ReencryptBlobOutcome::Reencrypted(reencrypted) = reencrypt_ciphertext_if_needed(
             &credentials,
+            &instrumentation,
             &ciphertext,
             StoredMachineIdentitySecretKind::SigningKey,
             "tenant-org",
-            &target_v2,
-            &aes_v2,
+            ReencryptTarget {
+                key_id: &target_v2,
+                aes: &aes_v2,
+            },
             false,
         )
         .await

@@ -406,6 +406,7 @@ mod tests {
         let gate = carbide_credential_rotation::RotationGate::new_for_family;
         let test_meter = carbide_utils::test_support::test_meter::TestMeter::default();
         let mut services = MachineStateHandlerServices {
+            resource_pool_registry: Default::default(),
             instrumentation: carbide_instrument::Instrumentation::new(test_meter.meter()),
             db_pool: pool.clone(),
             db_reader: pool.clone().into(),

@@ -103,6 +103,13 @@ impl Default for SupervisorConfig {
 }
 
 impl SupervisorConfig {
+    /// Return an unlocked descriptor for the owned, private state directory.
+    /// Missing directories are created with mode 0700 subject to the process umask.
+    /// Existing unsafe permissions or ownership fail validation.
+    pub fn open_state_directory(&self) -> io::Result<File> {
+        open_state_directory(&self.state_directory)
+    }
+
     /// Read environment configuration once, without probing a service manager.
     ///
     /// `MLX_FIRMWARE_STATE_DIRECTORY` overrides the default absolute journal
@@ -401,6 +408,10 @@ fn launch(
 
 /// Prepare only the shared root, leaving card-journal creation to its owner.
 pub(super) fn ensure_state_directory(path: &Path) -> io::Result<()> {
+    open_state_directory(path).map(drop)
+}
+
+fn open_state_directory(path: &Path) -> io::Result<File> {
     validate_absolute_path(path)?;
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -464,12 +475,13 @@ fn validate_absolute_path(path: &Path) -> io::Result<()> {
 }
 
 /// Open the directory without following its final component before checking access.
-fn validate_private_directory(path: &Path) -> io::Result<()> {
+fn validate_private_directory(path: &Path) -> io::Result<File> {
     let directory = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    validate_metadata(&directory.metadata()?, 0o700)
+    validate_metadata(&directory.metadata()?, 0o700)?;
+    Ok(directory)
 }
 
 /// Require the caller's ownership and exact permissions without repairing existing state.
@@ -497,7 +509,7 @@ fn validate_ancestor(metadata: &fs::Metadata) -> io::Result<()> {
 /// Distinguish an absent endpoint from one that violates the journal's trust boundary.
 fn socket_exists(directory: &Path, socket: &Path) -> io::Result<bool> {
     match validate_private_directory(directory) {
-        Ok(()) => {}
+        Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     }

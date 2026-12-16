@@ -79,15 +79,23 @@ async fn insert_endpoint(
     bmc_version: &str,
     uefi_version: &str,
 ) -> Result<(), db::DatabaseError> {
+    insert_endpoint_report(
+        txn,
+        addr,
+        &build_exploration_report(vendor, model, bmc_version, uefi_version, machine_id_str),
+    )
+    .await
+}
+
+/// Inserts an endpoint with the given exploration report, ready for pre-ingestion.
+pub(super) async fn insert_endpoint_report(
+    txn: &mut PgConnection,
+    addr: &str,
+    report: &EndpointExplorationReport,
+) -> Result<(), db::DatabaseError> {
     let address = IpAddr::from_str(addr).unwrap();
 
-    db::explored_endpoints::insert(
-        address,
-        &build_exploration_report(vendor, model, bmc_version, uefi_version, machine_id_str),
-        false,
-        txn,
-    )
-    .await?;
+    db::explored_endpoints::insert(address, report, false, txn).await?;
     db::explored_endpoints::set_preingestion_initial_bmc_reset(
         address,
         InitialBmcResetPhase::WaitForExplorerRefresh,
@@ -135,6 +143,7 @@ fn build_exploration_report(
             boot_order: None,
             bios_version: None,
             serial_console_ssh_port: None,
+            serial_console_ipmi_port: None,
             processors: None,
             part_number: None,
         }],
@@ -144,6 +153,7 @@ fn build_exploration_report(
             manufacturer: Some(vendor.to_string()),
             part_number: None,
             serial_number: None,
+            sku: None,
             assemblies: Vec::new(),
             network_adapters: vec![],
             compute_tray_index: None,

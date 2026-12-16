@@ -21,11 +21,6 @@ use crate::errors::CarbideCliResult;
 use crate::{async_write, async_write_table_as_csv};
 
 #[derive(Parser, Debug, Dispatch)]
-// These inherited global flags are accepted for compatibility but do not affect this command.
-#[command(defer = |cmd| cmd.mut_args(|arg| match arg.get_id().as_str() {
-    "extended" | "sort_by" => arg.hide(true),
-    _ => arg,
-}))]
 pub(crate) enum Cmd {
     /// Create immutable domain membership without configuring hardware
     #[command(
@@ -41,9 +36,8 @@ pub(crate) enum Cmd {
     ///
     /// Legacy declarations without controller state are removed immediately. In Created or
     /// Discovering, the controller removes the domain and releases its positions on reconciliation.
-    /// From Maintenance onward, the domain enters Deleting and retains its positions pending
-    /// hardware teardown (https://github.com/dsx-ai-factory/infra-controller/issues/7819).
-    /// Use nvlink-domain show <ID> to check for removal: NOT_FOUND means the declaration is gone.
+    /// Use nico-admin-cli nvlink-domain show <ID> to check for removal. The error
+    /// nvlink_domain not found: <ID> means the declaration has been removed.
     Delete(Delete),
 }
 
@@ -204,7 +198,9 @@ async fn render(
                 "Domain ID",
                 "Rack Group ID",
                 "Name",
-                "Member Positions"
+                "Member Positions",
+                "State",
+                "Deletion Requested At"
             ]);
             for domain in domains.domains {
                 let mut member_positions = String::new();
@@ -221,6 +217,17 @@ async fn render(
                     }
                     write!(member_positions, ":{}", member.component_type)?;
                 }
+                let state = domain
+                    .status
+                    .and_then(|status| status.lifecycle)
+                    .map(|lifecycle| {
+                        serde_json::from_str::<model::nvlink_domain::NvLinkDomainState>(
+                            &lifecycle.state,
+                        )
+                        .map(|state| state.to_string())
+                        .unwrap_or(lifecycle.state)
+                    })
+                    .unwrap_or_default();
                 table.add_row(row![
                     domain.id.map(|id| id.value).unwrap_or_default(),
                     domain
@@ -229,6 +236,11 @@ async fn render(
                         .unwrap_or_default(),
                     domain.name.unwrap_or_default(),
                     member_positions,
+                    state,
+                    domain
+                        .deleted
+                        .map(|time| time.to_string())
+                        .unwrap_or_default(),
                 ]);
             }
             if ctx.config.format == OutputFormat::Csv {

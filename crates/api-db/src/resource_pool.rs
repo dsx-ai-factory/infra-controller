@@ -24,7 +24,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use carbide_instrument::{Event, Instrumentation, LabelValue, MetricFamily, emit};
+use carbide_instrument::{Event, Instrumentation, LabelValue, MetricFamily};
 use config_version::ConfigVersion;
 use ipnetwork::Ipv6Network;
 use model::resource_pool;
@@ -601,6 +601,7 @@ pub struct ResourcePoolAllocationNotOwned;
 /// Ownership is not an allocation generation. Callers must separately prevent
 /// an old cleanup from reaching a new allocation for the same owner.
 pub async fn release<T>(
+    instrumentation: &Instrumentation,
     pool: &ResourcePool<T>,
     txn: &mut PgConnection,
     value: T,
@@ -622,7 +623,7 @@ where
             DatabaseError::Sqlx(error) => error.source.to_string(),
             _ => error.to_string(),
         };
-        emit(ResourcePoolReleaseFailed {
+        instrumentation.emit(ResourcePoolReleaseFailed {
             operation: ResourcePoolOperation::Release,
             failure: ResourcePoolFailure::Database,
             failure_policy: ResourcePoolFailurePolicy::Required,
@@ -643,6 +644,7 @@ where
 /// allocation record change through [`release`], preserving its diagnostics.
 /// Commit or roll back this operation together with the authorizing entity change.
 pub async fn release_by_recorded_owner<T>(
+    instrumentation: &Instrumentation,
     pool: &ResourcePool<T>,
     txn: &mut Transaction<'_>,
     value: T,
@@ -678,7 +680,7 @@ where
             return Ok(ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned));
         }
     };
-    match release(pool, txn, value, owner_type, &owner).await? {
+    match release(instrumentation, pool, txn, value, owner_type, &owner).await? {
         ConditionalWrite::Applied(()) => Ok(ConditionalWrite::Applied(())),
         ConditionalWrite::NotApplied(_) => Err(DatabaseError::FailedPrecondition(format!(
             "value `{value_text}` in pool `{}` did not match its locked reservation for owner `{owner}`",
@@ -1000,11 +1002,12 @@ pub fn is_requested_value_unavailable(error: &ResourcePoolDatabaseError) -> bool
 
 /// Emit `dpu_asn_allocation_failed` for a nonfatal Integrated ASN creation failure.
 pub fn emit_best_effort_dpu_asn_allocation_failure(
+    instrumentation: &Instrumentation,
     value_type: ValueType,
     stable_machine_id: &str,
     error: &ResourcePoolDatabaseError,
 ) {
-    emit(DpuAsnAllocationFailed {
+    instrumentation.emit(DpuAsnAllocationFailed {
         operation: ResourcePoolOperation::Allocate,
         failure: classify_resource_pool_failure(error),
         failure_policy: ResourcePoolFailurePolicy::BestEffort,
@@ -2170,11 +2173,10 @@ mod tests {
                 },
             ],
             |input| {
-                // The production ASN fallback still emits through the global destination.
-                let metrics = MetricsCapture::start();
+                let metrics = MetricsCapture::owned();
                 let logs = capture_logs(|| match input {
                     PolicySpecificFailureInput::Release => {
-                        emit(ResourcePoolReleaseFailed {
+                        metrics.instrumentation().emit(ResourcePoolReleaseFailed {
                             operation: ResourcePoolOperation::Release,
                             failure: ResourcePoolFailure::Database,
                             failure_policy: ResourcePoolFailurePolicy::Required,
@@ -2188,6 +2190,7 @@ mod tests {
                     PolicySpecificFailureInput::BestEffortDpuAsn => {
                         let error: ResourcePoolDatabaseError = ResourcePoolError::Empty.into();
                         emit_best_effort_dpu_asn_allocation_failure(
+                            metrics.instrumentation(),
                             ValueType::Integer,
                             "dpu-1",
                             &error,
@@ -2235,6 +2238,7 @@ mod tests {
         let mut new_owner = pool.txn_begin().await?;
         assert_eq!(
             release(
+                &Instrumentation::noop(),
                 &resource_pool,
                 &mut new_owner,
                 value,
@@ -2277,6 +2281,7 @@ mod tests {
             .await?;
         let stale_release = async {
             let result = release(
+                &Instrumentation::noop(),
                 &resource_pool,
                 &mut stale_txn,
                 value,
@@ -2325,7 +2330,15 @@ mod tests {
 
         let mut txn = pool.txn_begin().await?;
         assert_eq!(
-            release(&resource_pool, &mut txn, value, OwnerType::Vpc, "B").await?,
+            release(
+                &Instrumentation::noop(),
+                &resource_pool,
+                &mut txn,
+                value,
+                OwnerType::Vpc,
+                "B"
+            )
+            .await?,
             ConditionalWrite::NotApplied(ResourcePoolAllocationNotOwned)
         );
         txn.commit().await?;
@@ -2365,9 +2378,16 @@ mod tests {
                 let resource_pool = &resource_pool;
                 async move {
                     let mut txn = pool.txn_begin().await.expect("begin release transaction");
-                    let result = release(resource_pool, &mut txn, value, OwnerType::Machine, "A")
-                        .await
-                        .expect("release query succeeds");
+                    let result = release(
+                        &Instrumentation::noop(),
+                        resource_pool,
+                        &mut txn,
+                        value,
+                        OwnerType::Machine,
+                        "A",
+                    )
+                    .await
+                    .expect("release query succeeds");
                     txn.commit().await.expect("commit release transaction");
                     Ok::<_, ()>(result)
                 }
@@ -2399,8 +2419,9 @@ mod tests {
         let resource_pool =
             ResourcePool::<IpAddr>::new("release-test".to_string(), ValueType::Ipv4);
         let value: IpAddr = "192.0.2.10".parse()?;
-        let metrics = MetricsCapture::start();
+        let metrics = MetricsCapture::owned();
         let (result, logs) = capture_logs_async(release(
+            metrics.instrumentation(),
             &resource_pool,
             connection.as_mut(),
             value,
@@ -2982,6 +3003,7 @@ mod tests {
         // Release the address.
         assert_eq!(
             release(
+                &Instrumentation::noop(),
                 &pool_handle,
                 &mut txn,
                 addr,
@@ -3263,6 +3285,7 @@ mod tests {
         // Release the sub-prefix.
         assert_eq!(
             release(
+                &Instrumentation::noop(),
                 &pool_handle,
                 &mut txn,
                 prefix,

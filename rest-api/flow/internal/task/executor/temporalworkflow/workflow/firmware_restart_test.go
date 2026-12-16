@@ -31,6 +31,8 @@ import (
 func testNVOSRestartWorkflow(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
+		bestEffort          bool
+		onePowerFails       bool
 		legacy              bool
 		legacyWorker        bool
 		flashFails          bool
@@ -40,6 +42,9 @@ func testNVOSRestartWorkflow(t *testing.T) {
 		wantRestart         bool
 	}{
 		{name: "NVOS waits for update then executes bound restart steps", wantRestart: true},
+		{name: "BestEffort NVOS success executes restart", bestEffort: true, wantRestart: true},
+		{name: "BestEffort NVOS failure blocks dependent restart", bestEffort: true, flashFails: true},
+		{name: "BestEffort restart failure preserves healthy compute continuation", bestEffort: true, onePowerFails: true, wantRestart: true},
 		{name: "step options override task payload", overrideStepPayload: true, wantRestart: true},
 		{name: "predecessor history has no additional steps", legacy: true},
 		{name: "old worker history ignores additional steps", legacyWorker: true},
@@ -59,6 +64,9 @@ func testNVOSRestartWorkflow(t *testing.T) {
 			req := task.ExecutionInfo{TaskID: uuid.New(), TraceID: "1234567890abcdef1234567890abcdef", RuleDefinition: rule,
 				OperationType: taskcommon.TaskTypeFirmwareControl, OperationInfo: raw,
 				Components: []task.WorkflowComponent{{Type: devicetypes.ComponentTypeNVSwitch, ComponentID: "switch-1"}}}
+			if tc.bestEffort {
+				req.TargetResolution = &taskcommon.TargetResolution{ExecutionMode: taskcommon.ExecutionModeBestEffort, Selected: 1, Submitted: 1}
+			}
 			if !tc.legacy {
 				for i, step := range operationrules.ComputeRestartSteps() {
 					step.Stage = 9 + i
@@ -74,6 +82,7 @@ func testNVOSRestartWorkflow(t *testing.T) {
 			}
 			env := (&testsuite.WorkflowTestSuite{}).NewTestWorkflowEnvironment()
 			env.RegisterWorkflowWithOptions(genericComponentStepWorkflow, temporalworkflow.RegisterOptions{Name: nameGenericComponentStepWorkflow})
+			env.RegisterWorkflowWithOptions(bestEffortComponentActionWorkflow, temporalworkflow.RegisterOptions{Name: nameBestEffortComponentActionWorkflow})
 			registerTaskUpdateActivities(env)
 			if tc.legacyWorker {
 				env.OnGetVersion(additionalRuleStepsChangeID, temporalworkflow.DefaultVersion, 1).Return(temporalworkflow.DefaultVersion)
@@ -110,12 +119,17 @@ func testNVOSRestartWorkflow(t *testing.T) {
 				func(_ context.Context, target common.Target, power operations.PowerControlTaskInfo) error {
 					mu.Lock()
 					defer mu.Unlock()
-					require.Equal(t, []string{"compute-1", "compute-2"}, target.Identifiers)
+					if tc.bestEffort {
+						require.Len(t, target.Identifiers, 1)
+						require.Contains(t, []string{"compute-1", "compute-2"}, target.Identifiers[0])
+					} else {
+						require.Equal(t, []string{"compute-1", "compute-2"}, target.Identifiers)
+					}
 					require.Equal(t, req.TraceID, target.TraceID)
 					require.True(t, power.OverrideReadinessCheck)
 					require.GreaterOrEqual(t, polls, 2)
 					events = append(events, power.Operation.CodeString())
-					if tc.powerFails {
+					if tc.powerFails || (tc.onePowerFails && target.Identifiers[0] == "compute-1" && power.Operation == operations.PowerOperationPowerOff) {
 						return temporal.NewNonRetryableApplicationError("restart rejected", "test", nil)
 					}
 					if power.Operation == operations.PowerOperationPowerOff && !tc.staysOn {
@@ -143,7 +157,7 @@ func testNVOSRestartWorkflow(t *testing.T) {
 			env.ExecuteWorkflow(firmwareControl, req, info)
 			mu.Lock()
 			defer mu.Unlock()
-			if tc.flashFails || tc.powerFails || tc.staysOn {
+			if tc.flashFails || tc.powerFails || tc.staysOn || tc.onePowerFails {
 				require.Error(t, env.GetWorkflowError())
 			} else {
 				require.NoError(t, env.GetWorkflowError())
@@ -155,8 +169,17 @@ func testNVOSRestartWorkflow(t *testing.T) {
 				require.Empty(t, events)
 				require.Len(t, rep.Stages, 3)
 				require.Equal(t, report.StatusFailed, rep.Stages[0].Status)
-				require.Equal(t, report.StatusPending, rep.Stages[1].Status)
-				require.Equal(t, report.StatusPending, rep.Stages[2].Status)
+				if tc.bestEffort {
+					for _, stage := range rep.Stages[1:] {
+						require.Equal(t, report.StatusSkipped, stage.Steps[0].Status)
+						for _, target := range stage.Steps[0].Targets {
+							require.Equal(t, "skipped", target.Status)
+						}
+					}
+				} else {
+					require.Equal(t, report.StatusPending, rep.Stages[1].Status)
+					require.Equal(t, report.StatusPending, rep.Stages[2].Status)
+				}
 				return
 			}
 			if tc.wantRestart {
@@ -165,8 +188,28 @@ func testNVOSRestartWorkflow(t *testing.T) {
 				require.Equal(t, 2, rep.Stages[1].Steps[0].TotalComponents)
 				require.Equal(t, 2, rep.Stages[2].Steps[0].TotalComponents)
 				if !tc.powerFails && !tc.staysOn {
-					require.Equal(t, []string{"firmware-completed", "power_off", "power_on"}, events)
+					wantEvents := []string{"firmware-completed", "power_off", "power_on"}
+					if tc.bestEffort {
+						wantEvents = []string{"firmware-completed", "power_off", "power_off", "power_on", "power_on"}
+						if tc.onePowerFails {
+							wantEvents = wantEvents[:4]
+						}
+					}
+					require.Equal(t, wantEvents, events)
 					require.Equal(t, report.StatusCompleted, rep.Stages[2].Status)
+					if tc.onePowerFails {
+						require.Equal(t, report.StatusFailed, rep.Stages[1].Status)
+						offStatus := map[string]string{"compute-1": "failed", "compute-2": "completed"}
+						require.Len(t, rep.Stages[1].Steps[0].Targets, 2)
+						for _, target := range rep.Stages[1].Steps[0].Targets {
+							require.Equal(t, offStatus[target.Identifier], target.Status)
+						}
+						wantStatus := map[string]string{"compute-1": "skipped", "compute-2": "completed"}
+						require.Len(t, rep.Stages[2].Steps[0].Targets, 2)
+						for _, target := range rep.Stages[2].Steps[0].Targets {
+							require.Equal(t, wantStatus[target.Identifier], target.Status)
+						}
+					}
 				} else {
 					require.Equal(t, []string{"firmware-completed", "power_off"}, events)
 					require.Equal(t, report.StatusFailed, rep.Stages[1].Status)

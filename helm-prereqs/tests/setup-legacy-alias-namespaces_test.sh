@@ -58,6 +58,7 @@ case "$1" in
     template)
         echo 'helm template' >> "${TEST_CALLS}"
         printf '%s\n' "${@:2}" > "${TEST_RENDER_ARGS}"
+        [[ "${TEST_RENDER_MODE}" != failed ]] || exit 1
         "${TEST_REAL_HELM}" "$@"
         if [[ "${TEST_RENDER_MODE}" == malformed ]]; then
             printf '\n---\nbroken: [\n'
@@ -139,6 +140,7 @@ NICO_CORE_IMAGE_TAG=test
 NICO_KMIP_CLIENT_DIR=""
 _BMC_V0_BOOTSTRAP_ENABLED=false
 _current_core_uses_setup_bmc_v0_secret() { return 1; }
+trap 'rm -f "${_DPF_VALUES:-}"' EXIT
 RUNNER
 printf '%s\n%s\n' "${arg_parser}" "${core_phase}" >> "${TEST_TMP_DIR}/core.sh"
 
@@ -172,7 +174,6 @@ nico-api:
         namespace: forge-system
         createNamespace: true
 YAML
-printf 'invalid: [\n' > "${TEST_TMP_DIR}/invalid.yaml"
 
 reset_case() {
     : > "${TEST_CALLS}"
@@ -242,7 +243,7 @@ for CASE in render parse lookup create; do
     values_file="${TEST_TMP_DIR}/default.yaml"
     expected='helm template'
     case "${CASE}" in
-        render) values_file="${TEST_TMP_DIR}/invalid.yaml" ;;
+        render) export TEST_RENDER_MODE=failed ;;
         parse) export TEST_RENDER_MODE=malformed ;;
         lookup) export TEST_FAIL_GET=true ;;
         create) export TEST_FAIL_CREATE=true ;;

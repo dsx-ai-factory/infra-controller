@@ -20,7 +20,6 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::task::JoinSet;
 
 use super::super::MachineUpdateManager;
-use super::super::nic_firmware::NicFirmwareUpdate;
 use super::*;
 use crate::tests::wait_for_blocked_query;
 
@@ -668,7 +667,7 @@ async fn nic_work_excludes_host_admission_even_with_spare_capacity(
     let manager = MachineUpdateManager::new_with_modules(
         pool.clone(),
         config,
-        vec![Box::new(updater), Box::new(NicFirmwareUpdate)],
+        vec![Box::new(updater)],
         locks.clone(),
         carbide_instrument::Instrumentation::new(test_meter.meter()),
     );

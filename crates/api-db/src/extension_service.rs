@@ -31,7 +31,7 @@ use model::extension_service::{
 use model::tenant::TenantOrganizationId;
 use sqlx::PgConnection;
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{
     ConditionalWrite, ControllerStateNotCurrent, DatabaseError, DatabaseResult, Transaction,
 };
@@ -1075,27 +1075,39 @@ pub async fn find_snapshots_by_ids(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Finds a specific version of an extension service, or the latest version if not specified.
-/// Returns a NotFoundError if the version is not found.
+/// Finds the requested active version, or the latest active version when none is specified.
+/// An absent or soft-deleted service returns [`DatabaseError::NotFoundError`] with kind
+/// `"extension_service"`; an active service without a matching version returns
+/// `"extension_service_version"`. The lookup borrows the caller's handle for each query;
+/// it does not start a transaction. Whether both queries see one snapshot depends on
+/// the handle and its transaction isolation.
 ///
-/// # Parameters
-/// * `txn`        - A reference to an active DB transaction
-/// * `service_id` - The ID of the extension service
-/// * `version`    - Optional specific version number to retrieve. If None, returns the latest version
-pub async fn find_version_info<DB>(
+/// A caller can look up the latest version with just an [`AsDbReader`] bound:
+///
+/// ```rust,no_run
+/// use carbide_uuid::extension_service::ExtensionServiceId;
+/// use db::db_read::AsDbReader;
+/// use db::extension_service::find_version_info;
+/// use model::extension_service::ExtensionServiceVersionInfo;
+///
+/// async fn latest_version(
+///     db: &mut impl AsDbReader,
+///     service_id: ExtensionServiceId,
+/// ) -> db::DatabaseResult<ExtensionServiceVersionInfo> {
+///     find_version_info(db, service_id, None).await
+/// }
+/// ```
+pub async fn find_version_info<DB: AsDbReader>(
     conn: &mut DB,
     service_id: ExtensionServiceId,
     version: Option<ConfigVersion>,
-) -> DatabaseResult<ExtensionServiceVersionInfo>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> DatabaseResult<ExtensionServiceVersionInfo> {
     // We check if the extension service exists first to return a precise service not found error
     let service_query = "SELECT id FROM extension_services WHERE id = $1 AND deleted IS NULL";
 
     match sqlx::query_scalar::<_, uuid::Uuid>(service_query)
         .bind(service_id)
-        .fetch_optional(&mut *conn)
+        .fetch_optional(conn.as_db_reader())
         .await
         .map_err(|e| DatabaseError::query(service_query, e))?
     {
@@ -1108,7 +1120,7 @@ where
         }
     }
 
-    find_version_info_of_known_service(conn, service_id, version).await
+    find_version_info_of_known_service(conn.as_db_reader(), service_id, version).await
 }
 
 /// Finds a specific version of an extension service, or the latest version if not specified,
@@ -1120,7 +1132,7 @@ where
 /// service-not-found error.
 ///
 /// # Parameters
-/// * `txn`        - A reference to an active DB transaction
+/// * `conn`       - The reader used for the version query
 /// * `service_id` - The ID of the extension service
 /// * `version`    - Optional specific version number to retrieve. If None, returns the latest version
 pub async fn find_version_info_of_known_service(
@@ -1162,6 +1174,26 @@ pub async fn find_version_info_of_known_service(
         }
         Err(e) => Err(DatabaseError::query(builder.sql(), e)),
     }
+}
+
+/// Reads the soft-deleted V1 so deletion can recover the DPUService namespace on retry.
+pub async fn find_deleted_dpf_helm_chart_version(
+    db: impl DbReader<'_>,
+    service_id: ExtensionServiceId,
+) -> DatabaseResult<ExtensionServiceVersionInfo> {
+    // The delete request retires V1 in the same transaction as the service row.
+    let mut builder = sqlx::QueryBuilder::new(format!(
+        "SELECT {} FROM extension_service_versions
+         WHERE deleted IS NOT NULL AND split_part(version, '-', 1) = 'V1'
+           AND service_id = ",
+        ExtensionServiceVersionInfo::db_table_columns(),
+    ));
+    builder.push_bind(service_id);
+    builder
+        .build_query_as()
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(builder.sql(), error))
 }
 
 /// Finds version infos for a given extension service, optionally filtered by version numbers.
@@ -3077,6 +3109,7 @@ mod test_batched_lookups {
 
     /// Inventory enumeration and exact snapshots retain deletion intent until the
     /// controller confirms finalization, while ordinary active services remain visible.
+    /// The retired V1 stays readable by cleanup so it can locate the DPUService.
     #[crate::sqlx_test]
     async fn inventory_ids_retain_in_progress_deletion(pool: sqlx::PgPool) {
         let [(active_id, _), (deleting_id, version)] =
@@ -3108,6 +3141,24 @@ mod test_batched_lookups {
         .execute(&mut *txn)
         .await
         .expect("order active service before DPF registration");
+
+        // Store the Helm definition as text so cleanup can recover the full version after deletion.
+        let helm_data = r#"{
+            "repoURL":"oci://registry.example.com/charts",
+            "chartName":"test-service",
+            "chartVersion":"1.0.0",
+            "serviceID":"test-service",
+            "deployInCluster":false,
+            "security":{"privileged":false},
+            "namespace":"tenant-workloads",
+            "values":{"payload":"\u0000"}
+        }"#;
+        sqlx::query("UPDATE extension_service_versions SET data = $1 WHERE service_id = $2")
+            .bind(helm_data)
+            .bind(deleting_id)
+            .execute(&mut *txn)
+            .await
+            .expect("store Helm definition before deletion");
         request_dpf_helm_chart_deletion(
             &mut txn,
             deleting_id,
@@ -3117,6 +3168,15 @@ mod test_batched_lookups {
         )
         .await
         .expect("record deletion intent");
+
+        // Cleanup must recover the retired V1 intact, including escaped NULs in Helm values.
+        let retired = find_deleted_dpf_helm_chart_version(txn.as_mut(), deleting_id)
+            .await
+            .expect("read retired V1");
+        assert_eq!(
+            retired.data, helm_data,
+            "the retired Helm definition is available for namespace recovery"
+        );
 
         for finalized in [false, true] {
             if finalized {
@@ -3312,7 +3372,7 @@ mod test_batched_lookups {
             data: "updated pod definition".to_string(),
             ..expected_initial.clone()
         };
-        let (_, updated) = update(
+        let (updated_service, updated) = update(
             &mut txn,
             expected_updated.service_id,
             None,
@@ -3326,6 +3386,14 @@ mod test_batched_lookups {
         .await?;
         let latest =
             find_version_info_of_known_service(&mut txn, expected_updated.service_id, None).await?;
+        // Only this transaction can see the service and both versions. An exact lookup
+        // must return the requested older version, not the latest one.
+        let older = find_version_info(
+            &mut txn,
+            expected_initial.service_id,
+            Some(expected_initial.version),
+        )
+        .await?;
         let versions = find_versions_info(&mut txn, &expected_updated.service_id, None).await?;
 
         let expected_dpf = ExtensionServiceVersionInfo {
@@ -3389,6 +3457,7 @@ mod test_batched_lookups {
         for (operation, actual, expected) in [
             ("create", &created, &expected_initial),
             ("update", &updated, &expected_updated),
+            ("find_version_info (exact)", &older, &expected_initial),
             (
                 "find_version_info_of_known_service",
                 &latest,
@@ -3425,26 +3494,38 @@ mod test_batched_lookups {
             serde_json::to_value(&expected_initial)?,
             "latest lookup falls back to the previous active version"
         );
-        let deleted = find_version_info_of_known_service(
+        let deleted = find_version_info(
             &mut txn,
             expected_updated.service_id,
             Some(expected_updated.version),
         )
         .await
         .expect_err("an exact lookup excludes a deleted version");
-        assert!(matches!(
-            deleted,
-            DatabaseError::NotFoundError {
-                kind: "extension_service_version",
-                ..
-            }
-        ));
+        assert!(matches!(deleted, DatabaseError::NotFoundError {
+            kind: "extension_service_version", id
+        } if id == format!("{}/{}", expected_updated.service_id, expected_updated.version)));
         let versions = find_versions_info(&mut txn, &expected_updated.service_id, None).await?;
         assert_eq!(
             serde_json::to_value(versions)?,
             serde_json::to_value([expected_initial])?,
             "find_versions_info excludes deleted versions"
         );
+        assert_eq!(
+            soft_delete_service(
+                &mut txn,
+                expected_updated.service_id,
+                updated_service.status.controller_state.version
+            )
+            .await?,
+            Some(expected_updated.service_id)
+        );
+        // An active version remains, but the retired parent takes precedence.
+        let retired = find_version_info(&mut txn, expected_updated.service_id, None)
+            .await
+            .expect_err("a retired service is not visible");
+        assert!(matches!(retired, DatabaseError::NotFoundError {
+            kind: "extension_service", id
+        } if id == expected_updated.service_id.to_string()));
         txn.rollback().await?;
         Ok(())
     }

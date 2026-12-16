@@ -27,9 +27,12 @@ async fn declaration(pool: &sqlx::PgPool) -> NvLinkDomain {
 async fn migration_preserves_unadopted_declarations_and_predecessor_writer(pool: sqlx::PgPool) {
     let domain = declaration(&pool).await;
     sqlx::raw_sql(
-        "ALTER TABLE nvlink_domains DROP COLUMN controller_state,
-        DROP COLUMN controller_state_version, DROP COLUMN controller_state_outcome,
-        DROP COLUMN config, DROP COLUMN version, DROP COLUMN deleted;
+        "DROP TRIGGER trigger_update_nvlink_domains_timestamp ON nvlink_domains;
+        DROP FUNCTION set_nvlink_domain_updated();
+        ALTER TABLE nvlink_domains DROP COLUMN created, DROP COLUMN updated,
+        DROP COLUMN controller_state, DROP COLUMN controller_state_version,
+        DROP COLUMN controller_state_outcome, DROP COLUMN config, DROP COLUMN version,
+        DROP COLUMN deleted;
         DROP TABLE nvlink_domain_controller_iteration_ids;
         DROP TABLE nvlink_domain_controller_queued_objects;
         DROP TABLE nvlink_domain_state_history;
@@ -48,12 +51,21 @@ async fn migration_preserves_unadopted_declarations_and_predecessor_writer(pool:
     .execute(&pool)
     .await
     .unwrap();
-    assert_eq!(
-        super::super::find_by_ids(&pool, &[domain.id])
-            .await
-            .unwrap(),
-        vec![domain.clone()]
-    );
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/20261207091500_nvlink_domain_timestamps.sql"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let [record]: [_; 1] = super::super::find_by_ids(&pool, &[domain.id])
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(record.domain, domain);
+    assert!(record.controller_state.is_none());
+    assert!(record.controller_state_version.is_none());
+    assert!(record.deleted.is_none());
     assert!(find_ids(&pool).await.unwrap().is_empty());
     assert!(find_snapshot(&pool, domain.id).await.unwrap().is_none());
 
@@ -169,12 +181,21 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
         Err(DatabaseError::AlreadyFoundError { .. })
     ));
     txn.rollback().await.unwrap();
+    let [record]: [_; 1] = super::super::find_by_ids(&pool, &[domain.id])
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
     assert_eq!(
-        super::super::find_by_ids(&pool, &[domain.id])
-            .await
-            .unwrap(),
-        vec![domain]
+        record.controller_state,
+        Some(NvLinkDomainState::Discovering)
     );
+    assert_eq!(
+        record.controller_state_version,
+        Some(repeated.controller_state.version)
+    );
+    assert_eq!(record.deleted, repeated.deleted);
+    assert_eq!(record.domain, domain);
 }
 
 #[crate::sqlx_test]

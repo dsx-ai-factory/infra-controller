@@ -9,8 +9,7 @@ nico-admin-cli-scout-stream - Scout Stream Connection Handling
 ## SYNOPSIS
 
 ```text
-nico-admin-cli scout-stream [--extended] [--sort-by]
-[-h|--help] <subcommands>
+nico-admin-cli scout-stream [-h|--help] <subcommands>
 ```
 
 ## DESCRIPTION
@@ -19,27 +18,9 @@ Scout Stream Connection Handling
 
 ## OPTIONS
 
-`--extended`
-
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
-
 `-h, --help`
 
-Print help (see a summary with '-h')
+Print help
 
 ## Subcommands
 
