@@ -406,7 +406,8 @@ async fn update_journal(
         // must never create a profile while holding report or bundle locks.
         let machine = super::machine::from_id(txn, report.machine_id).await?;
         let attrs = super::machine::discovery_attributes(&machine)?;
-        if super::profile::match_profile(txn, &attrs).await? != Some(measurement_bundle.profile_id)
+        if super::profile::match_profile(&mut *txn, &attrs).await?
+            != Some(measurement_bundle.profile_id)
         {
             continue;
         }
