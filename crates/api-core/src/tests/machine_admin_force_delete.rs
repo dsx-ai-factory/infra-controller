@@ -4209,6 +4209,60 @@ mod machine_preparation {
         (host, instance)
     }
 
+    /// Seed an allocated `Assigned/Ready` host and acknowledge its Tenant network
+    /// configuration through the DPU report without provisioning the Instance.
+    async fn allocated_with_tenant_network(
+        env: &TestEnv,
+        segment: NetworkSegmentId,
+    ) -> (TestManagedHost, InstanceId) {
+        let host = create_managed_host(env).await;
+        let instance_id = env
+            .api
+            .allocate_instance(
+                rpc::forge::InstanceAllocationRequest::builder(false)
+                    .machine_id(host.id)
+                    .config(
+                        rpc::forge::InstanceConfig::default_tenant_and_os()
+                            .network(single_interface_network_config(segment)),
+                    )
+                    .tonic_request(),
+            )
+            .await
+            .expect("allocate the fixture Instance")
+            .into_inner()
+            .id
+            .expect("allocated Instance has an ID");
+
+        let mut setup = env.pool.begin().await.unwrap();
+        let (mut tenant, network_config_version) =
+            db::machine::get_network_config(setup.as_mut(), &host.id)
+                .await
+                .expect("load the allocated host's network configuration")
+                .take();
+        tenant.use_admin_network = Some(false);
+        assert_eq!(
+            db::machine::try_update_network_config(
+                setup.as_mut(),
+                &host.id,
+                network_config_version,
+                &tenant,
+            )
+            .await
+            .expect("request Tenant networking"),
+            db::ConditionalWrite::Applied(()),
+        );
+        let ready = ManagedHostState::Assigned {
+            instance_state: InstanceState::Ready,
+        };
+        db::machine::update_state(setup.as_mut(), &host.id, &ready)
+            .await
+            .expect("set the allocated host to Assigned/Ready");
+        setup.commit().await.unwrap();
+        host.network_configured(env).await;
+
+        (host, instance_id)
+    }
+
     async fn gate_write(
         pool: &sqlx::PgPool,
         id: MachineId,
@@ -5225,16 +5279,8 @@ mod machine_preparation {
             Schedule::DiscoveryFirst,
             Schedule::QueriedDpuReplaced,
         ] {
-            let (host, instance_id) = assigned(&env, segment).await;
+            let (host, instance_id) = allocated_with_tenant_network(&env, segment).await;
             let original = host.dpu_ids[0];
-            let before = host.snapshot(&mut env.db_reader()).await;
-            let link = before
-                .host_snapshot
-                .status
-                .interfaces
-                .iter()
-                .find(|interface| interface.attached_dpu_machine_id == Some(original))
-                .unwrap();
             let standalone = env.managed_host_config();
             let replacement = create_dpu_machine(&env, &standalone).await;
             // Site exploration also creates a predicted host. Detach that
@@ -5249,6 +5295,36 @@ mod machine_preparation {
             .await
             .unwrap();
             assert_eq!(detached.rows_affected(), 1);
+            let before = host.snapshot(&mut env.db_reader()).await;
+            assert_eq!(
+                before.managed_state,
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                }
+            );
+            assert!(!before.use_admin_network());
+            assert!(before.managed_host_network_config_version_synced());
+            let instance = before
+                .instance
+                .as_ref()
+                .expect("load the allocated Instance");
+            assert_eq!(instance.id, instance_id);
+            assert!(instance.deleted.is_none());
+            assert_eq!(
+                instance
+                    .observations
+                    .network
+                    .get(&original)
+                    .map(|observation| observation.config_version),
+                Some(instance.network_config_version)
+            );
+            let link = before
+                .host_snapshot
+                .status
+                .interfaces
+                .iter()
+                .find(|interface| interface.attached_dpu_machine_id == Some(original))
+                .unwrap();
             let mut config = standalone.get_and_assert_single_dpu().clone();
             config.host_mac_address = link.mac_address;
             let oob = dpu_discover_dhcp(&env, &config.oob_mac_address.to_string()).await;
@@ -5556,56 +5632,16 @@ mod machine_preparation {
         {
             let already_terminating =
                 matches!(busy, Busy::TerminatingBmcPeer | Busy::TerminatingAttached);
-            let host = create_managed_host(&env).await;
-            let instance_id = env
-                .api
-                .allocate_instance(
-                    rpc::forge::InstanceAllocationRequest::builder(false)
-                        .machine_id(host.id)
-                        .config(
-                            rpc::forge::InstanceConfig::default_tenant_and_os()
-                                .network(single_interface_network_config(segment)),
-                        )
-                        .tonic_request(),
-                )
-                .await
-                .expect("allocate the rollback scenario's Instance")
-                .into_inner()
-                .id
-                .expect("allocated Instance has an ID");
-
-            // Seed `Assigned/Ready` without provisioning the Instance. Tenant networking makes
-            // graceful removal lock the host's network-group peers before switching to Admin.
-            let mut setup = env.pool.begin().await.unwrap();
-            let (mut tenant, network_config_version) =
-                db::machine::get_network_config(setup.as_mut(), &host.id)
-                    .await
-                    .expect("load the allocated host's network configuration")
-                    .take();
-            tenant.use_admin_network = Some(false);
-            assert_eq!(
-                db::machine::try_update_network_config(
-                    setup.as_mut(),
-                    &host.id,
-                    network_config_version,
-                    &tenant,
-                )
-                .await
-                .expect("request Tenant networking"),
-                db::ConditionalWrite::Applied(()),
-            );
-            let ready = ManagedHostState::Assigned {
-                instance_state: InstanceState::Ready,
-            };
-            db::machine::update_state(setup.as_mut(), &host.id, &ready)
-                .await
-                .expect("set the rollback scenario's starting state");
-            setup.commit().await.unwrap();
-            host.network_configured(&env).await;
+            let (host, instance_id) = allocated_with_tenant_network(&env, segment).await;
 
             let mut setup = env.pool.begin().await.unwrap();
             let before = host.snapshot(setup.as_mut()).await;
-            assert_eq!(before.managed_state, ready);
+            assert_eq!(
+                before.managed_state,
+                ManagedHostState::Assigned {
+                    instance_state: InstanceState::Ready,
+                }
+            );
             assert!(!before.use_admin_network());
             assert!(before.managed_host_network_config_version_synced());
             let instance = before
