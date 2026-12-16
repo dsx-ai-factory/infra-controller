@@ -24,6 +24,7 @@ pub mod dell;
 pub mod gb200;
 pub mod giga_computing_ami;
 pub mod hpe;
+pub mod ingrasys_vera_rubin;
 pub mod lenovo;
 pub mod lenovo_ami;
 pub mod lenovo_gb300;
@@ -56,6 +57,9 @@ pub enum HwType {
     NvSwitch,
     Sushy,
     VeraRubin,
+    /// Ingrasys Vera Rubin compute trays, whose AMI BIOS names its settings
+    /// differently from NVIDIA's.
+    IngrasysVeraRubin,
     /// NVIDIA LP30 compute trays.
     Lpx,
 }
@@ -83,6 +87,7 @@ impl HwType {
             Self::Supermicro => Some(bmc_vendor::BMCVendor::Supermicro),
             Self::Viking => Some(bmc_vendor::BMCVendor::Nvidia),
             Self::VeraRubin => Some(bmc_vendor::BMCVendor::Nvidia),
+            Self::IngrasysVeraRubin => Some(bmc_vendor::BMCVendor::Nvidia),
             Self::Lpx => Some(bmc_vendor::BMCVendor::Nvidia),
         }
     }
@@ -115,7 +120,9 @@ impl HwType {
             Self::Supermicro => None,
             Self::Viking => Some(BiosAttr::new_str("NvidiaInfiniteboot", "Enable")),
             // Same EmbeddedUefiShell polarity as GB200 / libredfish NvidiaGBx00.
-            Self::VeraRubin => Some(BiosAttr::new_str("EmbeddedUefiShell", "Disabled")),
+            Self::VeraRubin | Self::IngrasysVeraRubin => {
+                Some(BiosAttr::new_str("EmbeddedUefiShell", "Disabled"))
+            }
             Self::Lpx => None,
         }
     }
@@ -208,6 +215,7 @@ mod tests {
                 HwType::NvSwitch => Some(BMCVendor::Nvidia),
                 HwType::Sushy => Some(BMCVendor::Sushy),
                 HwType::VeraRubin => Some(BMCVendor::Nvidia),
+                HwType::IngrasysVeraRubin => Some(BMCVendor::Nvidia),
                 HwType::Lpx => Some(BMCVendor::Nvidia),
             }
         );

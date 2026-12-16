@@ -126,6 +126,18 @@ fn is_hgx_baseboard_system_id(id: &str) -> bool {
     id.starts_with("HGX_Baseboard_")
 }
 
+/// The Vera Rubin compute-tray host BMC the service root names, if it names
+/// one: NVIDIA's or Ingrasys's.
+fn vera_rubin_type<B: Bmc>(root: &ServiceRoot<B>) -> Option<hw::HwType> {
+    match root.product()?.into_inner() {
+        "VR NVL72" => Some(hw::HwType::VeraRubin),
+        "IGS-VR-NVL72" if root.vendor() == Some(Vendor::new("Ingrasys")) => {
+            Some(hw::HwType::IngrasysVeraRubin)
+        }
+        _ => None,
+    }
+}
+
 /// Selects a Redfish chassis whose Assembly link should be followed.
 pub type ChassisAssemblyFilter<'a> =
     &'a (dyn Fn(&nv_redfish::schema::chassis::Chassis) -> bool + Sync);
@@ -315,7 +327,7 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
             need_boot_options: need_inventory,
             need_ethernet_interfaces: need_inventory,
             need_secure_boot: need_inventory,
-            need_processors: root.product() == Some(Product::new("VR NVL72"))
+            need_processors: vera_rubin_type(&root).is_some()
                 && system.raw().id == "HGX_Baseboard_0",
             need_oem_nvidia_bluefield: is_bluefield_system,
             ignore_500_on_bios_fetch: is_bluefield_system,
@@ -442,7 +454,8 @@ pub async fn nv_generate_exploration_report<B: Bmc>(
                 hw::HwType::LenovoGb300
                 | hw::HwType::DgxGb300
                 | hw::HwType::SupermicroGb300
-                | hw::HwType::VeraRubin,
+                | hw::HwType::VeraRubin
+                | hw::HwType::IngrasysVeraRubin,
             ) => chassis.chassis.raw().id.starts_with("HGX_GPU_"),
             // No meaningful PCIeDevices.
             Some(
@@ -696,8 +709,8 @@ pub(crate) fn hw_type<B: Bmc>(
         }
     }
 
-    if root.product() == Some(Product::new("VR NVL72")) {
-        return Some(hw::HwType::VeraRubin);
+    if let Some(vera_rubin) = vera_rubin_type(root) {
+        return Some(vera_rubin);
     }
 
     if root.vendor() == Some(Vendor::new("NVIDIA"))
@@ -1461,43 +1474,17 @@ fn machine_setup_status<B: Bmc>(
             }
         }
 
-        hw::HwType::VeraRubin => {
-            if explored_system
-                .secure_boot_status()
-                .is_ok_and(|s| s.is_some_and(|s| s.is_enabled))
-            {
-                diffs.push(MachineSetupDiff {
-                    key: "SecureBoot".to_string(),
-                    expected: "false".to_string(),
-                    actual: "true".to_string(),
-                })
-            }
-            diffs.extend(
-                hw::vera_rubin::EXPECTED_BIOS_ATTRS
-                    .iter()
-                    .flat_map(|expected| explored_system.verify_bios_attr(expected)),
-            );
-            if let Some(mac) = boot_interface_mac {
-                // Looking for UEFI Device path:
-                // VenHw(...)/.../MAC(020304050607,0x1)/IPv4(0.0.0.0)/Uri()
-                let actual = explored_system.boot_order_first_option();
-                let mac_str = uefi_mac_needle(mac);
-                let expected = explored_system
-                    .boot_options
-                    .iter()
-                    .flatten()
-                    .find(|option| {
-                        option.uefi_device_path().is_some_and(|path| {
-                            path.inner().contains(&mac_str)
-                                && path.inner().contains("/IPv4(")
-                                && path.inner().ends_with("/Uri()")
-                        })
-                    });
-                if let Some(diff) = compare_boot_options(expected, actual) {
-                    diffs.push(diff)
-                }
-            }
-        }
+        hw::HwType::VeraRubin => diffs.extend(vera_rubin_setup_diffs(
+            explored_system,
+            &hw::vera_rubin::EXPECTED_BIOS_ATTRS,
+            boot_interface_mac,
+        )),
+
+        hw::HwType::IngrasysVeraRubin => diffs.extend(vera_rubin_setup_diffs(
+            explored_system,
+            &hw::ingrasys_vera_rubin::EXPECTED_BIOS_ATTRS,
+            boot_interface_mac,
+        )),
 
         hw::HwType::Lpx => {
             if explored_system
@@ -1614,6 +1601,52 @@ fn dell_boot_option_match<B: Bmc>(
         return Some(DellBootOptionMatch::Http);
     }
     linked.then_some(DellBootOptionMatch::Linked)
+}
+
+/// What a Vera Rubin tray's setup lacks: secure boot off, `expected_bios_attrs`,
+/// and the boot interface's HTTP option first.
+fn vera_rubin_setup_diffs<B: Bmc>(
+    explored_system: &ExploredComputerSystem<B>,
+    expected_bios_attrs: &[hw::BiosAttr<'_>],
+    boot_interface_mac: Option<MacAddress>,
+) -> Vec<MachineSetupDiff> {
+    let mut diffs = Vec::new();
+    if explored_system
+        .secure_boot_status()
+        .is_ok_and(|s| s.is_some_and(|s| s.is_enabled))
+    {
+        diffs.push(MachineSetupDiff {
+            key: "SecureBoot".to_string(),
+            expected: "false".to_string(),
+            actual: "true".to_string(),
+        })
+    }
+    diffs.extend(
+        expected_bios_attrs
+            .iter()
+            .flat_map(|expected| explored_system.verify_bios_attr(expected)),
+    );
+    if let Some(mac) = boot_interface_mac {
+        // Looking for UEFI Device path:
+        // VenHw(...)/.../MAC(020304050607,0x1)/IPv4(0.0.0.0)/Uri()
+        let actual = explored_system.boot_order_first_option();
+        let mac_str = uefi_mac_needle(mac);
+        let expected = explored_system
+            .boot_options
+            .iter()
+            .flatten()
+            .find(|option| {
+                option.uefi_device_path().is_some_and(|path| {
+                    path.inner().contains(&mac_str)
+                        && path.inner().contains("/IPv4(")
+                        && path.inner().ends_with("/Uri()")
+                })
+            });
+        if let Some(diff) = compare_boot_options(expected, actual) {
+            diffs.push(diff)
+        }
+    }
+    diffs
 }
 
 /// Collection order is not boot order. Two IPv4 HTTP options can both be

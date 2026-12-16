@@ -236,6 +236,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::bios::ami::ingrasys_vera_rubin::IngrasysVeraRubinBios;
     use crate::bios::ami::megarac::MegaRacBios;
     use crate::bios::dell::idrac::IdracBios;
     use crate::bios::giga_computing::ami::GigaComputingAmiBios;
@@ -379,6 +380,11 @@ mod tests {
                 host(json!({"OpRomDisabledDevices": "0x15B31023 0x15B3A2DF", "Unrelated": "x"})),
             ),
             (
+                "Ingrasys Vera Rubin",
+                &IngrasysVeraRubinBios,
+                host(json!({"TPMSecurityDeviceSupport": "Disabled", "Unrelated": "x"})),
+            ),
+            (
                 "NVIDIA Viking",
                 &VikingBios,
                 with_nvram_clear(host(json!({
@@ -501,6 +507,12 @@ mod tests {
             (
                 "NVIDIA Vera Rubin",
                 &VeraRubinBios,
+                host(json!({})),
+                Some(json!({"EmbeddedUefiShell": "Disabled"})),
+            ),
+            (
+                "Ingrasys Vera Rubin",
+                &IngrasysVeraRubinBios,
                 host(json!({})),
                 Some(json!({"EmbeddedUefiShell": "Disabled"})),
             ),
