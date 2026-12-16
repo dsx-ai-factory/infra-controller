@@ -165,10 +165,11 @@ impl From<&ManagedHostConfig> for HardwareInfo {
                 HardwareInfoTemplate::Default => X86_INFO_JSON,
                 HardwareInfoTemplate::Custom(data) => data,
             })
-            .unwrap();
+            .expect("host fixture must be valid HardwareInfo JSON");
         info.tpm_ek_certificate = Some(config.tpm_ek_cert.clone());
-        info.dmi_data.as_mut().unwrap().product_serial = config.serial.clone();
-        info.dmi_data.as_mut().unwrap().chassis_serial = config.serial.clone();
+        let dmi = info.dmi_data.as_mut().expect("host fixture needs dmi_data");
+        dmi.product_serial = config.serial.clone();
+        dmi.chassis_serial = config.serial.clone();
         info.network_interfaces = config
             .dpus
             .iter()

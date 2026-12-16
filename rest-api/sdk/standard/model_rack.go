@@ -37,18 +37,18 @@ type Rack struct {
 	// Description of the Rack
 	Description string `json:"description"`
 	// Operability phase aggregated from tray operationStatus values.
-	OperationStatus string `json:"operationStatus"`
+	OperationStatus *string `json:"operationStatus,omitempty"`
 	// Explanation of operationStatus. Null when the upstream Flow server does not provide tray counts. Available on both list and detail responses, independently of includeComponents. This is an inventory snapshot, not a guarantee that an operation is permitted.
-	OperationStatusDetails NullableRackOperationStatusDetails `json:"operationStatusDetails"`
+	OperationStatusDetails NullableRackOperationStatusDetails `json:"operationStatusDetails,omitempty"`
 	// Domain external IDs (rack group IDs) containing this Rack. Empty when no rack-group Domain is assigned.
-	NvLinkDomainIds []string `json:"nvLinkDomainIds"`
+	NvLinkDomainIds []string `json:"nvLinkDomainIds,omitempty"`
 	// Physical or logical location of the Rack
 	Location *RackLocation `json:"location,omitempty"`
 	// Components within the Rack. Only returned when includeComponents is true.
 	Components []RackComponent `json:"components,omitempty"`
-	TaskStats  TaskStats       `json:"taskStats"`
+	TaskStats  *TaskStats      `json:"taskStats,omitempty"`
 	// Latest Core aggregate health snapshot synchronized by Flow. Null when Core reports no aggregate health, including before the first successful inventory sync.
-	Health NullableAggregateHealth `json:"health"`
+	Health NullableAggregateHealth `json:"health,omitempty"`
 }
 
 type _Rack Rack
@@ -57,7 +57,7 @@ type _Rack Rack
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewRack(id string, name string, manufacturer string, model string, serialNumber string, description string, operationStatus string, operationStatusDetails NullableRackOperationStatusDetails, nvLinkDomainIds []string, taskStats TaskStats, health NullableAggregateHealth) *Rack {
+func NewRack(id string, name string, manufacturer string, model string, serialNumber string, description string) *Rack {
 	this := Rack{}
 	this.Id = id
 	this.Name = name
@@ -65,11 +65,6 @@ func NewRack(id string, name string, manufacturer string, model string, serialNu
 	this.Model = model
 	this.SerialNumber = serialNumber
 	this.Description = description
-	this.OperationStatus = operationStatus
-	this.OperationStatusDetails = operationStatusDetails
-	this.NvLinkDomainIds = nvLinkDomainIds
-	this.TaskStats = taskStats
-	this.Health = health
 	return &this
 }
 
@@ -225,42 +220,48 @@ func (o *Rack) SetDescription(v string) {
 	o.Description = v
 }
 
-// GetOperationStatus returns the OperationStatus field value
+// GetOperationStatus returns the OperationStatus field value if set, zero value otherwise.
 func (o *Rack) GetOperationStatus() string {
-	if o == nil {
+	if o == nil || IsNil(o.OperationStatus) {
 		var ret string
 		return ret
 	}
-
-	return o.OperationStatus
+	return *o.OperationStatus
 }
 
-// GetOperationStatusOk returns a tuple with the OperationStatus field value
+// GetOperationStatusOk returns a tuple with the OperationStatus field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Rack) GetOperationStatusOk() (*string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.OperationStatus) {
 		return nil, false
 	}
-	return &o.OperationStatus, true
+	return o.OperationStatus, true
 }
 
-// SetOperationStatus sets field value
+// HasOperationStatus returns a boolean if a field has been set.
+func (o *Rack) HasOperationStatus() bool {
+	if o != nil && !IsNil(o.OperationStatus) {
+		return true
+	}
+
+	return false
+}
+
+// SetOperationStatus gets a reference to the given string and assigns it to the OperationStatus field.
 func (o *Rack) SetOperationStatus(v string) {
-	o.OperationStatus = v
+	o.OperationStatus = &v
 }
 
-// GetOperationStatusDetails returns the OperationStatusDetails field value
-// If the value is explicit nil, the zero value for RackOperationStatusDetails will be returned
+// GetOperationStatusDetails returns the OperationStatusDetails field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Rack) GetOperationStatusDetails() RackOperationStatusDetails {
-	if o == nil || o.OperationStatusDetails.Get() == nil {
+	if o == nil || IsNil(o.OperationStatusDetails.Get()) {
 		var ret RackOperationStatusDetails
 		return ret
 	}
-
 	return *o.OperationStatusDetails.Get()
 }
 
-// GetOperationStatusDetailsOk returns a tuple with the OperationStatusDetails field value
+// GetOperationStatusDetailsOk returns a tuple with the OperationStatusDetails field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Rack) GetOperationStatusDetailsOk() (*RackOperationStatusDetails, bool) {
@@ -270,31 +271,58 @@ func (o *Rack) GetOperationStatusDetailsOk() (*RackOperationStatusDetails, bool)
 	return o.OperationStatusDetails.Get(), o.OperationStatusDetails.IsSet()
 }
 
-// SetOperationStatusDetails sets field value
+// HasOperationStatusDetails returns a boolean if a field has been set.
+func (o *Rack) HasOperationStatusDetails() bool {
+	if o != nil && o.OperationStatusDetails.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetOperationStatusDetails gets a reference to the given NullableRackOperationStatusDetails and assigns it to the OperationStatusDetails field.
 func (o *Rack) SetOperationStatusDetails(v RackOperationStatusDetails) {
 	o.OperationStatusDetails.Set(&v)
 }
 
-// GetNvLinkDomainIds returns the NvLinkDomainIds field value
+// SetOperationStatusDetailsNil sets the value for OperationStatusDetails to be an explicit nil
+func (o *Rack) SetOperationStatusDetailsNil() {
+	o.OperationStatusDetails.Set(nil)
+}
+
+// UnsetOperationStatusDetails ensures that no value is present for OperationStatusDetails, not even an explicit nil
+func (o *Rack) UnsetOperationStatusDetails() {
+	o.OperationStatusDetails.Unset()
+}
+
+// GetNvLinkDomainIds returns the NvLinkDomainIds field value if set, zero value otherwise.
 func (o *Rack) GetNvLinkDomainIds() []string {
-	if o == nil {
+	if o == nil || IsNil(o.NvLinkDomainIds) {
 		var ret []string
 		return ret
 	}
-
 	return o.NvLinkDomainIds
 }
 
-// GetNvLinkDomainIdsOk returns a tuple with the NvLinkDomainIds field value
+// GetNvLinkDomainIdsOk returns a tuple with the NvLinkDomainIds field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Rack) GetNvLinkDomainIdsOk() ([]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.NvLinkDomainIds) {
 		return nil, false
 	}
 	return o.NvLinkDomainIds, true
 }
 
-// SetNvLinkDomainIds sets field value
+// HasNvLinkDomainIds returns a boolean if a field has been set.
+func (o *Rack) HasNvLinkDomainIds() bool {
+	if o != nil && !IsNil(o.NvLinkDomainIds) {
+		return true
+	}
+
+	return false
+}
+
+// SetNvLinkDomainIds gets a reference to the given []string and assigns it to the NvLinkDomainIds field.
 func (o *Rack) SetNvLinkDomainIds(v []string) {
 	o.NvLinkDomainIds = v
 }
@@ -363,42 +391,48 @@ func (o *Rack) SetComponents(v []RackComponent) {
 	o.Components = v
 }
 
-// GetTaskStats returns the TaskStats field value
+// GetTaskStats returns the TaskStats field value if set, zero value otherwise.
 func (o *Rack) GetTaskStats() TaskStats {
-	if o == nil {
+	if o == nil || IsNil(o.TaskStats) {
 		var ret TaskStats
 		return ret
 	}
-
-	return o.TaskStats
+	return *o.TaskStats
 }
 
-// GetTaskStatsOk returns a tuple with the TaskStats field value
+// GetTaskStatsOk returns a tuple with the TaskStats field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Rack) GetTaskStatsOk() (*TaskStats, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.TaskStats) {
 		return nil, false
 	}
-	return &o.TaskStats, true
+	return o.TaskStats, true
 }
 
-// SetTaskStats sets field value
+// HasTaskStats returns a boolean if a field has been set.
+func (o *Rack) HasTaskStats() bool {
+	if o != nil && !IsNil(o.TaskStats) {
+		return true
+	}
+
+	return false
+}
+
+// SetTaskStats gets a reference to the given TaskStats and assigns it to the TaskStats field.
 func (o *Rack) SetTaskStats(v TaskStats) {
-	o.TaskStats = v
+	o.TaskStats = &v
 }
 
-// GetHealth returns the Health field value
-// If the value is explicit nil, the zero value for AggregateHealth will be returned
+// GetHealth returns the Health field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Rack) GetHealth() AggregateHealth {
-	if o == nil || o.Health.Get() == nil {
+	if o == nil || IsNil(o.Health.Get()) {
 		var ret AggregateHealth
 		return ret
 	}
-
 	return *o.Health.Get()
 }
 
-// GetHealthOk returns a tuple with the Health field value
+// GetHealthOk returns a tuple with the Health field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Rack) GetHealthOk() (*AggregateHealth, bool) {
@@ -408,9 +442,28 @@ func (o *Rack) GetHealthOk() (*AggregateHealth, bool) {
 	return o.Health.Get(), o.Health.IsSet()
 }
 
-// SetHealth sets field value
+// HasHealth returns a boolean if a field has been set.
+func (o *Rack) HasHealth() bool {
+	if o != nil && o.Health.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetHealth gets a reference to the given NullableAggregateHealth and assigns it to the Health field.
 func (o *Rack) SetHealth(v AggregateHealth) {
 	o.Health.Set(&v)
+}
+
+// SetHealthNil sets the value for Health to be an explicit nil
+func (o *Rack) SetHealthNil() {
+	o.Health.Set(nil)
+}
+
+// UnsetHealth ensures that no value is present for Health, not even an explicit nil
+func (o *Rack) UnsetHealth() {
+	o.Health.Unset()
 }
 
 func (o Rack) MarshalJSON() ([]byte, error) {
@@ -429,56 +482,31 @@ func (o Rack) ToMap() (map[string]interface{}, error) {
 	toSerialize["model"] = o.Model
 	toSerialize["serialNumber"] = o.SerialNumber
 	toSerialize["description"] = o.Description
-	toSerialize["operationStatus"] = o.OperationStatus
-	toSerialize["operationStatusDetails"] = o.OperationStatusDetails.Get()
-	toSerialize["nvLinkDomainIds"] = o.NvLinkDomainIds
+	if !IsNil(o.OperationStatus) {
+		toSerialize["operationStatus"] = o.OperationStatus
+	}
+	if o.OperationStatusDetails.IsSet() {
+		toSerialize["operationStatusDetails"] = o.OperationStatusDetails.Get()
+	}
+	if !IsNil(o.NvLinkDomainIds) {
+		toSerialize["nvLinkDomainIds"] = o.NvLinkDomainIds
+	}
 	if !IsNil(o.Location) {
 		toSerialize["location"] = o.Location
 	}
 	if !IsNil(o.Components) {
 		toSerialize["components"] = o.Components
 	}
-	toSerialize["taskStats"] = o.TaskStats
-	toSerialize["health"] = o.Health.Get()
+	if !IsNil(o.TaskStats) {
+		toSerialize["taskStats"] = o.TaskStats
+	}
+	if o.Health.IsSet() {
+		toSerialize["health"] = o.Health.Get()
+	}
 	return toSerialize, nil
 }
 
 func (o *Rack) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"manufacturer",
-		"model",
-		"serialNumber",
-		"description",
-		"operationStatus",
-		"nvLinkDomainIds",
-		"taskStats",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["operationStatusDetails"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "operationStatusDetails")
-	}
-	if _, exists := allProperties["health"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "health")
-	}
-
 	varRack := _Rack{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -491,6 +519,41 @@ func (o *Rack) UnmarshalJSON(data []byte) (err error) {
 	*o = Rack(varRack)
 
 	return err
+}
+
+func (o *Rack) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"manufacturer",
+		"model",
+		"serialNumber",
+		"description",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Rack")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+
+	varRack := _Rack{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varRack)
+	if err != nil {
+		return err
+	}
+
+	*o = Rack(varRack)
+	return nil
 }
 
 type NullableRack struct {

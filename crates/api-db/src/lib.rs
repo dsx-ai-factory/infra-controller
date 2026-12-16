@@ -49,7 +49,6 @@ pub mod expected_rack;
 pub mod expected_rack_group;
 pub mod expected_switch;
 pub mod explored_endpoints;
-pub mod explored_managed_host;
 pub mod extension_service;
 pub mod firmware_baseline;
 pub mod hardware_class_attesters;
@@ -105,7 +104,6 @@ pub mod retained_boot_interface;
 pub mod retired_ib_membership;
 pub mod route_servers;
 pub mod secrets;
-pub mod site_exploration_report;
 pub mod site_explorer_run_status;
 pub mod site_prefix;
 pub mod sku;
@@ -134,7 +132,10 @@ pub use db_session::DbSessionGuard;
 pub use writable_pool::writable_pool_options;
 
 #[cfg(any(test, feature = "test-support"))]
-#[allow(txn_held_across_await)]
+#[allow(
+    txn_held_across_await,
+    reason = "test-support fixtures may hold transactions across awaits"
+)]
 pub mod test_support;
 
 use std::backtrace::{Backtrace, BacktraceStatus};

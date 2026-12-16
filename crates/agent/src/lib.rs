@@ -478,8 +478,7 @@ pub async fn start(cmdline: command_line::Options) -> eyre::Result<()> {
     }
 
     // Published once here so it exists before anything else starts, then kept
-    // current by `main_loop::run_single_iteration`, which reconciles it beside
-    // certificate renewal.
+    // current by the DPU service loop alongside certificate renewal.
     republish_bootstrap_ca_if_changed(&agent.forge_system.root_ca);
 
     // Node-auth (#355): the agent is the only process on the DPU that holds

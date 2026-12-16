@@ -36,7 +36,7 @@ use chrono::Utc;
 use component_manager::MachineInfoProvider;
 use config::SiteExplorerConfig;
 use db::explored_endpoints::EndpointReportNotCurrent;
-use db::{self, ConditionalWrite, DatabaseError, Transaction, TransactionVending as _, machine};
+use db::{self, ConditionalWrite, DatabaseError, TransactionVending as _, machine};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{StreamExt, TryFutureExt};
 use itertools::Itertools;
@@ -108,6 +108,10 @@ mod expected_inventory;
 use expected_interface_reconciler::ExpectedInterfaceReconciler;
 pub use expected_interface_reconciler::{try_apply_expected_interface, try_preallocate_one};
 pub mod explored_endpoint_index;
+mod managed_host_report;
+pub use managed_host_report::{
+    ManagedHostReportScope, ReportedManagedHost, match_explored_managed_hosts,
+};
 mod managed_host;
 mod rack_order;
 use carbide_uuid::rack::RackId;
@@ -810,7 +814,7 @@ impl SiteExplorer {
     ///
     /// * `metrics`                   - A metrics collector for accumulating and later emitting metrics.
     /// * `expected_endpoint_index`  - Expected entities matched with explored endpoints.
-    /// * `explored_managed_hosts`   - The complete host/DPU associations persisted this iteration.
+    /// * `explored_managed_hosts`   - The host/DPU associations identified this iteration.
     async fn audit_exploration_results<'a>(
         &self,
         metrics: &mut SiteExplorationMetrics,
@@ -1068,15 +1072,28 @@ impl SiteExplorer {
             "update_explored_endpoints_preallocate",
             reconcile_start.elapsed(),
         );
+        let report_load_start = Instant::now();
+        let explored_endpoints =
+            db::explored_endpoints::find_all(&self.database_connection).await?;
+        let report_load_duration = report_load_start.elapsed();
         let (expected_endpoint_index, load_metrics) =
             ExploredEndpointIndex::load(&self.database_connection, expected).await?;
-        metrics.record_endpoint_index_load(load_metrics);
+        metrics.record_endpoint_index_load(
+            load_metrics,
+            report_load_duration,
+            explored_endpoints.len(),
+        );
+        let explored_endpoints = explored_endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint.address, endpoint))
+            .collect::<HashMap<_, _>>();
 
         let ExploredEndpointCandidates {
             eligible: exploration_candidates,
             stale_addresses: stale_endpoints,
         } = ExploredEndpointCandidates::new(
             &expected_endpoint_index,
+            &explored_endpoints,
             &suppressions,
             &self.instrumentation,
         );
@@ -1098,6 +1115,7 @@ impl SiteExplorer {
         let explored_this_run = self
             .update_explored_endpoints(
                 &expected_endpoint_index,
+                &explored_endpoints,
                 exploration_candidates,
                 metrics,
                 &suppressions,
@@ -1121,9 +1139,32 @@ impl SiteExplorer {
         // 2b) If the endpoint is for a host: make sure that the host is on and that infinite boot is enabled. Otherwise, we will not be able to provision the DPU appropriately
         // once we create a managed host and add it to the state machine.
         let identify_machines_to_ingest_start = Instant::now();
+        // Probing can finish preingestion after the earlier index was loaded.
+        // Share this fresh read with inventory creation instead of decoding the
+        // switch and power shelf reports again unless a periodic pass refreshes them.
+        let mut completed_endpoints =
+            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
+                .await?;
+        let mut inventory_endpoints = Some(
+            completed_endpoints
+                .extract_if(.., |endpoint| {
+                    endpoint.report.is_power_shelf() || endpoint.report.is_switch()
+                })
+                .filter(|endpoint| {
+                    endpoint.report.endpoint_type == EndpointType::Bmc
+                        && (expected_endpoint_index
+                            .matched_expected_power_shelf(&endpoint.address)
+                            .is_some()
+                            || expected_endpoint_index
+                                .matched_expected_switch(&endpoint.address)
+                                .is_some())
+                })
+                .collect::<Vec<_>>(),
+        );
         let (explored_dpus, explored_hosts, already_ingested_bmc_ips) = self
             .identify_machines_to_ingest(
                 metrics,
+                completed_endpoints,
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
                 &refreshed_this_run,
@@ -1151,10 +1192,7 @@ impl SiteExplorer {
         // physical card. BF4 does not expose that serial on the DPU system
         // object, so this uses `EndpointExplorationReport::dpu_pairing_serial_number`
         // rather than reading `systems[0].serial_number` directly.
-        let dpu_sn_to_endpoint = explored_dpus
-            .values()
-            .filter_map(|ep| ep.report.dpu_pairing_serial_number().map(|sn| (sn, ep)))
-            .collect::<HashMap<_, _>>();
+        let dpu_sn_to_endpoint = HostDpuMatches::index_dpus(explored_dpus.values());
 
         let mut candidates = Vec::with_capacity(explored_hosts.len());
         for (_, ep) in explored_hosts {
@@ -1236,7 +1274,6 @@ impl SiteExplorer {
         unmatched_host_reports.extend(unmatched_reports);
 
         let mut txn = self.txn_begin().await?;
-        Self::persist_identified_managed_hosts(&mut txn, &identified_hosts).await?;
         boot_interfaces.persist(&mut txn).await?;
         nic_boot_interfaces.persist(&mut txn).await?;
         txn.commit().await?;
@@ -1253,6 +1290,7 @@ impl SiteExplorer {
                 &expected_endpoint_index,
                 &already_ingested_bmc_ips,
                 suppressions.suppressed_bmc_macs(),
+                &mut inventory_endpoints,
             )
             .await;
 
@@ -1290,8 +1328,10 @@ impl SiteExplorer {
                 metrics,
                 &expected_endpoint_index,
                 suppressions.suppressed_bmc_macs(),
+                inventory_endpoints.as_deref(),
             )
             .await?;
+        drop(inventory_endpoints);
 
         // Audit after everything has been explored, identified, and created.
         let audit_exploration_results_start = Instant::now();
@@ -1352,15 +1392,17 @@ impl SiteExplorer {
             .collect())
     }
 
-    /// identify_machines_to_ingest returns two maps and a set.
+    /// Identifies machines from the completed reports read after probing,
+    /// with switch and power-shelf reports already separated by the caller.
     /// The first map returned identifies all of the DPUs that site explorer will try to ingest.
-    /// The latter identifies all of the hosts the the site explorer will try to ingest.
+    /// The second map identifies all of the hosts that site explorer will try to ingest.
     /// Both map from machine BMC IP address to the corresponding explored endpoint.
     /// The set holds the BMC IPs that already belong to an ingested machine, so
     /// `create_machines` can skip existing hosts without reading it again.
     async fn identify_machines_to_ingest(
         &self,
         metrics: &mut SiteExplorationMetrics,
+        explored_endpoints: Vec<ExploredEndpoint>,
         expected_endpoint_index: &ExploredEndpointIndex,
         suppressed_bmc_macs: &HashSet<MacAddress>,
         refreshed_this_run: &HashSet<IpAddr>,
@@ -1369,13 +1411,6 @@ impl SiteExplorer {
         HashMap<IpAddr, ExploredEndpoint>,
         HashSet<IpAddr>,
     )> {
-        // TODO: We reload the endpoint list even though we just regenerated it
-        // Could optimize this by keeping it in memory. But since the manipulations
-        // are quite complicated in the previous step, this makes things much easier
-        let explored_endpoints =
-            db::explored_endpoints::find_all_preingestion_complete(&self.database_connection)
-                .await?;
-
         // Ingested BMC IPs are read once for the whole loop and for `create_machines`
         // rather than per endpoint. The iteration work lock makes site-explorer the
         // only writer that ingests machines, so the snapshot stays exact until
@@ -1399,14 +1434,6 @@ impl SiteExplorer {
             }
 
             if ep.report.endpoint_type != EndpointType::Bmc {
-                continue;
-            }
-
-            if ep.report.is_power_shelf() {
-                continue;
-            }
-
-            if ep.report.is_switch() {
                 continue;
             }
 
@@ -1626,23 +1653,6 @@ impl SiteExplorer {
         cfg_status
     }
 
-    async fn persist_identified_managed_hosts(
-        txn: &mut Transaction<'_>,
-        managed_hosts: &[IdentifiedManagedHost],
-    ) -> SiteExplorerResult<()> {
-        db::explored_managed_host::update(
-            txn,
-            managed_hosts
-                .iter()
-                .map(|identified| &identified.explored_host)
-                .collect::<Vec<_>>()
-                .as_slice(),
-        )
-        .await?;
-
-        Ok(())
-    }
-
     /// Sends a mode-setting request when the DPU reports a different current mode.
     ///
     /// Returns `false` after a successful request, `true` when no request is
@@ -1786,6 +1796,7 @@ impl SiteExplorer {
     fn prepare_exploration_plan<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         suppressions: &SiteExplorerSuppressions,
     ) -> ExplorationPlan<'a> {
@@ -1793,7 +1804,7 @@ impl SiteExplorer {
         // we need to detect it. This includes both regular machines, PowerShelves
         // and Switches.
         let unexplored_endpoints = index
-            .get_unexplored_endpoints()
+            .get_unexplored_endpoints(explored_endpoints)
             .into_iter()
             .filter(|(address, iface)| {
                 !suppressions.should_skip_periodic_probe(
@@ -1816,13 +1827,15 @@ impl SiteExplorer {
     async fn update_explored_endpoints<'a>(
         &self,
         index: &'a ExploredEndpointIndex,
+        explored_endpoints: &HashMap<IpAddr, ExploredEndpoint>,
         candidates: Vec<Candidate<'a>>,
         metrics: &mut SiteExplorationMetrics,
         suppressions: &SiteExplorerSuppressions,
         sitewide_bmc_password: &SiteWideBmcPassword,
     ) -> SiteExplorerResult<ExploredThisRun> {
         let plan_start = Instant::now();
-        let plan = self.prepare_exploration_plan(index, candidates, suppressions);
+        let plan =
+            self.prepare_exploration_plan(index, explored_endpoints, candidates, suppressions);
         for (kind, count) in plan.counts() {
             metrics.record_update_explored_endpoints_count(kind, count);
         }
@@ -1863,22 +1876,13 @@ impl SiteExplorer {
             self.config.concurrent_explorations,
         ));
 
-        let fw_config_snapshot = self
-            .endpoint_exploration_service
-            .firmware_config_snapshot()
-            .await?;
         let probe_start = Instant::now();
         // Drain all probes before persisting the batch.
         let mut exploration_results = explore_endpoint_data
             .into_iter()
             .map(|endpoint| {
                 self.endpoint_exploration_service
-                    .probe_endpoint(
-                        endpoint,
-                        &concurrency_limiter,
-                        &fw_config_snapshot,
-                        sitewide_bmc_password,
-                    )
+                    .probe_endpoint(endpoint, &concurrency_limiter, sitewide_bmc_password)
                     .in_current_span()
             })
             .collect::<FuturesUnordered<_>>()
@@ -1901,6 +1905,19 @@ impl SiteExplorer {
                 .record_endpoint_exploration_step_latency("redfish_explore", probe.redfish_explore);
             if let Some(duration) = probe.failure_context_load {
                 metrics.record_endpoint_exploration_step_latency("failure_context_load", duration);
+            }
+        }
+
+        if exploration_results.iter().any(|probe| probe.result.is_ok()) {
+            let firmware = self
+                .endpoint_exploration_service
+                .firmware_config_snapshot()
+                .await?;
+            for report in exploration_results
+                .iter_mut()
+                .filter_map(|probe| probe.result.as_mut().ok())
+            {
+                enrich_endpoint_exploration_report(report, &firmware);
             }
         }
 

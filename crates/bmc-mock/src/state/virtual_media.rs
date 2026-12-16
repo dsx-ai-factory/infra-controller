@@ -18,7 +18,7 @@
 //! Drive contents and serialization of virtual-media operations.
 
 use std::borrow::Cow;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Identity and capabilities of one configured virtual-media drive.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,14 +60,47 @@ pub struct VirtualMediaUpdate {
     pub device_id: String,
     /// Requested drive contents.
     pub contents: VirtualMediaContents,
+    operation: MediaOperation,
+}
+
+/// The first pending publication saves the last confirmed contents. Roll them
+/// back on error or cancellation while the drive is still locked.
+#[derive(Debug)]
+struct MediaOperation {
     device: Arc<DeviceState>,
+    previous: OnceLock<VirtualMediaContents>,
     _operation: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for MediaOperation {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            *self.device.media.lock().expect("mutex poisoned") = previous;
+        }
+    }
 }
 
 impl VirtualMediaUpdate {
     /// Publishes successfully applied contents and releases the drive lock.
-    pub fn commit(self) {
-        *self.device.media.lock().expect("mutex poisoned") = self.contents;
+    pub fn commit(mut self) {
+        self.operation.previous.take();
+        *self.operation.device.media.lock().expect("mutex poisoned") = self.contents;
+    }
+
+    /// Publishes the requested contents before the backend has applied them, as a BMC that
+    /// attaches a remote image at once and reads it later. The drive lock stays held until
+    /// [`Self::commit`] or [`Self::fail`]. Dropping the update rolls back this publication.
+    pub fn publish_pending(&self) {
+        self.operation.previous.get_or_init(|| {
+            let mut media = self.operation.device.media.lock().expect("mutex poisoned");
+            std::mem::replace(&mut *media, self.contents.clone())
+        });
+    }
+
+    /// Publishes an empty drive only after the backend ejected the failed replacement.
+    pub fn fail(mut self) {
+        self.contents = VirtualMediaContents::Empty;
+        self.commit();
     }
 }
 
@@ -106,8 +139,11 @@ impl VirtualMediaDrive {
             system_id,
             device_id: self.device_id().to_owned(),
             contents,
-            device,
-            _operation,
+            operation: MediaOperation {
+                device,
+                previous: OnceLock::new(),
+                _operation,
+            },
         }
     }
 
@@ -142,6 +178,11 @@ impl VirtualMediaGuard {
     /// The published contents of the drive.
     pub fn contents(&self) -> VirtualMediaContents {
         self.device.contents()
+    }
+
+    /// Publishes an empty drive after the backend ejected its medium.
+    pub(crate) fn clear(&self) {
+        *self.device.media.lock().expect("mutex poisoned") = VirtualMediaContents::Empty;
     }
 }
 

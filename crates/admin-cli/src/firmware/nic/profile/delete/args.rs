@@ -24,7 +24,7 @@ No hardware selection is changed and no firmware update is started.
 Delete writes no bytes to stdout or the requested output file, for every \
 --format. Put --output PATH before the firmware subcommand. PATH must not exist \
 and is created before deletion, even if deletion later fails; successful deletion \
-leaves that file empty. --sort-by and --extended have no effect.",
+leaves that file empty.",
     after_long_help = "\
 EXAMPLES:
 

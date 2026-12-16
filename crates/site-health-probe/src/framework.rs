@@ -472,7 +472,7 @@ mod tests {
                 }
                 Behavior::BlockOnStdChannel(receiver) => {
                     let receiver = receiver.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = receiver.recv();
+                    receiver.recv().ok();
                     Ok(())
                 }
             }

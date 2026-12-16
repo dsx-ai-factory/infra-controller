@@ -30,7 +30,7 @@ type VpcPrefix struct {
 	// Name of the VPC Prefix
 	Name string `json:"name"`
 	// String key-value pairs describing VPC Prefix labels
-	Labels map[string]string `json:"labels"`
+	Labels map[string]string `json:"labels,omitempty"`
 	// ID of the Site the VPC Prefix belongs to
 	SiteId string `json:"siteId"`
 	// ID of the VPC the VPC Prefix belongs to
@@ -59,11 +59,10 @@ type _VpcPrefix VpcPrefix
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewVpcPrefix(id string, name string, labels map[string]string, siteId string, vpcId string, ipBlockId NullableString, prefix string, prefixLength int32, status VpcPrefixStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *VpcPrefix {
+func NewVpcPrefix(id string, name string, siteId string, vpcId string, ipBlockId NullableString, prefix string, prefixLength int32, status VpcPrefixStatus, statusHistory []StatusDetail, created time.Time, updated time.Time) *VpcPrefix {
 	this := VpcPrefix{}
 	this.Id = id
 	this.Name = name
-	this.Labels = labels
 	this.SiteId = siteId
 	this.VpcId = vpcId
 	this.IpBlockId = ipBlockId
@@ -132,26 +131,34 @@ func (o *VpcPrefix) SetName(v string) {
 	o.Name = v
 }
 
-// GetLabels returns the Labels field value
+// GetLabels returns the Labels field value if set, zero value otherwise.
 func (o *VpcPrefix) GetLabels() map[string]string {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		var ret map[string]string
 		return ret
 	}
-
 	return o.Labels
 }
 
-// GetLabelsOk returns a tuple with the Labels field value
+// GetLabelsOk returns a tuple with the Labels field value if set, an empty map otherwise
 // and a boolean to check if the value has been set.
 func (o *VpcPrefix) GetLabelsOk() (map[string]string, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.Labels) {
 		return map[string]string{}, false
 	}
 	return o.Labels, true
 }
 
-// SetLabels sets field value
+// HasLabels returns a boolean if a field has been set.
+func (o *VpcPrefix) HasLabels() bool {
+	if o != nil && !IsNil(o.Labels) {
+		return true
+	}
+
+	return false
+}
+
+// SetLabels gets a reference to the given map[string]string and assigns it to the Labels field.
 func (o *VpcPrefix) SetLabels(v map[string]string) {
 	o.Labels = v
 }
@@ -418,7 +425,9 @@ func (o VpcPrefix) ToMap() (map[string]interface{}, error) {
 	toSerialize := map[string]interface{}{}
 	toSerialize["id"] = o.Id
 	toSerialize["name"] = o.Name
-	toSerialize["labels"] = o.Labels
+	if !IsNil(o.Labels) {
+		toSerialize["labels"] = o.Labels
+	}
 	toSerialize["siteId"] = o.SiteId
 	toSerialize["vpcId"] = o.VpcId
 	toSerialize["ipBlockId"] = o.IpBlockId.Get()
@@ -435,40 +444,6 @@ func (o VpcPrefix) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *VpcPrefix) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
-	requiredProperties := []string{
-		"id",
-		"name",
-		"labels",
-		"siteId",
-		"vpcId",
-		"prefix",
-		"prefixLength",
-		"status",
-		"statusHistory",
-		"created",
-		"updated",
-	}
-
-	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
-	if err != nil {
-		return err
-	}
-
-	for _, requiredProperty := range requiredProperties {
-		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
-			return fmt.Errorf("no value given for required property %v", requiredProperty)
-		}
-	}
-	if _, exists := allProperties["ipBlockId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "ipBlockId")
-	}
-
 	varVpcPrefix := _VpcPrefix{}
 
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -481,6 +456,48 @@ func (o *VpcPrefix) UnmarshalJSON(data []byte) (err error) {
 	*o = VpcPrefix(varVpcPrefix)
 
 	return err
+}
+
+func (o *VpcPrefix) decodeOneOfVariant(data []byte, strict bool) error {
+	requiredProperties := []string{
+		"id",
+		"name",
+		"siteId",
+		"vpcId",
+		"prefix",
+		"prefixLength",
+		"status",
+		"statusHistory",
+		"created",
+		"updated",
+	}
+
+	allProperties := make(map[string]interface{})
+	err := json.Unmarshal(data, &allProperties)
+	if err != nil {
+		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into VpcPrefix")
+	}
+
+	for _, requiredProperty := range requiredProperties {
+		if value, exists := allProperties[requiredProperty]; !exists || value == nil {
+			return fmt.Errorf("no value given for required property %v", requiredProperty)
+		}
+	}
+	if _, exists := allProperties["ipBlockId"]; !exists {
+		return fmt.Errorf("no value given for required property %v", "ipBlockId")
+	}
+
+	varVpcPrefix := _VpcPrefix{}
+	err = newOneOfVariantDecoder(data, strict).Decode(&varVpcPrefix)
+	if err != nil {
+		return err
+	}
+
+	*o = VpcPrefix(varVpcPrefix)
+	return nil
 }
 
 type NullableVpcPrefix struct {

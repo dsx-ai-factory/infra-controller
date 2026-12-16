@@ -16,14 +16,15 @@
  */
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use ::rpc::measured_boot::FromGrpc;
 use base64::prelude::*;
 use carbide_machine_controller::handler::MachineStateHandlerBuilder;
 use carbide_machine_controller::metrics::MachineMetrics;
-use carbide_redfish::libredfish::test_support::{RedfishSimAction, RedfishSimPlatformAction};
+use carbide_redfish::libredfish::test_support::{
+    RedfishSim, RedfishSimAction, RedfishSimPlatformAction,
+};
 use carbide_site_explorer::MachineCreator;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_utils::arch::CpuArchitecture;
@@ -1577,23 +1578,24 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
     ];
 
     let env = create_test_env(pool).await;
-    let mut hosts = Vec::with_capacity(cases.len());
-    for case in &cases {
-        hosts.push(if case.disable_lockdown {
-            let mut expected_machine_data = ExpectedMachineData::default();
-            expected_machine_data
-                .host_lifecycle_profile
-                .disable_lockdown = Some(true);
-            create_managed_host_with_config(
-                &env,
-                ManagedHostConfig::default().with_expected_machine_data(expected_machine_data),
-            )
-            .await
+    let normal_host = create_managed_host(&env).await;
+    let mut expected_machine_data = ExpectedMachineData::default();
+    expected_machine_data
+        .host_lifecycle_profile
+        .disable_lockdown = Some(true);
+    let lockdown_disabled_host = create_managed_host_with_config(
+        &env,
+        ManagedHostConfig::default().with_expected_machine_data(expected_machine_data),
+    )
+    .await;
+
+    for case in cases {
+        let (mh, inactive_host) = if case.disable_lockdown {
+            (&lockdown_disabled_host, &normal_host)
         } else {
-            create_managed_host(&env).await
-        });
-    }
-    for (case, mh) in cases.into_iter().zip(hosts) {
+            (&normal_host, &lockdown_disabled_host)
+        };
+
         // Reset the environment-wide simulator inputs for this row's host.
         env.redfish_sim
             .set_boss_controller(Some(libredfish::BossController {
@@ -1640,6 +1642,15 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
         .await;
         env.run_machine_state_controller_iteration_no_requeue()
             .await;
+
+        assert_eq!(
+            db::machine::lookup_managed_host_state(&env.pool, inactive_host.id.into())
+                .await
+                .unwrap(),
+            Some(ManagedHostState::Ready),
+            "{}: inactive host must stay out of cleanup",
+            case.name,
+        );
 
         // Reload the persisted branch result before checking its external effects.
         let host = mh.host().db_machine(&env.pool).await;
@@ -1751,6 +1762,10 @@ async fn test_dell_boss_saved_state_recovery_uses_reported_drive_count(pool: sql
             ),
             ExpectedLockdown::Unchecked => {}
         }
+
+        // Each pass visits both hosts. Reset this host's controller state to `Ready`
+        // so later cases do not run its leftover cleanup.
+        set_host_controller_state_stuck_in(&env, mh.host().id, &ManagedHostState::Ready, 0).await;
     }
 }
 
@@ -1864,33 +1879,39 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
     let mh = create_managed_host(&env).await;
 
     struct Case {
-        job_state: libredfish::JobState,
+        job_state: Result<libredfish::JobState, http::StatusCode>,
         expected_jid: Option<&'static str>,
         expected_state: fn(&CreateBossVolumeState) -> bool,
     }
+    let enters_recovery = |state: &CreateBossVolumeState| {
+        matches!(
+            state,
+            CreateBossVolumeState::HandleJobFailure {
+                power_state: PowerState::Off,
+                ..
+            }
+        )
+    };
     let cases = [
         Case {
-            job_state: libredfish::JobState::Scheduled,
+            job_state: Ok(libredfish::JobState::Scheduled),
             expected_jid: Some(JOB_ID),
             expected_state: |state| matches!(state, CreateBossVolumeState::RebootHost),
         },
         Case {
-            job_state: libredfish::JobState::Completed,
+            job_state: Ok(libredfish::JobState::Completed),
             expected_jid: Some(JOB_ID),
             expected_state: |state| matches!(state, CreateBossVolumeState::WaitForJobCompletion),
         },
         Case {
-            job_state: libredfish::JobState::Failed,
+            job_state: Ok(libredfish::JobState::Failed),
             expected_jid: None,
-            expected_state: |state| {
-                matches!(
-                    state,
-                    CreateBossVolumeState::HandleJobFailure {
-                        power_state: PowerState::Off,
-                        ..
-                    }
-                )
-            },
+            expected_state: enters_recovery,
+        },
+        Case {
+            job_state: Err(http::StatusCode::NOT_FOUND),
+            expected_jid: None,
+            expected_state: enters_recovery,
         },
     ];
     for Case {
@@ -1899,9 +1920,13 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
         expected_state,
     } in cases
     {
-        env.redfish_sim
-            .set_job_state_sequence(vec![job_state.clone()]);
-        // Past the five minutes a job lookup may lag its creation.
+        match &job_state {
+            Ok(state) => env.redfish_sim.set_job_state_sequence(vec![state.clone()]),
+            Err(status) => env
+                .redfish_sim
+                .fail_next_job_state_read(boss_http_error(*status)),
+        }
+        // Past the five-minute grace period, at the last iteration that can recover.
         set_host_controller_state_stuck_in(
             &env,
             mh.host().id,
@@ -1911,7 +1936,7 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
                         boss_controller_id: "RAID.Slot.1".to_string(),
                         create_boss_volume_jid: Some(JOB_ID.to_string()),
                         create_boss_volume_state: CreateBossVolumeState::WaitForJobScheduled,
-                        iteration: Some(1),
+                        iteration: Some(3),
                     },
                 },
                 cleanup_context: CleanupContext::Deprovision,
@@ -1920,7 +1945,8 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
         )
         .await;
 
-        env.run_machine_state_controller_iteration().await;
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
 
         let mut txn = env.db_txn().await;
         let host = mh.host().db_machine(&mut txn).await;
@@ -1938,7 +1964,7 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
             );
         };
         assert_eq!(context.boss_controller_id, "RAID.Slot.1", "{job_state:?}");
-        assert_eq!(context.iteration, Some(1), "{job_state:?}");
+        assert_eq!(context.iteration, Some(3), "{job_state:?}");
         assert_eq!(
             context.create_boss_volume_jid.as_deref(),
             expected_jid,
@@ -1948,6 +1974,377 @@ async fn test_dell_boss_volume_job_scheduling_follows_job_state(pool: sqlx::PgPo
             expected_state(&context.create_boss_volume_state),
             "{job_state:?}: unexpected {:?}",
             context.create_boss_volume_state
+        );
+    }
+}
+
+/// Checks that submission errors never spend the budget reserved for job polling.
+#[crate::sqlx_test]
+async fn test_dell_boss_submit_failure_preserves_state(pool: sqlx::PgPool) {
+    let env = create_test_env(pool).await;
+    let mh = create_managed_host(&env).await;
+    let bmc_host = mh
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .status
+        .bmc_info
+        .ip
+        .unwrap()
+        .to_string();
+    env.redfish_sim
+        .set_boss_controller(Some(libredfish::BossController {
+            id: BOSS_RETRY_CONTROLLER.to_string(),
+            drives: None,
+        }));
+
+    for erase in [true, false] {
+        let operation = if erase {
+            "decommission_controller"
+        } else {
+            "create_volume"
+        };
+        for iteration in [
+            // Even with recovery left and the grace period elapsed, rejected writes do not recover.
+            3, // Exhaustion does not turn a rejected write into a successful wait.
+            4,
+        ] {
+            let start = boss_retry_state(erase, iteration, None, false);
+            set_host_controller_state_stuck_in(&env, mh.id, &start, 10).await;
+            let before = mh.host().db_machine(&env.pool).await;
+            let checkpoint = env.redfish_sim.timepoint();
+            let reads_before = env.redfish_sim.resource_requests().len();
+            let creates_before = env.redfish_sim.boss_create_requests(&bmc_host).len();
+            let rejected = || Err(boss_http_error(http::StatusCode::INTERNAL_SERVER_ERROR));
+            script_boss_submit(&env.redfish_sim, &bmc_host, erase, [rejected(), rejected()]);
+
+            // An error leaves the machine eligible to try the same write on the next pass.
+            for count in [1, 2] {
+                env.run_machine_state_controller_iteration_no_requeue()
+                    .await;
+                let host = mh.host().db_machine(&env.pool).await;
+                assert_eq!(host.current_state(), &start);
+                assert_eq!(host.current_version(), before.current_version());
+                assert!(
+                    matches!(&host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Error { err, .. })
+                        if err.contains(operation) && err.contains("HTTP status 500")),
+                    "{:?}",
+                    host.controller_state_outcome,
+                );
+                let actions = env
+                    .redfish_sim
+                    .actions_since(&checkpoint)
+                    .for_host(&bmc_host);
+                assert_boss_submissions(
+                    &env.redfish_sim,
+                    &bmc_host,
+                    erase,
+                    creates_before,
+                    &actions,
+                    count,
+                );
+                // Submission does not read volume inventory.
+                assert_eq!(env.redfish_sim.resource_requests().len(), reads_before);
+            }
+        }
+    }
+}
+
+const BOSS_RETRY_CONTROLLER: &str = "BOSS.1";
+const BOSS_RETRY_JOB: &str = "JID_boss_retry";
+
+/// Builds a persisted BOSS state without executing the earlier cleanup steps.
+fn boss_retry_state(
+    erase: bool,
+    iteration: u32,
+    job: Option<&str>,
+    completion: bool,
+) -> ManagedHostState {
+    let cleanup_state = if erase {
+        CleanupState::SecureEraseBoss {
+            secure_erase_boss_context: SecureEraseBossContext {
+                boss_controller_id: BOSS_RETRY_CONTROLLER.to_string(),
+                secure_erase_jid: job.map(str::to_string),
+                iteration: Some(iteration),
+                secure_erase_boss_state: if completion {
+                    SecureEraseBossState::WaitForJobCompletion
+                } else {
+                    SecureEraseBossState::SecureEraseBoss
+                },
+            },
+        }
+    } else {
+        CleanupState::CreateBossVolume {
+            create_boss_volume_context: CreateBossVolumeContext {
+                boss_controller_id: BOSS_RETRY_CONTROLLER.to_string(),
+                create_boss_volume_jid: job.map(str::to_string),
+                iteration: Some(iteration),
+                create_boss_volume_state: if completion {
+                    CreateBossVolumeState::WaitForJobCompletion
+                } else if job.is_some() {
+                    CreateBossVolumeState::WaitForJobScheduled
+                } else {
+                    CreateBossVolumeState::CreateBossVolume
+                },
+            },
+        }
+    };
+    ManagedHostState::WaitingForCleanup {
+        cleanup_context: CleanupContext::Deprovision,
+        cleanup_state,
+    }
+}
+
+/// Supplies a typed HTTP error through the same conversion as a legacy BMC response.
+fn boss_http_error(status_code: http::StatusCode) -> libredfish::RedfishError {
+    libredfish::RedfishError::HTTPErrorCode {
+        url: "/redfish/v1/boss-test".to_string(),
+        status_code,
+        response_body: "BOSS test response".to_string(),
+    }
+}
+
+/// Scripts only the selected write so a wrong dispatch cannot consume the result.
+fn script_boss_submit(
+    sim: &RedfishSim,
+    host: &str,
+    erase: bool,
+    results: impl IntoIterator<Item = Result<Option<String>, libredfish::RedfishError>>,
+) {
+    if erase {
+        sim.script_boss_decommission(host, results);
+    } else {
+        sim.script_boss_create(host, results);
+    }
+}
+
+/// Verifies the exact writes and rejects any unrelated power or reset actions.
+fn assert_boss_submissions(
+    sim: &RedfishSim,
+    host: &str,
+    erase: bool,
+    creates_before: usize,
+    actions: &[RedfishSimAction],
+    count: usize,
+) {
+    assert_eq!(actions.len(), if erase { count } else { 0 }, "{actions:?}");
+    assert!(actions.iter().all(|action| {
+        matches!(action, RedfishSimAction::DecommissionStorageController { controller_id } if controller_id == BOSS_RETRY_CONTROLLER)
+    }), "{actions:?}");
+    assert_eq!(
+        sim.boss_create_requests(host)[creates_before..],
+        vec![
+            (BOSS_RETRY_CONTROLLER.to_string(), "VD_0".to_string());
+            if erase { 0 } else { count }
+        ],
+    );
+}
+
+/// Checks persisted job release, wait, and error outcomes when recovery is exhausted.
+#[crate::sqlx_test]
+async fn test_dell_boss_exhausted_job_failure(pool: sqlx::PgPool) {
+    enum Poll {
+        ConnectError,
+        StatusError(http::StatusCode),
+        Job(libredfish::JobState),
+    }
+
+    const CONNECT_ERROR: &str = "test BMC connection failed";
+    let env = create_test_env(pool).await;
+    let mh = create_managed_host(&env).await;
+    let bmc_host = mh
+        .host()
+        .db_machine(&env.pool)
+        .await
+        .status
+        .bmc_info
+        .ip
+        .unwrap()
+        .to_string();
+    for (erase, completion, waiting_for) in [
+        (true, true, "to complete"),
+        (false, false, "to be scheduled"),
+        (false, true, "to complete"),
+    ] {
+        let start = boss_retry_state(erase, 4, Some(BOSS_RETRY_JOB), completion);
+        for (name, response, age_minutes, retained_reason) in [
+            // Failure before a status read reports the underlying connection error only.
+            (
+                "connection failed",
+                Poll::ConnectError,
+                10,
+                Some((CONNECT_ERROR, false)),
+            ),
+            // A service error proves nothing about the existing job.
+            (
+                "lookup unavailable",
+                Poll::StatusError(http::StatusCode::SERVICE_UNAVAILABLE),
+                10,
+                Some(("HTTP status 503", true)),
+            ),
+            // Polling a new job must not hide exhaustion, even while the job is running.
+            (
+                "job running",
+                Poll::Job(libredfish::JobState::Running),
+                10,
+                Some((waiting_for, true)),
+            ),
+            // A job can be temporarily invisible during grace, even with no budget left.
+            (
+                "job missing during grace",
+                Poll::StatusError(http::StatusCode::NOT_FOUND),
+                0,
+                Some(("HTTP status 404", false)),
+            ),
+            // A reported failure allows resubmission.
+            (
+                "job failed",
+                Poll::Job(libredfish::JobState::Failed),
+                10,
+                None,
+            ),
+            // A missing job after the grace period also allows resubmission.
+            (
+                "job missing",
+                Poll::StatusError(http::StatusCode::NOT_FOUND),
+                10,
+                None,
+            ),
+        ] {
+            set_host_controller_state_stuck_in(&env, mh.id, &start, age_minutes).await;
+            let before = mh.host().db_machine(&env.pool).await;
+            let checkpoint = env.redfish_sim.timepoint();
+            let creates_before = env.redfish_sim.boss_create_requests(&bmc_host).len();
+            let expects_wait = matches!(response, Poll::Job(libredfish::JobState::Running));
+            match response {
+                Poll::ConnectError => env.redfish_sim.set_create_client_error(CONNECT_ERROR),
+                Poll::Job(state) => env.redfish_sim.set_job_state_sequence(vec![state]),
+                Poll::StatusError(status) => env
+                    .redfish_sim
+                    .fail_next_job_state_read(boss_http_error(status)),
+            }
+
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            env.redfish_sim.clear_create_client_error();
+            let host = mh.host().db_machine(&env.pool).await;
+            let actions = env
+                .redfish_sim
+                .actions_since(&checkpoint)
+                .for_host(&bmc_host);
+            assert_boss_submissions(
+                &env.redfish_sim,
+                &bmc_host,
+                erase,
+                creates_before,
+                &actions,
+                0,
+            );
+            if let Some((detail, shows_exhaustion)) = retained_reason {
+                assert_eq!(host.current_state(), &start, "{name}");
+                assert_eq!(host.current_version(), before.current_version(), "{name}");
+                assert!(
+                    matches!(&host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Error { err, .. })
+                        if err.contains(detail)
+                            && err.contains("handler outcome: Wait(") == expects_wait
+                            && err.contains("recovery attempts used up (4 completed); manual intervention needed") == shows_exhaustion),
+                    "{name}: {:?}",
+                    host.controller_state_outcome,
+                );
+                continue;
+            }
+
+            assert_eq!(
+                host.current_state(),
+                &boss_retry_state(erase, 4, None, false),
+                "{name}"
+            );
+            // A later iteration writes once and saves the new job ID without another recovery.
+            const NEW_JOB: &str = "JID_boss_resubmitted";
+            script_boss_submit(
+                &env.redfish_sim,
+                &bmc_host,
+                erase,
+                [Ok(Some(NEW_JOB.to_string()))],
+            );
+            env.run_machine_state_controller_iteration_no_requeue()
+                .await;
+            let host = mh.host().db_machine(&env.pool).await;
+            assert_eq!(
+                host.current_state(),
+                &boss_retry_state(erase, 4, Some(NEW_JOB), erase),
+                "{name}"
+            );
+            let actions = env
+                .redfish_sim
+                .actions_since(&checkpoint)
+                .for_host(&bmc_host);
+            assert_boss_submissions(
+                &env.redfish_sim,
+                &bmc_host,
+                erase,
+                creates_before,
+                &actions,
+                1,
+            );
+        }
+    }
+
+    // A successful response without a vendor job ID still enters polling.
+    for erase in [true, false] {
+        let start = boss_retry_state(erase, 4, None, false);
+        set_host_controller_state_stuck_in(&env, mh.id, &start, 10).await;
+        let checkpoint = env.redfish_sim.timepoint();
+        let creates_before = env.redfish_sim.boss_create_requests(&bmc_host).len();
+        script_boss_submit(&env.redfish_sim, &bmc_host, erase, [Ok(None)]);
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+        let polling = mh.host().db_machine(&env.pool).await;
+        let expected = if erase {
+            boss_retry_state(true, 4, None, true)
+        } else {
+            ManagedHostState::WaitingForCleanup {
+                cleanup_context: CleanupContext::Deprovision,
+                cleanup_state: CleanupState::CreateBossVolume {
+                    create_boss_volume_context: CreateBossVolumeContext {
+                        boss_controller_id: BOSS_RETRY_CONTROLLER.to_string(),
+                        create_boss_volume_jid: None,
+                        iteration: Some(4),
+                        create_boss_volume_state: CreateBossVolumeState::WaitForJobScheduled,
+                    },
+                },
+            }
+        };
+        assert_eq!(polling.current_state(), &expected);
+
+        // The missing ID is diagnosed without resending the write.
+        env.run_machine_state_controller_iteration_no_requeue()
+            .await;
+        let host = mh.host().db_machine(&env.pool).await;
+        assert_eq!(host.current_state(), &expected);
+        assert_eq!(host.current_version(), polling.current_version());
+        let missing_job_error = if erase {
+            "failed to advance state: could not find job ID in the state's context"
+        } else {
+            "failed to advance state: could not find job ID in the create BOSS volume context"
+        };
+        assert!(
+            matches!(&host.controller_state_outcome, Some(PersistentStateHandlerOutcome::Error { err, .. })
+                if err == missing_job_error),
+            "{:?}",
+            host.controller_state_outcome,
+        );
+        let actions = env
+            .redfish_sim
+            .actions_since(&checkpoint)
+            .for_host(&bmc_host);
+        assert_boss_submissions(
+            &env.redfish_sim,
+            &bmc_host,
+            erase,
+            creates_before,
+            &actions,
+            1,
         );
     }
 }
@@ -3107,9 +3504,9 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
     let mut overrides = TestEnvOverrides::with_config(config);
 
     // set NRAS verifier to fail
-    let nras_should_fail_parsing_flag = Arc::new(AtomicBool::new(true));
+    let nras_appraisal_status = Arc::new(Mutex::new(nras::EarStatus::Contraindicated));
 
-    overrides.nras_should_fail_parsing = Some(nras_should_fail_parsing_flag.clone());
+    overrides.nras_appraisal_status = Some(nras_appraisal_status.clone());
 
     let env = create_test_env_with_overrides(pool, overrides).await;
 
@@ -3248,7 +3645,7 @@ async fn test_measurement_host_init_failed_to_waiting_for_measurements_to_pendin
 
     spdm_attestation_run_to_failed_then_to_success(
         env,
-        nras_should_fail_parsing_flag,
+        nras_appraisal_status,
         &mh,
         &mut txn,
         |job_id| ManagedHostState::HostInit {
@@ -6966,7 +7363,8 @@ async fn run_wait_for_set_boot_order_job_scheduled(
     job_state: libredfish::JobState,
     retry_count: u32,
 ) -> SetBootOrderInfo {
-    env.redfish_sim.set_job_state_sequence(vec![job_state]);
+    env.redfish_sim
+        .set_job_state_sequence(vec![job_state.clone()]);
     set_host_controller_state_stuck_in(
         env,
         mh.host().id,
@@ -6994,190 +7392,143 @@ async fn run_wait_for_set_boot_order_job_scheduled(
     } = host.current_state()
     else {
         panic!(
-            "expected HostInit/SetBootOrder, got: {:?}",
+            "{job_state:?}: expected HostInit/SetBootOrder, got: {:?}",
             host.current_state()
         );
     };
     set_boot_order_info.clone()
 }
 
-/// A scheduled job still advances to the reboot phase with its job and retry
-/// context intact.
+/// Boot-order scheduling follows the vendor job state, preserving job and retry
+/// context, skipping redundant reboots, and retaining failure diagnostics.
 #[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_advances_to_reboot(pool: sqlx::PgPool) {
+async fn test_wait_for_set_boot_order_job_scheduled_follows_job_state(pool: sqlx::PgPool) {
     const RETRY_COUNT: u32 = 2;
 
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    let set_boot_order_info = run_wait_for_set_boot_order_job_scheduled(
-        &env,
-        &mh,
-        libredfish::JobState::Scheduled,
-        RETRY_COUNT,
-    )
-    .await;
-
-    assert_eq!(
-        set_boot_order_info,
-        SetBootOrderInfo {
-            set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
-            set_boot_order_state: SetBootOrderState::RebootHost,
-            retry_count: RETRY_COUNT,
-        }
-    );
-}
-
-/// A completed boot-order job skips the redundant reboot and moves directly
-/// to final verification with its job and retry context intact.
-#[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_skips_reboot_for_completed_job(
-    pool: sqlx::PgPool,
-) {
-    const RETRY_COUNT: u32 = 2;
-
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    let redfish_timepoint = env.redfish_sim.timepoint();
-    let set_boot_order_info = run_wait_for_set_boot_order_job_scheduled(
-        &env,
-        &mh,
-        libredfish::JobState::Completed,
-        RETRY_COUNT,
-    )
-    .await;
-
-    assert_eq!(
-        set_boot_order_info,
-        SetBootOrderInfo {
-            set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
-            set_boot_order_state: SetBootOrderState::CheckBootOrder,
-            retry_count: RETRY_COUNT,
-        }
-    );
-
-    let actions = env
-        .redfish_sim
-        .actions_since(&redfish_timepoint)
-        .all_hosts();
-    assert!(
-        actions.iter().all(|action| !matches!(
-            action,
-            RedfishSimAction::Power(libredfish::SystemPowerControl::ForceRestart)
-        )),
-        "an already-completed boot-order job should not trigger another reboot, got: {actions:?}"
-    );
-}
-
-/// A job that is still running remains in the scheduling wait without losing
-/// its job or retry context.
-#[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_keeps_waiting_for_running_job(
-    pool: sqlx::PgPool,
-) {
-    const RETRY_COUNT: u32 = 2;
-
-    let env = create_test_env(pool).await;
-    let mh = create_managed_host(&env).await;
-
-    let set_boot_order_info = run_wait_for_set_boot_order_job_scheduled(
-        &env,
-        &mh,
-        libredfish::JobState::Running,
-        RETRY_COUNT,
-    )
-    .await;
-
-    assert_eq!(
-        set_boot_order_info,
-        SetBootOrderInfo {
-            set_boot_order_jid: Some(TEST_BOOT_ORDER_JOB_ID.to_string()),
-            set_boot_order_state: SetBootOrderState::WaitForSetBootOrderJobScheduled,
-            retry_count: RETRY_COUNT,
-        }
-    );
-}
-
-/// Terminal job states observed before the boot-order reboot enter the existing
-/// job-failure recovery without losing the retry budget or diagnostic context.
-#[crate::sqlx_test]
-async fn test_wait_for_set_boot_order_job_scheduled_routes_terminal_errors_to_recovery(
-    pool: sqlx::PgPool,
-) {
-    use carbide_test_support::Outcome::Yields;
-    use carbide_test_support::{Case, check_cases_async};
-
-    const RETRY_COUNT: u32 = 2;
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct FailureTransition {
-        power_state: PowerState,
-        job_id_cleared: bool,
-        retry_count: u32,
-        diagnostic_has_job_id: bool,
-        diagnostic_has_job_state: bool,
+    struct Case {
+        job_state: libredfish::JobState,
+        expected_job_id: Option<&'static str>,
+        expected_state: fn(&SetBootOrderState) -> bool,
     }
 
-    let expected = || FailureTransition {
-        power_state: PowerState::Off,
-        job_id_cleared: true,
-        retry_count: RETRY_COUNT,
-        diagnostic_has_job_id: true,
-        diagnostic_has_job_state: true,
-    };
-
     let env = create_test_env(pool).await;
     let mh = create_managed_host(&env).await;
 
-    check_cases_async(
-        [
-            Case {
-                scenario: "scheduled with errors",
-                input: libredfish::JobState::ScheduledWithErrors,
-                expect: Yields(expected()),
-            },
-            Case {
-                scenario: "completed with errors",
-                input: libredfish::JobState::CompletedWithErrors,
-                expect: Yields(expected()),
-            },
-            Case {
-                scenario: "failed",
-                input: libredfish::JobState::Failed,
-                expect: Yields(expected()),
-            },
-        ],
-        |job_state| {
-            let env = &env;
-            let mh = &mh;
-            async move {
-                let job_state_diagnostic = format!("{job_state:?}");
-                let set_boot_order_info =
-                    run_wait_for_set_boot_order_job_scheduled(env, mh, job_state, RETRY_COUNT)
-                        .await;
-                let SetBootOrderState::HandleJobFailure {
-                    failure,
-                    power_state,
-                } = &set_boot_order_info.set_boot_order_state
-                else {
-                    return Err(format!(
-                        "expected HandleJobFailure, got: {:?}",
-                        set_boot_order_info.set_boot_order_state
-                    ));
-                };
-
-                Ok(FailureTransition {
-                    power_state: *power_state,
-                    job_id_cleared: set_boot_order_info.set_boot_order_jid.is_none(),
-                    retry_count: set_boot_order_info.retry_count,
-                    diagnostic_has_job_id: failure.contains(TEST_BOOT_ORDER_JOB_ID),
-                    diagnostic_has_job_state: failure.contains(&job_state_diagnostic),
-                })
-            }
+    let cases = [
+        Case {
+            job_state: libredfish::JobState::Scheduled,
+            expected_job_id: Some(TEST_BOOT_ORDER_JOB_ID),
+            expected_state: |state| matches!(state, SetBootOrderState::RebootHost),
         },
-    )
-    .await;
+        Case {
+            job_state: libredfish::JobState::Completed,
+            expected_job_id: Some(TEST_BOOT_ORDER_JOB_ID),
+            expected_state: |state| matches!(state, SetBootOrderState::CheckBootOrder),
+        },
+        Case {
+            job_state: libredfish::JobState::Running,
+            expected_job_id: Some(TEST_BOOT_ORDER_JOB_ID),
+            expected_state: |state| {
+                matches!(state, SetBootOrderState::WaitForSetBootOrderJobScheduled)
+            },
+        },
+        Case {
+            job_state: libredfish::JobState::ScheduledWithErrors,
+            expected_job_id: None,
+            expected_state: |state| {
+                matches!(
+                    state,
+                    SetBootOrderState::HandleJobFailure {
+                        power_state: PowerState::Off,
+                        ..
+                    }
+                )
+            },
+        },
+        Case {
+            job_state: libredfish::JobState::CompletedWithErrors,
+            expected_job_id: None,
+            expected_state: |state| {
+                matches!(
+                    state,
+                    SetBootOrderState::HandleJobFailure {
+                        power_state: PowerState::Off,
+                        ..
+                    }
+                )
+            },
+        },
+        Case {
+            job_state: libredfish::JobState::Failed,
+            expected_job_id: None,
+            expected_state: |state| {
+                matches!(
+                    state,
+                    SetBootOrderState::HandleJobFailure {
+                        power_state: PowerState::Off,
+                        ..
+                    }
+                )
+            },
+        },
+    ];
+
+    // Each row replaces the persisted scheduling state and simulator job
+    // response before running the controller against the same one-DPU host.
+    for Case {
+        job_state,
+        expected_job_id,
+        expected_state,
+    } in cases
+    {
+        let job_state_diagnostic = format!("{job_state:?}");
+        let is_completed_job = matches!(job_state, libredfish::JobState::Completed);
+        let redfish_timepoint = env.redfish_sim.timepoint();
+        let set_boot_order_info =
+            run_wait_for_set_boot_order_job_scheduled(&env, &mh, job_state, RETRY_COUNT).await;
+
+        assert_eq!(
+            set_boot_order_info.set_boot_order_jid.as_deref(),
+            expected_job_id,
+            "{job_state_diagnostic}"
+        );
+        assert_eq!(
+            set_boot_order_info.retry_count, RETRY_COUNT,
+            "{job_state_diagnostic}"
+        );
+        assert!(
+            expected_state(&set_boot_order_info.set_boot_order_state),
+            "{job_state_diagnostic}: unexpected {:?}",
+            set_boot_order_info.set_boot_order_state
+        );
+
+        if let SetBootOrderState::HandleJobFailure { failure, .. } =
+            &set_boot_order_info.set_boot_order_state
+        {
+            assert!(
+                failure.contains(TEST_BOOT_ORDER_JOB_ID),
+                "{job_state_diagnostic}: missing job ID in failure: {failure}"
+            );
+            assert!(
+                failure.contains(&job_state_diagnostic),
+                "{job_state_diagnostic}: missing job state in failure: {failure}"
+            );
+        }
+
+        if is_completed_job {
+            let actions = env
+                .redfish_sim
+                .actions_since(&redfish_timepoint)
+                .all_hosts();
+            assert!(
+                actions.iter().all(|action| !matches!(
+                    action,
+                    RedfishSimAction::Power(libredfish::SystemPowerControl::ForceRestart)
+                )),
+                "an already-completed boot-order job should not trigger another reboot, got: {actions:?}"
+            );
+        }
+    }
 }
 
 /// The reboot that applies a boot-order job can independently revert a managed

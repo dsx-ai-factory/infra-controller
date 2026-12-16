@@ -49,15 +49,9 @@ Create a VPC for the org.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-When `slaacEnabled` is true, REST reads `vpcSlaac` from the latest successfully stored configuration inventory for the selected Site before persisting the VPC. Periodic Site inventory reports whether Core supports this feature, so the stored value can lag a Core rollout. False or missing `vpcSlaac` returns 412 before REST persistence or workflow dispatch. This flag reports Core support only; it does not verify DPU agent versions. When a new API server release is deployed, DPU agents roll forward, and instance network configuration may fail transiently until eligible agents converge. Core can also return 412 after dispatch for another create prerequisite.
+When `slaacEnabled` is true, REST reads `vpcSlaac` from the latest successfully stored configuration inventory for the selected Site before persisting the VPC. Periodic Site inventory reports whether Core supports this feature, so the stored value can lag a Core rollout. False or missing `vpcSlaac` returns 412 before REST persistence or workflow dispatch. This flag reports Core support only; it does not verify DPU agent versions. When a new API server release is deployed, DPU agents roll forward, so instance network configuration may fail transiently until eligible agents converge. Core can also return 412 after dispatch for another create prerequisite. Failure to resolve the Site client or persist the VPC returns 500, rolls back the REST transaction without requesting a remote create. An error returned while starting the workflow also returns 500 and may leave remote acceptance unknown. After the start request, an unavailable result returns 503, while a deadline-exceeded result returns 504. A workflow wait timeout returns 500 and triggers an attempted workflow termination. REST attempts to delete a DPS resource group the request created only when the create was not dispatched or Core rejected it, and no VPC references the group. A workflow start error, an unavailable, deadline-exceeded or unclassified result and a workflow wait timeout retain the group in case Core committed the VPC. Errors while starting or waiting for the workflow roll back the REST transaction. A later inventory reconciliation imports any VPC that Core committed.
 
-REST saves the original VPC identity, normalized request, tenant, Site, metadata, and caller attribution before asking Core to create the VPC. Successful synchronous creation returns 201 after local completion commits. A failed response-history read does not undo that success; `statusHistory` is empty in that response, and a later GET can retrieve persisted history. Prerequisites, creation, and local completion share one response budget, capped by any earlier caller deadline. Core unavailability returns 503. An uncertain start or workflow wait timeout retains Pending and its dependencies. REST does not terminate or repeat an uncertain creation.
-
-Inventory completes the same original record after observing a matching committed Core VPC. Completion checks the Core ID, Tenant, creation metadata, and creation fields that Core persists against the saved request. A response without structured configuration or metadata cannot complete the row. Missing inventory does not prove cancellation. Recovery uses the VPC stored on the Site.
-
-Pending creation blocks VPC updates and routing mutations. An unresolved or stopped request does not establish ownership for child inventory or peering deletion. DELETE asks Core to cancel unfinished creation. If creation committed first, Core returns the VPC for matching and normal deletion checks. Otherwise, Core prevents delayed creation with that ID and confirms allocation cleanup before REST records Error and permits local cleanup. A known local decision not to dispatch also permits local cleanup. Failed or uncertain cancellation retains Pending and its dependencies; repeat DELETE to retry cancellation without creating another VPC. Imported Error VPCs without a saved rejection retain normal Core deletion checks.
-
-An optional `id` selects the VPC identity. Independent requests without an `id` remain distinct requests. Reusing an existing REST identity returns 409; it does not replay creation. If an explicitly requested ID instead collides with a different VPC on the Site, REST retains the Pending request and its dependencies for operator repair. It does not adopt or delete the conflicting VPC. After an ambiguous response, use the saved VPC ID in the error message to inspect the retained record instead of submitting another creation. A 4xx response after dispatch can retain the original request; correcting the body and resubmitting the same ID returns 409. REST recovery only observes the original operation and never starts another Core creation after the foreground request expires.
+Safe recovery from an ambiguous create result requires supplying a stable `id` in the original request. After an ambiguous error while starting the workflow or after dispatch, callers should allow inventory reconciliation time, then retrieve that `id`. If the VPC is found, do not retry. If no record is found, retry against the same Site with the same `id` and request body; reusing the ID prevents a second Core VPC record, while the retry can return 409 if reconciliation completes concurrently or the earlier create workflow is still running. An ambiguous result retains any DPS resource group the request created. A retry with the same `id` and `powerResourceGroup` reuses that group. A retry with a different `id` and the same `powerResourceGroup` can return 409 until the group is removed from DPS.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -275,15 +269,7 @@ DeleteVpc Delete a VPC
 
 Delete a specific VPC by ID.
 
-For a Pending VPC, REST asks the Site to settle creation. If creation already committed, the returned VPC must match the saved creation inputs before normal deletion continues. Otherwise, Core prevents later creation with this ID and waits for unfinished allocation cleanup before confirming cancellation. REST then saves its cancellation decision before local deletion. The operation also handles a crash after REST saved the request but before dispatch. It does not start another create.
-
-REST commits local soft deletion of a positively stopped request before attempting DPS cleanup. Only that deletion's successful caller attempts bounded DPS cleanup, and REST returns 202 after the local deletion. A cleanup failure or process interruption can leave a DPS group for operator reconciliation; the soft-deleted request retains its original group reference and rejection proof. A later DELETE returns 404 and does not repeat DPS cleanup. DPS deletion uses the group name and cannot atomically require that the group is still the original provider object. REST sends no Core mutation or deletion for this request, so an unrelated Core VPC with the same UUID is unaffected. A local database failure returns 500 and prevents the DPS attempt.
-
-Before relying on Pending DELETE cancellation, deploy the updated Core, REST handlers, and inventory workers, and drain creates started by earlier versions. Earlier writers do not honor the saved cancellation decision and can finish creation after REST removes the request.
-
-Failed, malformed, or timed-out cancellation retains Pending and its dependencies. Repeat DELETE to retry the same Core identity. Creation cancellation and ordinary deletion share one response budget. A Site that does not support creation cancellation returns 501 and retains the request; upgrade both Core and Site Agent before retrying. Imported Error VPCs without a saved cancellation decision use normal Core deletion checks.
-
-Deletion requires the VPC's Site to be `Registered`, unless creation has already been confirmed stopped or never dispatched. All deletion paths require that no Subnets, VPC Prefixes, or Instances reference the VPC. Instance checks include direct and prefix-derived Interface attachments owned by other Tenants. Delete those dependent resources first.
+Deletion requires the VPC's Site to be `Registered` and requires that no Subnets, VPC Prefixes, or Instances reference the VPC. Instance checks include direct and prefix-derived Interface attachments owned by other Tenants. Delete those dependent resources first.
 
 First delete all VPC peerings involving this VPC. Wait until each peering's GET endpoint returns `404`; a peering in `Deleting` still prevents VPC deletion. REST returns `412` when Core reports that a peering remains.
 
@@ -422,17 +408,6 @@ func (a *VPCAPIService) DeleteVpcExecute(r ApiDeleteVpcRequest) (*MessageRespons
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 500 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarReturnValue, localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarReturnValue, localVarHTTPResponse, newErr
-		}
-		if localVarHTTPResponse.StatusCode == 501 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {
@@ -750,7 +725,7 @@ func (r ApiGetVpcRequest) Execute() (*VPC, *http.Response, error) {
 /*
 GetVpc Retrieve a VPC
 
-Retrieve a specific VPC by ID. A Pending VPC retains its original caller attribution and creation inputs while its original Core outcome remains unresolved, including after a lost response.
+Retrieve a specific VPC by ID.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
@@ -1220,17 +1195,6 @@ func (a *VPCAPIService) ReleaseVpcInactiveVniExecute(r ApiReleaseVpcInactiveVniR
 			newErr.model = v
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
-		if localVarHTTPResponse.StatusCode == 409 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarReturnValue, localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarReturnValue, localVarHTTPResponse, newErr
-		}
 		if localVarHTTPResponse.StatusCode == 412 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
@@ -1320,7 +1284,7 @@ func (r ApiUpdateVpcRequest) Execute() (*VPC, *http.Response, error) {
 /*
 UpdateVpc Update VPC
 
-Update an existing VPC. Pending or positively rejected creation returns 409 before any update or DPS change.
+# Update an existing VPC
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix
 
@@ -1606,17 +1570,6 @@ func (a *VPCAPIService) UpdateVpcRoutingProfileExecute(r ApiUpdateVpcRoutingProf
 			newErr.model = v
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
-		if localVarHTTPResponse.StatusCode == 409 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarReturnValue, localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarReturnValue, localVarHTTPResponse, newErr
-		}
 		if localVarHTTPResponse.StatusCode == 412 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
@@ -1722,7 +1675,7 @@ UpdateVpcVirtualization Update VPC Virtualization
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix
 
 Tenant must own the VPC
-Request is rejected if the VPC already has Subnets or Instances. Pending or positively rejected creation returns 409 before any virtualization change.
+Request is rejected if the VPC already has Subnets or Instances.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org
@@ -1815,17 +1768,6 @@ func (a *VPCAPIService) UpdateVpcVirtualizationExecute(r ApiUpdateVpcVirtualizat
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 403 {
-			var v NICoAPIError
-			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
-			if err != nil {
-				newErr.error = err.Error()
-				return localVarReturnValue, localVarHTTPResponse, newErr
-			}
-			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
-			newErr.model = v
-			return localVarReturnValue, localVarHTTPResponse, newErr
-		}
-		if localVarHTTPResponse.StatusCode == 409 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

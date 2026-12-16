@@ -264,7 +264,7 @@ fn narrower_identity_outranks_broader_rules() {
             scenario: "Supermicro GB NVL tray takes the OpenBMC drivers",
             identity: identity("Supermicro", Some("GB NVL")),
             expect: vec![
-                (Power, driver(NvidiaOpenBmcPower)),
+                (Power, driver(NvidiaGbx00Power)),
                 (Lockdown, Unsupported),
                 (BmcControl, Standard),
                 (Console, driver(NvidiaOpenBmcConsole)),
@@ -285,6 +285,16 @@ fn narrower_identity_outranks_broader_rules() {
             expect: vec![
                 (SuperNic, driver(NvidiaVeraRubinSuperNic)),
                 (Bios, driver(NvidiaVeraRubinBios)),
+            ],
+        },
+        Case {
+            scenario: "LP30 uses LPX drivers without DPU assumptions",
+            identity: identity("NVIDIA", Some("LP30")),
+            expect: vec![
+                (Bios, driver(NvidiaLpxBios)),
+                (BootOrder, driver(NvidiaLpxBootOrder)),
+                (Dpu, Unsupported),
+                (SuperNic, Unsupported),
             ],
         },
         Case {

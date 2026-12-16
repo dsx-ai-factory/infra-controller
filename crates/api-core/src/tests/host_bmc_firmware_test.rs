@@ -678,7 +678,7 @@ known_firmware = [
     // And a directory that has no metadata, just to make sure we don't panic
     let mut dir = tmpdir.path().to_path_buf();
     dir.push("bad");
-    fs::create_dir_all(dir.clone())?;
+    fs::create_dir_all(dir)?;
 
     let mut cfg = api_fixtures::get_config();
     cfg.firmware_global.firmware_directory = tmpdir.path().to_path_buf();
@@ -731,8 +731,8 @@ fn test_merge_firmware_configs_write(
 ) -> Result<(), eyre::Report> {
     let mut dir = tmpdir.path().to_path_buf();
     dir.push(name);
-    fs::create_dir_all(dir.clone())?;
-    let mut file = dir.clone();
+    fs::create_dir_all(&dir)?;
+    let mut file = dir;
     file.push("metadata.toml");
     fs::write(file, contents)?;
 
@@ -1596,6 +1596,7 @@ async fn test_script_upgrade_failure(pool: sqlx::PgPool) -> CarbideResult<()> {
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard_script("1234", "/bin/false")],
                 },
             )]),
@@ -1803,6 +1804,7 @@ async fn test_artifact_download_failure_fails_upgrade(pool: sqlx::PgPool) -> Car
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Installed-.*__iDRAC.").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![entry],
                 },
             )]),
@@ -2215,6 +2217,7 @@ async fn test_drive_without_scout_script_errors_instead_of_redfish_upload(
                 FirmwareComponent {
                     current_version_reported_as: Some(Regex::new("^Drive_KCD8DPUG15T3_").unwrap()),
                     preingest_upgrade_when_below: None,
+                    version_format: None,
                     known_firmware: vec![FirmwareEntry::standard("1XET7107")],
                 },
             )]),

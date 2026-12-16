@@ -958,7 +958,7 @@ mod tests {
         );
 
         server.abort();
-        let _ = server.await;
+        server.await.ok();
 
         Ok(())
     }

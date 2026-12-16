@@ -122,9 +122,16 @@ function build_image_auth_args() {
 }
 
 function verify_sha() {
-	sha=$1
+	local sha=$1 shasum
 
-	len=${#sha}
+	if [[ $sha == sha256:* ]]; then
+		sha=${sha#sha256:}
+		if ! [[ $sha =~ ^[0-9A-Fa-f]{64}$ ]]; then
+			echo "Invalid SHA-256 digest" | tee "$log_output"
+			return 1
+		fi
+	fi
+	local len=${#sha}
 	if [ $len -eq 40 ]; then
 		shasum=sha1sum
 	elif [ $len -eq 64 ]; then
@@ -248,7 +255,7 @@ function get_distro_image() {
 		return 1
 	fi
 	file=$(basename $image_url)
-	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print; exit}' shafile)
+	image_sha=$(awk -v f="$file" '{n=$2; sub(/^\*/, "", n)} n==f {print $1; exit}' shafile)
 	if [ -z "$image_sha" ]; then
 		echo "Checksum for $file not found in $shaurl" | tee "$log_output"
 		return 1
@@ -1500,9 +1507,21 @@ function parse_kernel_cmdline_argument() {
 		image_distro_release=*)
 			distro_release=${argument#image_distro_release=}
 			;;
-		"ds=nocloud;s="*|"ds=nocloud-net;s="*)
-			cloud_init_url=${argument#*;s=}
-			cloud_init_url=${cloud_init_url%%;*}
+		"ds=nocloud;"*|"ds=nocloud-net;"*)
+			local nocloud_options="${argument#*;};" nocloud_option seed_url=
+			while [ -n "$nocloud_options" ]; do
+				nocloud_option=${nocloud_options%%;*}
+				nocloud_options=${nocloud_options#*;}
+				case "$nocloud_option" in
+					s=*|seedfrom=*)
+						seed_url=${nocloud_option#*=}
+						;;
+				esac
+			done
+			if [ -z "$seed_url" ]; then
+				return 1
+			fi
+			cloud_init_url=$seed_url
 			;;
 		create_forge_test_user=*)
 			user_pass=${argument#create_forge_test_user=}
@@ -1563,7 +1582,7 @@ function main() {
 	#  image_distro_version=20.04
 	# or a url for a disk image (and a sha256 optionally)
 	#  image_url=<url>
-	#  image_sha=[sha1/sha256/sha384/sha512]
+	#  image_sha accepts a bare SHA-1/256/384/512 hex digest or sha256:<64 hex digits>
 	# use the disk the tenant specified optionally
 	#  image_disk=/dev/nvme0n1
 	#  image_disk=smallest
@@ -1609,8 +1628,7 @@ function main() {
 	fi
 	if [ ! -z "$image_sha" ]; then
 		echo "Verifying image with digest $image_sha" | tee $log_output
-		verify_sha $image_sha
-		if [ $? -ne 0 ]; then
+		if ! verify_sha "$image_sha"; then
 			echo "Image checksum validation failed" | tee $log_output
 			return 1;
 		fi
@@ -1633,8 +1651,20 @@ function main() {
 
 	write_image_to_disk || return $?
 
-	sgdisk -epv $image_disk 2>&1 | tee $log_output
-	partprobe $image_disk 2>&1 | tee $log_output
+	local status
+	sgdisk -epv "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	# sgdisk returns 3 for a non-GPT image when conversion was not requested.
+	if [[ "$status" -ne 0 && "$status" -ne 3 ]]; then
+		echo "Failed to update GPT on $image_disk (sgdisk exited $status)" | tee "$log_output"
+		return 1
+	fi
+	partprobe "$image_disk" 2>&1 | tee "$log_output"
+	status=${PIPESTATUS[0]}
+	if [[ "$status" -ne 0 ]]; then
+		echo "Failed to refresh partition table on $image_disk (partprobe exited $status)" | tee "$log_output"
+		return 1
+	fi
 	for cmd in pvscan vgscan lvscan
 	do
 		$cmd | tee $log_output
@@ -1645,7 +1675,12 @@ function main() {
 		get_root_dev || return 1
 		echo "Root device [$root_dev]" | tee $log_output
 		if [ -b "$root_dev" ]; then
-			mount "$root_dev" /mnt 2>&1 | tee $log_output
+			mount "$root_dev" /mnt 2>&1 | tee "$log_output"
+			status=${PIPESTATUS[0]}
+			if [[ "$status" -ne 0 ]]; then
+				echo "Failed to mount root filesystem $root_dev on /mnt (mount exited $status)" | tee "$log_output"
+				return 1
+			fi
 			if [ "${update_grub_template}" == "yes" ]; then
 				echo "Updating grub template" | tee $log_output
 				modify_grub_template

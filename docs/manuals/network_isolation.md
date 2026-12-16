@@ -146,11 +146,7 @@ The following invariants apply to every fabric.
   DPUs to return to the admin network before deleting the instance record.
   This is not confirmation from every fabric; refer to
   [network cleanup](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
-- **Force deletion does not wait for DPUs by default.** It requests external
-  fabric cleanup, including InfiniBand port unbinding. This does not confirm
-  that a DPU has stopped forwarding tenant traffic. Refer to the
-  [Force Delete playbook](../playbooks/force_delete.md#optional-dpu-acknowledgement-wait)
-  for the optional wait and its limits.
+- **Force deletion waits for retained Service VPC interface cleanup by default.** Unless Service VPC interfaces remain or a force-delete request saved a `--wait-for-instance-dpu` wait, force deletion does not wait for DPU acknowledgement. It requests external fabric cleanup, including InfiniBand port unbinding. Deleting records does not independently confirm that a DPU has stopped forwarding tenant traffic. The [Force Delete playbook](../playbooks/force_delete.md#default-service-vpc-cleanup) describes default Service VPC interface cleanup, the explicit orphan override, and the separate optional Admin-network wait.
 - **External fabric reachability is monitored.** Each external fabric service
   (UFM and NMX-C) is monitored from NICo with request-success and latency
   metrics so that fabric-side outages can be distinguished from NICo-side

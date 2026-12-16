@@ -33,8 +33,6 @@ use crate::db_read::DbReader;
 use crate::dns::zone::DbDnsZone;
 use crate::{DatabaseError, DatabaseResult};
 
-pub mod creation;
-
 #[cfg(test)]
 mod test_explicit_columns;
 
@@ -80,8 +78,8 @@ pub async fn persist(
         "INSERT INTO vpcs (id, name, organization_id, network_security_group_id, version, network_virtualization_type,
                 description,
                 labels, routing_profile_type, routing_profile_overrides, vni, status, power_resource_group,
-                slaac_enabled)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                slaac_enabled, default_nvlink_logical_partition_id)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
                 RETURNING {}",
         Vpc::db_table_columns(),
     );
@@ -100,6 +98,7 @@ pub async fn persist(
         .bind(sqlx::types::Json(&status))
         .bind(value.power_resource_group)
         .bind(value.slaac_enabled)
+        .bind(value.default_nvlink_logical_partition_id)
         .fetch_one(txn)
         .await
         .map_err(|e| DatabaseError::query(&query, e))
@@ -496,11 +495,12 @@ pub async fn update(value: &UpdateVpc, txn: &mut PgConnection) -> DatabaseResult
     let query = format!(
         "UPDATE vpcs
             SET name=$1, version=$2, description=$3, network_security_group_id=$4,
-                labels=$5::json,
-                routing_profile_overrides=COALESCE($6::jsonb, routing_profile_overrides),
-                power_resource_group=CASE WHEN $7 THEN $8 ELSE power_resource_group END,
+                default_nvlink_logical_partition_id=$5,
+                labels=$6::json,
+                routing_profile_overrides=COALESCE($7::jsonb, routing_profile_overrides),
+                power_resource_group=CASE WHEN $8 THEN $9 ELSE power_resource_group END,
                 updated=NOW()
-            WHERE id=$9 AND version=$10 AND deleted is null
+            WHERE id=$10 AND version=$11 AND deleted is null
             RETURNING {}",
         Vpc::db_table_columns(),
     );
@@ -517,6 +517,7 @@ pub async fn update(value: &UpdateVpc, txn: &mut PgConnection) -> DatabaseResult
         .bind(next_version)
         .bind(&value.metadata.description)
         .bind(&value.network_security_group_id)
+        .bind(value.default_nvlink_logical_partition_id)
         .bind(sqlx::types::Json(&value.metadata.labels))
         .bind(
             value

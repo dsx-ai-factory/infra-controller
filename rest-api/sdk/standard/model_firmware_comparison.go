@@ -22,13 +22,13 @@ import (
 // checks if the FirmwareComparison type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &FirmwareComparison{}
 
-// FirmwareComparison A logical RMS component and SKU comparison. Classifications come from RMS; they are not calculated from installed inventory.
+// FirmwareComparison A logical component and SKU comparison. Classifications come from the firmware provider; they are not calculated from installed inventory.
 type FirmwareComparison struct {
 	// Opaque component selector, or null when unavailable.
 	ComponentName NullableString `json:"componentName"`
 	// Proposed manifest version, or null when unavailable. Does not fall back to installed firmware.
 	ProposedVersion NullableString `json:"proposedVersion"`
-	// RMS SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
+	// Firmware SKU selector, not a REST SKU ID. Null when unavailable; absence does not establish a wildcard SKU.
 	Sku NullableString `json:"sku"`
 	// Reported logical classification. `Unspecified` means no classification was supplied; `Unrecognized` means a classification is not recognized by this API or its provider.
 	Status string `json:"status"`
@@ -177,19 +177,32 @@ func (o FirmwareComparison) ToMap() (map[string]interface{}, error) {
 }
 
 func (o *FirmwareComparison) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varFirmwareComparison := _FirmwareComparison{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varFirmwareComparison)
+
+	if err != nil {
+		return err
+	}
+
+	*o = FirmwareComparison(varFirmwareComparison)
+
+	return err
+}
+
+func (o *FirmwareComparison) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"status",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into FirmwareComparison")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -208,17 +221,13 @@ func (o *FirmwareComparison) UnmarshalJSON(data []byte) (err error) {
 	}
 
 	varFirmwareComparison := _FirmwareComparison{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varFirmwareComparison)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varFirmwareComparison)
 	if err != nil {
 		return err
 	}
 
 	*o = FirmwareComparison(varFirmwareComparison)
-
-	return err
+	return nil
 }
 
 type NullableFirmwareComparison struct {

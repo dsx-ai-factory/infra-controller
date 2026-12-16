@@ -14,7 +14,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use clap::{Parser, ValueEnum, ValueHint};
+use clap::{Command, Parser, ValueEnum, ValueHint};
 use rpc::admin_cli::OutputFormat;
 
 use crate::{
@@ -108,12 +108,8 @@ pub(crate) struct CliOptions {
     #[clap(short, long, num_args(0..), default_value = "0")]
     pub(crate) debug: u8,
 
-    /// Extended result output.
-    ///
-    /// This is used by measured boot, where basic output contains just
-    /// what you probably care about, and "extended" output also dumps out all
-    /// the internal UUIDs that are used to associate instances.
-    #[clap(long, global = true)]
+    /// Include additional details in the output.
+    #[clap(long, global = true, hide = true)]
     pub(crate) extended: bool,
 
     #[clap(subcommand)]
@@ -137,10 +133,32 @@ pub(crate) struct CliOptions {
         long,
         value_enum,
         global = true,
-        help = "Sort output by specified field",
+        hide = true,
+        help = "Sort list output by the specified field",
         default_value = "primary-id"
     )]
     pub(crate) sort_by: SortField,
+}
+
+pub(crate) fn show_extended(command: Command) -> Command {
+    show_output_flag(command, "extended")
+}
+
+pub(crate) fn show_sort_by(command: Command) -> Command {
+    show_output_flag(command, "sort_by")
+}
+
+// Defer this on the command that consumes the flag. Descendants inherit
+// visible global arguments from their parent. Standalone command trees have
+// no inherited arguments, so only update the flag when it is present.
+fn show_output_flag(command: Command, id: &str) -> Command {
+    command.mut_args(|arg| {
+        if arg.get_id().as_str() == id {
+            arg.hide(false)
+        } else {
+            arg
+        }
+    })
 }
 
 #[derive(PartialEq, Eq, ValueEnum, Clone, Debug)]
@@ -535,6 +553,100 @@ mod tests {
             "cli_domains.yaml lists commands that are not real top-level \
              commands; rename or remove them: {stale:?}"
         );
+    }
+
+    #[test]
+    fn help_lists_only_supported_output_flags() {
+        let mut sort_by = HashSet::from([
+            "instance show",
+            "machine show",
+            "machine states",
+            "managed-host show",
+            "switch show",
+        ]);
+        let mut extended = HashSet::from([
+            "attestation measured-boot bundle create",
+            "attestation measured-boot bundle delete",
+            "attestation measured-boot bundle find-closest-match report",
+            "attestation measured-boot bundle rename",
+            "attestation measured-boot bundle set-state",
+            "attestation measured-boot bundle show",
+            "attestation measured-boot journal delete",
+            "attestation measured-boot journal list",
+            "attestation measured-boot journal promote",
+            "attestation measured-boot journal show",
+            "attestation measured-boot machine attest",
+            "attestation measured-boot machine show",
+            "attestation measured-boot profile create",
+            "attestation measured-boot profile delete",
+            "attestation measured-boot profile rename",
+            "attestation measured-boot profile show",
+            "attestation measured-boot report create",
+            "attestation measured-boot report delete",
+            "attestation measured-boot report promote",
+            "attestation measured-boot report revoke",
+            "attestation measured-boot report show all",
+            "attestation measured-boot report show id",
+            "attestation measured-boot report show machine",
+            "compute-allocation show",
+            "instance-type show",
+            "machine-validation external-config show",
+            "machine-validation results show",
+            "machine-validation tests show",
+            "network-security-group show",
+            "sku generate",
+            "sku show",
+        ]);
+
+        let mut root = CliOptions::command().disable_help_subcommand(true);
+        root.build();
+        let mut pending = vec![(String::new(), &mut root)];
+        while let Some((path, command)) = pending.pop() {
+            let help = command.render_long_help().to_string();
+            for (flag, expected) in [
+                ("--extended", extended.remove(path.as_str())),
+                ("--sort-by", sort_by.remove(path.as_str())),
+            ] {
+                let listed = help
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(flag));
+                assert_eq!(listed, expected, "{path}: {flag} option");
+                assert_eq!(help.contains(flag), expected, "{path}: {flag} in help text");
+            }
+            pending.extend(
+                command
+                    .get_subcommands_mut()
+                    .filter(|sub| !sub.is_hide_set())
+                    .map(|sub| {
+                        let name = sub.get_name();
+                        let path = if path.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{path} {name}")
+                        };
+                        (path, sub)
+                    }),
+            );
+        }
+        assert!(extended.is_empty(), "missing commands: {extended:?}");
+        assert!(sort_by.is_empty(), "missing commands: {sort_by:?}");
+    }
+
+    #[test]
+    fn hidden_output_flags_keep_their_global_values() {
+        for invocation in [
+            "--sort-by state --extended rack state-history test-rack",
+            "rack --sort-by state --extended state-history test-rack",
+            "rack state-history test-rack --sort-by state --extended",
+        ] {
+            let args = ["nico-admin-cli"]
+                .into_iter()
+                .chain(invocation.split_ascii_whitespace());
+            let options = CliOptions::try_parse_from(args)
+                .unwrap_or_else(|err| panic!("{invocation}: {err}"));
+            assert_eq!(options.sort_by, super::SortField::State, "{invocation}");
+            assert!(options.extended, "{invocation}");
+        }
     }
 
     #[test]

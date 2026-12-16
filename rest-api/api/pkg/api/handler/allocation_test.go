@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,9 +32,43 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/uptrace/bun"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	tmocks "go.temporal.io/sdk/mocks"
 )
+
+// testTenantIPBlockQueryHook observes only a marked handler request and invokes
+// an optional one-shot callback before its first block-lock query.
+type testTenantIPBlockQueryHook struct {
+	lockID          uint64
+	beforeLock      func()
+	attempted       bool
+	dependencyReads []string
+}
+
+// BeforeQuery invokes the callback before lock acquisition and records dependency
+// reads so a refused lock cannot hide an earlier stale count.
+func (h *testTenantIPBlockQueryHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if ctx.Value(h) != true {
+		return ctx
+	}
+	if event.IQuery != nil && event.Operation() == "SELECT" {
+		table := event.IQuery.GetTableName()
+		if table == "subnet" || table == "vpc_prefix" {
+			h.dependencyReads = append(h.dependencyReads, table)
+		}
+	}
+	if !h.attempted && strings.Contains(event.Query, fmt.Sprintf("pg_try_advisory_xact_lock(%d)", h.lockID)) {
+		h.attempted = true
+		if h.beforeLock != nil {
+			h.beforeLock()
+		}
+	}
+	return ctx
+}
+
+// AfterQuery is unused because the interleaving must precede the lock query.
+func (h *testTenantIPBlockQueryHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func testAllocationBuildOperatingSystem(t *testing.T, dbSession *cdb.Session, name string) *cdbm.OperatingSystem {
 	operatingSystem := &cdbm.OperatingSystem{
@@ -2604,6 +2639,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 		deleteInstanceIDs  []uuid.UUID
 		deleteSubnetID     *uuid.UUID
 		deleteVpcPrefixID  *uuid.UUID
+		lockedIPBlockID    *uuid.UUID
 		checkFullGrant     bool
 		verifyChildSpanner bool
 		tenantSiteCount    int
@@ -2695,6 +2731,17 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			expectedErr:    true,
 			expectedStatus: http.StatusForbidden,
 		},
+		// The creation/import lock must exclude deletion before dependency counts.
+		{
+			name:            "error when Tenant IP Block lock is held",
+			reqOrgName:      ipOrg1,
+			user:            ipu,
+			aID:             aIPB.ID,
+			allocation:      aIPB,
+			lockedIPBlockID: &childIPB.ID,
+			expectedErr:     true,
+			expectedStatus:  http.StatusInternalServerError,
+		},
 		{
 			name:           "error when tenant has subnets using IPBlock",
 			reqOrgName:     ipOrg1,
@@ -2778,7 +2825,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			assert.NotEqual(t, tc.name, "")
 			// Setup echo server/context
 			e := echo.New()
-			req := httptest.NewRequest(http.MethodPost, "/", nil)
+			req := httptest.NewRequest(http.MethodDelete, "/", nil)
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
@@ -2798,10 +2845,44 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				tc:        tc.tmc,
 				cfg:       cfg,
 			}
+			var lockHook *testTenantIPBlockQueryHook
+			if tc.lockedIPBlockID != nil {
+				// This row precedes the dependency-refusal row, which removes this Subnet.
+				dependent, readErr := subnetDAO.GetByID(ctx, nil, subnet.ID, nil)
+				require.NoError(t, readErr)
+				require.Equal(t, tc.lockedIPBlockID, dependent.IPv4BlockID)
+				lockingTx, lockErr := cdb.BeginTx(ctx, dbSession, nil)
+				require.NoError(t, lockErr)
+				defer func() { assert.NoError(t, lockingTx.Rollback()) }()
+				lockID := cdbm.TenantIPBlockLockID(tenant1.ID, *tc.lockedIPBlockID)
+				// A shared holder refuses an exclusive writer but would allow an incorrect shared request.
+				require.NoError(t, lockingTx.TryAcquireSharedAdvisoryLock(ctx, lockID, nil))
+				lockHook = &testTenantIPBlockQueryHook{lockID: lockID}
+				dbSession.DB.AddQueryHook(lockHook)
+				ec.SetRequest(ec.Request().WithContext(context.WithValue(ctx, lockHook, true)))
+			}
 			err := dah.Handle(ec)
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusAccepted)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			if tc.lockedIPBlockID != nil {
+				// Neither dependency query may run before the lock. Later rows delete this same grant.
+				require.True(t, lockHook.attempted)
+				assert.Empty(t, lockHook.dependencyReads)
+				assert.Contains(t, rec.Body.String(), "Failed to delete Allocation, unable to acquire Tenant IP Block lock")
+				namespace := ipam.GetIpamNamespaceForIPBlock(ctx, childIPB.RoutingType, ip.ID.String(), site.ID.String())
+				prefix, readErr := ipamStorage.ReadPrefix(ctx, ipam.GetCidrForIPBlock(ctx, childIPB.Prefix, childIPB.PrefixLength), namespace)
+				require.NoError(t, readErr)
+				assert.Equal(t, ipam.GetCidrForIPBlock(ctx, childIPB.Prefix, childIPB.PrefixLength), prefix.Cidr)
+				_, err = cdbm.NewAllocationDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.aID), nil)
+				require.NoError(t, err)
+				_, err = cdbm.NewAllocationConstraintDAO(dbSession).GetByID(ctx, nil, uuid.MustParse(tc.allocation.AllocationConstraints[0].ID), nil)
+				require.NoError(t, err)
+				_, err = ipbDAO.GetByID(ctx, nil, *tc.lockedIPBlockID, nil)
+				require.NoError(t, err)
+				_, err = subnetDAO.GetByID(ctx, nil, subnet.ID, nil)
+				require.NoError(t, err)
+			}
 			if !tc.expectedErr {
 				// verify allocation deleted
 				aDAO := cdbm.NewAllocationDAO(dbSession)
@@ -2927,6 +3008,69 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("sees a Subnet committed before acquiring the allocation lock", func(t *testing.T) {
+		raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		root := testIPBlockBuildIPBlock(t, dbSession, "create-before-delete", site, ip, nil, cdbm.IPBlockRoutingTypeDatacenterOnly, "10.71.0.0", 16, cdbm.IPBlockProtocolVersionV4, false, cdbm.IPBlockStatusReady, ipu)
+		_, err := ipam.CreateIpamEntryForIPBlock(raceCtx, ipamStorage, root.Prefix, root.PrefixLength, root.RoutingType, ip.ID.String(), site.ID.String())
+		require.NoError(t, err)
+		body, err := json.Marshal(model.APIAllocationCreateRequest{
+			Name: "create-before-delete", TenantID: tenant1.ID.String(), SiteID: site.ID.String(),
+			AllocationConstraints: []model.APIAllocationConstraintCreateRequest{{ResourceType: cdbm.AllocationResourceTypeIPBlock, ResourceTypeID: root.ID.String(), ConstraintType: cdbm.AllocationConstraintTypeReserved, ConstraintValue: 24}},
+		})
+		require.NoError(t, err)
+		allocation := testCreateAllocation(t, dbSession, ipamStorage, ipu, ipOrg1, body)
+		blockID := uuid.MustParse(*allocation.AllocationConstraints[0].DerivedResourceID)
+		vpc := testSubnetBuildVpc(t, dbSession, ip, tenant1, site, tnOrg1, "create-before-delete", cutil.GetPtr(cdbm.VpcEthernetVirtualizer), cdbm.VpcStatusReady, cutil.GetPtr(uuid.New()))
+		subnetBody, err := json.Marshal(model.APISubnetCreateRequest{Name: "committed-dependent", VpcID: vpc.ID.String(), IPv4BlockID: cutil.GetPtr(blockID.String()), PrefixLength: 26})
+		require.NoError(t, err)
+		// The registered mock handles this Site; no live Temporal connection is opened.
+		pool := sc.NewClientPool(nil)
+		siteClient := &tmocks.Client{}
+		pool.IDClientMap[site.ID.String()] = siteClient
+		var created *model.APISubnet
+		var createErr error
+		hook := &testTenantIPBlockQueryHook{lockID: cdbm.TenantIPBlockLockID(tenant1.ID, blockID)}
+		hook.beforeLock = func() {
+			// The real create commits while DELETE is paused before its dependency lock.
+			created, createErr = testCreateSubnet(raceCtx, t, dbSession, pool, ipamStorage, tnu, tnOrg1, subnetBody)
+		}
+		dbSession.DB.AddQueryHook(hook)
+		e := echo.New()
+		rec := httptest.NewRecorder()
+		ec := e.NewContext(httptest.NewRequest(http.MethodDelete, "/", nil).WithContext(context.WithValue(raceCtx, hook, true)), rec)
+		ec.SetParamNames("orgName", "id")
+		ec.SetParamValues(ipOrg1, allocation.ID)
+		ec.Set("user", ipu)
+		handler := DeleteAllocationHandler{dbSession: dbSession, cfg: cfg}
+		require.NoError(t, handler.Handle(ec))
+		require.True(t, hook.attempted)
+		require.NoError(t, createErr)
+		require.NotNil(t, created)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "1 Subnets exist for Allocation")
+		siteClient.AssertNumberOfCalls(t, "ExecuteWorkflow", 1)
+
+		// Refusing deletion must preserve both committed ownership and its exact IPAM reservation.
+		_, err = cdbm.NewAllocationDAO(dbSession).GetByID(raceCtx, nil, uuid.MustParse(allocation.ID), nil)
+		require.NoError(t, err)
+		_, err = cdbm.NewAllocationConstraintDAO(dbSession).GetByID(raceCtx, nil, uuid.MustParse(allocation.AllocationConstraints[0].ID), nil)
+		require.NoError(t, err)
+		block, err := ipbDAO.GetByID(raceCtx, nil, blockID, nil)
+		require.NoError(t, err)
+		persisted, err := subnetDAO.GetByID(raceCtx, nil, uuid.MustParse(created.ID), nil)
+		require.NoError(t, err)
+		assert.Equal(t, &blockID, persisted.IPv4BlockID)
+		namespace := ipam.GetIpamNamespaceForIPBlock(raceCtx, block.RoutingType, ip.ID.String(), site.ID.String())
+		child, err := ipamStorage.ReadPrefix(raceCtx, testSubnetCIDREntity(t, persisted), namespace)
+		require.NoError(t, err)
+		assert.Equal(t, testSubnetCIDREntity(t, persisted), child.Cidr)
+		parent, err := ipamStorage.ReadPrefix(raceCtx, ipam.GetCidrForIPBlock(raceCtx, block.Prefix, block.PrefixLength), namespace)
+		require.NoError(t, err)
+		assert.EqualValues(t, 1, parent.Usage().AcquiredPrefixes)
+	})
+
 }
 
 func TestInstanceTypeAllocationForMultipleTenants(t *testing.T) {

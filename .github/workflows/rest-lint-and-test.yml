@@ -12,7 +12,7 @@ defaults:
     working-directory: rest-api
 
 env:
-  GO_VERSION: "1.27.4"
+  GO_VERSION: "1.27.5"
 
 jobs:
   style:
@@ -291,6 +291,7 @@ jobs:
           - flow
           - ipam
           - mcp
+          - sdk-standard
           - nvswitch-manager
           - powershelf-manager
           - proto

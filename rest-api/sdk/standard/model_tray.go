@@ -45,21 +45,21 @@ type Tray struct {
 	// Flow-derived operability phase of the tray
 	OperationStatus string `json:"operationStatus"`
 	// Whether the tray is considered leaking coolant
-	LeakStatus         string             `json:"leakStatus"`
-	LeakHandlingStatus LeakHandlingStatus `json:"leakHandlingStatus"`
+	LeakStatus         string              `json:"leakStatus"`
+	LeakHandlingStatus *LeakHandlingStatus `json:"leakHandlingStatus,omitempty"`
 	// Position of the Tray within the Rack
 	Position NullableTrayPosition `json:"position"`
 	// BMC (Baseboard Management Controller) entries for the tray
 	Bmcs []BMCInfo `json:"bmcs"`
 	// Observed NVOS management ports for NVSwitch trays, including ports without addresses. Empty when no port data is available; null for other tray types.
-	NvosPorts []SwitchNvosPortInfo `json:"nvosPorts"`
+	NvosPorts []SwitchNvosPortInfo `json:"nvosPorts,omitempty"`
 	// ID of the Rack this Tray belongs to
 	RackId string `json:"rackId"`
 	// Domain external ID (rack group ID) containing this Tray's Rack. Null when no rack-group Domain is assigned.
-	NvLinkDomainId NullableString `json:"nvLinkDomainId"`
-	TaskStats      TaskStats      `json:"taskStats"`
+	NvLinkDomainId NullableString `json:"nvLinkDomainId,omitempty"`
+	TaskStats      *TaskStats     `json:"taskStats,omitempty"`
 	// Latest Core aggregate health snapshot synchronized by Flow. Null when Core reports no aggregate health, including before the first successful inventory sync.
-	Health NullableAggregateHealth `json:"health"`
+	Health NullableAggregateHealth `json:"health,omitempty"`
 }
 
 type _Tray Tray
@@ -68,7 +68,7 @@ type _Tray Tray
 // This constructor will assign default values to properties that have it defined,
 // and makes sure properties required by API are set, but the set of arguments
 // will change when the set of required properties is changed
-func NewTray(id string, type_ string, name string, manufacturer string, model string, serialNumber string, description string, firmwareVersion string, powerState string, operationStatus string, leakStatus string, leakHandlingStatus LeakHandlingStatus, position NullableTrayPosition, bmcs []BMCInfo, nvosPorts []SwitchNvosPortInfo, rackId string, nvLinkDomainId NullableString, taskStats TaskStats, health NullableAggregateHealth) *Tray {
+func NewTray(id string, type_ string, name string, manufacturer string, model string, serialNumber string, description string, firmwareVersion string, powerState string, operationStatus string, leakStatus string, position NullableTrayPosition, bmcs []BMCInfo, rackId string) *Tray {
 	this := Tray{}
 	this.Id = id
 	this.Type = type_
@@ -81,14 +81,9 @@ func NewTray(id string, type_ string, name string, manufacturer string, model st
 	this.PowerState = powerState
 	this.OperationStatus = operationStatus
 	this.LeakStatus = leakStatus
-	this.LeakHandlingStatus = leakHandlingStatus
 	this.Position = position
 	this.Bmcs = bmcs
-	this.NvosPorts = nvosPorts
 	this.RackId = rackId
-	this.NvLinkDomainId = nvLinkDomainId
-	this.TaskStats = taskStats
-	this.Health = health
 	return &this
 }
 
@@ -364,28 +359,36 @@ func (o *Tray) SetLeakStatus(v string) {
 	o.LeakStatus = v
 }
 
-// GetLeakHandlingStatus returns the LeakHandlingStatus field value
+// GetLeakHandlingStatus returns the LeakHandlingStatus field value if set, zero value otherwise.
 func (o *Tray) GetLeakHandlingStatus() LeakHandlingStatus {
-	if o == nil {
+	if o == nil || IsNil(o.LeakHandlingStatus) {
 		var ret LeakHandlingStatus
 		return ret
 	}
-
-	return o.LeakHandlingStatus
+	return *o.LeakHandlingStatus
 }
 
-// GetLeakHandlingStatusOk returns a tuple with the LeakHandlingStatus field value
+// GetLeakHandlingStatusOk returns a tuple with the LeakHandlingStatus field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Tray) GetLeakHandlingStatusOk() (*LeakHandlingStatus, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.LeakHandlingStatus) {
 		return nil, false
 	}
-	return &o.LeakHandlingStatus, true
+	return o.LeakHandlingStatus, true
 }
 
-// SetLeakHandlingStatus sets field value
+// HasLeakHandlingStatus returns a boolean if a field has been set.
+func (o *Tray) HasLeakHandlingStatus() bool {
+	if o != nil && !IsNil(o.LeakHandlingStatus) {
+		return true
+	}
+
+	return false
+}
+
+// SetLeakHandlingStatus gets a reference to the given LeakHandlingStatus and assigns it to the LeakHandlingStatus field.
 func (o *Tray) SetLeakHandlingStatus(v LeakHandlingStatus) {
-	o.LeakHandlingStatus = v
+	o.LeakHandlingStatus = &v
 }
 
 // GetPosition returns the Position field value
@@ -439,19 +442,17 @@ func (o *Tray) SetBmcs(v []BMCInfo) {
 	o.Bmcs = v
 }
 
-// GetNvosPorts returns the NvosPorts field value
-// If the value is explicit nil, the zero value for []SwitchNvosPortInfo will be returned
+// GetNvosPorts returns the NvosPorts field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Tray) GetNvosPorts() []SwitchNvosPortInfo {
 	if o == nil {
 		var ret []SwitchNvosPortInfo
 		return ret
 	}
-
 	return o.NvosPorts
 }
 
-// GetNvosPortsOk returns a tuple with the NvosPorts field value
-// and a boolean indicating whether the value is non-null, not whether its JSON key was present.
+// GetNvosPortsOk returns a tuple with the NvosPorts field value if set, nil otherwise
+// and a boolean to check if the value has been set.
 func (o *Tray) GetNvosPortsOk() ([]SwitchNvosPortInfo, bool) {
 	if o == nil || IsNil(o.NvosPorts) {
 		return nil, false
@@ -459,7 +460,16 @@ func (o *Tray) GetNvosPortsOk() ([]SwitchNvosPortInfo, bool) {
 	return o.NvosPorts, true
 }
 
-// SetNvosPorts sets field value
+// HasNvosPorts returns a boolean if a field has been set.
+func (o *Tray) HasNvosPorts() bool {
+	if o != nil && !IsNil(o.NvosPorts) {
+		return true
+	}
+
+	return false
+}
+
+// SetNvosPorts gets a reference to the given []SwitchNvosPortInfo and assigns it to the NvosPorts field.
 func (o *Tray) SetNvosPorts(v []SwitchNvosPortInfo) {
 	o.NvosPorts = v
 }
@@ -488,18 +498,16 @@ func (o *Tray) SetRackId(v string) {
 	o.RackId = v
 }
 
-// GetNvLinkDomainId returns the NvLinkDomainId field value
-// If the value is explicit nil, the zero value for string will be returned
+// GetNvLinkDomainId returns the NvLinkDomainId field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Tray) GetNvLinkDomainId() string {
-	if o == nil || o.NvLinkDomainId.Get() == nil {
+	if o == nil || IsNil(o.NvLinkDomainId.Get()) {
 		var ret string
 		return ret
 	}
-
 	return *o.NvLinkDomainId.Get()
 }
 
-// GetNvLinkDomainIdOk returns a tuple with the NvLinkDomainId field value
+// GetNvLinkDomainIdOk returns a tuple with the NvLinkDomainId field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Tray) GetNvLinkDomainIdOk() (*string, bool) {
@@ -509,47 +517,72 @@ func (o *Tray) GetNvLinkDomainIdOk() (*string, bool) {
 	return o.NvLinkDomainId.Get(), o.NvLinkDomainId.IsSet()
 }
 
-// SetNvLinkDomainId sets field value
+// HasNvLinkDomainId returns a boolean if a field has been set.
+func (o *Tray) HasNvLinkDomainId() bool {
+	if o != nil && o.NvLinkDomainId.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetNvLinkDomainId gets a reference to the given NullableString and assigns it to the NvLinkDomainId field.
 func (o *Tray) SetNvLinkDomainId(v string) {
 	o.NvLinkDomainId.Set(&v)
 }
 
-// GetTaskStats returns the TaskStats field value
+// SetNvLinkDomainIdNil sets the value for NvLinkDomainId to be an explicit nil
+func (o *Tray) SetNvLinkDomainIdNil() {
+	o.NvLinkDomainId.Set(nil)
+}
+
+// UnsetNvLinkDomainId ensures that no value is present for NvLinkDomainId, not even an explicit nil
+func (o *Tray) UnsetNvLinkDomainId() {
+	o.NvLinkDomainId.Unset()
+}
+
+// GetTaskStats returns the TaskStats field value if set, zero value otherwise.
 func (o *Tray) GetTaskStats() TaskStats {
-	if o == nil {
+	if o == nil || IsNil(o.TaskStats) {
 		var ret TaskStats
 		return ret
 	}
-
-	return o.TaskStats
+	return *o.TaskStats
 }
 
-// GetTaskStatsOk returns a tuple with the TaskStats field value
+// GetTaskStatsOk returns a tuple with the TaskStats field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 func (o *Tray) GetTaskStatsOk() (*TaskStats, bool) {
-	if o == nil {
+	if o == nil || IsNil(o.TaskStats) {
 		return nil, false
 	}
-	return &o.TaskStats, true
+	return o.TaskStats, true
 }
 
-// SetTaskStats sets field value
+// HasTaskStats returns a boolean if a field has been set.
+func (o *Tray) HasTaskStats() bool {
+	if o != nil && !IsNil(o.TaskStats) {
+		return true
+	}
+
+	return false
+}
+
+// SetTaskStats gets a reference to the given TaskStats and assigns it to the TaskStats field.
 func (o *Tray) SetTaskStats(v TaskStats) {
-	o.TaskStats = v
+	o.TaskStats = &v
 }
 
-// GetHealth returns the Health field value
-// If the value is explicit nil, the zero value for AggregateHealth will be returned
+// GetHealth returns the Health field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *Tray) GetHealth() AggregateHealth {
-	if o == nil || o.Health.Get() == nil {
+	if o == nil || IsNil(o.Health.Get()) {
 		var ret AggregateHealth
 		return ret
 	}
-
 	return *o.Health.Get()
 }
 
-// GetHealthOk returns a tuple with the Health field value
+// GetHealthOk returns a tuple with the Health field value if set, nil otherwise
 // and a boolean to check if the value has been set.
 // NOTE: If the value is an explicit nil, `nil, true` will be returned
 func (o *Tray) GetHealthOk() (*AggregateHealth, bool) {
@@ -559,9 +592,28 @@ func (o *Tray) GetHealthOk() (*AggregateHealth, bool) {
 	return o.Health.Get(), o.Health.IsSet()
 }
 
-// SetHealth sets field value
+// HasHealth returns a boolean if a field has been set.
+func (o *Tray) HasHealth() bool {
+	if o != nil && o.Health.IsSet() {
+		return true
+	}
+
+	return false
+}
+
+// SetHealth gets a reference to the given NullableAggregateHealth and assigns it to the Health field.
 func (o *Tray) SetHealth(v AggregateHealth) {
 	o.Health.Set(&v)
+}
+
+// SetHealthNil sets the value for Health to be an explicit nil
+func (o *Tray) SetHealthNil() {
+	o.Health.Set(nil)
+}
+
+// UnsetHealth ensures that no value is present for Health, not even an explicit nil
+func (o *Tray) UnsetHealth() {
+	o.Health.Unset()
 }
 
 func (o Tray) MarshalJSON() ([]byte, error) {
@@ -585,21 +637,43 @@ func (o Tray) ToMap() (map[string]interface{}, error) {
 	toSerialize["powerState"] = o.PowerState
 	toSerialize["operationStatus"] = o.OperationStatus
 	toSerialize["leakStatus"] = o.LeakStatus
-	toSerialize["leakHandlingStatus"] = o.LeakHandlingStatus
+	if !IsNil(o.LeakHandlingStatus) {
+		toSerialize["leakHandlingStatus"] = o.LeakHandlingStatus
+	}
 	toSerialize["position"] = o.Position.Get()
 	toSerialize["bmcs"] = o.Bmcs
-	toSerialize["nvosPorts"] = o.NvosPorts
+	if o.NvosPorts != nil {
+		toSerialize["nvosPorts"] = o.NvosPorts
+	}
 	toSerialize["rackId"] = o.RackId
-	toSerialize["nvLinkDomainId"] = o.NvLinkDomainId.Get()
-	toSerialize["taskStats"] = o.TaskStats
-	toSerialize["health"] = o.Health.Get()
+	if o.NvLinkDomainId.IsSet() {
+		toSerialize["nvLinkDomainId"] = o.NvLinkDomainId.Get()
+	}
+	if !IsNil(o.TaskStats) {
+		toSerialize["taskStats"] = o.TaskStats
+	}
+	if o.Health.IsSet() {
+		toSerialize["health"] = o.Health.Get()
+	}
 	return toSerialize, nil
 }
 
 func (o *Tray) UnmarshalJSON(data []byte) (err error) {
-	// This validates that all required properties are included in the JSON object
-	// by unmarshalling the object into a generic map with string keys and checking
-	// that every required field exists as a key in the generic map.
+	varTray := _Tray{}
+
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	err = decoder.Decode(&varTray)
+
+	if err != nil {
+		return err
+	}
+
+	*o = Tray(varTray)
+
+	return err
+}
+
+func (o *Tray) decodeOneOfVariant(data []byte, strict bool) error {
 	requiredProperties := []string{
 		"id",
 		"type",
@@ -612,17 +686,16 @@ func (o *Tray) UnmarshalJSON(data []byte) (err error) {
 		"powerState",
 		"operationStatus",
 		"leakStatus",
-		"leakHandlingStatus",
 		"rackId",
-		"taskStats",
 	}
 
 	allProperties := make(map[string]interface{})
-
-	err = json.Unmarshal(data, &allProperties)
-
+	err := json.Unmarshal(data, &allProperties)
 	if err != nil {
 		return err
+	}
+	if allProperties == nil {
+		return fmt.Errorf("cannot unmarshal null into Tray")
 	}
 
 	for _, requiredProperty := range requiredProperties {
@@ -636,28 +709,15 @@ func (o *Tray) UnmarshalJSON(data []byte) (err error) {
 	if _, exists := allProperties["bmcs"]; !exists {
 		return fmt.Errorf("no value given for required property %v", "bmcs")
 	}
-	if _, exists := allProperties["nvosPorts"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "nvosPorts")
-	}
-	if _, exists := allProperties["nvLinkDomainId"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "nvLinkDomainId")
-	}
-	if _, exists := allProperties["health"]; !exists {
-		return fmt.Errorf("no value given for required property %v", "health")
-	}
 
 	varTray := _Tray{}
-
-	decoder := json.NewDecoder(bytes.NewReader(data))
-	err = decoder.Decode(&varTray)
-
+	err = newOneOfVariantDecoder(data, strict).Decode(&varTray)
 	if err != nil {
 		return err
 	}
 
 	*o = Tray(varTray)
-
-	return err
+	return nil
 }
 
 type NullableTray struct {

@@ -467,9 +467,8 @@ rms:
   ## api-server Service in its default namespace (port 8801), TLS enabled.
   apiUrl: "https://rms-api-server.rack-manager.svc.cluster.local:8801"
   ## Enforce TLS when connecting to RMS. The standard RMS deployment serves
-  ## mTLS (apiServer.tls.enabled + caEnabled) with a certificate minted from
-  ## the ClusterIssuer that signs nico-api's SPIFFE cert (vault-nico-issuer,
-  ## or site-issuer on a site installed without Vault).
+  ## mTLS (apiServer.tls.enabled + caEnabled) with a certificate minted by
+  ## site-issuer, from the site-root CA that also signs nico-api's SPIFFE cert.
   enforceTls: true
   ## Optional mTLS material overrides — paths inside the nico-api container.
   ## Leave empty: the RMS client (nv-rms-client) auto-discovers nico-api's
@@ -647,6 +646,17 @@ powerShelfStateController:
 apiAdmissionControl:
   enabled: true
 
+## Optional base URL for the PXE service (e.g. "http://pxe.example:8080").
+## If empty or omitted, nico_pxe_service_url is left unset in the generated config.
+## When set, this value is passed unchanged and overrides:
+##   - pxe_public_base_url (default http://carbide-pxe.forge:8080) for Scout
+##     firmware downloads.
+##   - The default DHCPv4 HTTP boot base URL derived from the DPU dhcp-server's
+##     provisioning server IP; per-host booturl redirects still take precedence.
+## It is also forwarded to DPU agents so the DPU dhcp-server advertises it in
+## DHCPv4 replies. It does not override DHCPv4 next-server or DHCPv6 boot URLs.
+nicoPxeServiceUrl: ""
+
 ## Config files -- can be overridden with custom content
 configFiles:
   nicoApiConfig: ""  # If empty, uses the default from files/
@@ -684,6 +694,10 @@ siteConfig:
 dpf:
   rbacCreate: false
   operatorNamespace: dpf-operator-system
+  # Additional management-cluster namespaces for DpfHelmChart DPUService objects.
+  # With rbacCreate=true, grants the NICo API ServiceAccount DPUService permissions
+  # in each listed namespace. Create those namespaces before installing or upgrading.
+  extensionServiceNamespaces: []
   # DPUCluster names in operatorNamespace whose service chains NICo may observe.
   # Nonempty entries require operatorNamespace and the DPUServiceCredentialRequest CRD to exist, even with rbacCreate=false.
   # Each entry creates a DPUServiceCredentialRequest and, with rbacCreate=true,

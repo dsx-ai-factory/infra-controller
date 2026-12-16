@@ -276,9 +276,16 @@ assert_parsed_argument \
 	'https://cloud.example/data?token=c=d'
 for argument in \
 	'ds=nocloud;s=https://cloud.example/seed/?token=a=b;h=qa-node;i=qa-instance' \
-	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;'; do
+	'ds=nocloud-net;s=https://cloud.example/seed/?token=a=b;' \
+	'ds=nocloud-net;seedfrom=https://cloud.example/seed/?token=a=b;h=qa-node' \
+	'ds=nocloud;h=qa-node;i=qa-instance;s=https://cloud.example/seed/?token=a=b'; do
 	assert_parsed_argument "$argument" cloud_init_url 'https://cloud.example/seed/?token=a=b'
 done
+cloud_init_url=unchanged-seed
+if parse_kernel_cmdline_argument 'ds=nocloud;h=qa-node;i=qa-instance'; then
+	fail "NoCloud argument without a seed URL was accepted"
+fi
+assert_eq "NoCloud argument without a seed URL leaves cloud_init_url unchanged" "unchanged-seed" "$cloud_init_url"
 
 forge_test_user=
 forge_test_pass=
@@ -692,23 +699,16 @@ run_cloud_init_url_tests() (
 )
 run_cloud_init_url_tests || exit $?
 
-# Exercise main's cloud-init failure branch with all disk operations replaced.
-# Keep the real cloud-init downloader and its curl/tee status handling.
-echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
-run_cloud_init_failure_tests() (
-	local cloud_init_function
-	cloud_init_function=$(declare -f add_cloud_init)
-	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+# Replaces the host, disk, and mount operations that main uses so a test
+# subshell can drive main's control flow. Callers define read() to supply the
+# kernel arguments.
+stub_main_host_operations() {
 	function [() {
 		if [[ "$1" == -b ]]; then return 0; fi
 		if [[ "$1" == '!' && "${2-}" == -b ]]; then return 1; fi
 		builtin [ "$@"
 	}
 	get_serial_port() { :; }
-	read() {
-		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
-			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
-	}
 	readlink() { printf '%s\n' /dev/test; }
 	lsblk() { printf '%s\n' disk; }
 	precheck_image_identifiers() { :; }
@@ -724,6 +724,20 @@ run_cloud_init_failure_tests() (
 	mount() { :; }
 	umount() { printf '%s\n' "$*" >>"$temp_dir/unmounts"; }
 	add_testing_user() { touch "$temp_dir/provisioning-continued"; }
+}
+
+# Exercise main's cloud-init failure branch with all disk operations replaced.
+# Keep the real cloud-init downloader and its curl/tee status handling.
+echo "required cloud-init failures stop provisioning; optional network-config failures are skipped"
+run_cloud_init_failure_tests() (
+	local cloud_init_function
+	cloud_init_function=$(declare -f add_cloud_init)
+	eval "${cloud_init_function//\/mnt/$temp_dir/cloud-root}"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			'ds=nocloud-net;s=https://cloud.example/seed' update_grub_template=no update_grub_cfg=no insecure_tls=yes)
+	}
 	expand_root_fs() { :; }
 	curl() {
 		local request output_path
@@ -811,6 +825,79 @@ if find_devices_by_identifier DEVNAME boot devices >/dev/null 2>&1; then
 	fail "unsupported identifier type was accepted"
 fi
 assert_log_contains "Unsupported block device identifier type: DEVNAME"
+
+echo "partition table failures stop imaging before partition discovery"
+run_partition_table_tests() (
+	local row scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic result
+	local calls="$temp_dir/partition-table-calls"
+	local gpt="write,sgdisk -epv /dev/test"
+	local refresh="$gpt,partprobe /dev/test"
+	local gpt_error="Failed to update GPT on /dev/test"
+	local refresh_error="Failed to refresh partition table on /dev/test"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/disk/by-id/test
+			update_grub_template=no update_grub_cfg=no)
+	}
+	write_image_to_disk() { echo write >>"$calls"; }
+	sgdisk() { echo "sgdisk $*" >>"$calls"; return "$sgdisk_status"; }
+	partprobe() { echo "partprobe $*" >>"$calls"; return "$partprobe_status"; }
+	pvscan() { echo pvscan >>"$calls"; }
+	get_root_dev() { echo lookup >>"$calls"; root_dev=/dev/test1; }
+	mount() { echo "mount $*" >>"$calls"; }
+	systemctl() { echo "systemctl $*" >>"$calls"; }
+	expand_root_fs() { :; }
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	for row in \
+		"gpt-read-error|2|0|1|$gpt|$gpt_error (sgdisk exited 2)" \
+		"gpt-write-error|4|0|1|$gpt|$gpt_error (sgdisk exited 4)" \
+		"refresh-error|0|1|1|$refresh|$refresh_error (partprobe exited 1)" \
+		"mbr-refresh-error|3|1|1|$refresh|$refresh_error (partprobe exited 1)" \
+		"mbr|3|0|0|$refresh,pvscan,lookup,mount /dev/test1 /mnt|"; do
+		IFS='|' builtin read -r scenario sgdisk_status partprobe_status expected_status expected_calls diagnostic <<<"$row"
+		: >"$log_output"
+		: >"$calls"
+		(main) >/dev/null 2>&1
+		result=$?
+		assert_eq "$scenario main status" "$expected_status" "$result"
+		assert_eq "$scenario provisioning steps" "$expected_calls" "$(paste -sd, "$calls")"
+		if [[ -n "$diagnostic" ]]; then
+			assert_log_contains "$diagnostic"
+		fi
+	done
+)
+run_partition_table_tests || exit $?
+
+echo "root filesystem mount failure stops imaging before the image is changed"
+run_root_mount_failure_test() (
+	local result
+	local calls="$temp_dir/root-mount-calls"
+	stub_main_host_operations
+	read() {
+		kernel_arguments=(image_url=https://images.example/image.qcow2 image_disk=/dev/test
+			update_grub_template=yes update_grub_cfg=no)
+	}
+	mount() { echo "mount $*" >>"$calls"; return 32; }
+	modify_grub_template() { echo grub-template >>"$calls"; }
+	add_testing_user() { echo test-user >>"$calls"; }
+	umount() { echo "umount $*" >>"$calls"; }
+	expand_root_fs() { echo expand >>"$calls"; }
+	image_sha=
+	image_auth_token=
+	distro_name=
+	cloud_init_url=
+	: >"$log_output"
+	: >"$calls"
+	(main) >/dev/null 2>&1
+	result=$?
+	assert_eq "root mount failure main status" 1 "$result"
+	assert_eq "root mount failure provisioning steps" "mount /dev/test1 /mnt" "$(paste -sd, "$calls")"
+	assert_log_contains "Failed to mount root filesystem /dev/test1 on /mnt (mount exited 32)"
+)
+run_root_mount_failure_test || exit $?
 
 fstab="$temp_dir/fstab"
 stderr_file="$temp_dir/stderr"
@@ -1318,10 +1405,77 @@ for digest_tool in sha1sum sha256sum sha384sum sha512sum; do
 		fail "verify_sha rejected a matching $digest_tool digest"
 done
 
+echo "verify_sha: sha256-prefixed image digest"
+probe_sha1=$(sha1sum "$probe_file")
+for invalid_digest in "${probe_sha1%% *}" "$(printf '%064d' 0 | tr 0 z)"; do
+	: >"$log_output"
+	if verify_sha "sha256:$invalid_digest" >/dev/null 2>&1; then
+		fail "verify_sha accepted an invalid SHA-256 digest"
+	fi
+	assert_log_contains "Invalid SHA-256 digest"
+done
+
 echo "verify_sha: mismatching checksum"
 if verify_sha "$(printf '%064d' 0)" >/dev/null 2>&1; then
 	fail "mismatching sha verification succeeded unexpectedly"
 fi
+
+echo "main: verify direct and distro image checksums before disk selection"
+(
+	source "$script_under_test"
+	cd "$temp_dir" || exit 1
+	log_output="$temp_dir/main-digest.log"
+	probe_sha=$(sha256sum "$probe_file")
+	matching_digest=${probe_sha%% *}
+	wrong_digest=$(printf '%064d' 0)
+	direct_url=https://images.example/image.qcow2
+	release_url=https://cloud-images.ubuntu.com/releases/noble/release
+	distro_file=ubuntu-24.04-server-cloudimg-amd64.img
+	uname() { echo x86_64; }
+	get_serial_port() { :; }
+	read() { kernel_arguments=("${boot_args[@]}"); }
+	curl_download() {
+		local request=$1
+		shift
+		while [[ $# -gt 1 && $1 != --output ]]; do shift; done
+		[[ $# -ge 2 && $1 == --output ]] || return 1
+		local destination=$2
+		case "$request" in
+			"$release_url/SHA256SUMS")
+				[[ $destination == shafile ]] || return 1
+				printf '%s  %s\n' "$digest" "$distro_file" >"$destination" ;;
+			"$direct_url"|"$release_url/$distro_file")
+				[[ $destination == "${request##*/}" ]] || return 1
+				cp "$probe_file" "$destination" ;;
+			*) return 1 ;;
+		esac
+	}
+	find_bootdisk() {
+		touch "$temp_dir/disk-probed"
+		image_disk="$temp_dir/missing-disk"
+	}
+	for scenario in direct-match direct-mismatch distro-match distro-mismatch; do
+		digest=$matching_digest
+		if [[ $scenario == *-mismatch ]]; then digest=$wrong_digest; fi
+		if [[ $scenario == distro-* ]]; then
+			boot_args=(image_distro_name=ubuntu image_distro_version=24.04)
+		else
+			boot_args=("image_url=$direct_url" "image_sha=sha256:$digest")
+		fi
+		rm -f "$temp_dir/disk-probed"
+		output=$(main 2>&1)
+		assert_eq "$scenario main status" 1 "$?"
+		if [[ $scenario == *-match ]]; then
+			[[ -f "$temp_dir/disk-probed" ]] || fail "matching checksum stopped before disk selection"
+			[[ $output == *"Image disk $temp_dir/missing-disk does not exist"* ]] ||
+				fail "$scenario did not reach the missing test disk"
+		else
+			[[ ! -e "$temp_dir/disk-probed" ]] || fail "$scenario reached disk selection"
+			[[ $output == *"Image checksum validation failed"* ]] ||
+				fail "$scenario did not report a checksum failure"
+		fi
+	done
+) || exit $?
 
 echo "verify_sha: unknown digest length"
 if verify_sha "short" >/dev/null 2>&1; then
@@ -1436,11 +1590,8 @@ for distro_name in ubuntu debian; do
 			assert_log_contains "Checksum for $image_name not found in"
 		else
 			get_distro_image >/dev/null 2>&1 || fail "$distro_name checksum lookup failed"
-			assert_eq "$distro_name $manifest_case checksum line" \
-				"$good_digest $marker$image_name" "$image_sha"
-			# Match main's argument splitting of the manifest line.
-			# shellcheck disable=SC2086
-			verify_sha $image_sha >/dev/null 2>&1 || fail "$distro_name image verification failed"
+			assert_eq "$distro_name $manifest_case digest" "$good_digest" "$image_sha"
+			verify_sha "$image_sha" >/dev/null 2>&1 || fail "$distro_name image verification failed"
 		fi
 	done
 done

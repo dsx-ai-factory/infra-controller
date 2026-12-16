@@ -9,8 +9,8 @@ nico-admin-cli-sku-show - Show SKU information
 ## SYNOPSIS
 
 ```text
-nico-admin-cli sku show [--extended] [--sort-by]
-[-h|--help] [SKU_ID]
+nico-admin-cli sku show [--extended] [-h|--help]
+[SKU_ID]
 ```
 
 ## DESCRIPTION
@@ -21,21 +21,7 @@ Show SKU information
 
 `--extended`
 
-Extended result output.
-
-This is used by measured boot, where basic output contains just what you
-probably care about, and "extended" output also dumps out all the
-internal UUIDs that are used to associate instances.
-
-`--sort-by <SORT_BY> [default: primary-id]`
-
-Sort output by specified field
-
-*Possible values:*
-
-> - primary-id: Sort by the primary ID
->
-> - state: Sort by state
+Include additional details in the output
 
 `-h, --help`
 

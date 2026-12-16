@@ -842,7 +842,7 @@ async fn wait_for_dpu_created_after(
                     "DPU created_after check"
                 );
                 if passes {
-                    let _ = tx_for_watch.send(dpu.spec.dpu_node_name.clone());
+                    tx_for_watch.send(dpu.spec.dpu_node_name.clone()).ok();
                 }
                 std::future::ready(Ok::<(), DpfError>(()))
             })

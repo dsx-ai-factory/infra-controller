@@ -2850,6 +2850,7 @@ async fn test_ingestion_transitions_to_firmware_upgrade_and_submits_rack_profile
         &extra_switch,
         model::switch::SwitchControllerState::Error {
             cause: "unrelated discovery failure".into(),
+            resume_bring_up: false,
         },
     )
     .await;
@@ -4803,6 +4804,7 @@ async fn ingestion_reopens_firmware_workflow(
         &late_switch,
         model::switch::SwitchControllerState::Error {
             cause: "late switch provisioning failed".into(),
+            resume_bring_up: false,
         },
     )
     .await;
@@ -9291,6 +9293,7 @@ async fn test_ready_with_failed_switch_transitions_to_error(
         &switch_id,
         model::switch::SwitchControllerState::Error {
             cause: "synthetic switch failure".to_string(),
+            resume_bring_up: false,
         },
     )
     .await;
@@ -9677,6 +9680,7 @@ async fn test_component_error_recovers_with_assigned_machine(
                 &switch_id,
                 SwitchControllerState::Error {
                     cause: "synthetic failure".to_string(),
+                    resume_bring_up: false,
                 },
             )
             .await;
@@ -9754,6 +9758,7 @@ async fn test_component_error_recovers_with_assigned_machine(
                 &switch_id,
                 SwitchControllerState::Error {
                     cause: "another failure".to_string(),
+                    resume_bring_up: false,
                 },
             )
             .await;
@@ -10313,12 +10318,15 @@ async fn ingestion_restart_saved_targets_workflow(
         .await?
         .unwrap();
     let request = target.machine_maintenance_requested.unwrap();
-    let _ = db::machine::clear_machine_maintenance_requested(
+    match db::machine::clear_machine_maintenance_requested(
         pool.acquire().await?.as_mut(),
         ready.host_snapshot.id,
         &request,
     )
-    .await?;
+    .await?
+    {
+        db::ConditionalWrite::Applied(()) | db::ConditionalWrite::NotApplied(_) => {}
+    }
     env.api
         .reboot_completed(tonic::Request::new(
             rpc::forge::MachineRebootCompletedRequest {

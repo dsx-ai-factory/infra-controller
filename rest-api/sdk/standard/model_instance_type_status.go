@@ -45,15 +45,8 @@ func (v *InstanceTypeStatus) UnmarshalJSON(src []byte) error {
 	if err != nil {
 		return err
 	}
-	enumTypeValue := InstanceTypeStatus(value)
-	for _, existing := range AllowedInstanceTypeStatusEnumValues {
-		if existing == enumTypeValue {
-			*v = enumTypeValue
-			return nil
-		}
-	}
-
-	return fmt.Errorf("%+v is not a valid InstanceTypeStatus", value)
+	*v = InstanceTypeStatus(value)
+	return nil
 }
 
 // NewInstanceTypeStatusFromValue returns a pointer to a valid InstanceTypeStatus

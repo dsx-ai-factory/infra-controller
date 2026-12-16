@@ -126,7 +126,8 @@ func (mnlp ManageNVLinkLogicalPartition) UpdateNVLinkLogicalPartitionsInDB(ctx c
 		if controllerNvllp.Config != nil && controllerNvllp.Config.Metadata != nil {
 			// REST owns the name, the same as for InfiniBand Partitions. Adopting the Site name here
 			// would replace the name chosen during recovery and could collide with another
-			// Partition of the Tenant.
+			// Partition of the Tenant. REST also owns labels: older Cores do not store them and
+			// report none, so adopting them would clear labels set through the API.
 			if nvllp.Description == nil || (nvllp.Description != nil && controllerNvllp.Config.Metadata.Description != *nvllp.Description) {
 				description = cutil.GetPtr(controllerNvllp.Config.Metadata.Description)
 			}
@@ -247,7 +248,7 @@ func (mnlp ManageNVLinkLogicalPartition) UpdateNVLinkLogicalPartitionsInDB(ctx c
 // from Site inventory, or undeletes a matching soft-deleted row. Returns nil when
 // skipped or on failure.
 //
-//nolint:cyclop,dupl,exhaustruct,funlen,gocognit,gocyclo,maintidx,nestif,nilnil,varnamelen // Recovery is one transactional flow, matching InfiniBand Partition recovery.
+//nolint:cyclop,dupl,exhaustruct,funlen,gocognit,gocyclo,maintidx,nestif,nilnil,varnamelen // Recovery is one transactional flow, matching InfiniBand Partition recovery except that undelete keeps the REST labels.
 func (mnlp ManageNVLinkLogicalPartition) createOrUpdateNVLinkLogicalPartitionFromSite(
 	ctx context.Context,
 	site *cdbm.Site,
@@ -432,6 +433,7 @@ func (mnlp ManageNVLinkLogicalPartition) createOrUpdateNVLinkLogicalPartitionFro
 				return nil, fmt.Errorf("unable to create NVLink Logical Partition found on Site: failed to clear soft-delete timestamp, DB error: %w", clearErr)
 			}
 
+			// Labels keep their REST values, which older Cores do not report.
 			restored, updateErr := nvllpDAO.Update(ctx, tx, cdbm.NVLinkLogicalPartitionUpdateInput{
 				NVLinkLogicalPartitionID: restored.ID,
 				Name:                     &reportedNvllp.Name,
@@ -462,6 +464,7 @@ func (mnlp ManageNVLinkLogicalPartition) createOrUpdateNVLinkLogicalPartitionFro
 		created, createErr := nvllpDAO.Create(ctx, tx, cdbm.NVLinkLogicalPartitionCreateInput{
 			NVLinkLogicalPartitionID: &controllerNvllpID,
 			Name:                     reportedNvllp.Name,
+			Labels:                   reportedNvllp.Labels,
 			Description:              reportedNvllp.Description,
 			TenantOrg:                reportedNvllp.Org,
 			SiteID:                   site.ID,

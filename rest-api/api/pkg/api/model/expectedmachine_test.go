@@ -480,6 +480,10 @@ func TestAPIExpectedMachineInterface_Validate(t *testing.T) {
 		{name: "empty segment", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), NetworkSegmentType: cutil.GetPtr(cdbm.ExpectedInterfaceNetworkSegmentType(""))}, wantErr: "networkSegmentType"},
 		{name: "unknown allocation", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocation("invalid"))}, wantErr: "ipAllocation"},
 		{name: "Fixed requires address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed)}, wantErr: "fixedIp"},
+		// Preserved learns its address through DHCP; an address supplied here
+		// would instead require Fixed allocation.
+		{name: "Preserved accepts omitted fixedIp", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)}},
+		{name: "Preserved forbids address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved), FixedIP: cutil.GetPtr("192.0.2.9")}, wantErr: "fixedIp"},
 		{name: "Dynamic forbids address", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationDynamic), FixedIP: cutil.GetPtr("192.0.2.9")}, wantErr: "fixedIp"},
 		{name: "DPU forbids primary", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), Primary: cutil.GetPtr(false)}, wantErr: "primary"},
 		{name: "HostBmc forbids primary true", value: APIExpectedMachineInterface{MacAddress: cutil.GetPtr("02:00:00:00:00:09"), Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleHostBmc), Primary: cutil.GetPtr(true)}, wantErr: "primary"},
@@ -2052,11 +2056,23 @@ func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 		wantPaths            []string
 		wantReplaceLoopbacks bool
 		wantDpuMode          *corev1.DpuMode
+		wantHostNics         []*corev1.ExpectedHostNic
 	}{
 		{name: "omitted fields preserve Core state", body: `{}`},
 		{name: "null fields preserve Core state", body: `{"defaultBmcUsername":null,"defaultBmcPassword":null,"labels":null,"slotId":null,"bmcIpAddress":null,"retainBmcCredentials":null,"interfaces":null}`},
 		{name: "explicit zero and empty values remain selected", body: `{"slotId":0,"labels":{},"fallbackDPUSerialNumbers":[],"isDpfEnabled":false,"retainBmcCredentials":false,"hostLifecycleProfile":{"disableLockdown":false},"bmcIpAddress":""}`, wantPaths: []string{"bmc_ip_address", "metadata.labels", "fallback_dpu_serial_numbers", "is_dpf_enabled", "bmc_retain_credentials", "host_lifecycle_profile.disable_lockdown"}},
 		{name: "BMC address selects automatic allocation", body: `{"bmcIpAddress":"192.0.2.31"}`, wantPaths: []string{"bmc_ip_address", "bmc_ip_allocation"}},
+		{
+			// Both forms must reach Core with the scalar override selected.
+			name:      "BMC address overrides a supplied nested policy",
+			body:      `{"bmcIpAddress":"192.0.2.31","interfaces":[{"macAddress":"02:00:00:00:00:10","role":"HostBmc","ipAllocation":"Preserved"}]}`,
+			wantPaths: []string{"bmc_ip_address", "bmc_ip_allocation", "host_nics"},
+			wantHostNics: []*corev1.ExpectedHostNic{{
+				MacAddress:   cutil.GetPtr("02:00:00:00:00:10"),
+				Role:         corev1.ExpectedInterfaceRole_EXPECTED_INTERFACE_ROLE_HOST_BMC.Enum(),
+				IpAllocation: corev1.ExpectedInterfaceIpAllocation_EXPECTED_INTERFACE_IP_ALLOCATION_PRESERVED.Enum(),
+			}},
+		},
 		{name: "slot ID alone selects derived labels", body: `{"slotId":0}`, wantPaths: []string{"metadata.labels"}},
 		{name: "BMC username leaves the password unselected", body: `{"defaultBmcUsername":"admin","defaultBmcPassword":null}`, wantPaths: []string{"bmc_username"}},
 		{name: "BMC password leaves the username unselected", body: `{"defaultBmcPassword":"secret"}`, wantPaths: []string{"bmc_password"}},
@@ -2100,6 +2116,12 @@ func TestAPIExpectedMachineUpdateRequest_ToProto(t *testing.T) {
 			require.NotNil(t, decoded.UpdateMask)
 			assert.Equal(t, test.wantPaths, decoded.GetUpdateMask().GetPaths())
 			assert.Equal(t, test.wantReplaceLoopbacks, decoded.GetExpectedMachine().GetReplaceDpuLoopbacks())
+			if test.wantHostNics != nil {
+				require.Len(t, decoded.GetExpectedMachine().GetHostNics(), len(test.wantHostNics))
+				for index, expected := range test.wantHostNics {
+					assert.True(t, proto.Equal(expected, decoded.GetExpectedMachine().GetHostNics()[index]))
+				}
+			}
 			if test.wantDpuMode != nil {
 				require.NotNil(t, decoded.GetExpectedMachine().DpuMode)
 				assert.Equal(t, *test.wantDpuMode, decoded.GetExpectedMachine().GetDpuMode())

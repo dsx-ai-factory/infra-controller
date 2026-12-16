@@ -211,6 +211,13 @@ pub trait Bios<B: Bmc>: Send + Sync {
     async fn infinite_boot_enabled(&self, cx: &OpCx<'_, B>) -> Result<Option<bool>, PlatformError> {
         self.standard().infinite_boot_enabled(cx).await
     }
+
+    /// Stages infinite boot alone for the next reset, so the BIOS retries
+    /// booting indefinitely. [`PlatformError::Unsupported`] on a platform
+    /// without the setting.
+    async fn enable_infinite_boot(&self, cx: &OpCx<'_, B>) -> Result<DriverOutcome, PlatformError> {
+        self.standard().enable_infinite_boot(cx).await
+    }
 }
 
 #[cfg(test)]

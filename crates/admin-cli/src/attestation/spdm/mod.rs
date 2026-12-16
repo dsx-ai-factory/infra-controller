@@ -20,6 +20,7 @@ mod job;
 mod machines;
 mod profile;
 mod trigger;
+mod waiver;
 
 use clap::Parser;
 use prettytable::Table;
@@ -71,11 +72,7 @@ pub(crate) enum Cmd {
     #[dispatch]
     #[clap(
         subcommand,
-        about = "Inspect predicted fleet statuses or assess one machine using current attesters",
-        defer = |command| {
-            // Machine predictions always use machine-ID order.
-            command.mut_arg("sort_by", |arg| arg.hide(true))
-        }
+        about = "Inspect predicted fleet statuses or assess one machine using current attesters"
     )]
     Machines(machines::Cmd),
     #[dispatch]
@@ -86,4 +83,10 @@ pub(crate) enum Cmd {
     Profile(profile::Cmd),
     #[clap(about = "Trigger attestation for a given machine with id")]
     Trigger(trigger::args::Args),
+    #[dispatch]
+    #[clap(
+        subcommand,
+        about = "Manage the standing waiver of a machine's attestation failures"
+    )]
+    Waiver(waiver::Cmd),
 }

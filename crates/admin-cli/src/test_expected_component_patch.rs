@@ -79,6 +79,71 @@ async fn confirmed_erases_call_their_delete_rpc_once() {
     .await;
 }
 
+/// Verifies that each new flag reaches Core on the intended RPC, including
+/// signatures that must default to refusing deletion of live inventory.
+#[tokio::test]
+async fn expected_machine_actual_inventory_override_reaches_core() {
+    const FLAG: &str = "--allow-delete-with-actual-inventory";
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(
+        file.as_file_mut(),
+        &serde_json::json!({
+            "expected_machines": [],
+            "allow_delete_with_actual_inventory": true,
+        }),
+    )
+    .unwrap();
+    let filename = file.path().to_str().unwrap();
+    for (command, args, method, expected) in [
+        // An explicit single-delete flag must reach the request.
+        ("delete", vec![MAC, FLAG], "DeleteExpectedMachine", true),
+        // A field in the JSON cannot override the guard without the CLI flag.
+        (
+            "replace-all",
+            vec!["--filename", filename],
+            "ReplaceAllExpectedMachines",
+            false,
+        ),
+        // The flag comes from Clap rather than the JSON file.
+        (
+            "replace-all",
+            vec!["--filename", filename, FLAG],
+            "ReplaceAllExpectedMachines",
+            true,
+        ),
+        // Erase with the override is an empty replacement.
+        (
+            "erase",
+            vec!["--confirm", FLAG],
+            "ReplaceAllExpectedMachines",
+            true,
+        ),
+    ] {
+        let mut cli = vec!["expected-machine", command];
+        cli.extend(args);
+        let (result, requests) = dispatch(&cli, Code::Ok).await;
+        result.unwrap();
+        assert_methods(&requests, &[method]);
+        let request = &requests[0];
+        let actual = match command {
+            "delete" => {
+                request
+                    .decode::<forge::ExpectedMachineRequest>()
+                    .allow_delete_with_actual_inventory
+            }
+            "replace-all" | "erase" => {
+                let replacement = request.decode::<forge::ExpectedMachineList>();
+                if command == "erase" {
+                    assert!(replacement.expected_machines.is_empty());
+                }
+                replacement.allow_delete_with_actual_inventory
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(actual, expected, "{cli:?}");
+    }
+}
+
 #[tokio::test]
 async fn machine_flags_select_only_supplied_fields() {
     struct Case {
@@ -649,6 +714,7 @@ async fn unsupported_machine_patches_use_the_original_read_merge_update() {
                 "UpdateExpectedMachine",
             ],
             selector: forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: MAC.to_string(),
                 id: None,
             },
@@ -683,6 +749,7 @@ async fn unsupported_machine_patches_use_the_original_read_merge_update() {
                 "UpdateExpectedMachine",
             ],
             selector: forge::ExpectedMachineRequest {
+                allow_delete_with_actual_inventory: false,
                 bmc_mac_address: MAC.to_string(),
                 id: None,
             },
@@ -1026,6 +1093,7 @@ async fn machine_and_switch_selectors_reach_their_delete_or_show_rpc() {
                 assert_eq!(
                     request.decode::<forge::ExpectedMachineRequest>(),
                     forge::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: MAC.to_string(),
                         id: None,
                     },
@@ -1040,6 +1108,7 @@ async fn machine_and_switch_selectors_reach_their_delete_or_show_rpc() {
                 assert_eq!(
                     request.decode::<forge::ExpectedMachineRequest>(),
                     forge::ExpectedMachineRequest {
+                        allow_delete_with_actual_inventory: false,
                         bmc_mac_address: String::new(),
                         id: Some(rpc_id()),
                     },
@@ -1365,6 +1434,7 @@ async fn mock_request(
                 }
             } else {
                 forge::ExpectedMachineRequest {
+                    allow_delete_with_actual_inventory: false,
                     bmc_mac_address: MAC.to_string(),
                     id: None,
                 }
@@ -1464,6 +1534,7 @@ async fn mock_request(
         "DeleteAllExpectedMachines" | "DeleteAllExpectedSwitches" | "DeleteAllExpectedRacks" => {
             grpc_reply(Vec::new(), Code::Ok)
         }
+        "ReplaceAllExpectedMachines" => grpc_reply(Vec::new(), Code::Ok),
         "UpdateExpectedMachine" | "UpdateExpectedPowerShelf" | "UpdateExpectedSwitch" => {
             grpc_reply(Vec::new(), legacy_code)
         }

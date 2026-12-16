@@ -56,6 +56,7 @@ async fn handle_wait_for_os_machine_interface(
         return Ok(StateHandlerOutcome::transition(
             SwitchControllerState::Error {
                 cause: "No BMC MAC address on switch".to_string(),
+                resume_bring_up: false,
             },
         ));
     };
@@ -81,6 +82,7 @@ async fn handle_wait_for_os_machine_interface(
             return Ok(StateHandlerOutcome::transition(
                 SwitchControllerState::Error {
                     cause: format!("No expected switch found for BMC MAC {}", bmc_mac_address),
+                    resume_bring_up: false,
                 },
             ));
         }
@@ -100,6 +102,7 @@ async fn handle_wait_for_os_machine_interface(
                     "No NVOS MAC addresses on expected switch for serial {}, BMC MAC {}",
                     bmc_mac_address, expected_switch.bmc_mac_address
                 ),
+                resume_bring_up: false,
             },
         ));
     }
@@ -120,6 +123,7 @@ async fn handle_wait_for_os_machine_interface(
                     "No primary NVOS port on expected switch for BMC MAC {}",
                     expected_switch.bmc_mac_address
                 ),
+                resume_bring_up: false,
             },
         ));
     };
@@ -149,6 +153,7 @@ async fn handle_wait_for_os_machine_interface(
                             "NVOS MAC {} already associated with switch {}",
                             mac_address, existing_switch_id
                         ),
+                        resume_bring_up: false,
                     },
                 ));
             }

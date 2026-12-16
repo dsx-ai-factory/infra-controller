@@ -22,6 +22,7 @@ use std::process::{Command, Output, Stdio};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub use carbide_libmlx_model::device::identity::normalize_pci_address;
 use carbide_libmlx_model::device::info::MlxDeviceInfo;
 use mac_address::MacAddress;
 use quick_xml::de::from_str;
@@ -528,7 +529,7 @@ async fn read_pci_metadata<T: Send + 'static>(
                 Ok(read())
             };
             // A timed-out caller has dropped the receiver; finishing still releases the permit.
-            let _ = send.send(result);
+            send.send(result).ok();
         })?;
     tokio::time::timeout_at(deadline, receive)
         .await
@@ -787,36 +788,6 @@ fn resolve_mst_pci_address(alias: &str, status: &str) -> Result<String, DeviceDi
     address.ok_or_else(|| {
         DeviceDiscoveryError::InvalidMstReport(format!("no PCI mapping for {alias}"))
     })
-}
-
-/// `normalize_pci_address` validates a PCI function without querying hardware.
-///
-/// Accepts ASCII `dddd:bb:ss.f` or `bb:ss.f` with hexadecimal domain, bus, and
-/// slot, slot `00` through `1f`, and function `0` through `7`. Returns the
-/// lowercase address, adding domain `0000` only when it was omitted. Malformed
-/// addresses and MST paths return `None`. Consumers use this same check before
-/// matching or grouping devices.
-pub fn normalize_pci_address(device: &str) -> Option<String> {
-    let device = match device.len() {
-        7 => format!("0000:{device}"),
-        12 => device.to_string(),
-        _ => return None,
-    };
-    let bytes = device.as_bytes();
-    if bytes[4] != b':'
-        || bytes[7] != b':'
-        || bytes[10] != b'.'
-        || !bytes[..4]
-            .iter()
-            .chain(&bytes[5..7])
-            .chain(&bytes[8..10])
-            .all(u8::is_ascii_hexdigit)
-        || !matches!(bytes[8], b'0' | b'1')
-        || !matches!(bytes[11], b'0'..=b'7')
-    {
-        return None;
-    }
-    Some(device.to_ascii_lowercase())
 }
 
 /// Keep the all-device query bounded without changing legacy synchronous readers.
@@ -1755,7 +1726,7 @@ mod tests {
         let deadline = || tokio::time::Instant::now() + QUERY_TIMEOUT;
         let first = tokio::spawn(read_pci_metadata(deadline(), &WORKERS, move || {
             started.send(()).unwrap();
-            let _ = blocked.recv();
+            blocked.recv().ok();
         }));
         tokio::time::timeout(Duration::from_secs(5), reading)
             .await
@@ -1795,7 +1766,7 @@ mod tests {
             tokio::time::Instant::now() + QUERY_TIMEOUT,
             &WORKERS,
             move || {
-                let _ = started.send(());
+                started.send(()).ok();
             },
         );
         tokio::pin!(read);

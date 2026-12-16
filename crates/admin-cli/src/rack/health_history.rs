@@ -40,7 +40,11 @@ impl Run for Args {
     async fn run(self, ctx: &mut RuntimeContext) -> CarbideCliResult<()> {
         let history = ctx
             .api_client
-            .get_rack_health_history(self.rack_id.clone())
+            .get_rack_health_history(
+                &self.rack_id,
+                ctx.config.page_size,
+                ctx.config.page_read_timeout(),
+            )
             .await?;
         display_health_history(&self.rack_id, history, ctx.config.format)
     }

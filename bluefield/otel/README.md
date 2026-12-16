@@ -11,8 +11,15 @@ They must be regenerated whenever:
 - `otelcol_builder_config_yaml.txt` changes (new component, version bump)
 - Any custom processor/receiver version (`version.go`) changes
 - `otelcol_version.txt` is bumped
+- Security or instrumentation version requests in `update-ocb-modules.sh` change
+
+When changing `otelcol_version.txt`, also update the `OTELCOL_VERSION` build
+argument default in `bluefield/containers/otelcol-contrib/Dockerfile` to the
+same version before regenerating.
 
 ## Prerequisites
+
+Use a Go toolchain that satisfies the `go` directive in `ocb-generated/go.mod`.
 
 Install the OpenTelemetry Collector Builder (`ocb`) at the version in
 `otelcol_version.txt` (currently `0.155.0`):
@@ -38,7 +45,12 @@ bash bluefield/otel/update-ocb-modules.sh
 
 The script substitutes version placeholders into the config template,
 runs `ocb --skip-compilation` (which executes `go mod tidy` with network
-access), and copies the resulting `go.mod` and `go.sum` into
+access), selects the security and instrumentation versions listed in the
+script, and runs `go mod tidy` again. These exact version requests can raise
+or lower selected dependencies. If they change a Collector core or
+collector-contrib component version, the script stops before copying the
+manifests; reconcile the version requests with the OCB release and rerun it.
+Otherwise, it copies the resulting `go.mod` and `go.sum` into
 `bluefield/otel/ocb-generated/`.
 
 Verify the output before committing:
@@ -51,4 +63,3 @@ head -3 bluefield/otel/ocb-generated/go.mod
 Then commit `ocb-generated/go.mod` and `ocb-generated/go.sum`. The
 Docker build and cargo-make `build-otelcol` task will use the updated
 module graph automatically on the next run.
-
