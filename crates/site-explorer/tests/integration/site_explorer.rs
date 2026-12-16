@@ -40,14 +40,18 @@ use db::{ConditionalWrite, ObjectFilter, TransactionVending as _};
 use itertools::Itertools;
 use mac_address::MacAddress;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem, NewBmcSuppression};
-use model::expected_machine::{ExpectedMachine, ExpectedMachineData};
+use model::expected_machine::{
+    ExpectedInterface, ExpectedMachine, ExpectedMachineData, HostDpuPolicy,
+};
 use model::hardware_info::{DmiData, HardwareInfo};
 use model::machine::machine_id::from_hardware_info_with_type;
 use model::machine::machine_search_config::MachineSearchConfig;
 use model::machine::{
     AnyMachine, CURRENT_STATE_MODEL_VERSION, LoadSnapshotOptions, ManagedHostState,
 };
-use model::machine_boot_interface::BootInterfaceSelectionSource;
+use model::machine_boot_interface::{
+    BootInterfaceSelectionSource, MachineBootInterface, MachineBootInterfaceTarget,
+};
 use model::metadata::Metadata;
 use model::site_explorer::{
     BlueFieldOperatingMode, Chassis, ChassisAssembly, ComponentIntegrityEntry, ComputerSystem,
@@ -65,6 +69,233 @@ use tonic::Request;
 use crate::env::{self, Env};
 
 const LAST_RUN_MISSING_CREDENTIAL_KEY: &str = "machines/bmc/site/root";
+
+#[sqlx_test]
+async fn background_explorer_persists_fast_probe_while_slow_probe_runs(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let config = SiteExplorerConfig {
+        run_interval: Duration::from_millis(100),
+        concurrent_explorations: 2,
+        ..SiteExplorerConfig::default()
+    };
+    let explorer = env.test_site_explorer(config);
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        ..Default::default()
+    };
+
+    let mut slow = env.new_machine("02:00:00:00:10:01", "Vendor");
+    slow.discover_dhcp(env.api()).await?;
+    let slow_address = slow.ip.parse()?;
+    explorer.insert_endpoints(vec![(slow_address, report.clone())]);
+    let blocker = explorer.endpoint_explorer().block_next_exploration();
+    let mut tasks = JoinSet::new();
+    let cancel = CancellationToken::new();
+    let endpoint_explorer = explorer.endpoint_explorer().clone();
+    explorer.start(&mut tasks, cancel.clone())?;
+    blocker.wait_until_started().await;
+
+    let mut fast = env.new_machine("02:00:00:00:10:02", "Vendor");
+    fast.discover_dhcp(env.api()).await?;
+    let fast_address = fast.ip.parse()?;
+    endpoint_explorer.insert_endpoints(vec![(fast_address, report)]);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if !db::explored_endpoints::find_all_by_ip(fast_address, &env.pool)
+                .await?
+                .is_empty()
+            {
+                return Ok::<_, db::DatabaseError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert!(
+        db::explored_endpoints::find_all_by_ip(slow_address, &env.pool)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        endpoint_explorer
+            .explore_endpoint_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.ip_address == slow_address)
+            .count(),
+        1,
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), tasks.join_next())
+        .await?
+        .expect("Site Explorer task did not start")?;
+    Ok(())
+}
+
+#[sqlx_test]
+async fn background_explorer_plans_with_committed_boot_interface_on_iteration_errors(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let env = Env::new(pool).await;
+    let mut bmc = env.new_machine("02:00:00:00:10:01", "Vendor");
+    bmc.discover_dhcp(env.api()).await?;
+    let address = bmc.ip.parse()?;
+    let boot_mac = "02:00:00:00:20:01".parse()?;
+    let host = ManagedHostConfig {
+        dpus: vec![],
+        non_dpu_macs: vec![boot_mac],
+        ..ManagedHostConfig::default()
+    };
+    let machine_id = from_hardware_info_with_type(
+        &HardwareInfo {
+            dmi_data: Some(DmiData {
+                product_serial: host.serial.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        MachineType::Host,
+    )?;
+
+    let mut txn = env.pool.txn_begin().await?;
+    db::machine::create(
+        &mut txn,
+        None,
+        &machine_id,
+        ManagedHostState::Ready,
+        None,
+        CURRENT_STATE_MODEL_VERSION,
+    )
+    .await?;
+    let interfaces = db::machine_interface::find_by_mac_address(txn.as_mut(), bmc.mac).await?;
+    db::machine_interface::associate_bmc_interface(
+        &interfaces[0].id,
+        model::machine_interface_address::MachineInterfaceAssociation::Machine(machine_id),
+        &mut txn,
+    )
+    .await?;
+    db::expected_machine::create(
+        &mut txn,
+        ExpectedMachine {
+            id: None,
+            bmc_mac_address: bmc.mac,
+            data: ExpectedMachineData {
+                serial_number: host.serial.clone(),
+                dpu_policy: HostDpuPolicy::Ignore,
+                interfaces: vec![ExpectedInterface {
+                    mac_address: Some(boot_mac),
+                    primary: Some(true),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await?;
+    let report = EndpointExplorationReport {
+        // Give the audit a health report to write for the existing host.
+        last_exploration_error: Some(EndpointExplorationError::AvoidLockout),
+        ..host.into()
+    };
+    db::explored_endpoints::insert(address, &report, false, &mut txn).await?;
+    db::explored_endpoints::set_preingestion_complete(address, &mut txn).await?;
+    txn.commit().await?;
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION fail_iteration_write() RETURNS trigger
+         LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'injected % write failure', TG_ARGV[0]; END;
+         $$;",
+    )
+    .execute(&env.pool)
+    .await?;
+    let mut previous_run = None;
+    for (create_trigger, drop_trigger, column, expected_boot_interface) in [
+        (
+            "CREATE TRIGGER fail_iteration_write BEFORE UPDATE OF boot_interface_id
+             ON explored_endpoints FOR EACH STATEMENT
+             EXECUTE FUNCTION fail_iteration_write('boot_interface_id')",
+            "DROP TRIGGER fail_iteration_write ON explored_endpoints",
+            "boot_interface_id",
+            None,
+        ),
+        (
+            "CREATE TRIGGER fail_iteration_write BEFORE UPDATE OF health_reports
+             ON machines FOR EACH STATEMENT
+             EXECUTE FUNCTION fail_iteration_write('health_reports')",
+            "DROP TRIGGER fail_iteration_write ON machines",
+            "health_reports",
+            Some(MachineBootInterfaceTarget::Pair(MachineBootInterface {
+                mac_address: boot_mac,
+                interface_id: "NIC.Embedded.1-1-1".to_string(),
+            })),
+        ),
+    ] {
+        // Fail either boot interface persistence or the subsequent audit write.
+        let message = format!("injected {column} write failure");
+        sqlx::raw_sql(create_trigger).execute(&env.pool).await?;
+
+        let explorer = env.test_site_explorer(SiteExplorerConfig {
+            // Keep the first iteration's schedule in place throughout the test.
+            run_interval: Duration::from_secs(60),
+            create_machines: Arc::new(false.into()),
+            ..Default::default()
+        });
+        explorer.insert_endpoints(vec![(address, report.clone())]);
+        let endpoint_explorer = explorer.endpoint_explorer().clone();
+        let blocker = endpoint_explorer.block_next_exploration();
+        let mut tasks = JoinSet::new();
+        let cancel = CancellationToken::new();
+        explorer.start(&mut tasks, cancel.clone())?;
+
+        let run = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(run) = db::site_explorer_run_status::fetch(&env.pool).await?
+                    && previous_run.is_none_or(|previous| run.started_at > previous)
+                {
+                    return Ok::<_, db::DatabaseError>(run);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await??;
+        assert!(!run.success);
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|error| error.contains(&message)),
+            "expected {message}, got {:?}",
+            run.error,
+        );
+        previous_run = Some(run.started_at);
+
+        blocker.wait_until_started().await;
+        let call = endpoint_explorer.explore_endpoint_calls.lock().unwrap()[0].clone();
+        assert_eq!(call.ip_address, address);
+        let persisted = db::explored_endpoints::find_all_by_ip(address, &env.pool).await?;
+        assert_eq!(
+            persisted[0].boot_interface_target(),
+            expected_boot_interface
+        );
+        assert_eq!(
+            call.boot_interface.map(MachineBootInterfaceTarget::from),
+            expected_boot_interface,
+            "{column} failure: the probe should use the committed boot interface",
+        );
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(10), tasks.join_next())
+            .await?
+            .expect("Site Explorer task did not start")?;
+        sqlx::raw_sql(drop_trigger).execute(&env.pool).await?;
+    }
+    Ok(())
+}
 
 #[sqlx_test]
 async fn background_explorer_keeps_work_lock_between_iterations(
