@@ -159,7 +159,6 @@ type MockCoreGrpcServiceClient struct {
 	GetNetworkSecurityGroupPropagationStatusFunc func(context.Context, *corev1.GetNetworkSecurityGroupPropagationStatusRequest) (*corev1.GetNetworkSecurityGroupPropagationStatusResponse, error)
 	DeleteDpuExtensionServiceFunc                func(context.Context, *corev1.DeleteDpuExtensionServiceRequest) (*corev1.DeleteDpuExtensionServiceResponse, error)
 	FindDpuExtensionServicesByIdsFunc            func(context.Context, *corev1.DpuExtensionServicesByIdsRequest) (*corev1.DpuExtensionServiceList, error)
-	GetVpcPrefixesFunc                           func(context.Context, *corev1.VpcPrefixGetRequest) (*corev1.VpcPrefixList, error)
 }
 
 /* Version mock methods */
@@ -954,9 +953,6 @@ func (mcgsc *MockCoreGrpcServiceClient) SearchVpcPrefixes(ctx context.Context, i
 }
 
 func (mcgsc *MockCoreGrpcServiceClient) GetVpcPrefixes(ctx context.Context, in *corev1.VpcPrefixGetRequest, opts ...grpc.CallOption) (*corev1.VpcPrefixList, error) {
-	if mcgsc.GetVpcPrefixesFunc != nil {
-		return mcgsc.GetVpcPrefixesFunc(ctx, in)
-	}
 	err, ok := ctx.Value(MockWantError).(error)
 	if ok {
 		return nil, status.Error(status.Code(err), "failed to retrieve vpcprefixes")
@@ -965,10 +961,6 @@ func (mcgsc *MockCoreGrpcServiceClient) GetVpcPrefixes(ctx context.Context, in *
 		return nil, status.Errorf(codes.InvalidArgument, "expected deleted filter %s, got %s", wantDeletedFilter, in.GetDeleted())
 	}
 
-	limit, hasLimit := ctx.Value(mockSitePrefixMaxFindByIDsKey).(uint32)
-	if hasLimit && len(in.GetVpcPrefixIds()) > int(limit) {
-		return nil, status.Error(codes.InvalidArgument, "too many VPC prefix IDs")
-	}
 	out := &corev1.VpcPrefixList{}
 	if in != nil {
 		for _, id := range in.VpcPrefixIds {

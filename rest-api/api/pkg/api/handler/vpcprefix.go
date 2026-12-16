@@ -48,8 +48,8 @@ import (
 
 const readyVpcPrefixIPBlockNotFound = "Could not find a Ready tenant IP Block specified by ipBlockId"
 
-func checkVpcPrefixName(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, tenantID, siteID uuid.UUID, name, duplicateMessage string) error {
-	conflict, err := cdbm.LockVpcPrefixName(ctx, tx, tenantID, siteID, name)
+func checkVpcPrefixName(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, dao cdbm.VpcPrefixDAO, tenantID, siteID uuid.UUID, name, duplicateMessage string) error {
+	err := tx.TryAcquireAdvisoryLock(ctx, cdbm.VpcPrefixNameLockID(tenantID, siteID, name), nil)
 	if errors.Is(err, cdb.ErrXactAdvisoryLockFailed) {
 		return cutil.NewAPIError(http.StatusConflict, "VPC Prefix name is being modified; retry the request", nil)
 	}
@@ -57,8 +57,12 @@ func checkVpcPrefixName(ctx context.Context, logger zerolog.Logger, tx *cdb.Tx, 
 		logger.Error().Err(err).Msg("db error checking for name uniqueness of tenant VPC prefix")
 		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to create VPC prefix due to DB error", nil)
 	}
-	if conflict != nil {
-		return cutil.NewAPIError(http.StatusConflict, duplicateMessage, validation.Errors{"id": errors.New(conflict.String())})
+	matches, _, err := dao.GetAll(ctx, tx, cdbm.VpcPrefixFilterInput{TenantIDs: []uuid.UUID{tenantID}, SiteIDs: []uuid.UUID{siteID}, Names: []string{name}}, cdbp.PageInput{Limit: new(1)}, nil)
+	if err != nil {
+		return fmt.Errorf("check VPC Prefix name: %w", err)
+	}
+	if len(matches) != 0 {
+		return cutil.NewAPIError(http.StatusConflict, duplicateMessage, validation.Errors{"id": errors.New(matches[0].ID.String())})
 	}
 	return nil
 }
@@ -214,11 +218,18 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 		// Tenant roots use the SitePrefix lifecycle lock below. Provider allocations
 		// must read FullGrant under the same allocation lock as cloud IPAM writers.
 		ipBlockFilter := cdbm.IPBlockFilterInput{
-			TenantIDs: []uuid.UUID{tenant.ID}, Statuses: []string{cdbm.IPBlockStatusReady}, Managed: new(false),
+			TenantIDs: []uuid.UUID{tenant.ID},
 		}
 		ipBlocks := cdbm.NewIPBlockDAO(csh.dbSession)
 		ipBlock, derr := ipBlocks.GetOne(ctx, tx, ipBlockID, ipBlockFilter, nil)
 		if errors.Is(derr, cdb.ErrDoesNotExist) {
+			return cutil.NewAPIError(http.StatusBadRequest, readyVpcPrefixIPBlockNotFound, nil)
+		}
+		if derr != nil {
+			logger.Error().Err(derr).Msg("failed to determine IP Block management")
+			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve IP Block", nil).WithCause(derr)
+		}
+		if ipBlock.Managed {
 			lockID := cdbm.TenantIPBlockLockID(tenant.ID, ipBlockID)
 			err := tx.TryAcquireAdvisoryLock(ctx, lockID, nil)
 			if err != nil {
@@ -226,14 +237,14 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 				return cutil.NewAPIError(http.StatusInternalServerError, "Error creating VPC prefix, detected multiple parallel request on IP Block by Tenant", nil)
 			}
 			ipBlockFilter.TenantAllocated(tenant.ID)
+			ipBlockFilter.Statuses = []string{cdbm.IPBlockStatusReady}
 			ipBlock, derr = ipBlocks.GetOne(ctx, tx, ipBlockID, ipBlockFilter, nil)
-			if derr != nil {
-				logger.Warn().Err(derr).Msg("error getting IP Block in request")
+			if errors.Is(derr, cdb.ErrDoesNotExist) {
 				return cutil.NewAPIError(http.StatusBadRequest, readyVpcPrefixIPBlockNotFound, nil)
 			}
-		} else if derr != nil {
-			logger.Error().Err(derr).Msg("failed to determine IP Block management")
-			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve IP Block", nil).WithCause(derr)
+			if derr != nil {
+				return fmt.Errorf("reload allocated IP Block: %w", derr)
+			}
 		}
 		if vpc.SiteID != ipBlock.SiteID {
 			logger.Warn().Msg("IP Block specified in request and VPC do not belong to the same Site")
@@ -241,15 +252,15 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 		}
 
 		if !ipBlock.Managed {
-			if ipBlock.SitePrefixID == nil {
-				return cutil.NewAPIError(http.StatusBadRequest, "Tenant IP Block has no linked SitePrefix", nil)
-			}
 			lockedSite, err := getTenantIPBlockSite(ctx, logger, csh.dbSession, tx, site.ID, tenant, true)
 			if err != nil {
 				return err
 			}
 			if lockedSite.Config == nil || !lockedSite.Config.TenantSitePrefix {
 				return cutil.NewAPIError(http.StatusPreconditionFailed, "Tenant-created IP Blocks are disabled for this Site", nil)
+			}
+			if ipBlock.SitePrefixID == nil {
+				return cutil.NewAPIError(http.StatusBadRequest, "Tenant IP Block has no linked SitePrefix", nil)
 			}
 			ipBlock, err = lockTenantIPBlock(ctx, csh.dbSession, tx, ipBlock, tenant.ID)
 			if err != nil {
@@ -294,7 +305,7 @@ func (csh CreateVpcPrefixHandler) Handle(c echo.Context) error {
 			}
 		}
 
-		derr = checkVpcPrefixName(ctx, logger, tx, tenant.ID, vpc.SiteID, apiRequest.Name, "A VPC prefix with specified name already exists for Tenant at this Site")
+		derr = checkVpcPrefixName(ctx, logger, tx, vpcPrefixDAO, tenant.ID, vpc.SiteID, apiRequest.Name, "A VPC prefix with specified name already exists for Tenant at this Site")
 		if derr != nil {
 			return derr
 		}
@@ -973,7 +984,7 @@ func (ush UpdateVpcPrefixHandler) Handle(c echo.Context) error {
 				return err
 			}
 			if *apiRequest.Name != current.Name {
-				derr = checkVpcPrefixName(ctx, logger, tx, current.TenantID, current.SiteID, *apiRequest.Name, "Another VPC prefix with specified name already exists for Tenant")
+				derr = checkVpcPrefixName(ctx, logger, tx, vpDAO, current.TenantID, current.SiteID, *apiRequest.Name, "Another VPC prefix with specified name already exists for Tenant")
 				if derr != nil {
 					return derr
 				}
@@ -1200,23 +1211,34 @@ func (dsh DeleteVpcPrefixHandler) Handle(c echo.Context) error {
 	// the DB tx unwinds before we make the second remote call. nil means
 	// no timeout occurred and the normal flow continues.
 	var timeoutResp func() error
-	err = cdb.WithTx(ctx, dsh.dbSession, func(tx *cdb.Tx) error {
-		// acquire an advisory lock on the parent IP block ID on which there could be contention
-		// this lock is released when the transaction commits or rollsback
-		derr := tx.TryAcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(vpcPrefix.TenantID, *vpcPrefix.IPBlockID), nil)
-		if errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
-			// SitePrefix inventory can retire the parent before the last child disappears.
-			parent, readErr := cdbm.NewIPBlockDAO(dsh.dbSession).GetOne(ctx, tx, *vpcPrefix.IPBlockID, cdbm.IPBlockFilterInput{IncludeDeleted: true}, nil)
-			if readErr != nil {
-				return fmt.Errorf("identify parent of VPC Prefix %s after lock contention: %w", vpcPrefix.ID, readErr)
-			}
-			if !parent.Managed {
-				return cutil.NewAPIError(http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
-			}
+	err = cdb.WithTxOpts(ctx, dsh.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx *cdb.Tx) error {
+		parent, derr := cdbm.NewIPBlockDAO(dsh.dbSession).GetOne(ctx, tx, *vpcPrefix.IPBlockID, cdbm.IPBlockFilterInput{
+			TenantIDs: []uuid.UUID{vpcPrefix.TenantID}, IncludeDeleted: true,
+		}, nil)
+		if derr != nil {
+			return fmt.Errorf("identify parent of VPC Prefix %s: %w", vpcPrefix.ID, derr)
+		}
+		lockID, derr := parent.VpcPrefixLockID()
+		if derr != nil {
+			return derr
+		}
+		derr = tx.TryAcquireAdvisoryLock(ctx, lockID, nil)
+		if !parent.Managed && errors.Is(derr, cdb.ErrXactAdvisoryLockFailed) {
+			return cutil.NewAPIError(http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
 		}
 		if derr != nil {
 			logger.Error().Err(derr).Msg("Failed to acquire advisory lock on ipblock")
 			return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete VPC Prefix, DB lock error", nil)
+		}
+		current, derr := vpDAO.GetByID(ctx, tx, vpcPrefix.ID, nil)
+		if errors.Is(derr, cdb.ErrDoesNotExist) {
+			return cutil.NewAPIError(http.StatusNotFound, "VPC Prefix not found", nil)
+		}
+		if derr != nil {
+			return derr
+		}
+		if current.IPBlockID == nil || *current.IPBlockID != parent.ID || current.TenantID != vpcPrefix.TenantID {
+			return cutil.NewAPIError(http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
 		}
 
 		// Set VPC prefix status to Deleting

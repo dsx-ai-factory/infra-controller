@@ -25,11 +25,12 @@ import (
 
 func TestInvokeGRPCProxy(t *testing.T) {
 	cases := []struct {
-		name         string
-		workflowFn   any
-		activityName string
-		fullMethod   string
-		activityErr  error
+		name            string
+		workflowFn      any
+		activityName    string
+		fullMethod      string
+		activityErr     error
+		activityTimeout time.Duration
 	}{
 		{
 			name:         "core",
@@ -44,11 +45,12 @@ func TestInvokeGRPCProxy(t *testing.T) {
 			fullMethod:   "/v1.Flow/Version",
 		},
 		{
-			name:         "core activity failure",
-			workflowFn:   InvokeCoreGRPC,
-			activityName: "InvokeCoreGRPCOnSite",
-			fullMethod:   "/forge.Forge/Test",
-			activityErr:  errors.New("backend call failed"),
+			name:            "core activity failure",
+			activityTimeout: 3 * time.Second,
+			workflowFn:      InvokeCoreGRPC,
+			activityName:    "InvokeCoreGRPCOnSite",
+			fullMethod:      "/forge.Forge/Test",
+			activityErr:     errors.New("backend call failed"),
 		},
 	}
 
@@ -72,7 +74,7 @@ func TestInvokeGRPCProxy(t *testing.T) {
 				sdkactivity.RegisterOptions{Name: tc.activityName},
 			)
 
-			env.ExecuteWorkflow(tc.workflowFn, grpcproxy.Request{FullMethod: tc.fullMethod})
+			env.ExecuteWorkflow(tc.workflowFn, grpcproxy.Request{FullMethod: tc.fullMethod, ActivityTimeout: tc.activityTimeout})
 
 			require.True(t, env.IsWorkflowCompleted())
 			require.NotEmpty(t, workflowID)
@@ -92,9 +94,13 @@ func TestInvokeGRPCProxy(t *testing.T) {
 			// The deadline must track ActivityStartToCloseTimeout rather than
 			// any fixed duration, so tuning the ladder does not require
 			// editing this test.
+			want := grpcproxy.ActivityStartToCloseTimeout
+			if tc.activityTimeout > 0 {
+				want = tc.activityTimeout
+			}
 			remaining := time.Until(activityDeadline)
-			assert.Greater(t, remaining, grpcproxy.ActivityStartToCloseTimeout-time.Second)
-			assert.LessOrEqual(t, remaining, grpcproxy.ActivityStartToCloseTimeout)
+			assert.Greater(t, remaining, want-time.Second)
+			assert.LessOrEqual(t, remaining, want)
 		})
 	}
 }

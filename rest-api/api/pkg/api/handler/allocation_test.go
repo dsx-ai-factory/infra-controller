@@ -2742,7 +2742,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			allocation:      aIPB,
 			lockedIPBlockID: &childIPB.ID,
 			expectedErr:     true,
-			expectedStatus:  http.StatusConflict,
+			expectedStatus:  http.StatusInternalServerError,
 		},
 		{
 			name:           "error when tenant has subnets using IPBlock",
@@ -2787,14 +2787,14 @@ func TestAllocationHandler_Delete(t *testing.T) {
 			tmc:                tmc3,
 		},
 		{
-			name:           "busy provider grant returns a retryable conflict",
+			name:           "busy provider grant preserves the allocation delete error",
 			reqOrgName:     ipOrg1,
 			user:           ipu,
 			aID:            aIPBFG.ID,
 			allocation:     aIPBFG,
 			holdChildLock:  true,
 			expectedErr:    true,
-			expectedStatus: http.StatusConflict,
+			expectedStatus: http.StatusInternalServerError,
 		},
 		{
 			name:           "rechecks child prefixes after an in-flight allocation commits",
@@ -2933,7 +2933,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				// Neither dependency query may run before the lock. Later rows delete this same grant.
 				require.True(t, lockHook.attempted)
 				assert.Empty(t, lockHook.dependencyReads)
-				assert.Contains(t, rec.Body.String(), tenantIPBlockLockConflictMessage)
+				assert.Contains(t, rec.Body.String(), "Failed to delete Allocation, unable to acquire Tenant IP Block lock")
 				namespace := ipam.GetIpamNamespaceForIPBlock(ctx, childIPB.RoutingType, ip.ID.String(), site.ID.String())
 				prefix, readErr := ipamStorage.ReadPrefix(ctx, ipam.GetCidrForIPBlock(ctx, childIPB.Prefix, childIPB.PrefixLength), namespace)
 				require.NoError(t, readErr)
@@ -2948,7 +2948,7 @@ func TestAllocationHandler_Delete(t *testing.T) {
 				require.NoError(t, err)
 			}
 			if tc.holdChildLock {
-				assert.Contains(t, rec.Body.String(), tenantIPBlockLockConflictMessage)
+				assert.Contains(t, rec.Body.String(), "Failed to delete Allocation, unable to acquire Tenant IP Block lock")
 			}
 			if tc.commitChild || tc.holdChildLock {
 				id := uuid.MustParse(*tc.allocation.AllocationConstraints[0].DerivedResourceID)

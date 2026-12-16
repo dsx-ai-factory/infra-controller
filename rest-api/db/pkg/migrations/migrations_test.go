@@ -71,7 +71,19 @@ func TestVpcSiteIdentityIndexMigration(t *testing.T) {
 	ctx := context.Background()
 	dbSession := util.GetTestDBSession(t, true)
 	defer dbSession.Close()
-	model.TestSetupSchema(t, dbSession)
+	_, err := dbSession.DB.ExecContext(ctx, "CREATE TABLE vpc (site_id uuid, id uuid, controller_vpc_id uuid, deleted timestamptz)")
+	require.NoError(t, err)
+	_, err = dbSession.DB.ExecContext(ctx, "INSERT INTO vpc DEFAULT VALUES")
+	require.NoError(t, err)
+	_, err = dbSession.DB.ExecContext(ctx, "INSERT INTO vpc DEFAULT VALUES")
+	require.NoError(t, err)
+	// Like an interrupted concurrent build, a failed uniqueness check leaves an invalid index.
+	_, err = dbSession.DB.ExecContext(ctx, "CREATE UNIQUE INDEX CONCURRENTLY vpc_site_identity_idx ON vpc ((1))")
+	require.Error(t, err)
+	var valid bool
+	err = dbSession.DB.QueryRowContext(ctx, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'vpc_site_identity_idx'::regclass").Scan(&valid)
+	require.NoError(t, err)
+	require.False(t, valid)
 
 	target := migrate.NewMigrations()
 	for _, migration := range Migrations.Sorted() {
@@ -83,7 +95,7 @@ func TestVpcSiteIdentityIndexMigration(t *testing.T) {
 
 	migrator := migrate.NewMigrator(dbSession.DB, target, migrate.WithMarkAppliedOnSuccess(true))
 	require.NoError(t, migrator.Init(ctx))
-	_, err := migrator.Migrate(ctx)
+	_, err = migrator.Migrate(ctx)
 	require.NoError(t, err)
 	_, err = migrator.Rollback(ctx)
 	require.NoError(t, err)

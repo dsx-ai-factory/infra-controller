@@ -1346,9 +1346,6 @@ func (dah DeleteAllocationHandler) Handle(c echo.Context) error {
 					// Serialize the dependency checks and grant removal with prefix creation and inventory import.
 					lockID := cdbm.TenantIPBlockLockID(a.TenantID, *ac.DerivedResourceID)
 					serr := tx.TryAcquireAdvisoryLock(ctx, lockID, nil)
-					if errors.Is(serr, cdb.ErrXactAdvisoryLockFailed) {
-						return cutil.NewAPIError(http.StatusConflict, tenantIPBlockLockConflictMessage, nil)
-					}
 					if serr != nil {
 						logger.Error().Err(serr).Str("Tenant IP Block ID", ac.DerivedResourceID.String()).Msg("failed to acquire Tenant IP Block lock for Allocation deletion")
 						return cutil.NewAPIError(http.StatusInternalServerError, "Failed to delete Allocation, unable to acquire Tenant IP Block lock", nil)

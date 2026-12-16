@@ -79,6 +79,9 @@ const (
 
 // Request is the generic proxy workflow/activity input.
 type Request struct {
+	// ActivityTimeout optionally shortens the on-site deadline for bounded inventory reads.
+	ActivityTimeout time.Duration `json:"activityTimeout,omitempty"`
+
 	// FullMethod is the gRPC method, either fully qualified
 	// ("/forge.Forge/CreateCredential") or bare ("CreateCredential").
 	FullMethod string `json:"fullMethod"`

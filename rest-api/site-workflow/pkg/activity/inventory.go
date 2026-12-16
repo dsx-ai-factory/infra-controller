@@ -261,22 +261,6 @@ type inventoryCollector[K any, R any, P any] struct {
 	pending []R
 }
 
-// readCoreSitePageSize reports a failed collection if Core cannot supply a positive by-ID limit.
-func (impl *manageInventoryImpl[K, R, P]) readCoreSitePageSize(ctx context.Context, grpcClient *cClient.CoreGrpcClient, logger *zerolog.Logger) (int, error) {
-	info, err := grpcClient.GrpcServiceClient().Version(ctx, &corev1.VersionRequest{DisplayConfig: true})
-	if err != nil {
-		impl.newCollector(grpcClient).reportFailure(ctx, logger, err)
-		return 0, fmt.Errorf("read Core max_find_by_ids for %s inventory: %w", impl.itemType, err)
-	}
-	limit := info.GetRuntimeConfig().GetMaxFindByIds()
-	if limit == 0 {
-		err := fmt.Errorf("configured Core max_find_by_ids must be greater than zero for %s inventory", impl.itemType)
-		impl.newCollector(grpcClient).reportFailure(ctx, logger, err)
-		return 0, err
-	}
-	return min(max(1, impl.config.SitePageSize), int(limit)), nil
-}
-
 // newCollector prepares the per-run state the collector carries across site pages.
 func (impl *manageInventoryImpl[K, R, P]) newCollector(grpcClient *cClient.CoreGrpcClient) *inventoryCollector[K, R, P] {
 	return &inventoryCollector[K, R, P]{

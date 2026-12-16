@@ -406,7 +406,7 @@ func TestVpc_GetAll(t *testing.T) {
 		siteID                    *uuid.UUID
 		NVLinkLogicalPartitionID  *uuid.UUID
 		VpcIDs                    []uuid.UUID
-		siteVpcID                 *uuid.UUID
+		siteVpcIDs                []uuid.UUID
 		org                       *string
 		networkVirtualizationType *string
 		powerResourceGroup        *string
@@ -495,12 +495,12 @@ func TestVpc_GetAll(t *testing.T) {
 	}{
 		{
 			name:   "Site identity returns both candidates for an ambiguous mapping",
-			fields: fields{dbSession: dbSession}, args: args{ctx: ctx, siteID: &st.ID, siteVpcID: &vpcs[1].ID},
+			fields: fields{dbSession: dbSession}, args: args{ctx: ctx, siteID: &st.ID, siteVpcIDs: []uuid.UUID{vpcs[1].ID}},
 			wantCount: 2, wantTotalCount: 2,
 		},
 		{
 			name:   "a distinct controller ID supersedes the REST ID for Site lookup",
-			fields: fields{dbSession: dbSession}, args: args{ctx: ctx, siteID: &st.ID, siteVpcID: &vpcs[2].ID},
+			fields: fields{dbSession: dbSession}, args: args{ctx: ctx, siteID: &st.ID, siteVpcIDs: []uuid.UUID{vpcs[2].ID}},
 		},
 		{
 			name: "get all Vpcs with filter on ID - success",
@@ -1037,7 +1037,7 @@ func TestVpc_GetAll(t *testing.T) {
 				PowerResourceGroup:        tt.args.powerResourceGroup,
 				SearchQuery:               tt.args.searchQuery,
 				VpcIDs:                    tt.args.VpcIDs,
-				SiteVpcID:                 tt.args.siteVpcID,
+				SiteVpcIDs:                tt.args.siteVpcIDs,
 			}
 
 			if tt.args.tenantID != nil {

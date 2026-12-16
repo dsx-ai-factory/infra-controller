@@ -11,11 +11,16 @@ import (
 
 func init() {
 	Migrations.MustRegister(func(ctx context.Context, db *bun.DB) error {
-		_, err := db.ExecContext(ctx, `CREATE INDEX vpc_site_identity_idx
+		// An interrupted concurrent build can leave an invalid index with this name.
+		_, err := db.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS vpc_site_identity_idx")
+		if err != nil {
+			return err
+		}
+		_, err = db.ExecContext(ctx, `CREATE INDEX CONCURRENTLY vpc_site_identity_idx
 			ON vpc (site_id, (COALESCE(controller_vpc_id, id))) WHERE deleted IS NULL`)
 		return err
 	}, func(ctx context.Context, db *bun.DB) error {
-		_, err := db.ExecContext(ctx, "DROP INDEX IF EXISTS vpc_site_identity_idx")
+		_, err := db.ExecContext(ctx, "DROP INDEX CONCURRENTLY IF EXISTS vpc_site_identity_idx")
 		return err
 	})
 }

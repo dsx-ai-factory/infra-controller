@@ -457,7 +457,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	_, err = cdbm.NewIPBlockDAO(dbSession).LinkSitePrefix(ctx, nil, operatorRoot.ID, uuid.New())
 	require.NoError(t, err)
 	smallRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "small-tenant-root", site, ip, tenant1, "10.97.0.0", 31, cdbm.IPBlockStatusReady, tnu)
-	disabledRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "disabled-tenant-root", site2, ip2, tenant1, "10.96.0.0", 16, cdbm.IPBlockStatusReady, tnu)
+	disabledRoot := testIPBlockBuildTenantSitePrefix(t, dbSession, "disabled-tenant-root", site2, ip2, tenant1, "10.96.0.0", 16, cdbm.IPBlockStatusPending, tnu)
 	unlinked, err := cdbm.NewIPBlockDAO(dbSession).Create(ctx, nil, cdbm.IPBlockCreateInput{
 		Name: "unlinked", SiteID: site.ID, InfrastructureProviderID: ip.ID, TenantID: &tenant1.ID, Managed: cutil.GetPtr(false),
 		RoutingType: tenantRoot.RoutingType, ProtocolVersion: tenantRoot.ProtocolVersion, Prefix: "10.99.0.0", PrefixLength: 16,
@@ -728,7 +728,7 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 		{
 			name: "exact child requires a Ready tenant root", reqOrgName: tnOrg1, user: tnu,
 			reqBody:     tenantRequest("pending-root", vpc1, pendingRoot, "10.95.2.0/24"),
-			expectedErr: true, expectedStatus: http.StatusBadRequest, expectedErrMsg: readyVpcPrefixIPBlockNotFound,
+			expectedErr: true, expectedStatus: http.StatusBadRequest, expectedErrMsg: "Tenant IP Block must be Ready",
 		},
 		{
 			name: "linked operator root is not a tenant allocation", reqOrgName: tnOrg1, user: tnu,
@@ -978,7 +978,6 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 				lock, err := cdb.BeginTx(ctx, dbSession, nil)
 				require.NoError(t, err)
 				defer func() { require.NoError(t, lock.Rollback()) }()
-				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(tenant1.ID, tenantRoot.ID), false))
 				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*tenantRoot.SitePrefixID), false))
 			}
 			post := func(body []byte) (echo.Context, *httptest.ResponseRecorder) {
@@ -3238,7 +3237,9 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 				lock, err := cdb.BeginTx(ctx, dbSession, nil)
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, lock.Rollback()) })
-				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(tenantChild.TenantID, *tenantChild.IPBlockID), false))
+				parent, err := cdbm.NewIPBlockDAO(dbSession).GetByID(ctx, lock, *tenantChild.IPBlockID, nil)
+				require.NoError(t, err)
+				require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*parent.SitePrefixID), false))
 			}
 			err := dsh.Handle(ec)
 			assert.Nil(t, err)

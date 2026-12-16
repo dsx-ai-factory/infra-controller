@@ -229,9 +229,7 @@ Delete a specific VPC Prefix by ID.
 
 Org must have a Tenant entity. User must have authorization role with `TENANT_ADMIN` suffix.
 
-If the provider has already retired the parent IP Block, inventory finishes deletion when the Site stops reporting the VPC Prefix. A remaining IPAM reservation under the same parent CIDR could belong to a later allocation. REST retains it for operator reconciliation.
-
-Operators can search REST workflow logs for `IPAM reservation needs operator reconciliation`. The warning includes the VPC Prefix ID, retired IP Block ID, CIDR, and IPAM namespace. For the database lookup and instructions for checking ownership and contacting support, see [Deleting an Allocation](https://docs.nvidia.com/infra-controller/documentation/configuration-day-1/tenant-management#deleting-an-allocation).
+Inventory finishes deletion after the Site stops reporting the VPC Prefix, including when its parent IP Block has already been retired.
 
 	@param ctx context.Context - for authentication, logging, cancellation, deadlines, tracing, etc. Passed from http.Request or context.Background().
 	@param org Name of the Org

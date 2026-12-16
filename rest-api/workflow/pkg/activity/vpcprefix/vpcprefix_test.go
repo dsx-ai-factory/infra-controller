@@ -914,7 +914,11 @@ func testMixedParentVpcPrefixRecovery(t *testing.T) {
 		Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: child.VpcId, SitePrefixId: providerChild.SitePrefixId,
 		Config: &corev1.VpcPrefixConfig{Prefix: "10.20.128.0/24"}, Status: child.Status,
 	}
-	inventory := &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{child, providerChild, outsideChild}}
+	noGrant := &corev1.VpcPrefix{
+		Id: &corev1.VpcPrefixId{Value: uuid.NewString()}, VpcId: child.VpcId, SitePrefixId: &corev1.SitePrefixId{Value: uuid.NewString()},
+		Config: &corev1.VpcPrefixConfig{Prefix: "192.168.0.0/24"}, Status: child.Status,
+	}
+	inventory := &corev1.VpcPrefixInventory{VpcPrefixes: []*corev1.VpcPrefix{child, providerChild, outsideChild, noGrant}}
 	tc := &tmocks.Client{}
 	pool := testTemporalSiteClientPool(t)
 	pool.IDClientMap[f.vpc.SiteID.String()] = tc
@@ -1001,8 +1005,14 @@ func testConcurrentVpcPrefixStatus(t *testing.T) {
 	child := f.createObservedChild(t, f.publishRetiringRoot(t), cdbm.VpcPrefixStatusProvisioning)
 	manager := NewManageVpcPrefix(f.session, nil)
 	require.NoError(t, manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusReady, "ready"))
+	var logOutput bytes.Buffer
+	originalLogger := log.Logger
+	log.Logger = zerolog.New(&logOutput)
+	t.Cleanup(func() { log.Logger = originalLogger })
 	err := manager.updateVpcPrefixStatusInDB(ctx, child, cdbm.VpcPrefixStatusError, "failed")
-	require.ErrorContains(t, err, cdbm.VpcPrefixStatusReady)
+	require.NoError(t, err)
+	assert.Contains(t, logOutput.String(), "deferring stale VPC Prefix status observation")
+	assert.Contains(t, logOutput.String(), child.ID.String())
 	dao := cdbm.NewVpcPrefixDAO(f.session)
 	current, err := dao.GetByID(ctx, nil, child.ID, nil)
 	require.NoError(t, err)
@@ -1174,6 +1184,16 @@ func testTenantVpcPrefixRetirement(t *testing.T) {
 	assert.Equal(t, cdbm.VpcPrefixStatusDeleting, stored.Status)
 
 	require.NoError(t, cdbm.NewIPBlockDAO(f.session).Delete(ctx, nil, root.ID))
+	lock, err := cdb.BeginTx(ctx, f.session, nil)
+	require.NoError(t, err)
+	func() {
+		defer func() { require.NoError(t, lock.Rollback()) }()
+		require.NoError(t, lock.AcquireAdvisoryLock(ctx, cdbm.SitePrefixIPBlockLockID(*root.SitePrefixID), false))
+		require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, &corev1.VpcPrefixInventory{}))
+		pending, err := dao.GetByID(ctx, nil, child.ID, nil)
+		require.NoError(t, err)
+		require.Equal(t, cdbm.VpcPrefixStatusDeleting, pending.Status)
+	}()
 	require.NoError(t, manager.UpdateVpcPrefixesInDB(ctx, f.vpc.SiteID, &corev1.VpcPrefixInventory{}))
 	_, err = dao.GetByID(ctx, nil, child.ID, nil)
 	require.ErrorIs(t, err, cdb.ErrDoesNotExist)
@@ -1193,7 +1213,11 @@ func TestLookupOperatorRoots(t *testing.T) {
 					deadline, ok := args.Get(0).(context.Context).Deadline()
 					require.True(t, ok)
 					require.Equal(t, want, time.Until(deadline))
-					require.Equal(t, 5*time.Second, args.Get(1).(client.StartWorkflowOptions).WorkflowExecutionTimeout)
+					wfTimeout := args.Get(1).(client.StartWorkflowOptions).WorkflowExecutionTimeout
+					require.Less(t, wfTimeout, want)
+					activityTimeout := args.Get(3).(grpcproxy.Request).ActivityTimeout
+					require.Positive(t, activityTimeout)
+					require.Less(t, activityTimeout, wfTimeout)
 				}
 				mockVpcPrefixCoreLimit(t, tc, 1, 1).Run(func(args mock.Arguments) {
 					checkBudget(args, 5*time.Second)
@@ -1209,14 +1233,10 @@ func TestLookupOperatorRoots(t *testing.T) {
 				}).Return(nil).Once()
 				tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, lookup).
 					Run(func(args mock.Arguments) { checkBudget(args, 5*time.Second) }).Return(run, nil).Once()
-				tc.On("ExecuteWorkflow", mock.Anything, mock.Anything, grpcproxy.Core.WorkflowName, lookup).
-					Run(func(args mock.Arguments) {
-						checkBudget(args, 2*time.Second)
-						<-args.Get(0).(context.Context).Done()
-					}).Return(nil, context.DeadlineExceeded).Once()
 
 				_, err := lookupOperatorRoots(context.Background(), tc, map[uuid.UUID]bool{uuid.New(): true, uuid.New(): true, uuid.New(): true})
 				require.ErrorIs(t, err, context.DeadlineExceeded)
+				tc.AssertNumberOfCalls(t, "ExecuteWorkflow", 2)
 				tc.AssertExpectations(t)
 				run.AssertExpectations(t)
 			})
@@ -1576,10 +1596,16 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 			Exec(ctx)
 		require.NoError(t, err)
 
-		// Both names were claimed while the original row was soft-deleted.
-		fallback := existing[0].Name + "-recovered-" + controllerVpcPrefixID.String()[:8]
-		testVPCBuildVPCPrefix(t, dbSession, existing[0].Name, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.91.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
+		// The original name and two recovery suffixes were claimed before restoration.
+		original := strings.Repeat("é", 128)
+		_, err = dbSession.DB.NewUpdate().Table("vpc_prefix").Set("name = ?", original).Where("id = ?", controllerVpcPrefixID).Exec(ctx)
+		require.NoError(t, err)
+		suffix := "-recovered-" + controllerVpcPrefixID.String()[:8]
+		fallback := strings.Repeat("é", (256-len(suffix))/2) + suffix
+		testVPCBuildVPCPrefix(t, dbSession, original, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.91.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
 		testVPCBuildVPCPrefix(t, dbSession, fallback, site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.92.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
+		numbered := strings.Repeat("é", (256-len(suffix)-2)/2) + suffix
+		testVPCBuildVPCPrefix(t, dbSession, numbered+"-2", site, tenant, parentVpc.ID, &ipBlock.ID, cutil.GetPtr("10.20.93.0/24"), cutil.GetPtr(24), cdbm.VpcPrefixStatusReady, tenantUser)
 		err = manager.UpdateVpcPrefixesInDB(ctx, site.ID, inventory)
 		require.NoError(t, err)
 		assert.Contains(t, logOutput.String(), "created or undeleted VPC Prefix from Site inventory")
@@ -1587,7 +1613,7 @@ func testManageVpcPrefixUpdateVpcPrefixesInDBAutoCreatesAndRestores(t *testing.T
 		restored, err := vpcPrefixDAO.GetByID(ctx, nil, controllerVpcPrefixID, nil)
 		require.NoError(t, err)
 		assert.Nil(t, restored.Deleted)
-		assert.Equal(t, fallback+"-2", restored.Name)
+		assert.Equal(t, numbered+"-3", restored.Name)
 		assert.Empty(t, restored.Labels)
 		assert.False(t, restored.IsMissingOnSite)
 		assert.Equal(t, cdbm.VpcPrefixStatusReady, restored.Status)

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"path"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -212,7 +213,7 @@ func (mvp ManageVpcPrefix) UpdateVpcPrefixesInDB(ctx context.Context, siteID uui
 		// If the VpcPrefix was already deleting or deleted, we can remove it from the DB.
 		if vpcPrefix.Status == cdbm.VpcPrefixStatusDeleting || vpcPrefix.Status == cdbm.VpcPrefixStatusDeleted {
 			// The helper reloads the resource and allocation after acquiring their shared lock.
-			tx, terr := cdb.BeginTx(ctx, mvp.dbSession, &sql.TxOptions{})
+			tx, terr := cdb.BeginTx(ctx, mvp.dbSession, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 			if terr != nil {
 				slogger.Error().Err(terr).Msg("failed to start transaction")
 				return terr
@@ -261,18 +262,27 @@ func (mvp ManageVpcPrefix) UpdateVpcPrefixesInDB(ctx context.Context, siteID uui
 // findUnlinkedOperatorRoots looks up the authority of the page's missing parents,
 // before recovery opens any transaction. A missing tenant root must wait for publication.
 func (mvp ManageVpcPrefix) findUnlinkedOperatorRoots(ctx context.Context, siteID uuid.UUID, entries []*corev1.VpcPrefix, existing map[string]*cdbm.VpcPrefix) (map[uuid.UUID]netip.Prefix, error) {
+	type candidate struct {
+		parent, vpc uuid.UUID
+		prefix      netip.Prefix
+	}
+	var candidates []candidate
 	missing := make(map[uuid.UUID]bool)
 	for _, entry := range entries {
 		if entry.GetSitePrefixId() == nil || existing[entry.GetId().GetValue()] != nil {
 			continue
 		}
 		parent, err := uuid.Parse(entry.GetSitePrefixId().GetValue())
-		if err != nil || parent == uuid.Nil || entry.GetId().GetValue() == "" || entry.GetVpcId().GetValue() == "" {
+		var reported cdbm.VpcPrefix
+		reported.FromProto(entry)
+		prefix, prefixErr := netip.ParsePrefix(reported.Prefix)
+		if err != nil || parent == uuid.Nil || reported.ID == uuid.Nil || reported.VpcID == uuid.Nil || prefixErr != nil || prefix != prefix.Masked() {
 			continue
 		}
 		status, _ := getControllerVpcPrefixStatus(entry.GetStatus())
 		if status != cdbm.VpcPrefixStatusDeleting && status != cdbm.VpcPrefixStatusDeleted {
 			missing[parent] = true
+			candidates = append(candidates, candidate{parent, reported.VpcID, prefix})
 		}
 	}
 	if len(missing) == 0 {
@@ -291,14 +301,66 @@ func (mvp ManageVpcPrefix) findUnlinkedOperatorRoots(ctx context.Context, siteID
 		return nil, nil
 	}
 
+	// A reverse lookup can help only when the VPC's tenant has a provider grant
+	// containing the child. The recovery transaction rechecks all ownership and IPAM state.
+	vpcIDs := make(map[uuid.UUID]bool)
+	for _, child := range candidates {
+		if missing[child.parent] {
+			vpcIDs[child.vpc] = true
+		}
+	}
+	page := cdbp.PageInput{Limit: new(cdbp.TotalLimit)}
+	vpcs, _, err := cdbm.NewVpcDAO(mvp.dbSession).GetAll(ctx, nil, cdbm.VpcFilterInput{
+		SiteIDs: []uuid.UUID{siteID}, SiteVpcIDs: slices.Collect(maps.Keys(vpcIDs)),
+	}, page, nil)
+	if err != nil || len(vpcs) == 0 {
+		return nil, err
+	}
+	owners := make(map[uuid.UUID]uuid.UUID)
+	tenants := make(map[uuid.UUID]bool)
+	for _, vpc := range vpcs {
+		id := *vpc.GetSiteID()
+		if _, duplicate := owners[id]; duplicate {
+			owners[id] = uuid.Nil
+			continue
+		}
+		owners[id] = vpc.TenantID
+		tenants[vpc.TenantID] = true
+	}
+	grants, _, err := cdbm.NewIPBlockDAO(mvp.dbSession).GetAll(ctx, nil, cdbm.IPBlockFilterInput{
+		SiteIDs: []uuid.UUID{siteID}, TenantIDs: slices.Collect(maps.Keys(tenants)), Managed: new(true),
+		Statuses: []string{cdbm.IPBlockStatusReady}, FullGrant: new(false),
+	}, page, nil)
+	if err != nil {
+		return nil, err
+	}
+	requested := make(map[uuid.UUID]bool)
+	for _, child := range candidates {
+		if !missing[child.parent] || requested[child.parent] {
+			continue
+		}
+		for _, grant := range grants {
+			if *grant.TenantID == owners[child.vpc] && grant.ContainsPrefix(child.prefix) {
+				requested[child.parent] = true
+				break
+			}
+		}
+	}
+	if len(requested) == 0 {
+		return nil, nil
+	}
 	tc, err := mvp.siteClientPool.GetClientByID(siteID)
 	if err != nil {
 		return nil, err
 	}
-	return lookupOperatorRoots(ctx, tc, missing)
+	return lookupOperatorRoots(ctx, tc, requested)
 }
 
-const operatorRootRPCTimeout = 5 * time.Second
+const (
+	operatorRootRPCTimeout      = 5 * time.Second
+	operatorRootWorkflowTimeout = 4 * time.Second
+	operatorRootActivityTimeout = 3 * time.Second
+)
 
 func lookupOperatorRoots(ctx context.Context, tc client.Client, requested map[uuid.UUID]bool) (map[uuid.UUID]netip.Prefix, error) {
 	// Allow a full RPC each for Version and the first batch, while reserving time for database reconciliation.
@@ -316,10 +378,14 @@ func lookupOperatorRoots(ctx context.Context, tc client.Client, requested map[uu
 
 	roots := make(map[uuid.UUID]netip.Prefix)
 	var lookupErr error
+	deadline, _ := ctx.Deadline()
 	for batch := range slices.Chunk(slices.Collect(maps.Keys(requested)), limit) {
 		err = ctx.Err()
 		if err != nil {
 			return roots, errors.Join(lookupErr, err)
+		}
+		if time.Until(deadline) <= operatorRootWorkflowTimeout {
+			return roots, errors.Join(lookupErr, context.DeadlineExceeded)
 		}
 		request := &corev1.SitePrefixesByIdsRequest{}
 		batchIDs := make(map[uuid.UUID]bool, len(batch))
@@ -345,11 +411,15 @@ func readCoreForVpcPrefixRecovery(ctx context.Context, tc client.Client, method 
 	}
 	ctx, cancel := context.WithTimeout(ctx, operatorRootRPCTimeout)
 	defer cancel()
+	deadline, _ := ctx.Deadline()
+	if time.Until(deadline) <= operatorRootWorkflowTimeout {
+		return context.DeadlineExceeded
+	}
 	run, err := tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		ID: "core-grpc-" + path.Base(method) + "-" + uuid.NewString(), TaskQueue: queue.SiteTaskQueue,
-		WorkflowExecutionTimeout: operatorRootRPCTimeout,
+		WorkflowExecutionTimeout: operatorRootWorkflowTimeout,
 	}, grpcproxy.Core.WorkflowName, grpcproxy.Request{
-		FullMethod: method, RequestJSON: payload,
+		FullMethod: method, RequestJSON: payload, ActivityTimeout: operatorRootActivityTimeout,
 	})
 	if err != nil {
 		return err
@@ -448,7 +518,7 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 
 		// Parent VPC must already exist in REST; inventory VpcId is the site-facing VPC ID.
 		vpcMatches, _, vpcErr := vpcDAO.GetAll(ctx, tx, cdbm.VpcFilterInput{
-			SiteVpcID: &parentVpcID, SiteIDs: []uuid.UUID{site.ID},
+			SiteVpcIDs: []uuid.UUID{parentVpcID}, SiteIDs: []uuid.UUID{site.ID},
 		}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
 		if vpcErr != nil {
 			return nil, fmt.Errorf("unable to create VPC Prefix found on Site: failed to retrieve parent VPC by ID, DB error: %w", vpcErr)
@@ -697,7 +767,7 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 		if existingVpcPrefix != nil {
 			name = existingVpcPrefix.Name
 		}
-		name, nameErr := lockRecoveryName(ctx, tx, vpc.TenantID, site.ID, controllerVpcPrefixID, name)
+		name, nameErr := lockRecoveryName(ctx, tx, vpcPrefixDAO, vpc.TenantID, site.ID, controllerVpcPrefixID, name)
 		if nameErr != nil {
 			return nil, fmt.Errorf("choose VPC Prefix recovery name: %w", nameErr)
 		}
@@ -778,24 +848,62 @@ func (mvp ManageVpcPrefix) createOrUpdateVpcPrefixFromSite(
 	return vpcPrefix
 }
 
-// Prefer the original name. A tenant may also have claimed the recovered name
-// while the prefix was absent, so reserve each candidate before using it.
-func lockRecoveryName(ctx context.Context, tx *cdb.Tx, tenantID, siteID, prefixID uuid.UUID, original string) (string, error) {
-	candidate := original
-	fallback := fmt.Sprintf("%s-recovered-%s", original, prefixID.String()[:8])
-	for attempt := 1; ; attempt++ {
-		conflict, err := cdbm.LockVpcPrefixName(ctx, tx, tenantID, siteID, candidate)
-		if err != nil {
-			return "", err
-		}
-		if conflict == nil {
-			return candidate, nil
-		}
-		candidate = fallback
+// Prefer the original name. If it was taken while the prefix was absent,
+// choose the first available recovery suffix from this tenant's active names.
+func lockRecoveryName(ctx context.Context, tx *cdb.Tx, dao cdbm.VpcPrefixDAO, tenantID, siteID, prefixID uuid.UUID, original string) (string, error) {
+	const maxNameBytes = 256
+	withSuffix := func(suffix string) string {
+		stem := original[:min(len(original), maxNameBytes-len(suffix))]
+		return strings.ToValidUTF8(stem, "") + suffix
+	}
+	name := withSuffix("")
+	available, err := reserveInventoryName(ctx, tx, dao, tenantID, siteID, name)
+	if err != nil || available {
+		return name, err
+	}
+
+	prefixes, _, err := dao.GetAll(ctx, tx, cdbm.VpcPrefixFilterInput{
+		TenantIDs: []uuid.UUID{tenantID}, SiteIDs: []uuid.UUID{siteID},
+	}, cdbp.PageInput{Limit: new(cdbp.TotalLimit)}, nil)
+	if err != nil {
+		return "", err
+	}
+	occupied := make(map[string]bool, len(prefixes))
+	for _, prefix := range prefixes {
+		occupied[prefix.Name] = true
+	}
+	short := "-recovered-" + prefixID.String()[:8]
+	for attempt := 1; attempt <= len(occupied)+1; attempt++ {
+		suffix := short
 		if attempt > 1 {
-			candidate = fmt.Sprintf("%s-%d", fallback, attempt)
+			suffix = fmt.Sprintf("%s-%d", short, attempt)
+		}
+		name = withSuffix(suffix)
+		if occupied[name] {
+			continue
+		}
+		available, err = reserveInventoryName(ctx, tx, dao, tenantID, siteID, name)
+		if err != nil || available {
+			return name, err
 		}
 	}
+	return "", fmt.Errorf("recovery names for VPC Prefix %s changed during inventory", prefixID)
+}
+
+func reserveInventoryName(ctx context.Context, tx *cdb.Tx, dao cdbm.VpcPrefixDAO, tenantID, siteID uuid.UUID, name string) (bool, error) {
+	filter := cdbm.VpcPrefixFilterInput{TenantIDs: []uuid.UUID{tenantID}, SiteIDs: []uuid.UUID{siteID}, Names: []string{name}}
+	page := cdbp.PageInput{Limit: new(1)}
+	// A conflicting Core name can be reported on every inventory cycle.
+	matches, _, err := dao.GetAll(ctx, tx, filter, page, nil)
+	if err != nil || len(matches) != 0 {
+		return false, err
+	}
+	err = tx.AcquireAdvisoryLock(ctx, cdbm.VpcPrefixNameLockID(tenantID, siteID, name), false)
+	if err != nil {
+		return false, err
+	}
+	matches, _, err = dao.GetAll(ctx, tx, filter, page, nil)
+	return len(matches) == 0, err
 }
 
 // updateVpcPrefixMetadataFromSite copies the name and labels the Site reports
@@ -847,13 +955,13 @@ func (mvp ManageVpcPrefix) updateVpcPrefixMetadataFromSite(
 			}
 		}
 		if nameChanged {
-			conflict, nameErr := cdbm.LockVpcPrefixName(ctx, tx, locked.TenantID, locked.SiteID, reportedVpcPrefix.Name)
+			available, nameErr := reserveInventoryName(ctx, tx, vpcPrefixDAO, locked.TenantID, locked.SiteID, reportedVpcPrefix.Name)
 			if nameErr != nil {
 				return nil, fmt.Errorf("failed to retrieve VPC Prefix by name, DB error: %w", nameErr)
 			}
 			// REST keeps names unique for the Tenant on the Site and Core does not,
 			// so a name another VPC Prefix already uses is not copied.
-			if conflict == nil {
+			if available {
 				input.Name = &reportedVpcPrefix.Name
 			}
 		}
@@ -905,8 +1013,17 @@ func (mvp ManageVpcPrefix) deleteVpcPrefixFromDB(ctx context.Context, tx *cdb.Tx
 	if vpcPrefix.IPBlockID == nil {
 		return fmt.Errorf("VPC Prefix %s has no persisted parent IP Block ID", vpcPrefix.ID)
 	}
-	// Share the creation/import key with Subnet cleanup before touching their common IPAM parent.
-	err := tx.AcquireAdvisoryLock(ctx, cdbm.TenantIPBlockLockID(vpcPrefix.TenantID, *vpcPrefix.IPBlockID), false)
+	blocks := cdbm.NewIPBlockDAO(mvp.dbSession)
+	filter := cdbm.IPBlockFilterInput{TenantIDs: []uuid.UUID{vpcPrefix.TenantID}, IncludeDeleted: true}
+	parent, err := blocks.GetOne(ctx, tx, *vpcPrefix.IPBlockID, filter, nil)
+	if err != nil {
+		return fmt.Errorf("identify VPC Prefix parent: %w", err)
+	}
+	lockID, err := parent.VpcPrefixLockID()
+	if err != nil {
+		return err
+	}
+	err = tx.AcquireAdvisoryLock(ctx, lockID, false)
 	if err != nil {
 		return err
 	}
@@ -932,7 +1049,7 @@ func (mvp ManageVpcPrefix) deleteVpcPrefixFromDB(ctx context.Context, tx *cdb.Tx
 		return errors.New("VPC Prefix allocation changed before cleanup")
 	}
 
-	parent, err := cdbm.NewIPBlockDAO(mvp.dbSession).GetOne(ctx, tx, *current.IPBlockID, cdbm.IPBlockFilterInput{IncludeDeleted: true}, nil)
+	parent, err = blocks.GetOne(ctx, tx, *current.IPBlockID, filter, nil)
 	if err != nil {
 		return fmt.Errorf("failed to retrieve parent IP Block for VPC Prefix cleanup: %w", err)
 	}
@@ -1011,7 +1128,13 @@ func (mvp ManageVpcPrefix) updateVpcPrefixStatusInDB(ctx context.Context, prefix
 			case status, cdbm.VpcPrefixStatusDeleting, cdbm.VpcPrefixStatusDeleted:
 				return nil
 			default:
-				return fmt.Errorf("VPC Prefix %s changed from %s to %s before inventory could apply %s", prefix.ID, prefix.Status, current.Status, status)
+				log.Info().
+					Str("Site ID", prefix.SiteID.String()).
+					Str("VPC Prefix ID", prefix.ID.String()).
+					Str("Current Status", current.Status).
+					Str("Inventory Status", status).
+					Msg("deferring stale VPC Prefix status observation")
+				return nil
 			}
 		}
 		_, err = cdbm.NewStatusDetailDAO(mvp.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{EntityID: prefix.ID.String(), Status: status, Message: &message})
