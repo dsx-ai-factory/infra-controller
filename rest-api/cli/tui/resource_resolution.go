@@ -28,6 +28,9 @@ type GeneratedResourceDescriptor struct {
 	RegisteredSiteOnly bool
 	// AllowMAC preserves an explicit hardware address before inventory has an ID.
 	AllowMAC bool
+	// PreserveExplicitID keeps a supplied ID's case and whitespace, without
+	// looking it up in inventory. Empty input still opens the picker.
+	PreserveExplicitID bool
 }
 
 // CanonicalGeneratedResourceType derives the resolver key for an OpenAPI
@@ -80,6 +83,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 	case commandName == "site routing-profile-definition get" && parameter == "profileName":
 		descriptor.ResourceType = "site-routing-profile-definition"
 		descriptor.ScopeParameter = "siteId"
+	case commandName == "rack firmware-state get" && parameter == "id":
+		descriptor.PreserveExplicitID = true
 	case (commandName == "tray firmware-state get" || commandName == "tray power-state get") && parameter == "id":
 		descriptor.AllowMAC = true
 	case commandName == "allocation constraint update" && strings.EqualFold(parameter, "allocationConstraintId"):
@@ -121,7 +126,8 @@ func GeneratedPathResourceDescriptor(commandName, parameter string) GeneratedRes
 }
 
 // ResolveGeneratedResource resolves a supplied name/ID, or opens an
-// interactive selector when value is empty. supported is false only when the
+// interactive selector when value is empty. Descriptors can preserve explicit
+// IDs or MACs before inventory lookup. supported is false only when the
 // parameter has no known list surface.
 func (s *Session) ResolveGeneratedResource(
 	ctx context.Context,
@@ -134,6 +140,9 @@ func (s *Session) ResolveGeneratedResource(
 		return nil, false, fmt.Errorf("interactive session is required")
 	}
 	if value != "" {
+		if descriptor.PreserveExplicitID {
+			return &NamedItem{ID: value}, true, nil
+		}
 		if descriptor.AllowMAC {
 			_, parseErr := net.ParseMAC(value)
 			if parseErr == nil {

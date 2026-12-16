@@ -28,7 +28,7 @@ permissions:
 # Keep in sync with the Go version used by the REST lane and with the
 # contrib/terraform/go.mod minimum.
 env:
-  GO_VERSION: "1.27.3"
+  GO_VERSION: "1.27.5"
 
 jobs:
   generate-and-pr:

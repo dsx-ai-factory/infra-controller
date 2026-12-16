@@ -191,10 +191,11 @@ impl ServiceVpcSlots {
         for slot in self.slots() {
             // Each slot bridge is dedicated to one HBN patch, its DHCP SF, and consumer service patches.
             let bridge = slot.bridge_name();
-            let _ = writeln!(
+            writeln!(
                 script,
                 "_ovs-vsctl --may-exist add-br {bridge}\n_ovs-vsctl set bridge {bridge} datapath_type=netdev\n_ovs-vsctl set bridge {bridge} fail_mode=standalone"
-            );
+            )
+            .ok();
         }
     }
 

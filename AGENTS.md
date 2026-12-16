@@ -212,6 +212,9 @@ production APIs just for tests or to silence dead-code warnings; see
 Use `DbReader` for read-only database functions. See
 [read-only database queries](STYLE_GUIDE.md#read-only-database-queries).
 
+Follow the [failure policy](STYLE_GUIDE.md#choose-the-failure-policy-before-the-syntax)
+instead of discarding `#[must_use]` values with `let _ = ...`.
+
 REST response fields preserve empty values. Use `omitempty` only for date-gated
 attribute removal or opt-in `includeRelation` expansions; see the scoped REST
 guide for those contracts. Paginated operations must order results before slicing

@@ -458,7 +458,7 @@ fn write_result(dir: &Path, result: &RunResult) -> eyre::Result<PathBuf> {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(json.as_bytes()) {
                         drop(f);
-                        let _ = std::fs::remove_file(&candidate);
+                        std::fs::remove_file(&candidate).ok();
                         return Err(e.into());
                     }
                     break candidate;
@@ -490,7 +490,7 @@ fn write_result(dir: &Path, result: &RunResult) -> eyre::Result<PathBuf> {
             },
         }
     });
-    let _ = std::fs::remove_file(&tmp);
+    std::fs::remove_file(&tmp).ok();
     match published {
         Some(Ok(path)) => Ok(path),
         Some(Err(e)) => Err(e.into()),
@@ -523,7 +523,7 @@ fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
     };
     if let Err(e) = file.write_all(bytes) {
         drop(file);
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).ok();
         return Err(e);
     }
     Ok(true)

@@ -226,7 +226,7 @@ pub(super) fn group_fingerprint(input: &ProcessMachineGroupInput<'_>) -> u64 {
         .map(|partition| partition.id)
         .collect();
     deleted_logical_partitions.sort();
-    deleted_logical_partitions.hash(&mut hasher);
+    Hash::hash(&deleted_logical_partitions, &mut hasher);
 
     hasher.finish()
 }

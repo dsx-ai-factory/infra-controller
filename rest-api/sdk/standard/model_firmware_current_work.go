@@ -23,7 +23,7 @@ import (
 // checks if the FirmwareCurrentWork type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &FirmwareCurrentWork{}
 
-// FirmwareCurrentWork Recorded controller target and job handles. A saved handle does not prove that the backend is executing it.
+// FirmwareCurrentWork Recorded controller target, job handle, and start time. A saved handle does not prove that the backend is executing it.
 type FirmwareCurrentWork struct {
 	// Recorded target, or null when its kind is unavailable.
 	Target NullableFirmwareActionTarget `json:"target"`

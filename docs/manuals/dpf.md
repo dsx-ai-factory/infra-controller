@@ -941,7 +941,7 @@ Create it before enabling `[dpf.deployments.bf4_astra]`.
 ```toml
 # BF3 is present by default. Override only if any change is needed.
 [dpf.deployments.bf3]
-bfb_url         = "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb"
+bfb_url         = "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.1-20_26.11_ubuntu-24.04_64k_prod.bfb"
 flavor_name     = "carbide-dpu-flavor"
 deployment_name = "nico-deployment-v2"
 node_label_key  = "carbide.nvidia.com/controlled.node.v2"
@@ -1051,9 +1051,9 @@ By default every deployment inherits the top-level `[dpf.services]` mandatory se
 name                     = "doca-hbn"
 helm_repo_url            = "https://helm.ngc.nvidia.com/nvidia/doca"
 helm_chart               = "doca-hbn"
-helm_version             = "3.6.0"
+helm_version             = "3.6.1"
 docker_repo_url          = "nvcr.io/nvidia/doca/doca_hbn"
-docker_image_tag         = "3.6.0-doca3.6.0"
+docker_image_tag         = "3.6.1-doca3.6.1"
 ```
 
 BF4 Astra includes three built-in deployment-specific services. Configure their

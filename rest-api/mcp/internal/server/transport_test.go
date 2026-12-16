@@ -14,7 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/stretchr/testify/require"
+
+	"github.com/NVIDIA/infra-controller/rest-api/openapi"
 )
 
 // synthSpec is a minimal three-operation OpenAPI document that drives
@@ -72,33 +75,66 @@ func TestHandler_RejectsLongPollGET(t *testing.T) {
 }
 
 func TestHandler_ToolsListAndJSONResponse(t *testing.T) {
-	server, err := BuildServer([]byte(synthSpec), Options{BaseURL: "http://example.test", Org: "x"})
-	require.NoError(t, err)
-	ts := httptest.NewServer(NewHandler(server))
-	defer ts.Close()
-
-	resp := mcpPost(t, ts.URL, "", jsonrpcRequest(1, "tools/list", map[string]any{}))
-	defer resp.Body.Close()
-
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	ctype := resp.Header.Get("Content-Type")
-	require.True(t, strings.HasPrefix(ctype, "application/json"),
-		"response Content-Type must be application/json, never text/event-stream (got %q)", ctype)
-
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	tools := decodeToolList(t, body)
-
-	wantNames := []string{
-		"nico_get_all_foo",
-		"nico_get_foo",
-		"nico_get_foo_status_history",
+	tests := []struct {
+		name  string
+		spec  []byte
+		check func(*testing.T, []string, []rpcTool)
+	}{
+		{
+			name: "synthetic spec",
+			spec: []byte(synthSpec),
+			check: func(t *testing.T, names []string, _ []rpcTool) {
+				require.ElementsMatch(t, []string{"nico_get_all_foo", "nico_get_foo", "nico_get_foo_status_history"}, names)
+			},
+		},
+		{
+			name: "embedded production spec",
+			spec: openapi.Spec,
+			check: func(t *testing.T, names []string, tools []rpcTool) {
+				require.Len(t, names, 132)
+				require.Contains(t, names, "nico_get_metadata")
+				require.Contains(t, names, "nico_get_all_site")
+				require.NotContains(t, names, "nico_create_site")
+				for _, tool := range tools {
+					if tool.Name != "nico_get_all_site" {
+						continue
+					}
+					require.Contains(t, tool.InputSchema.Properties, "pageNumber")
+					pageNumber := tool.InputSchema.Properties["pageNumber"]
+					require.NotNil(t, pageNumber)
+					require.Equal(t, "integer", pageNumber.Type)
+					require.NotNil(t, pageNumber.Minimum)
+					require.Equal(t, float64(1), *pageNumber.Minimum)
+					require.NotNil(t, pageNumber.Maximum)
+					require.Equal(t, float64(21474836), *pageNumber.Maximum)
+				}
+			},
+		},
 	}
-	gotNames := make([]string, 0, len(tools))
-	for _, tool := range tools {
-		gotNames = append(gotNames, tool.Name)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, err := BuildServer(tt.spec, Options{BaseURL: "http://example.test", Org: "x"})
+			require.NoError(t, err)
+			ts := httptest.NewServer(NewHandler(server))
+			defer ts.Close()
+
+			resp := mcpPost(t, ts.URL, "", jsonrpcRequest(1, "tools/list", map[string]any{}))
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			ctype := resp.Header.Get("Content-Type")
+			require.True(t, strings.HasPrefix(ctype, "application/json"),
+				"response Content-Type must be application/json, never text/event-stream (got %q)", ctype)
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			tools := decodeToolList(t, body)
+			names := make([]string, 0, len(tools))
+			for _, tool := range tools {
+				names = append(names, tool.Name)
+			}
+			tt.check(t, names, tools)
+		})
 	}
-	require.ElementsMatch(t, wantNames, gotNames)
 }
 
 func TestHandler_ToolsCall_RejectsOutOfRangeParam(t *testing.T) {
@@ -130,6 +166,71 @@ func TestHandler_ToolsCall_RejectsOutOfRangeParam(t *testing.T) {
 	require.NotNil(t, env.Error)
 	require.Contains(t, env.Error.Message, "invalid params")
 	require.Contains(t, env.Error.Message, "pageSize")
+}
+
+// TestBuildServer checks the published rack selector through MCP validation so
+// empty IDs are rejected and accepted IDs reach the intended REST path.
+func TestBuildServer(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		id       string
+		wantPath string
+	}{
+		// Required means the key is present; the schema must also reject an empty value.
+		{name: "rack firmware rejects an empty ID", id: ""},
+		// A valid call proves that the real tool resolves the selector rather than
+		// rejecting every request or leaving the literal `{id}` placeholder behind.
+		{name: "rack firmware preserves its selector", id: "Rack/A%2F+", wantPath: "/v2/org/test-org/nico/rack/Rack%2FA%252F+/firmware"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var upstreamRequests atomic.Int64
+			var upstreamPath atomic.Value
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				upstreamRequests.Add(1)
+				upstreamPath.Store(r.URL.EscapedPath())
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{}`)
+			}))
+			t.Cleanup(upstream.Close)
+			server, err := BuildServer(openapi.Spec, Options{BaseURL: upstream.URL, Org: "test-org", Token: "test-token"})
+			require.NoError(t, err)
+			ts := httptest.NewServer(NewHandler(server))
+			t.Cleanup(ts.Close)
+
+			resp := mcpPost(t, ts.URL, "", jsonrpcRequest(1, "tools/call", map[string]any{
+				"name":      "nico_get_rack_firmware_state",
+				"arguments": map[string]any{"id": tc.id, "siteId": "550e8400-e29b-41d4-a716-446655440000"},
+			}))
+			defer resp.Body.Close()
+
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var envelope struct {
+				Result *struct {
+					IsError bool `json:"isError"`
+				} `json:"result"`
+				Error *struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&envelope))
+			if tc.wantPath != "" {
+				require.Nil(t, envelope.Error)
+				require.NotNil(t, envelope.Result)
+				require.False(t, envelope.Result.IsError)
+				require.Equal(t, int64(1), upstreamRequests.Load())
+				require.Equal(t, tc.wantPath, upstreamPath.Load())
+				return
+			}
+
+			require.NotNil(t, envelope.Error)
+			require.Equal(t, -32602, envelope.Error.Code)
+			// Match the field and constraint, not the word "invalid" in any parameter error.
+			require.Contains(t, envelope.Error.Message, "properties/id")
+			require.Contains(t, envelope.Error.Message, "minLength")
+			require.Zero(t, upstreamRequests.Load(), "invalid selectors must not reach NICo REST")
+		})
+	}
 }
 
 func TestHandler_ToolsCall_RejectsUnknownArg(t *testing.T) {
@@ -513,8 +614,9 @@ func jsonrpcRequest(id int, method string, params map[string]any) []byte {
 }
 
 type rpcTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	InputSchema jsonschema.Schema `json:"inputSchema"`
 }
 
 func decodeToolList(t *testing.T, body []byte) []rpcTool {

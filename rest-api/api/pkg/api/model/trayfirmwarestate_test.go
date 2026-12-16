@@ -27,15 +27,13 @@ import (
 // evidence so REST and SDK clients cannot mistake failed reads for empty inventory.
 func TestAPIFirmwareObservation_FromProto(t *testing.T) {
 	cases := []struct {
-		name       string
-		input      *flowv1.FirmwareActualDetails
-		want       string
-		wantSource *APIFirmwareSource
+		name  string
+		input *flowv1.FirmwareActualDetails
+		want  string
 	}{
 		{
 			// Repeated names/lookup IDs are valid; a failed peer must stay in place.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("Redfish"),
-			name:       "partial inventory retains identities duplicates and missing metadata",
+			name: "partial inventory retains identities duplicates and missing metadata",
 			input: testFirmwareActual(&corev1.ComponentFirmwareInstalled{
 				Source:     cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_REDFISH),
 				ObservedAt: timestamppb.New(time.Date(2026, 11, 30, 18, 0, 2, 0, time.UTC)),
@@ -61,7 +59,7 @@ func TestAPIFirmwareObservation_FromProto(t *testing.T) {
 					{InventoryId: cutil.GetPtr("unsupported")},
 				}}},
 			}),
-			want: `{"observed":"2026-11-30T18:00:02Z","entries":[
+			want: `{"source":"Redfish","observed":"2026-11-30T18:00:02Z","entries":[
 				{"inventoryId":"lookup","component":{"id":"reported","name":"Vendor Controller","version":"24.10.01-vendor"},"error":null},
 				{"inventoryId":"failed","component":null,"error":"ReadFailed"},
 				{"inventoryId":"lookup","component":{"id":null,"name":"Vendor Controller","version":""},"error":null},
@@ -71,13 +69,12 @@ func TestAPIFirmwareObservation_FromProto(t *testing.T) {
 		},
 		{
 			// A bad receipt must not hide an otherwise successful collection.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("RMS"),
-			name:       "empty inventory with invalid timestamp",
+			name: "empty inventory with invalid timestamp",
 			input: testFirmwareActual(&corev1.ComponentFirmwareInstalled{
 				Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS), ObservedAt: &timestamppb.Timestamp{Nanos: 1_000_000_000},
 				Result: &corev1.ComponentFirmwareInstalled_Inventory{Inventory: &corev1.ComponentFirmwareInventory{}},
 			}),
-			want: `{"observed":null,"entries":[],"error":null}`,
+			want: `{"source":"RMS","observed":null,"entries":[],"error":null}`,
 		},
 		{
 			// An unknown source must not erase a valid receipt, including for empty inventory.
@@ -87,41 +84,49 @@ func TestAPIFirmwareObservation_FromProto(t *testing.T) {
 				ObservedAt: timestamppb.New(time.Date(2026, 11, 30, 18, 0, 2, 0, time.UTC)),
 				Result:     &corev1.ComponentFirmwareInstalled_Inventory{Inventory: &corev1.ComponentFirmwareInventory{}},
 			}),
-			want: `{"observed":"2026-11-30T18:00:02Z","entries":[],"error":null}`,
+			want: `{"source":null,"observed":"2026-11-30T18:00:02Z","entries":[],"error":null}`,
+		},
+		{
+			// A configuration source cannot identify the reader of installed firmware.
+			name: "expectation source is not an observation source",
+			input: testFirmwareActual(&corev1.ComponentFirmwareInstalled{
+				Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_EFFECTIVE_HOST_CONFIGURATION),
+				Result: &corev1.ComponentFirmwareInstalled_Inventory{Inventory: &corev1.ComponentFirmwareInventory{}},
+			}),
+			want: `{"source":null,"observed":null,"entries":[],"error":null}`,
 		},
 		{
 			// Backend selection survives failure; a supplied timestamp cannot imply a collection.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("RMS"),
-			name:       "collection error retains source but not receipt time",
+			name: "collection error retains source but not receipt time",
 			input: testFirmwareActual(&corev1.ComponentFirmwareInstalled{
 				Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS), ObservedAt: timestamppb.Now(),
 				Result: &corev1.ComponentFirmwareInstalled_Error{Error: &corev1.ComponentFirmwareError{Code: corev1.ComponentFirmwareErrorCode_COMPONENT_FIRMWARE_ERROR_CODE_CREDENTIALS_UNAVAILABLE, Message: "secret"}},
 			}),
-			want: `{"observed":null,"entries":[],"error":"CredentialsUnavailable"}`,
+			want: `{"source":"RMS","observed":null,"entries":[],"error":"CredentialsUnavailable"}`,
 		},
 		{
 			// Flow can fail before Core is reached, leaving no reader identity.
 			name: "Flow deadline", input: &flowv1.FirmwareActualDetails{Result: &flowv1.FirmwareActualDetails_Error{Error: flowv1.FirmwareDetailsReadError_FIRMWARE_DETAILS_READ_ERROR_DEADLINE_EXCEEDED}},
-			want: `{"observed":null,"entries":[],"error":"DeadlineExceeded"}`,
+			want: `{"source":null,"observed":null,"entries":[],"error":"DeadlineExceeded"}`,
 		},
 		{
 			// Omitted sections from older providers are unavailable, not successful empty reads.
-			name: "missing section", want: `{"observed":null,"entries":[],"error":"Unsupported"}`,
+			name: "missing section", want: `{"source":null,"observed":null,"entries":[],"error":"Unsupported"}`,
 		},
 		{
 			// An empty wire envelope has no evidence, even though the section is present.
 			name: "empty Flow wrapper", input: &flowv1.FirmwareActualDetails{},
-			want: `{"observed":null,"entries":[],"error":"Unsupported"}`,
+			want: `{"source":null,"observed":null,"entries":[],"error":"Unsupported"}`,
 		},
 		{
 			// The wrapper alone cannot establish that Core returned inventory.
 			name: "missing nested result", input: testFirmwareActual(&corev1.ComponentFirmwareInstalled{}),
-			want: `{"observed":null,"entries":[],"error":"Unsupported"}`,
+			want: `{"source":null,"observed":null,"entries":[],"error":"Unsupported"}`,
 		},
 		{
 			// Unknown error categories remain failures rather than leaking integer strings.
 			name: "unrecognized Core error", input: testFirmwareActual(&corev1.ComponentFirmwareInstalled{Result: &corev1.ComponentFirmwareInstalled_Error{Error: &corev1.ComponentFirmwareError{Code: 99}}}),
-			want: `{"observed":null,"entries":[],"error":"InvalidResponse"}`,
+			want: `{"source":null,"observed":null,"entries":[],"error":"InvalidResponse"}`,
 		},
 	}
 	schema := testComponentSchema(t, "FirmwareObservation")
@@ -129,15 +134,13 @@ func TestAPIFirmwareObservation_FromProto(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Distinct stale fields catch partial resets, including success after a failure.
 			got := APIFirmwareObservation{
-				Source:   cutil.GetPtr[APIFirmwareSource]("EffectiveHostConfiguration"),
+				Source:   cutil.GetPtr[APIFirmwareSource]("stale"),
 				Observed: cutil.GetPtr(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)),
 				Entries:  []APIFirmwareInventoryEntry{{InventoryID: cutil.GetPtr("stale")}},
 				Error:    cutil.GetPtr[APIFirmwareReadError]("ReadFailed"),
 			}
 
 			got.FromProto(tc.input)
-
-			assert.Equal(t, tc.wantSource, got.Source, "diagnostic source remains internal and stale values are cleared")
 
 			assertFirmwareJSON[standard.FirmwareObservation](t, schema, got, tc.want)
 		})
@@ -148,15 +151,13 @@ func TestAPIFirmwareObservation_FromProto(t *testing.T) {
 // logical comparisons and preserves unavailable evidence across REST and SDK JSON.
 func TestAPIExpectedFirmware_FromProto(t *testing.T) {
 	cases := []struct {
-		name       string
-		input      *flowv1.FirmwareDesiredDetails
-		want       string
-		wantSource *APIFirmwareSource
+		name  string
+		input *flowv1.FirmwareDesiredDetails
+		want  string
 	}{
 		{
 			// Host configuration has no collection time, even if a provider sends one.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("EffectiveHostConfiguration"),
-			name:       "effective host defaults use configuration types and drive models",
+			name: "effective host defaults use configuration types and drive models",
 			input: testFirmwareDesired(&corev1.ComponentFirmwareExpected{
 				Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_EFFECTIVE_HOST_CONFIGURATION), ObservedAt: timestamppb.Now(),
 				Result: &corev1.ComponentFirmwareExpected_Host{Host: &corev1.ComponentHostFirmwareExpectations{Vendor: "dell", Model: "PowerEdge R750", Entries: []*corev1.ComponentHostFirmwareExpectation{
@@ -191,8 +192,7 @@ func TestAPIExpectedFirmware_FromProto(t *testing.T) {
 		},
 		{
 			// Preserve RMS row order/duplicates, and distinguish absent from unrecognized classification.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("RMS"),
-			name:       "logical comparisons retain missing values and unknown classifications",
+			name: "logical comparisons retain missing values and unknown classifications",
 			input: testFirmwareDesired(&corev1.ComponentFirmwareExpected{
 				Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS), ObservedAt: timestamppb.New(time.Date(2026, 11, 30, 18, 0, 2, 0, time.UTC)),
 				Result: &corev1.ComponentFirmwareExpected_Comparisons{Comparisons: &corev1.ComponentFirmwareComparisons{Entries: []*corev1.ComponentFirmwareComparison{
@@ -232,8 +232,7 @@ func TestAPIExpectedFirmware_FromProto(t *testing.T) {
 		},
 		{
 			// A successful read still has a receipt when RMS returns no comparison rows.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("RMS"),
-			name:       "empty comparison retains receipt", input: testFirmwareDesired(&corev1.ComponentFirmwareExpected{
+			name: "empty comparison retains receipt", input: testFirmwareDesired(&corev1.ComponentFirmwareExpected{
 				Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS), ObservedAt: timestamppb.New(time.Date(2026, 11, 30, 18, 0, 2, 0, time.UTC)),
 				Result: &corev1.ComponentFirmwareExpected_Comparisons{Comparisons: &corev1.ComponentFirmwareComparisons{}},
 			}),
@@ -241,8 +240,7 @@ func TestAPIExpectedFirmware_FromProto(t *testing.T) {
 		},
 		{
 			// A missing manifest must not become an empty successful comparison or expose its URL.
-			wantSource: cutil.GetPtr[APIFirmwareSource]("RMS"),
-			name:       "manifest unavailable", input: testFirmwareDesired(&corev1.ComponentFirmwareExpected{ObservedAt: timestamppb.Now(), Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS), Result: &corev1.ComponentFirmwareExpected_Error{Error: &corev1.ComponentFirmwareError{Code: corev1.ComponentFirmwareErrorCode_COMPONENT_FIRMWARE_ERROR_CODE_MANIFEST_UNAVAILABLE, Message: "https://user:secret@manifest"}}}),
+			name: "manifest unavailable", input: testFirmwareDesired(&corev1.ComponentFirmwareExpected{ObservedAt: timestamppb.Now(), Source: cutil.GetPtr(corev1.ComponentFirmwareSource_COMPONENT_FIRMWARE_SOURCE_RMS), Result: &corev1.ComponentFirmwareExpected_Error{Error: &corev1.ComponentFirmwareError{Code: corev1.ComponentFirmwareErrorCode_COMPONENT_FIRMWARE_ERROR_CODE_MANIFEST_UNAVAILABLE, Message: "https://user:secret@manifest"}}}),
 			want: `{"observed":null,"host":null,"comparisons":null,"error":"ManifestUnavailable"}`,
 		},
 		{
@@ -275,7 +273,6 @@ func TestAPIExpectedFirmware_FromProto(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Seed both alternatives and their scalars so any partial reset is visible.
 			got := APIExpectedFirmware{
-				Source:      cutil.GetPtr[APIFirmwareSource]("Redfish"),
 				Observed:    cutil.GetPtr(time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)),
 				Host:        &APIExpectedHostFirmware{Vendor: "stale"},
 				Comparisons: []APIFirmwareComparison{{Status: "Matched"}},
@@ -284,15 +281,13 @@ func TestAPIExpectedFirmware_FromProto(t *testing.T) {
 
 			got.FromProto(tc.input)
 
-			assert.Equal(t, tc.wantSource, got.Source, "diagnostic source remains internal and stale values are cleared")
-
 			assertFirmwareJSON[standard.ExpectedFirmware](t, schema, got, tc.want)
 		})
 	}
 }
 
-// TestFirmwareObservation_UnmarshalJSON checks the schema and generated decoder
-// reject malformed evidence, while required nulls retain SDK presence information.
+// TestFirmwareObservation_UnmarshalJSON keeps schema validation separate from
+// lenient SDK decoding so missing keys remain distinguishable from explicit nulls.
 func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 	var observation APIFirmwareObservation
 	observation.FromProto(testFirmwareActual(&corev1.ComponentFirmwareInstalled{
@@ -313,6 +308,9 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 
 	// A JSON round trip alone cannot prove the nullable wrappers recorded presence.
 	require.Len(t, decoded.Entries, 1)
+	source, sourceSet := decoded.GetSourceOk()
+	require.True(t, sourceSet)
+	require.Nil(t, source)
 	readError, errorSet := decoded.GetErrorOk()
 	require.True(t, errorSet)
 	require.Nil(t, readError)
@@ -336,8 +334,25 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 		wantError string
 		check     func(*testing.T, standard.FirmwareObservation)
 	}{
-		// OpenAPI requires lookup identity and version; omitting them leaves SDK NullableString wrappers unset.
 		{
+			// OpenAPI requires source; lenient SDK decoding still records omission.
+			name:   "missing source",
+			mutate: func(v map[string]any) { delete(v, "source") },
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				_, set := got.GetSourceOk()
+				assert.False(t, set)
+			},
+		},
+		{
+			// Host configuration is an expectation origin, not an installed-firmware reader.
+			name:   "configuration source is not a reader",
+			mutate: func(v map[string]any) { v["source"] = "EffectiveHostConfiguration" },
+			check: func(t *testing.T, got standard.FirmwareObservation) {
+				assert.Equal(t, standard.FirmwareSource("EffectiveHostConfiguration"), got.GetSource())
+			},
+		},
+		{
+			// OpenAPI requires lookup identity; omission leaves its SDK wrapper unset.
 			name:   "missing inventory identity",
 			mutate: func(v map[string]any) { delete(v["entries"].([]any)[0].(map[string]any), "inventoryId") },
 			check: func(t *testing.T, got standard.FirmwareObservation) {
@@ -346,8 +361,8 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 				assert.False(t, set)
 			},
 		},
-		// Reported identity has its own required key in OpenAPI, separate from lookup identity.
 		{
+			// Reported identity has its own required key, separate from lookup identity.
 			name: "missing reported identity",
 			mutate: func(v map[string]any) {
 				delete(v["entries"].([]any)[0].(map[string]any)["component"].(map[string]any), "id")
@@ -359,6 +374,7 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 			},
 		},
 		{
+			// Version is required even when unknown; omission must differ from explicit null.
 			name: "missing version",
 			mutate: func(v map[string]any) {
 				delete(v["entries"].([]any)[0].(map[string]any)["component"].(map[string]any), "version")
@@ -369,8 +385,8 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 				assert.False(t, set)
 			},
 		},
-		// OpenAPI requires error; omitting it leaves Error unset rather than explicit null.
 		{
+			// OpenAPI requires error; omission leaves Error unset rather than explicit null.
 			name:   "missing collection error",
 			mutate: func(v map[string]any) { delete(v, "error") },
 			check: func(t *testing.T, got standard.FirmwareObservation) {
@@ -378,16 +394,16 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 				assert.False(t, set)
 			},
 		},
-		// OpenAPI requires an array for entries while lenient SDK decoding accepts null as nil.
 		{
+			// OpenAPI requires an array for entries while lenient SDK decoding accepts null as nil.
 			name:   "null entries",
 			mutate: func(v map[string]any) { v["entries"] = nil },
 			check: func(t *testing.T, got standard.FirmwareObservation) {
 				assert.Nil(t, got.Entries)
 			},
 		},
-		// Format assertions reject a string that is not a receipt timestamp.
 		{
+			// Format assertions reject a string that is not a receipt timestamp.
 			name:      "invalid observed",
 			mutate:    func(v map[string]any) { v["observed"] = "not-a-time" },
 			wantError: "parsing time",
@@ -399,11 +415,11 @@ func TestFirmwareObservation_UnmarshalJSON(t *testing.T) {
 			require.NoError(t, json.Unmarshal(encoded, &payload))
 			tc.mutate(payload)
 			require.Error(t, schema.Validate(payload))
-			invalid, err := json.Marshal(payload)
+			modified, err := json.Marshal(payload)
 			require.NoError(t, err)
 
 			var value standard.FirmwareObservation
-			err = json.Unmarshal(invalid, &value)
+			err = json.Unmarshal(modified, &value)
 
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
@@ -687,7 +703,6 @@ func TestAPIFirmwareOperations_FromProto(t *testing.T) {
 				require.NotNil(t, got.ActionsError)
 				assert.Equal(t, &APIFirmwareActionReadErrors{RackContext: cutil.GetPtr[APIFirmwareReadError]("NotFound")}, got.ActionsError)
 				assert.Equal(t, "image-current", *got.Actions[0].Current.JobID)
-				assert.Equal(t, "recovery-current", *got.Actions[0].Current.PasswordRecoveryJobID)
 				assert.Equal(t, "image-object", *got.Actions[0].Current.Target.NVOS.ObjectID)
 				assert.Equal(t, "24.10", *got.Actions[0].Current.Target.NVOS.Version)
 				assert.Equal(t, time.Unix(100, 0).UTC(), *got.Actions[0].Current.Started)
@@ -695,9 +710,9 @@ func TestAPIFirmwareOperations_FromProto(t *testing.T) {
 				assert.Equal(t, "replacement-object", *got.Actions[1].Request.Target.FirmwareObject.ObjectID)
 				assert.Equal(t, time.Unix(200, 0).UTC(), *got.Actions[1].Request.Requested)
 				assert.Equal(t, cutil.GetPtr(""), got.Actions[1].Request.Initiator)
-				assert.Equal(t, &APIFirmwareJob{Kind: "FirmwareObject", JobID: "z-object-observed", State: "Queued", Source: cutil.GetPtr[APIFirmwareSource]("RMS"), Observed: cutil.GetPtr(time.Unix(300, 0).UTC())}, got.Actions[2].Job)
-				assert.Equal(t, &APIFirmwareJob{Kind: "SwitchSystemImage", JobID: "a-image-observed", State: "Verifying", Source: cutil.GetPtr[APIFirmwareSource]("RMS"), Observed: cutil.GetPtr(time.Unix(300, 0).UTC())}, got.Actions[3].Job)
-				assert.Equal(t, &APIFirmwareUnresolvedReference{Kind: "FirmwareObject", JobID: "retained-object-job", Error: "ReadFailed", Source: cutil.GetPtr[APIFirmwareSource]("RMS"), Observed: cutil.GetPtr(time.Unix(300, 0).UTC())}, got.Actions[4].Unresolved)
+				assert.Equal(t, &APIFirmwareJob{Kind: "FirmwareObject", JobID: "z-object-observed", State: "Queued", Observed: cutil.GetPtr(time.Unix(300, 0).UTC())}, got.Actions[2].Job)
+				assert.Equal(t, &APIFirmwareJob{Kind: "SwitchSystemImage", JobID: "a-image-observed", State: "Verifying", Observed: cutil.GetPtr(time.Unix(300, 0).UTC())}, got.Actions[3].Job)
+				assert.Equal(t, &APIFirmwareUnresolvedReference{Kind: "FirmwareObject", JobID: "retained-object-job", Error: "ReadFailed", Observed: cutil.GetPtr(time.Unix(300, 0).UTC())}, got.Actions[4].Unresolved)
 
 				require.Len(t, got.Tasks, 2)
 				assert.Equal(t, "eeeeeeee-1111-4111-8111-111111111111", got.Tasks[0].ID)
@@ -839,6 +854,7 @@ func TestAPIFirmwareOperations_FromProto(t *testing.T) {
 			assert.NotContains(t, string(encoded), "secret")
 			assert.NotContains(t, string(encoded), "localStage")
 			assert.NotContains(t, string(encoded), "passwordRecoveryJobId")
+			assert.NotContains(t, string(encoded), "recovery-current")
 			assert.NotContains(t, string(encoded), "RMS")
 		})
 	}
@@ -865,8 +881,8 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 				assert.Equal(t, []string{"BMC", "BIOS"}, got.SubTargets)
 				assert.True(t, got.OverrideReadinessCheck)
 				assert.False(t, got.OverrideVersionCheck)
-				assert.Equal(t, cutil.GetPtr(int64(400)), got.RequestedWindowStart)
-				assert.Equal(t, cutil.GetPtr(int64(500)), got.RequestedWindowEnd)
+				assert.Equal(t, cutil.GetPtr(time.Unix(400, 0).UTC()), got.RequestedWindowStart)
+				assert.Equal(t, cutil.GetPtr(time.Unix(500, 0).UTC()), got.RequestedWindowEnd)
 				assert.Equal(t, time.Unix(100, 0).UTC(), *got.Created)
 				assert.Equal(t, time.Unix(200, 0).UTC(), *got.Updated)
 				assert.Nil(t, got.Started)
@@ -874,6 +890,83 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 				assert.Nil(t, got.WaitingContext.Error)
 				assert.Equal(t, []APITaskSummary{{ID: "aaaaaaaa-1111-4111-8111-111111111111", Type: "PowerControl", Status: "Running"}}, got.WaitingContext.ActiveConflicts)
 				assert.Equal(t, []APITaskSummary{{ID: "cccccccc-3333-4333-8333-333333333333", Type: "BringUp", Status: "Pending"}}, got.WaitingContext.EarlierWaiting)
+			},
+		},
+		{
+			// An omitted start and recorded zero end both mean no requested bound.
+			name: "missing start and zero end",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.StartTime, p.EndTime = nil, cutil.GetPtr(int64(0))
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Nil(t, got.RequestedWindowStart)
+				assert.Nil(t, got.RequestedWindowEnd)
+			},
+		},
+		{
+			// A zero start and omitted end also clear any previous bounds.
+			name: "zero start and missing end",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.StartTime, p.EndTime = cutil.GetPtr(int64(0)), nil
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Nil(t, got.RequestedWindowStart)
+				assert.Nil(t, got.RequestedWindowEnd)
+			},
+		},
+		{
+			// An omitted end must not suppress the independently requested start.
+			name: "valid start and missing end",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.EndTime = nil
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Equal(t, cutil.GetPtr(time.Unix(400, 0).UTC()), got.RequestedWindowStart)
+				assert.Nil(t, got.RequestedWindowEnd)
+			},
+		},
+		{
+			// A stored zero start must not suppress the independently requested end.
+			name: "zero start and valid end",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.StartTime = cutil.GetPtr(int64(0))
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Nil(t, got.RequestedWindowStart)
+				assert.Equal(t, cutil.GetPtr(time.Unix(500, 0).UTC()), got.RequestedWindowEnd)
+			},
+		},
+		{
+			// Both ends of the supported range are valid, including Go's zero time.
+			name: "requested window at timestamp bounds",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.StartTime, p.EndTime = cutil.GetPtr(int64(-62135596800)), cutil.GetPtr(int64(253402300799))
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Equal(t, cutil.GetPtr(time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)), got.RequestedWindowStart)
+				assert.Equal(t, cutil.GetPtr(time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC)), got.RequestedWindowEnd)
+			},
+		},
+		{
+			// An out-of-range start becomes null without discarding the valid end.
+			name: "start before timestamp range retains end",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.StartTime = cutil.GetPtr(int64(-62135596801))
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Nil(t, got.RequestedWindowStart)
+				assert.Equal(t, cutil.GetPtr(time.Unix(500, 0).UTC()), got.RequestedWindowEnd)
+			},
+		},
+		{
+			// An out-of-range end becomes null without discarding the valid start.
+			name: "end after timestamp range retains start",
+			mutate: func(p *flowv1.FirmwareTaskDetails) {
+				p.EndTime = cutil.GetPtr(int64(253402300800))
+			},
+			check: func(t *testing.T, got APIFirmwareTask) {
+				assert.Equal(t, cutil.GetPtr(time.Unix(400, 0).UTC()), got.RequestedWindowStart)
+				assert.Nil(t, got.RequestedWindowEnd)
 			},
 		},
 		{
@@ -997,8 +1090,8 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 				assert.Equal(t, APITaskStatus("Pending"), got.Status)
 				assert.Nil(t, got.WaitingContext)
 				assert.Equal(t, time.Unix(300, 0).UTC(), *got.Started)
-				assert.Equal(t, cutil.GetPtr(int64(400)), got.RequestedWindowStart)
-				assert.Equal(t, cutil.GetPtr(int64(500)), got.RequestedWindowEnd)
+				assert.Equal(t, cutil.GetPtr(time.Unix(400, 0).UTC()), got.RequestedWindowStart)
+				assert.Equal(t, cutil.GetPtr(time.Unix(500, 0).UTC()), got.RequestedWindowEnd)
 			},
 		},
 	}
@@ -1008,7 +1101,12 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 			if tc.mutate != nil {
 				tc.mutate(input)
 			}
-			got := APIFirmwareTask{WaitingContext: &APIFirmwareTaskWaitingContext{}, Targets: []APITaskTargetGroup{{Type: "stale"}}}
+			// Distinct stale bounds expose a partial reset when either bound is unavailable.
+			got := APIFirmwareTask{
+				WaitingContext: &APIFirmwareTaskWaitingContext{}, Targets: []APITaskTargetGroup{{Type: "stale"}},
+				RequestedWindowStart: cutil.GetPtr(time.Unix(600, 0).UTC()),
+				RequestedWindowEnd:   cutil.GetPtr(time.Unix(700, 0).UTC()),
+			}
 
 			got.FromProto(input)
 
@@ -1016,6 +1114,13 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 			encoded := assertFirmwareSchemaAndSDK[standard.FirmwareTask](t, schema, got)
 			var sdk standard.FirmwareTask
 			require.NoError(t, json.Unmarshal(encoded, &sdk))
+			// Both keys stay present, including null and the minimum supported date.
+			windowStart, hasWindowStart := sdk.GetRequestedWindowStartOk()
+			assert.True(t, hasWindowStart)
+			assert.Equal(t, got.RequestedWindowStart, windowStart)
+			windowEnd, hasWindowEnd := sdk.GetRequestedWindowEndOk()
+			assert.True(t, hasWindowEnd)
+			assert.Equal(t, got.RequestedWindowEnd, windowEnd)
 			_, hasTargets := sdk.GetTargetsOk()
 			assert.Equal(t, got.Targets != nil, hasTargets, "an available empty selection differs from null")
 			assert.NotContains(t, string(encoded), input.RackId.Id)
@@ -1024,6 +1129,59 @@ func TestAPIFirmwareTask_FromProto(t *testing.T) {
 					assert.NotContains(t, string(encoded), id.GetId())
 				}
 			}
+		})
+	}
+}
+
+// TestFirmwareTask_UnmarshalJSON rejects malformed window values while keeping
+// lenient SDK omission handling distinct from the response schema.
+func TestFirmwareTask_UnmarshalJSON(t *testing.T) {
+	schema := testComponentSchema(t, "FirmwareTask")
+	var task APIFirmwareTask
+	task.FromProto(testFirmwareTask())
+	encoded := assertFirmwareSchemaAndSDK[standard.FirmwareTask](t, schema, task)
+
+	cases := []struct {
+		name            string
+		mutate          func(map[string]any)
+		wantDecodeError bool
+	}{
+		{
+			// An integer would reintroduce the former Unix-second REST representation.
+			name:            "legacy integer start",
+			mutate:          func(v map[string]any) { v["requestedWindowStart"] = 400 },
+			wantDecodeError: true,
+		},
+		{
+			// A string alone is insufficient; the window must be a valid timestamp.
+			name:            "malformed end date",
+			mutate:          func(v map[string]any) { v["requestedWindowEnd"] = "not-a-time" },
+			wantDecodeError: true,
+		},
+		{
+			// The server emits this key even for null, while SDK decoding permits omission.
+			name:   "missing required start",
+			mutate: func(v map[string]any) { delete(v, "requestedWindowStart") },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var payload map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &payload))
+			tc.mutate(payload)
+			require.Error(t, schema.Validate(payload))
+			modified, err := json.Marshal(payload)
+			require.NoError(t, err)
+
+			var sdk standard.FirmwareTask
+			err = json.Unmarshal(modified, &sdk)
+			if tc.wantDecodeError {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			_, hasWindowStart := sdk.GetRequestedWindowStartOk()
+			assert.False(t, hasWindowStart)
 		})
 	}
 }
@@ -1401,7 +1559,7 @@ func TestTrayAPIService_GetTrayFirmwareState(t *testing.T) {
 		assert.NoError(t, err)
 		assert.Empty(t, body)
 		w.Header().Set("Content-Type", "application/json")
-		_, err = io.WriteString(w, `{"id":null,"type":"NVSwitch","rackId":"rack-01","actual":{"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":null}}`)
+		_, err = io.WriteString(w, `{"id":null,"type":"NVSwitch","rackId":"rack-01","actual":{"source":null,"observed":null,"entries":[],"error":"NotLinked"},"desired":{"observed":null,"host":null,"comparisons":null,"error":"NotLinked"},"operations":{"actions":[],"actionsError":{"read":"NotLinked","stored":null,"rackContext":null,"backend":null},"tasks":[],"tasksError":null}}`)
 		assert.NoError(t, err)
 	}))
 	t.Cleanup(server.Close)

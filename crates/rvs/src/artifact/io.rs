@@ -170,7 +170,13 @@ async fn download_one(
     if let Some(expected) = expected_sha256 {
         let actual = hex::encode(hasher.finalize());
         if actual != expected {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
+            if let Err(error) = tokio::fs::remove_file(&tmp_path).await {
+                tracing::warn!(
+                    path = %tmp_path.display(),
+                    %error,
+                    "artifact: failed to remove partial file after checksum mismatch"
+                );
+            }
             return Err(RvsError::ChecksumMismatch {
                 path: artifact.output_path.clone(),
                 expected,

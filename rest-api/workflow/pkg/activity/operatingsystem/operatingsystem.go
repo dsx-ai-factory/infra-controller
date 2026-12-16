@@ -152,8 +152,13 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 
 			if ossa.Status == cdbm.OperatingSystemSiteAssociationStatusDeleting {
 				if ossa.IsMissingOnSite {
-					_, serr := ossaDAO.UpdateInventoryState(ctx, nil, ossa, ossa.Status, false)
-					if serr != nil {
+					_, serr := ossaDAO.Update(ctx, nil, cdbm.OperatingSystemSiteAssociationUpdateInput{
+						OperatingSystemSiteAssociationID: ossa.ID,
+						IsMissingOnSite:                  cutil.GetPtr(false),
+						ExpectedStatus:                   &ossa.Status,
+						ExpectedIsMissingOnSite:          &ossa.IsMissingOnSite,
+					})
+					if serr != nil && !errors.Is(serr, cdb.ErrDoesNotExist) {
 						slogger.Error().Err(serr).Msg("failed to clear missing flag for deleting OS Image Site Association")
 					}
 				}
@@ -183,11 +188,13 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 			}
 
 			if ossaStatus != ossa.Status || ossa.IsMissingOnSite {
-				serr := mos.recordImageInventoryState(ctx, ossa, ossaStatus, false, ossaStatusMessage)
+				updated, serr := mos.recordImageInventoryState(ctx, ossa, ossaStatus, false, ossaStatusMessage)
 				if serr != nil {
 					slogger.Error().Err(serr).Msg("failed to record OS Image Site Association inventory")
 				}
-				updatedOperatingSystemMap[ossa.OperatingSystemID] = true
+				if updated {
+					updatedOperatingSystemMap[ossa.OperatingSystemID] = true
+				}
 			}
 		} else if controllerOsImage == nil {
 			logger.Warn().Msg("unable to recover OS Image from Site: inventory record is nil")
@@ -229,11 +236,11 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 				if ossa.Status != cdbm.OperatingSystemSiteAssociationStatusDeleting {
 					// PATCH can update the parent without the advisory lock. Lock the
 					// Deleting row through cleanup or retry on the next inventory.
-					deleting, err := tx.GetBunTx().NewSelect().Model((*cdbm.OperatingSystem)(nil)).
-						Where("os.id = ?", ossa.OperatingSystemID).
-						Where("os.status = ?", cdbm.OperatingSystemStatusDeleting).
-						For("NO KEY UPDATE NOWAIT").Exists(ctx)
-					if err != nil || !deleting {
+					_, err := cdbm.NewOperatingSystemDAO(mos.dbSession).GetByIDForUpdate(ctx, tx, ossa.OperatingSystemID, cdbm.OperatingSystemStatusDeleting)
+					if errors.Is(err, cdb.ErrDoesNotExist) {
+						return nil
+					}
+					if err != nil {
 						return err
 					}
 				}
@@ -252,12 +259,14 @@ func (mos ManageOsImage) UpdateOsImagesInDB(ctx context.Context, siteID uuid.UUI
 				continue
 			}
 
-			serr := mos.recordImageInventoryState(ctx, ossa, cdbm.OperatingSystemSiteAssociationStatusError, true, cutil.GetPtr("Operating System is missing on Site"))
+			updated, serr := mos.recordImageInventoryState(ctx, ossa, cdbm.OperatingSystemSiteAssociationStatusError, true, cutil.GetPtr("Operating System is missing on Site"))
 			if serr != nil {
 				slogger.Error().Err(serr).Msg("failed to record missing OS Image Site Association")
 			}
 
-			updatedOperatingSystemMap[ossa.OperatingSystemID] = true
+			if updated {
+				updatedOperatingSystemMap[ossa.OperatingSystemID] = true
+			}
 		}
 	}
 
@@ -602,21 +611,32 @@ func (mos ManageOsImage) createOrUpdateOperatingSystemFromSite(ctx context.Conte
 	})
 }
 
-// recordImageInventoryState records the observation and its history together.
-// If another writer changed the association, it leaves both alone.
-func (mos ManageOsImage) recordImageInventoryState(ctx context.Context, ossa *cdbm.OperatingSystemSiteAssociation, status string, missing bool, message *string) error {
-	return cdb.WithTx(ctx, mos.dbSession, func(tx *cdb.Tx) error {
-		updated, err := cdbm.NewOperatingSystemSiteAssociationDAO(mos.dbSession).UpdateInventoryState(ctx, tx, ossa, status, missing)
-		if err != nil || !updated {
-			return err
+// recordImageInventoryState commits the observation and its status history
+// together, returning true only after commit. A changed status or missing flag,
+// or a deleted association, returns false without writing. Clearing only the
+// missing flag leaves status history unchanged.
+func (mos ManageOsImage) recordImageInventoryState(ctx context.Context, ossa *cdbm.OperatingSystemSiteAssociation, status string, missing bool, message *string) (bool, error) {
+	return cdb.WithTxResult(ctx, mos.dbSession, func(tx *cdb.Tx) (bool, error) {
+		_, err := cdbm.NewOperatingSystemSiteAssociationDAO(mos.dbSession).Update(ctx, tx, cdbm.OperatingSystemSiteAssociationUpdateInput{
+			OperatingSystemSiteAssociationID: ossa.ID,
+			Status:                           &status,
+			IsMissingOnSite:                  &missing,
+			ExpectedStatus:                   &ossa.Status,
+			ExpectedIsMissingOnSite:          &ossa.IsMissingOnSite,
+		})
+		if errors.Is(err, cdb.ErrDoesNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
 		}
 		if !missing && status == ossa.Status {
-			return nil
+			return true, nil
 		}
 		_, err = cdbm.NewStatusDetailDAO(mos.dbSession).Create(ctx, tx, cdbm.StatusDetailCreateInput{
 			EntityID: ossa.ID.String(), Status: status, Message: message,
 		})
-		return err
+		return true, err
 	})
 }
 

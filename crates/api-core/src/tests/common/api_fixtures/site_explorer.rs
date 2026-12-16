@@ -413,8 +413,7 @@ impl<'a> MockExploredHost<'a> {
         self: Box<Self>,
         dpu_index: u8,
     ) -> Box<Self> {
-        let _ = self
-            .test_env
+        self.test_env
             .api
             .discover_dhcp(
                 DhcpDiscovery::builder(
@@ -424,7 +423,8 @@ impl<'a> MockExploredHost<'a> {
                 .vendor_string("SomeVendor")
                 .tonic_request(),
             )
-            .await;
+            .await
+            .ok();
 
         self
     }
@@ -563,8 +563,7 @@ impl<'a> MockExploredHost<'a> {
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -574,7 +573,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -651,8 +651,7 @@ impl<'a> MockExploredHost<'a> {
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -662,7 +661,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {
@@ -756,8 +756,7 @@ impl<'a> MockExploredHost<'a> {
                 .iter()
                 .find(|interface| interface.primary_interface)
                 .unwrap();
-            let _ = self
-                .test_env
+            self.test_env
                 .api
                 .discover_machine(tonic::Request::new(rpc::MachineDiscoveryInfo {
                     machine_interface_id: Some(primary_interface.id),
@@ -767,7 +766,8 @@ impl<'a> MockExploredHost<'a> {
                     )),
                     ..Default::default()
                 }))
-                .await;
+                .await
+                .ok();
         }
 
         for machine_id in self.dpu_machine_ids.values() {

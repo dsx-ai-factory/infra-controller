@@ -112,9 +112,9 @@ impl Callbacks for PowerShelfCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .mailbox
-            .send(PowerShelfMessage::Bmc(BmcCommand::StateRefreshIndication));
+        self.mailbox
+            .send(PowerShelfMessage::Bmc(BmcCommand::StateRefreshIndication))
+            .ok();
     }
 }
 
@@ -241,7 +241,7 @@ impl PowerShelfActor {
             .name(&format!("Power shelf {mat_id}"))
             .spawn(actor.run(self))
             .unwrap();
-        let _ = mailbox.send(PowerShelfMessage::Run);
+        mailbox.send(PowerShelfMessage::Run).ok();
 
         PowerShelfHandle(Arc::new(PowerShelfActorHandle {
             mailbox,
@@ -547,12 +547,12 @@ impl ActorCallbacks<PowerShelfMessage> for PowerShelfActor {
             }
             #[cfg(test)]
             PowerShelfMessage::InboxBarrier(reply) => {
-                let _ = reply.send(());
+                reply.send(()).ok();
             }
             PowerShelfMessage::Bmc(BmcCommand::SetSystemPower { request, reply }) => {
                 let result = self.set_system_power(request);
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             PowerShelfMessage::Bmc(BmcCommand::DeviceEffect { effect, reply }) => {
@@ -565,7 +565,7 @@ impl ActorCallbacks<PowerShelfMessage> for PowerShelfActor {
                     ))),
                 };
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             PowerShelfMessage::Bmc(BmcCommand::StateRefreshIndication) => {
@@ -717,7 +717,7 @@ impl PowerShelfHandle {
     }
 
     pub(crate) async fn abort_and_wait(&self) -> eyre::Result<()> {
-        let _ = self.0.mailbox.send(PowerShelfMessage::Stop);
+        self.0.mailbox.send(PowerShelfMessage::Stop).ok();
         let join_handle = self.0.join_handle.lock().unwrap().take();
         if let Some(join_handle) = join_handle {
             match join_handle.await {
