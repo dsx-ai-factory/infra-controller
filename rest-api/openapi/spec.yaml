@@ -26169,8 +26169,10 @@ components:
           format: uuid
           description: ID of the default NVLink Logical Partition that GPUs for all Instances in the VPC will attach to
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing VPC labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing VPC labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -26216,8 +26218,10 @@ components:
             - 'null'
           description: Power resource group to associate with the VPC. A non-empty value requires the Site's `dpsPowerManagement` capability to be `true`. Omission or `null` preserves the current association; an empty string clears it when DPS power management is disabled.
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'Update labels of the VPC. Up to 10 key-value pairs can be specified. The labels will be replaced with the labels sent in the request. Any labels not included in the request will be removed. To retain existing labels, fetch them first and include them in this request.'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     SiteRoutingProfileDefinition:
       title: SiteRoutingProfileDefinition
       type: object
@@ -27405,8 +27409,10 @@ components:
           format: uuid
           description: ID of the Site the Partition should belong to
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -27429,8 +27435,10 @@ components:
             - 'null'
           description: 'Description of the InfiniBand Partition'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     SpectrumXPartition:
       title: SpectrumXPartition
       type: object
@@ -27559,8 +27567,10 @@ components:
           maximum: 2147483647
           description: 'Requested VXLAN Network Identifier. Omit it to let the Site allocate one from its pool. A requested value that is already allocated or outside that pool is rejected by the Site'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing Partition labels. Up to 10 key-value pairs can be specified. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -29000,8 +29010,10 @@ components:
           description: 'ID of the site'
           format: uuid
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Instance Type'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels for the Instance Type. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         controllerMachineType:
           type:
             - string
@@ -29035,8 +29047,10 @@ components:
             - 'null'
           description: 'Description of the Instance Type'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Instance Type'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
         machineCapabilities:
           type: array
           items:
@@ -29814,8 +29828,10 @@ components:
           type: boolean
           description: 'When set to true, the Instance will be enabled with the Phone Home service.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         interfaces:
           type: array
           description: 'At least one interface must be specified unless `autoNetwork` is true. Interfaces must all be Subnet-backed or all be VPC-backed; VPC-backed interfaces may use an explicit `vpcPrefixId` or ask the Controller to select a prefix using `vpcId` and `ipFamilies`. A non-primary VPC-backed Interface may select a same-Site Ready FNN VPC or VPC Prefix owned by another Tenant only with effective `crossTenantInterfaceCreation`; cross-Tenant Subnets are never supported. The primary physical Interface must select the Instance Tenant-owned primary VPC. Only one network can be attached over a physical interface. If only one Subnet is specified, it will be attached over a physical interface regardless of `isPhysical`. Mutually exclusive with `autoNetwork`: when `autoNetwork` is true this list MUST be empty.'
@@ -29998,8 +30014,10 @@ components:
           type: boolean
           description: 'When set to true, the Instances will be enabled with the Phone Home service.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'Key-value objects to be applied to all instances (shared across all instances)'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Labels applied to every Instance in the batch. Omitting `labels` or sending `null` or an empty object creates the Instances without labels.
         interfaces:
           type: array
           description: 'Interface configuration shared across all Instances. At least one interface must be specified unless `autoNetwork` is true. Interfaces must all be Subnet-backed or all be VPC-backed; VPC-backed interfaces may use an explicit `vpcPrefixId` or ask the Controller to select a prefix using `vpcId` and `ipFamilies`. A non-primary VPC-backed Interface may select a same-Site Ready FNN VPC or VPC Prefix owned by another Tenant only with effective `crossTenantInterfaceCreation`; cross-Tenant Subnets are never supported. Each batch member is resolved independently and may use a different prefix. The primary physical Interface must select the primary VPC. Only one network can be attached over a physical interface. Interface `ipAddress` is not supported for batch instance creation requests. Mutually exclusive with `autoNetwork`: when `autoNetwork` is true this list MUST be empty.'
@@ -30200,8 +30218,10 @@ components:
             - 'null'
           description: Indicates whether the Phone Home service should be enabled or disabled for the Instance
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'Update labels of the Instance. The labels will be replaced with the labels sent in the request. Any labels not included in the request will be removed. To retain existing labels, fetch them first and include them in this request.'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
         secondaryVpcIds:
           type: array
           uniqueItems: true
@@ -36784,8 +36804,10 @@ components:
           maxLength: 256
           pattern: '[^ \t\n\f\r]'
         labels:
-          description: 'Machine labels will be overwritten, include existing labels to preserve them. Can be updated by Provider or privileged Tenant.'
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Only a Provider or privileged Tenant can update Machine labels.
         onlineRepair:
           $ref: '#/components/schemas/MachineOnlineRepair'
           description: 'Request to enter/exit online repair'
@@ -38325,8 +38347,10 @@ components:
             When true, Site Explorer skips BMC password rotation for this host and stores its factory-default credentials as-is.
             Optional. Omission or null stores false, which rotates BMC credentials.
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Machines
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value pairs for organizing and categorizing Expected Machines. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         hostLifecycleProfile:
           $ref: '#/components/schemas/HostLifecycleProfile'
           description: Optional per-host lifecycle profile
@@ -38337,7 +38361,7 @@ components:
     ExpectedMachineList:
       title: ExpectedMachineList
       type: object
-      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true.
+      description: Complete replacement set of Expected Machines for one Site. Every entry must use the top-level `siteId`. On success, omitted machines are deleted, and an empty array clears the set. For retained BMC MACs, each entry replaces physical interfaces while preserving stored loopbacks unless its interfaces list includes a DpuLoopback declaration (including one whose omitted role is preserved), or replaceDpuLoopbacks is true. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedMachines:
@@ -38545,8 +38569,10 @@ components:
             When BMC factory reset on instance termination is enabled, a later reset uses the current value, and true skips restoring the stored credentials.
             If NICo rotated the password before the value changed to true, NICo still holds the rotated password after the reset, so Site Explorer can no longer log in to the BMC and waits for an operator.
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Machines
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. In a batch update, either every entry supplies an object, or every entry omits `labels` or sends `null`.
         hostLifecycleProfile:
           $ref: '#/components/schemas/HostLifecycleProfile'
           description: Optional per-host lifecycle profile
@@ -38772,8 +38798,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - bmcMacAddress
@@ -38781,7 +38809,7 @@ components:
     ExpectedPowerShelfList:
       title: ExpectedPowerShelfList
       type: object
-      description: Complete replacement set of Expected Power Shelves for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+      description: Complete replacement set of Expected Power Shelves for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedPowerShelves:
@@ -38915,8 +38943,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Power Shelves
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     ExpectedRack:
       title: ExpectedRack
       type: object
@@ -39050,9 +39080,11 @@ components:
           minLength: 1
           description: Human-readable description of the Expected Rack
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: |-
-            User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+            User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - rackId
@@ -39060,7 +39092,7 @@ components:
       title: ExpectedRackList
       type: object
       description: |-
-        Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site.
+        Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedRacks:
@@ -39159,9 +39191,11 @@ components:
           minLength: 1
           description: Human-readable description of the Expected Rack
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           description: |-
-            User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+            Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Well-known keys (`chassis.*`, `location.*`) convey chassis identity and physical location. If labels are omitted or `null`, provide another non-null update field.
     ExpectedRackGroup:
       title: ExpectedRackGroup
       type: object
@@ -39339,11 +39373,13 @@ components:
           maxLength: 1024
           description: Human-readable description, at most 1024 UTF-8 bytes. An empty string is allowed.
         labels:
-          $ref: '#/components/schemas/Labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
           propertyNames:
             pattern: '^[\x00-\x7F]+$'
           description: |-
-            User-defined key-value pairs with ASCII keys and Unicode values, each at most 255 UTF-8 bytes. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+            User-defined key-value pairs with ASCII keys and Unicode values, each at most 255 UTF-8 bytes. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - rackGroupId
@@ -39352,7 +39388,7 @@ components:
       title: ExpectedRackGroupList
       type: object
       description: |-
-        Replace-all request body for Expected Rack Groups. The `expectedRackGroups` array contains the full desired set of Expected Rack Groups for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackGroupId` values must be unique within the request. The array is required and must not be null; use an explicit empty array to clear all Expected Rack Groups for the Site.
+        Replace-all request body for Expected Rack Groups. The `expectedRackGroups` array contains the full desired set of Expected Rack Groups for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackGroupId` values must be unique within the request. The array is required and must not be null; use an explicit empty array to clear all Expected Rack Groups for the Site. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedRackGroups:
@@ -39891,8 +39927,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Switches
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value pairs for organizing and categorizing Expected Switches. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - siteId
         - bmcMacAddress
@@ -39901,7 +39939,7 @@ components:
     ExpectedSwitchList:
       title: ExpectedSwitchList
       type: object
-      description: Complete replacement set of Expected Switches for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set.
+      description: Complete replacement set of Expected Switches for one Site. Every entry must use the top-level `siteId`; the array may be empty to clear the set. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
       examples:
         - siteId: f97df110-f4de-492e-8849-4a6af68026b0
           expectedSwitches:
@@ -40072,8 +40110,10 @@ components:
           format: int32
           description: Host ID within the tray
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: User-defined key-value pairs for organizing and categorizing Expected Switches
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     Sku:
       title: Sku
       type: object
@@ -40763,8 +40803,10 @@ components:
             - 'null'
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: String key-value pairs describing IP Block labels. Up to 10 key-value pairs can be specified. Tenant requests require ASCII label keys. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
         siteId:
           type: string
           description: 'ID of the site'
@@ -40818,8 +40860,10 @@ components:
             - 'null'
           description: 'Description of the IP Block. Tenant requests accept at most 1024 UTF-8 bytes and reject NUL.'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: Update labels of the IP Block. The supplied map replaces all stored labels; an empty object clears them, while omission preserves them. Tenant requests require ASCII label keys
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them. Tenant requests require ASCII label keys.
     NetworkSecurityGroup:
       type: object
       examples:
@@ -41006,8 +41050,10 @@ components:
             $ref: '#/components/schemas/NetworkSecurityGroupRule'
           description: 'Rules that belong to the Network Security Group'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Network Security Group'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels for the Network Security Group. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -41051,8 +41097,10 @@ components:
           items:
             $ref: '#/components/schemas/NetworkSecurityGroupRule'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the Network Security Group'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     NetworkSecurityGroupRule:
       title: NetworkSecurityGroupRule
       type: object
@@ -41337,8 +41385,10 @@ components:
           $ref: '#/components/schemas/DhcpOptions'
           description: 'DHCPv6 values'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels for the DHCP Option Set'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: User-defined key-value labels for the DHCP Option Set. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
       required:
         - name
         - siteId
@@ -41371,8 +41421,10 @@ components:
           $ref: '#/components/schemas/DhcpOptions'
           description: 'DHCPv6 values to change; within it, an empty `bootUrl` or `dnsServers` clears that value'
         labels:
-          $ref: '#/components/schemas/Labels'
-          description: 'User-defined key-value labels; replaces all existing labels'
+          oneOf:
+            - $ref: '#/components/schemas/Labels'
+            - type: 'null'
+          description: Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
     StatusDetail:
       title: StatusDetail
       type: object

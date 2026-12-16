@@ -36,7 +36,7 @@ type NetworkSecurityGroupCreateRequest struct {
 	StatefulEgress *bool `json:"statefulEgress,omitempty"`
 	// Rules that belong to the Network Security Group
 	Rules []NetworkSecurityGroupRule `json:"rules,omitempty"`
-	// User-defined key-value labels for the Network Security Group
+	// User-defined key-value labels for the Network Security Group. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -248,9 +248,9 @@ func (o *NetworkSecurityGroupCreateRequest) SetRules(v []NetworkSecurityGroupRul
 	o.Rules = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *NetworkSecurityGroupCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -304,7 +304,7 @@ func (o NetworkSecurityGroupCreateRequest) ToMap() (map[string]interface{}, erro
 	if !IsNil(o.Rules) {
 		toSerialize["rules"] = o.Rules
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil
