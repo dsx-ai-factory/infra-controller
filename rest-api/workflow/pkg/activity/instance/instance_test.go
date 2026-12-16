@@ -5724,6 +5724,14 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			},
 		},
 		{
+			// The SSH Key Group inventory recovers the association, so a later inventory retries.
+			name: "defers Instance whose SSH Key Group is not associated with the Site",
+			setup: func(t *testing.T, ctx context.Context, dbSession *cdb.Session, f *fixture) {
+				unassociated := util.TestBuildSSHKeyGroup(t, dbSession, "unassociated-ssh-key-group", f.tenant.Org, nil, f.tenant.ID, nil, cdbm.SSHKeyGroupStatusSynced, f.user.ID)
+				f.reported.Config.Tenant.TenantKeysetIds = append(f.reported.Config.Tenant.TenantKeysetIds, unassociated.ID.String())
+			},
+		},
+		{
 			// Interface recovery cannot tell these apart, so the parent waits instead of
 			// being recovered without them.
 			name: "skips Instance with device-less Interfaces that select the same VPC",
@@ -5759,6 +5767,7 @@ func TestManageInstance_createOrUpdateInstanceFromSite(t *testing.T) {
 			f.wantInterfaceNetworks = []uuid.UUID{f.subnet.ID}
 			f.machine = util.TestBuildMachine(t, dbSession, f.ip.ID, f.site.ID, nil, cutil.GetPtr(false), cdbm.MachineStatusReady)
 			f.sshKeyGroup = util.TestBuildSSHKeyGroup(t, dbSession, "test-ssh-key-group", f.tenant.Org, nil, f.tenant.ID, nil, cdbm.SSHKeyGroupStatusSynced, f.user.ID)
+			util.TestBuildSSHKeyGroupSiteAssociation(t, dbSession, f.sshKeyGroup.ID, f.site.ID, nil, cdbm.SSHKeyGroupSiteAssociationStatusSynced, f.user.ID)
 			f.wantCreatedBy = f.site.ID
 			f.reported = &corev1.Instance{
 				Id:        &corev1.InstanceId{Value: f.instanceID.String()},

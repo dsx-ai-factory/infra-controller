@@ -2604,6 +2604,9 @@ func siteInstanceNetworkFromProto(network *corev1.InstanceNetworkConfig) (*siteI
 	return &siteInstanceNetwork{primary: ifc}, nil
 }
 
+// errInstanceRecoveryDeferred rolls back an Instance recovery that a later inventory retries.
+var errInstanceRecoveryDeferred = errors.New("not recovering Instance yet")
+
 // createOrUpdateInstanceFromSite creates a REST Instance from Site inventory, or undeletes
 // a matching soft-deleted row, and assigns its Machine. SSH Key Group associations are
 // recreated from the Site config. The Ethernet, InfiniBand, SpectrumX, NVLink, and DPU
@@ -2659,7 +2662,8 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	// Inventory does not delete an active Interface the Site stops reporting, so recovering
 	// from that config would keep the replaced Interfaces. SYNCED is the zero value, so a
 	// missing status is unsynced too.
-	if networkStatus := controllerInstance.GetStatus().GetNetwork(); networkStatus == nil || networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED {
+	networkStatus := controllerInstance.GetStatus().GetNetwork()
+	if networkStatus == nil || networkStatus.GetConfigsSynced() != corev1.SyncState_SYNCED {
 		logger.Info().Msg("not recovering Instance yet because its network configuration is unsynced")
 		return nil
 	}
@@ -2753,7 +2757,6 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 	// Recovered records have no REST user, so the Site is recorded as creator.
 	createdBy := site.ID
 
-	errInstanceRecoveryDeferred := errors.New("not recovering Instance yet")
 	instance, err := cdb.WithTxResult(ctx, mi.dbSession, func(tx *cdb.Tx) (*cdbm.Instance, error) {
 		// REST Instance creation holds this lock while its transaction creates the Instance on
 		// Site, so a busy lock means the Instance is not an orphan yet. Waiting would stall the
@@ -2845,6 +2848,8 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 
 		// REST stores and sends an Instance Type only when the create request named one, and
 		// counts Instance Type allocations by it. An Instance created by Machine ID stays without one.
+		// Recovery does not check the allocation limit: the Site already runs the Instance, and
+		// skipping it would leave its Machine looking free.
 		if instanceTypeID != nil {
 			instanceType, ierr := cdbm.NewInstanceTypeDAO(mi.dbSession).GetByID(ctx, tx, *instanceTypeID, nil)
 			if ierr != nil {
@@ -2950,6 +2955,23 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 				logger.Warn().Msg("unable to create Instance found on Site: one or more SSH Key Groups were not found for the Tenant")
 				return nil, nil
 			}
+			// REST Instance creation requires each group's Site association. The SSH Key Group
+			// inventory recovers a missing association, so a later inventory retries.
+			siteAssociations, _, aerr := cdbm.NewSSHKeyGroupSiteAssociationDAO(mi.dbSession).GetAll(ctx, tx, cdbm.SSHKeyGroupSiteAssociationFilterInput{
+				SSHKeyGroupIDs: sshKeyGroupIDs,
+				SiteID:         &site.ID,
+			}, cdbp.PageInput{Limit: cwutil.GetPtr(cdbp.TotalLimit)}, nil)
+			if aerr != nil {
+				return nil, fmt.Errorf("unable to create Instance found on Site: failed to retrieve SSH Key Group Site associations, DB error: %w", aerr)
+			}
+			associatedGroupIDs := map[uuid.UUID]bool{}
+			for _, association := range siteAssociations {
+				associatedGroupIDs[association.SSHKeyGroupID] = true
+			}
+			if len(associatedGroupIDs) != len(sshKeyGroupIDs) {
+				logger.Warn().Msg("unable to create Instance found on Site: one or more SSH Key Groups are not associated with the Site")
+				return nil, nil
+			}
 		}
 
 		// The recovered row references the DHCP Option Set, so it must already be in REST for this
@@ -2972,6 +2994,8 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 
 		// An undelete restores the row as stored, so its stored name is the one to check. If an
 		// active Instance already uses the name for the Tenant/Site, append a recovered suffix.
+		// The stored description and labels are kept too, and the metadata update sends them to
+		// the Site, as it does for any Instance whose REST metadata differs.
 		if existingInstance != nil {
 			name = existingInstance.Name
 		}
@@ -3156,6 +3180,9 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			configuredDeployments[fmt.Sprintf("%s-%s", serviceConfig.GetServiceId(), serviceConfig.GetVersion())] = serviceConfig
 		}
 		for _, desdStatus := range controllerInstance.GetStatus().GetDpuExtensionServices().GetDpuExtensionServices() {
+			if desdStatus == nil {
+				continue
+			}
 			// Like inventory, recover only configured deployments that are not terminal.
 			serviceConfig := configuredDeployments[fmt.Sprintf("%s-%s", desdStatus.GetServiceId(), desdStatus.GetVersion())]
 			reportedStatus, recoverable := dpuExtensionServiceDeploymentStatusFromSite(desdStatus.GetDeploymentStatus())
@@ -3165,7 +3192,7 @@ func (mi ManageInstance) createOrUpdateInstanceFromSite(
 			if desdStatus.GetDeploymentStatus() == corev1.DpuExtensionServiceDeploymentStatus_DPU_EXTENSION_SERVICE_UNKNOWN {
 				reportedStatus, recoverable = cdbm.DpuExtensionServiceDeploymentStatusPending, true
 			}
-			if desdStatus == nil || serviceConfig == nil || !recoverable || desdStatus.GetRemoved() != "" {
+			if serviceConfig == nil || !recoverable || desdStatus.GetRemoved() != "" {
 				continue
 			}
 			var serviceVpcIDs cdbm.DpuExtensionServiceVpcIDs
