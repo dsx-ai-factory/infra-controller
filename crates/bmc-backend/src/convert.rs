@@ -49,6 +49,12 @@ pub fn platform_error(error: RedfishError) -> PlatformError {
             response_body,
             ..
         } => PlatformError::from_http_response(status_code.as_u16(), &response_body),
+        // No boot order was written; reading it again on a later poll can succeed.
+        RedfishError::BootOrderChanged
+        | RedfishError::BootOrderRevisionUnavailable
+        | RedfishError::BootOrderWriteDuringPost => PlatformError::NotReady {
+            message: error.to_string(),
+        },
         // libredfish reports a 409 response this way.
         RedfishError::UnnecessaryOperation => PlatformError::Bmc {
             status: 409,

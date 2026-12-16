@@ -6,8 +6,12 @@
 //! Declarative BIOS attribute expectations and their resolution against the
 //! attributes a BIOS reports.
 
+use std::collections::BTreeMap;
+
 use bmc_platform::BiosSettings;
 use serde_json::Value;
+
+use crate::resources::attribute_map;
 
 /// The value expected for a BIOS attribute.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +86,12 @@ impl BiosAttribute {
             }
         }
     }
+
+    /// The attributes that set this one alone to its expected value.
+    pub(super) fn to_map(self) -> BTreeMap<String, Value> {
+        attribute_map([(self.name, self.value.into())])
+    }
+
     const fn new(name: &'static str, value: AttributeValue) -> Self {
         Self {
             name,

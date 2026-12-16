@@ -106,7 +106,7 @@ func TestAPIDpuMachine_FromProto(t *testing.T) {
 					},
 				},
 			},
-			BmcInfo: &corev1.BmcInfo{ //nolint:staticcheck // Exercise compatibility with Core responses before the BMC split.
+			Bmc: &corev1.BmcEndpoint{
 				Ip: cutil.GetPtr("10.0.0.1"),
 			},
 			Inventory: &corev1.MachineComponentInventory{

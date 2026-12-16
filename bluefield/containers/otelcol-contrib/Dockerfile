@@ -17,7 +17,8 @@
 #
 # Stage 1: Build the custom otelcol-contrib binary with fileresourceprocessor
 # and telemetrystatsprocessor using the OpenTelemetry Collector Builder (ocb).
-# Runs on the host platform and cross-compiles to arm64 via GOOS/GOARCH.
+# The builder uses the target platform because the runtime copies its
+# arm64 libudev.
 #
 # Stage 2: Download and verify crictl in a throwaway stage so curl/tar stay
 # out of the runtime image.
@@ -32,23 +33,37 @@
 # its libraries are present (see journaldreceiver/examples/container/README.md
 # in opentelemetry-collector-contrib).
 
-ARG GO_IMAGE=golang:1.27.4@sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
+# Keep the builder on Debian 12 because its libudev is copied into the runtime.
+ARG GO_IMAGE=golang:1.27.5-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
+ARG DEBIAN_IMAGE=debian:12-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG OTELCOL_VERSION=0.155.0
 ARG CRICTL_VERSION=1.34.0
 
 # ---------------------------------------------------------------------------
-# Builder (host-native Go, cross-compiles to arm64)
+# Builder (target platform)
 # ---------------------------------------------------------------------------
 FROM ${GO_IMAGE} AS builder
 
 ARG OTELCOL_VERSION
+# Release checksums; update alongside OTELCOL_VERSION.
+ARG OCB_SHA256_AMD64=29ae6373eeefa112c59e3ab013476ad72ec909902f84f95b6a23c52513959592
+ARG OCB_SHA256_ARM64=3072974cfefd6e24afa8c03b1609bbaf0164675af2f81bc3feb49e938cbf9594
 
 WORKDIR /build
 
-# Install ocb
-RUN CGO_ENABLED=0 go install \
-    go.opentelemetry.io/collector/cmd/builder@v${OTELCOL_VERSION} \
-    && mv "$(go env GOPATH)/bin/builder" /usr/local/bin/ocb
+# OCB ships separately from the collector modules. Use the release binary
+# matching OTELCOL_VERSION and verify its checksum for this architecture.
+RUN ocb_arch="$(dpkg --print-architecture)" \
+    && case "$ocb_arch" in \
+        amd64) ocb_sha256="$OCB_SHA256_AMD64" ;; \
+        arm64) ocb_sha256="$OCB_SHA256_ARM64" ;; \
+        *) echo "Unsupported OCB architecture: $ocb_arch" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 5 --retry-connrefused --max-time 300 \
+        "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/cmd%2Fbuilder%2Fv${OTELCOL_VERSION}/ocb_${OTELCOL_VERSION}_linux_${ocb_arch}" \
+        -o /usr/local/bin/ocb \
+    && echo "${ocb_sha256}  /usr/local/bin/ocb" | sha256sum -c - \
+    && chmod +x /usr/local/bin/ocb
 
 # Copy custom processors, receiver, and builder config template
 COPY bluefield/otel/fileresourceprocessor /build/fileresourceprocessor
@@ -84,7 +99,7 @@ RUN ocb --config ocb_config.yaml --skip-compilation --skip-get-modules
 RUN cp /build/ocb-generated/go.mod /build/ocb-build/go.mod && \
     cp /build/ocb-generated/go.sum /build/ocb-build/go.sum
 
-# Cross-compile from the pinned module graph.
+# Build the arm64 collector from the pinned module graph.
 RUN cd /build/ocb-build && \
     CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -mod=readonly -o otelcol-contrib .
 
@@ -92,7 +107,7 @@ RUN cd /build/ocb-build && \
 # Downloader: fetch and verify crictl (build-only; curl/tar stay out of the
 # runtime image)
 # ---------------------------------------------------------------------------
-FROM debian:12-slim AS crictl-downloader
+FROM ${DEBIAN_IMAGE} AS crictl-downloader
 
 ARG CRICTL_VERSION
 # sha256 of crictl-v${CRICTL_VERSION}-linux-arm64.tar.gz from the cri-tools
@@ -121,7 +136,7 @@ RUN curl -fsSL --retry 5 --retry-connrefused --max-time 300 \
 # ---------------------------------------------------------------------------
 # Runtime (arm64)
 # ---------------------------------------------------------------------------
-FROM debian:12-slim
+FROM ${DEBIAN_IMAGE}
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

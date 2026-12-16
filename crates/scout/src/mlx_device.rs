@@ -394,8 +394,8 @@ impl LoggableFirmwareSource {
 }
 
 fn remove_url_credentials(url: &mut reqwest::Url) {
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
+    url.set_username("").ok();
+    url.set_password(None).ok();
 }
 
 fn firmware_error_context(error: &str, profile: &FirmwareFlasherProfile) -> String {

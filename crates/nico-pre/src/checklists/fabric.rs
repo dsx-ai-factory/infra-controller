@@ -70,7 +70,7 @@ static SCOPE: OnceLock<Option<Scope>> = OnceLock::new();
 
 /// Sets the scope of this run, from the command line. Set once, before the checklist runs.
 pub(crate) fn configure_scope(scope: Option<Scope>) {
-    let _ = SCOPE.set(scope);
+    SCOPE.set(scope).ok();
 }
 
 /// The scope of this run: the checks that use a probe host read it to run from this host.

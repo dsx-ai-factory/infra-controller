@@ -998,6 +998,7 @@ mod tests {
 
     fn data(values: Option<Map<String, Value>>) -> DpfHelmChartServiceData {
         DpfHelmChartServiceData {
+            namespace: None,
             repo_url: "oci://registry.example.com/charts".to_owned(),
             chart_name: "tenant-service".to_owned(),
             chart_version: "1.2.3".to_owned(),

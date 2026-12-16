@@ -331,14 +331,14 @@ pub(crate) fn json(d: &Derived) -> eyre::Result<String> {
 /// The text form: one section per kind of value.
 pub(crate) fn text(d: &Derived) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "derived values for {}", d.site);
-    let _ = writeln!(out, "\nsite controllers");
+    writeln!(out, "derived values for {}", d.site).ok();
+    writeln!(out, "\nsite controllers").ok();
     for c in &d.site_controllers {
-        let _ = write!(out, "  nodeId {} {}:", c.node_id, c.host_name);
+        write!(out, "  nodeId {} {}:", c.node_id, c.host_name).ok();
         if d.control_plane_dpu {
             let show =
                 |v: Option<IpAddr>| v.map_or("outside the prefix".to_string(), |v| v.to_string());
-            let _ = writeln!(
+            writeln!(
                 out,
                 " ASN {} (the builder renders {}), DPU loopback {}, control-plane /31 DPU {} host {}",
                 c.asn.map_or("?".to_string(), |a| a.to_string()),
@@ -346,20 +346,22 @@ pub(crate) fn text(d: &Derived) -> String {
                 show(c.dpu_loopback),
                 show(c.dpu_address),
                 show(c.host_address)
-            );
+            )
+            .ok();
         } else if c.tor_peers.is_empty() {
-            let _ = writeln!(out, " no control-plane DPU, no ToR peers stated");
+            writeln!(out, " no control-plane DPU, no ToR peers stated").ok();
         } else {
-            let _ = writeln!(
+            writeln!(
                 out,
                 " no control-plane DPU, ToR peers {}",
                 c.tor_peers.join(", ")
-            );
+            )
+            .ok();
         }
     }
     let a = &d.asns;
-    let _ = writeln!(out, "\nASNs");
-    let _ = writeln!(
+    writeln!(out, "\nASNs").ok();
+    writeln!(
         out,
         "  MetalLB {}; range {}-{}; reserved in range {}",
         a.metallb,
@@ -370,16 +372,18 @@ pub(crate) fn text(d: &Derived) -> String {
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(", ")
-    );
-    let _ = writeln!(
+    )
+    .ok();
+    writeln!(
         out,
         "  per-DPU pool {} for {} DPUs ({:+} spare)",
         a.per_dpu_pool, a.dpus, a.spare
-    );
+    )
+    .ok();
     let l = &d.loopbacks;
-    let _ = writeln!(out, "\nloopbacks");
+    writeln!(out, "\nloopbacks").ok();
     if d.control_plane_dpu {
-        let _ = writeln!(
+        writeln!(
             out,
             "  control-plane DPUs: {} holds {} addresses for {} needed{}",
             l.control_plane_prefix,
@@ -388,39 +392,44 @@ pub(crate) fn text(d: &Derived) -> String {
             l.control_plane_used
                 .as_ref()
                 .map_or(String::new(), |u| format!("; taken {u}"))
-        );
+        )
+        .ok();
     } else {
-        let _ = writeln!(out, "  control-plane DPUs: none");
+        writeln!(out, "  control-plane DPUs: none").ok();
     }
     match &l.managed_pool {
         Some(m) => {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  managed DPUs: {} holds {} addresses for {} DPUs",
                 m.stated_as, m.capacity, l.dpus
-            );
+            )
+            .ok();
         }
         None => {
-            let _ = writeln!(
+            writeln!(
                 out,
                 "  managed DPUs: network.pools.dpuLoopback not stated (the TOML's [pools.lo-ip] is read by the check)"
-            );
+            )
+            .ok();
         }
     }
-    let _ = writeln!(
+    writeln!(
         out,
         "\nsegments (the reserved block is the TOML table's `reserve_first`, not read here)"
-    );
+    )
+    .ok();
     for s in &d.segments {
-        let _ = writeln!(
+        writeln!(
             out,
             "  {}: {} gateway {} mtu {} ({} addresses)",
             s.name, s.prefix, s.gateway, s.mtu, s.addresses
-        );
+        )
+        .ok();
     }
-    let _ = writeln!(out, "\nservice VIPs");
+    writeln!(out, "\nservice VIPs").ok();
     for v in &d.service_vips {
-        let _ = writeln!(
+        writeln!(
             out,
             "  {} {} {}",
             v.source,
@@ -430,7 +439,8 @@ pub(crate) fn text(d: &Derived) -> String {
                 (Some(p), false) => format!("OUTSIDE {p}"),
                 (None, _) => "no pool stated for its family".to_string(),
             }
-        );
+        )
+        .ok();
     }
     out
 }

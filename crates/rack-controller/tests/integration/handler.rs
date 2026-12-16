@@ -10318,12 +10318,15 @@ async fn ingestion_restart_saved_targets_workflow(
         .await?
         .unwrap();
     let request = target.machine_maintenance_requested.unwrap();
-    let _ = db::machine::clear_machine_maintenance_requested(
+    match db::machine::clear_machine_maintenance_requested(
         pool.acquire().await?.as_mut(),
         ready.host_snapshot.id,
         &request,
     )
-    .await?;
+    .await?
+    {
+        db::ConditionalWrite::Applied(()) | db::ConditionalWrite::NotApplied(_) => {}
+    }
     env.api
         .reboot_completed(tonic::Request::new(
             rpc::forge::MachineRebootCompletedRequest {

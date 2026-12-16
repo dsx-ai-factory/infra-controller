@@ -31,6 +31,7 @@ import (
 	cdbm "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db/model"
 )
 
+// TestGetAllInfiniBandInterface_Handle verifies list filters and pagination, including Tenant isolation when Instances share a Site.
 func TestGetAllInfiniBandInterface_Handle(t *testing.T) {
 	ctx := context.Background()
 	type fields struct {
@@ -118,6 +119,14 @@ func TestGetAllInfiniBandInterface_Handle(t *testing.T) {
 		assert.NotNil(t, ibifc)
 	}
 
+	// Give the second Tenant an Instance and interface on the same Site to exercise Tenant ownership.
+	otherTenant := testInstanceBuildTenant(t, dbSession, "test-other-tenant", tnOrg2, tnu2)
+	require.NotNil(t, testBuildTenantSiteAssociation(t, dbSession, tnOrg2, otherTenant.ID, st1.ID, tnu2.ID))
+	otherVpc := testInstanceBuildVPC(t, dbSession, "test-other-vpc", ip, otherTenant, st1, nil, nil, nil, nil, cdbm.VpcStatusReady, tnu2)
+	otherInstance := testInstanceBuildInstance(t, dbSession, "test-other-instance", otherTenant.ID, ip.ID, st1.ID, nil, otherVpc.ID, nil, nil, nil, cdbm.InstanceStatusReady)
+	otherPartition := testBuildIBPartition(t, dbSession, "test-other-ib-partition", tnOrg2, st1, otherTenant, nil, nil, false)
+	testInstanceBuildIBInterface(t, dbSession, otherInstance, st1, otherPartition, 0, true, nil, nil, false)
+
 	e := echo.New()
 	cfg := common.GetTestConfig()
 	tc := &tmocks.Client{}
@@ -142,6 +151,20 @@ func TestGetAllInfiniBandInterface_Handle(t *testing.T) {
 		expectedTotal                 int
 		verifyChildSpanner            bool
 	}{
+		// An unfiltered list returns the caller's interface and counts only that Tenant's rows.
+		{
+			name:   "list InfiniBandInterfaces for the current Tenant",
+			fields: fields{dbSession: dbSession, tc: tc, cfg: cfg},
+			args: args{
+				reqOrg:   tnOrg2,
+				reqUser:  tnu2,
+				respCode: http.StatusOK,
+			},
+			expectedInstance:              otherInstance,
+			expectedInfiniBandPartitionID: &otherPartition.ID,
+			expectedCount:                 1,
+			expectedTotal:                 1,
+		},
 		{
 			name: "test InfiniBandInterface getall by Instance API endpoint success",
 			fields: fields{

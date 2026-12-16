@@ -5,7 +5,7 @@ apiVersion: v2
 name: nico-rest-site-agent
 description: Helm chart for the NICo REST site agent
 type: application
-version: 0.1.9
+version: 0.2.0
 appVersion: "latest"
 keywords:
   - nico

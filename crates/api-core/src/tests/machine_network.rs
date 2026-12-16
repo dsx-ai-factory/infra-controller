@@ -1222,9 +1222,12 @@ async fn service_vpc_configured_zero_is_known_empty(pool: sqlx::PgPool) {
             .is_empty()
     );
 
-    // Erase declarations through the same API used by expected-machines erase.
+    // Explicitly erase the declarations while retaining the ingested host under test.
     env.api
-        .delete_all_expected_machines(tonic::Request::new(()))
+        .replace_all_expected_machines(tonic::Request::new(rpc::forge::ExpectedMachineList {
+            expected_machines: Vec::new(),
+            allow_delete_with_actual_inventory: true,
+        }))
         .await
         .expect("expected-machine erase succeeds after ingestion");
 

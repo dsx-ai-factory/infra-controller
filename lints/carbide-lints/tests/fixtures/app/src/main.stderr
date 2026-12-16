@@ -1,3 +1,29 @@
+error: `#[allow(txn_held_across_await)]` requires a non-empty `reason = "..."`
+   --> src/main.rs:611:1
+    |
+611 | #[allow(txn_held_across_await)]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: finish the transaction before awaiting unrelated work, or document why the suppression is necessary with `#[allow(txn_held_across_await, reason = "...")]`
+    = note: `-D txn-lint-allow-without-reason` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(txn_lint_allow_without_reason)]`
+
+error: `#[allow(txn_without_commit)]` requires a non-empty `reason = "..."`
+   --> src/main.rs:618:1
+    |
+618 | #[allow(txn_without_commit)]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: commit or roll back the transaction before returning, or document why the suppression is necessary with `#[allow(txn_without_commit, reason = "...")]`
+
+error: `#[allow(txn_held_across_await)]` requires a non-empty `reason = "..."`
+   --> src/main.rs:623:1
+    |
+623 | #[allow(txn_held_across_await, reason = "   ")]
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: finish the transaction before awaiting unrelated work, or document why the suppression is necessary with `#[allow(txn_held_across_await, reason = "...")]`
+
 error: A sqlx::Transaction is being held across this 'await' point
   --> src/main.rs:29:33
    |
@@ -339,4 +365,4 @@ error: sqlx::Transaction is dropped by this function without commit()/rollback()
 362 | fn bad_missing_commit_param(_txn: PgTransaction<'_>) {
     |                             ^^^^
 
-error: could not compile `sqlx_app` (bin "db") due to 29 previous errors
+error: could not compile `sqlx_app` (bin "db") due to 32 previous errors

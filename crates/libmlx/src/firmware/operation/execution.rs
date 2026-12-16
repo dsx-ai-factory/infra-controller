@@ -987,7 +987,7 @@ printf '{frame_prefix}%s' '{response}'
         })
         .await
         .unwrap();
-        let _ = advanced.send(());
+        advanced.send(()).ok();
         record.await.unwrap().unwrap();
         assert!(
             watchdog.join().unwrap(),

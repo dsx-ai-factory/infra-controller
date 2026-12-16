@@ -48,7 +48,7 @@ pub(super) async fn create(
                 .get("nico-error-mitigation")
                 .and_then(|value| value.to_str().ok())
             {
-                let _ = writeln!(io::stderr().lock(), "{hint}");
+                writeln!(io::stderr().lock(), "{hint}").ok();
             }
         })
         .context("create the network segment")?;
