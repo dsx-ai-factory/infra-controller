@@ -18,16 +18,17 @@
 use bmc_explorer::nv_generate_exploration_report;
 use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support::{TestBmcHandle, dell_poweredge_r750_bmc, delta_powershelf_bmc};
+use model::site_explorer::EndpointExplorationReport;
 use serde_json::json;
 
 use crate::common;
 
 const LIST: &str = "/redfish/v1/UpdateService/FirmwareInventory";
 
-async fn fails_on_firmware_inventory(
+async fn report_without_firmware(
     h: TestBmcHandle,
     faults: impl IntoIterator<Item = (&str, Action)>,
-) -> bool {
+) -> Option<Box<EndpointExplorationReport>> {
     for (path, action) in faults {
         h.state.injection.upsert(Rule {
             id: path.into(),
@@ -39,7 +40,7 @@ async fn fails_on_firmware_inventory(
     nv_generate_exploration_report(h.service_root, &common::explorer_config())
         .await
         .expect_err("exploration fails")
-        .is_firmware_inventory()
+        .take_report()
 }
 
 #[tokio::test]
@@ -57,14 +58,20 @@ async fn unreadable_firmware_inventory_is_reported_as_such() {
         ("entry without Id", Action::JsonMerge(entry_without_id)),
     ] {
         let h = dell_poweredge_r750_bmc().await;
-        assert!(
-            fails_on_firmware_inventory(h, [(LIST, action)]).await,
-            "{scenario}"
-        );
+        let report = report_without_firmware(h, [(LIST, action)])
+            .await
+            .expect(scenario);
+        assert!(!report.systems.is_empty(), "{scenario}");
+        assert!(!report.chassis.is_empty(), "{scenario}");
+        assert!(report.service.is_empty(), "{scenario}");
     }
 
     let h = delta_powershelf_bmc().await;
-    assert!(fails_on_firmware_inventory(h, [(LIST, Action::Status(503))]).await);
+    let report = report_without_firmware(h, [(LIST, Action::Status(503))])
+        .await
+        .expect("the power shelf returned everything else");
+    assert!(!report.chassis.is_empty());
+    assert!(report.service.is_empty());
 }
 
 #[tokio::test]
@@ -72,7 +79,7 @@ async fn other_failures_win_over_an_unreadable_firmware_inventory() {
     for path in ["/redfish/v1/Systems", "/redfish/v1/Managers"] {
         let h = dell_poweredge_r750_bmc().await;
         let faults = [(LIST, Action::Status(503)), (path, Action::Status(503))];
-        assert!(!fails_on_firmware_inventory(h, faults).await, "{path}");
+        assert!(report_without_firmware(h, faults).await.is_none(), "{path}");
     }
 
     let h = delta_powershelf_bmc().await;
@@ -80,5 +87,5 @@ async fn other_failures_win_over_an_unreadable_firmware_inventory() {
         (LIST, Action::Status(503)),
         ("/redfish/v1/Managers", Action::Status(503)),
     ];
-    assert!(!fails_on_firmware_inventory(h, faults).await);
+    assert!(report_without_firmware(h, faults).await.is_none());
 }

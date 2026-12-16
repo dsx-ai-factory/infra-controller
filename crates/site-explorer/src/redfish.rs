@@ -438,7 +438,7 @@ impl RedfishClient {
             ),
         )
         .await
-        .map_err(map_nv_redfish_explore_error)?;
+        .or_else(report_without_firmware_inventory)?;
 
         record_evaluated_boot_interface(report.machine_setup_status.as_mut(), boot_interface);
 
@@ -1284,6 +1284,20 @@ fn record_evaluated_boot_interface(
     }
 }
 
+fn report_without_firmware_inventory(
+    mut err: bmc_explorer::Error<carbide_redfish::nv_redfish::RedfishBmc>,
+) -> Result<EndpointExplorationReport, EndpointExplorationError> {
+    let report = err.take_report();
+    let error = map_nv_redfish_explore_error(err);
+    match report {
+        Some(mut report) if error.is_firmware_inventory_only() => {
+            report.last_exploration_error = Some(error);
+            Ok(*report)
+        }
+        _ => Err(error),
+    }
+}
+
 fn map_nv_redfish_explore_error(
     err: bmc_explorer::Error<carbide_redfish::nv_redfish::RedfishBmc>,
 ) -> EndpointExplorationError {
@@ -1291,7 +1305,8 @@ fn map_nv_redfish_explore_error(
     use carbide_redfish::nv_redfish::Error;
     let firmware_inventory_only = err.is_firmware_inventory();
     match err {
-        bmc_explorer::Error::NvRedfish { context, err } => match *err {
+        bmc_explorer::Error::NvRedfish { context, err }
+        | bmc_explorer::Error::FirmwareInventory { context, err, .. } => match *err {
             Error::Bmc(err) => match err {
                 BmcError::ReqwestError(err) => {
                     let details = format!(
@@ -1469,9 +1484,7 @@ mod tests {
         let client =
             Client::with_params(ClientParams::new().timeout(Duration::from_millis(50))).unwrap();
 
-        for (context, firmware_inventory_only) in
-            [("firmware inventories", true), ("systems", false)]
-        {
+        for firmware_inventory_only in [true, false] {
             let timeout = client
                 .poll::<Value>(
                     url.parse().unwrap(),
@@ -1492,15 +1505,27 @@ mod tests {
                 Error::Bmc(unavailable),
                 Error::Json(broken_entry),
             ] {
-                let error = map_nv_redfish_explore_error(bmc_explorer::Error::NvRedfish {
-                    context,
-                    err: Box::new(err),
-                });
-                assert_eq!(
-                    error.is_firmware_inventory_only(),
-                    firmware_inventory_only,
-                    "{context}: {error:?}"
-                );
+                let err = Box::new(err);
+                let err = if firmware_inventory_only {
+                    bmc_explorer::Error::FirmwareInventory {
+                        context: "firmware inventories",
+                        err,
+                        report: Box::default(),
+                    }
+                } else {
+                    bmc_explorer::Error::NvRedfish {
+                        context: "systems",
+                        err,
+                    }
+                };
+                let result = report_without_firmware_inventory(err);
+                if firmware_inventory_only {
+                    let error = result.unwrap().last_exploration_error.unwrap();
+                    assert!(error.is_firmware_inventory_only(), "{error:?}");
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(!error.is_firmware_inventory_only(), "{error:?}");
+                }
             }
         }
     }
