@@ -813,22 +813,21 @@ impl BmcEndpointExplorer {
             return Err(service_root_error);
         };
 
-        let (username, password) = match self
+        let credentials = self
             .bmc_client
             .get_bmc_root_credentials(bmc_mac_address)
             .await
-        {
-            Ok(Credentials::UsernamePassword { username, password }) => (username, password),
-            Err(_) => (
-                expected_power_shelf.bmc_username.clone(),
-                expected_power_shelf.bmc_password.clone(),
-            ),
-        };
+            .unwrap_or_else(|_| {
+                Credentials::new(
+                    expected_power_shelf.bmc_username.as_str(),
+                    expected_power_shelf.bmc_password.as_str(),
+                )
+            });
 
         let chassis_vendor = match self
             .bmc_client
             .redfish_client
-            .probe_vendor_name_from_chassis(bmc_ip_address, username, password)
+            .probe_vendor_name_from_chassis(bmc_ip_address, credentials)
             .await
         {
             Ok(vendor) => vendor,
@@ -1392,6 +1391,7 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
         &self,
         bmc_ip_address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
+        report: Option<&EndpointExplorationReport>,
     ) -> Result<(), EndpointExplorationError> {
         let bmc_mac_address = interface.mac_address;
 
@@ -1404,6 +1404,7 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
                             bmc_mac_address,
                             credentials,
                         },
+                        report,
                     )
                     .await
             }
@@ -1629,7 +1630,7 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
         report: Option<&EndpointExplorationReport>,
         username: &str,
         password: &str,
-        role_id: libredfish::RoleId,
+        role_id: &str,
     ) -> Result<(), EndpointExplorationError> {
         let bmc_mac_address = interface.mac_address;
 
@@ -1746,7 +1747,7 @@ impl AuthenticatedBmc for AuthenticatedBmcClient {
         &self,
         bmc_ip_address: SocketAddr,
         interface: &MachineInterfaceSnapshot,
-    ) -> Result<RedfishVendor, EndpointExplorationError> {
+    ) -> Result<String, EndpointExplorationError> {
         let bmc_mac_address = interface.mac_address;
 
         let credentials = self
@@ -1773,7 +1774,7 @@ mod tests {
 
     use arc_swap::ArcSwap;
     use axum::Router;
-    use bmc_mock::test_support::nvidia_gh200_swapped_managers_router;
+    use bmc_mock::test_support::{delta_powershelf_router, nvidia_gh200_swapped_managers_router};
     use bmc_mock::{CombinedServer, ListenerOrAddress};
     use carbide_instrument::Outcome;
     use carbide_instrument::testing::{
@@ -2037,14 +2038,17 @@ mod tests {
     #[tokio::test]
     async fn successful_power_shelf_vendor_fallback_does_not_log_service_root_failure() {
         let test_meter = TestMeter::default();
+        let (server, _) = bmc_mock::test_support::serve_https(
+            "power-shelf-vendor-fallback",
+            delta_powershelf_router(),
+        );
         let sim = Arc::new(RedfishSim::default());
         sim.set_service_root_vendor(Some("Unrecognized Vendor".to_string()));
-        sim.set_chassis_manufacturer(Some("LITE-ON TECHNOLOGY CORP.".to_string()));
         let explorer = explorer_with_redfish_sim(
             sim,
             carbide_instrument::Instrumentation::new(test_meter.meter()),
         );
-        let bmc_ip_address: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let bmc_ip_address = server.address;
         let bmc_mac_address = "02:00:00:00:00:01".parse().unwrap();
         let expected = ExpectedEntity::PowerShelf(ExpectedPowerShelf {
             expected_power_shelf_id: None,
@@ -2065,7 +2069,7 @@ mod tests {
         ))
         .await;
 
-        assert_eq!(result.unwrap().0, RedfishVendor::LiteOnPowerShelf);
+        assert_eq!(result.unwrap().0, RedfishVendor::DeltaPowerShelf);
         assert!(logs.iter().all(|log| {
             log.message != "Failed to probe Redfish service root endpoint"
                 && log.message != "BMC ServiceRoot did not report a recognized vendor"

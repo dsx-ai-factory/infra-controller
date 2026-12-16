@@ -26,11 +26,11 @@ import (
 // `EndpointUnavailable` and `CredentialsUnavailable` describe management access failures.
 // `ConfigurationUnavailable` and `ManifestUnavailable` describe missing or unreadable expectation
 // sources. `DeadlineExceeded` and `LimitExceeded` describe read limits. `ReadFailed` includes
-// failed reads or inconsistent results reported by a firmware reader. `TrackingReadFailed`,
-// `JobNotFound`, `PollFailed` and `StatusUnavailable` describe unavailable operation evidence.
-// `InvalidResponse` includes provider replies whose component identities or result counts do not
-// match the request, and unrecognized or unspecified error categories. Dependency diagnostics,
-// credentials and manifest URLs are excluded.
+// failed reads or inconsistent results reported by a firmware reader. `ReadFailed` also covers
+// unavailable job records or failed status reads; `StatusUnavailable` means no usable job status
+// was returned. `InvalidResponse` includes provider replies whose component identities or result
+// counts do not match the request, and unrecognized or unspecified error categories. Dependency
+// diagnostics, credentials and manifest URLs are excluded.
 type FirmwareReadError string
 
 // List of FirmwareReadError
@@ -49,9 +49,6 @@ const (
 	FIRMWAREREADERROR_CREDENTIALS_UNAVAILABLE   FirmwareReadError = "CredentialsUnavailable"
 	FIRMWAREREADERROR_CONFIGURATION_UNAVAILABLE FirmwareReadError = "ConfigurationUnavailable"
 	FIRMWAREREADERROR_MANIFEST_UNAVAILABLE      FirmwareReadError = "ManifestUnavailable"
-	FIRMWAREREADERROR_TRACKING_READ_FAILED      FirmwareReadError = "TrackingReadFailed"
-	FIRMWAREREADERROR_JOB_NOT_FOUND             FirmwareReadError = "JobNotFound"
-	FIRMWAREREADERROR_POLL_FAILED               FirmwareReadError = "PollFailed"
 	FIRMWAREREADERROR_STATUS_UNAVAILABLE        FirmwareReadError = "StatusUnavailable"
 )
 
@@ -71,9 +68,6 @@ var AllowedFirmwareReadErrorEnumValues = []FirmwareReadError{
 	"CredentialsUnavailable",
 	"ConfigurationUnavailable",
 	"ManifestUnavailable",
-	"TrackingReadFailed",
-	"JobNotFound",
-	"PollFailed",
 	"StatusUnavailable",
 }
 

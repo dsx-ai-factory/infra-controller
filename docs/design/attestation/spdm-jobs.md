@@ -137,8 +137,8 @@ The `job` group operates on individual runs:
 `passed`. `get`, `waive`, and `fail` take a job ID. Both `list` and `get` print JSON;
 `get` returns the details from `SpdmGetAttestationResponse`. Reading an unknown
 or removed job returns not found. A successful `waive` or `fail` acknowledges the
-request; the controller performs the BMC cleanup as described above. Both work
-on a retained job even while `spdm.enabled` is off. To clear an
+request; the controller performs the BMC cleanup as described above. Both are
+refused while `spdm.enabled` is off. To clear an
 `SpdmAttestationFailed` alert, waive the job named in its message.
 
 For a stuck run, fail its original job and inspect it until cleanup completes:
@@ -181,7 +181,8 @@ containing a device's latest attestation record, and jobs containing a
 device's newest finished result, even while a newer attempt for that device is
 unfinished. Newest means `started_at` descending, then `job_id` descending.
 The job being updated is also kept until a later cleanup, so ten is not a
-strict limit on retained jobs.
+strict limit on retained jobs. A startup with `spdm.enabled` off deletes all
+jobs and their history.
 
 Implementation: [scheduling](https://github.com/dsx-ai-factory/infra-controller/blob/c7382e82bad9581d54f10754122f3ed95f45c4b7/crates/machine-controller/src/handler/attestation.rs),
 [job reads and status](https://github.com/dsx-ai-factory/infra-controller/blob/c7382e82bad9581d54f10754122f3ed95f45c4b7/crates/api-db/src/attestation/spdm.rs),

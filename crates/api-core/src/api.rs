@@ -338,9 +338,11 @@ impl Forge for Api {
 
     async fn cancel_vpc_creation(
         &self,
-        request: Request<rpc::CancelVpcCreationRequest>,
+        _request: Request<rpc::CancelVpcCreationRequest>,
     ) -> Result<Response<rpc::CancelVpcCreationResponse>, Status> {
-        crate::handlers::vpc::cancel_creation(self, request).await
+        Err(Status::unimplemented(
+            "VPC creation cancellation is deprecated",
+        ))
     }
 
     async fn update_vpc(
@@ -3366,6 +3368,13 @@ impl Forge for Api {
         crate::handlers::firmware::delete_host_firmware_config(self, request).await
     }
 
+    async fn set_firmware_baseline(
+        &self,
+        request: Request<rpc::SetFirmwareBaselineRequest>,
+    ) -> Result<Response<rpc::SetFirmwareBaselineResponse>, Status> {
+        crate::handlers::firmware_baseline::set_firmware_baseline(self, request).await
+    }
+
     async fn create_nic_firmware_profile(
         &self,
         request: Request<rpc::CreateNicFirmwareProfileRequest>,
@@ -3910,6 +3919,20 @@ impl Forge for Api {
         crate::handlers::attestation::fail_attestation(self, request).await
     }
 
+    async fn set_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<rpc::SetAttestationStandingWaiverRequest>,
+    ) -> Result<tonic::Response<rpc::AttestationStandingWaiver>, Status> {
+        crate::handlers::attestation::set_attestation_standing_waiver(self, request).await
+    }
+
+    async fn clear_attestation_standing_waiver(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<tonic::Response<()>, Status> {
+        crate::handlers::attestation::clear_attestation_standing_waiver(self, request).await
+    }
+
     async fn list_attestation(
         &self,
         request: tonic::Request<rpc::SpdmListAttestationRequest>,
@@ -3922,6 +3945,13 @@ impl Forge for Api {
         request: tonic::Request<rpc::ListMachineAttestationStatusesRequest>,
     ) -> Result<Response<rpc::ListMachineAttestationStatusesResponse>, Status> {
         crate::handlers::attestation::list_machine_attestation_statuses(self, request).await
+    }
+
+    async fn get_machine_attestation_state(
+        &self,
+        request: tonic::Request<MachineId>,
+    ) -> Result<Response<rpc::MachineAttestationState>, Status> {
+        crate::handlers::attestation::get_machine_attestation_state(self, request).await
     }
 
     async fn get_attestation(
@@ -4531,9 +4561,10 @@ pub(crate) fn truncate(mut s: String, len: usize) -> String {
     if s.len() < len || len < 3 {
         return s;
     }
-    s.truncate(len);
-    if s.is_char_boundary(len - 2) {
-        s.replace_range(len - 2..len, "..");
+    let end = s.floor_char_boundary(len);
+    s.truncate(end);
+    if end >= 2 && s.is_char_boundary(end - 2) {
+        s.replace_range(end - 2..end, "..");
     }
     s
 }
@@ -4753,5 +4784,10 @@ mod tests {
         let s = "hello world".to_string();
         let len = 10;
         assert_eq!(truncate(s, len), "hello wo..");
+    }
+
+    #[test]
+    fn truncate_cuts_at_a_character_boundary() {
+        assert_eq!(truncate("aaaaaaaaaé".to_string(), 10), "aaaaaaa..");
     }
 }

@@ -1677,7 +1677,14 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		}, {
 			MacAddress: cutil.GetPtr("02:00:00:00:00:20"), FixedIP: cutil.GetPtr("198.51.100.20"),
 			Role: cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuLoopback), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationFixed),
+		}, {
+			MacAddress: cutil.GetPtr("02:00:00:00:00:21"),
+			Role:       cutil.GetPtr(cdbm.ExpectedInterfaceRoleDpuOs), IPAllocation: cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationDynamic),
 		}}
+		// A policy-only edit must refresh an existing row even when every
+		// identifier and address stays unchanged.
+		policyChanged := append([]cdbm.ExpectedMachineInterface(nil), initial...)
+		policyChanged[2].IPAllocation = cutil.GetPtr(cdbm.ExpectedInterfaceIPAllocationPreserved)
 		changed := []cdbm.ExpectedMachineInterface{{
 			MacAddress: cutil.GetPtr("02:00:00:00:00:09"), NicType: cutil.GetPtr("CX9"), FixedIP: cutil.GetPtr("192.0.2.10"),
 		}}
@@ -1689,6 +1696,7 @@ func TestManageExpectedMachine_UpdateExpectedMachinesInDB(t *testing.T) {
 		}{
 			{name: "import from Core", reported: initial, want: initial},
 			{name: "recent write survives stale inventory", reported: changed, want: initial},
+			{name: "policy-only change", reported: policyChanged, want: policyChanged, ageRow: true},
 			{name: "interface-only change", reported: changed, want: changed, ageRow: true},
 			{name: "Core clears interfaces", want: []cdbm.ExpectedMachineInterface{}, ageRow: true},
 		}

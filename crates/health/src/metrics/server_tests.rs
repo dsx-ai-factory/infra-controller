@@ -451,13 +451,13 @@ async fn livez_answers_while_the_callers_runtime_cannot_run_tasks() {
 fn livez_and_telemetry_answer_and_another_scrape_is_rejected_while_metrics_exports_are_blocked() {
     let (manager, entered, release) = blocked_exports();
     let (addr, _shutdown, _stopped) = spawn_server(manager);
-    let mut scrapes = Vec::new();
 
     // Each scrape has its own connection, as a scrape retry does.
-    for _ in 0..METRICS_EXPORT_LIMIT {
-        scrapes.push(send_request(addr, "/metrics"));
+    let _scrapes = [(); METRICS_EXPORT_LIMIT].map(|_| {
+        let scrape = send_request(addr, "/metrics");
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
+        scrape
+    });
 
     for (path, status) in [
         ("/livez", "HTTP/1.1 200 OK\r\n"),

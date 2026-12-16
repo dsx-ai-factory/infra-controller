@@ -261,9 +261,9 @@ impl Callbacks for LiveStateCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .command_channel
-            .send(BmcCommand::StateRefreshIndication);
+        self.command_channel
+            .send(BmcCommand::StateRefreshIndication)
+            .ok();
     }
 }
 

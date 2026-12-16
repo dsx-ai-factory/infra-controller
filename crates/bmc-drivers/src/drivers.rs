@@ -196,6 +196,7 @@ drivers! {
         LiteOnPowerShelfPower = "liteon-power-shelf-power" => power::liteon::power_shelf::LiteOnPowerShelfPower,
         NvidiaBlueFieldPower = "nvidia-bluefield-power" => power::nvidia::bluefield::BlueFieldPower,
         NvidiaBlueField4Power = "nvidia-bluefield4-power" => power::nvidia::bluefield4::BlueField4Power,
+        NvidiaGbx00Power = "nvidia-gbx00-power" => power::nvidia::openbmc::Gbx00Power,
         NvidiaGh200Power = "nvidia-gh200-power" => power::nvidia::openbmc::Gh200Power,
         NvidiaOpenBmcPower = "nvidia-openbmc-power" => power::nvidia::openbmc::OpenBmcPower,
         SupermicroSmcPower = "supermicro-smc-power" => power::supermicro::smc::SmcPower,

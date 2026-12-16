@@ -27,7 +27,7 @@ use config_version::ConfigVersion;
 use model::attestation::profile::{
     AttestationPolicyDocument, AttesterSelection, AttesterSelectionMode, ComponentIdMatch,
 };
-use model::attestation::spdm::SpdmAttestationState;
+use model::attestation::spdm::{SpdmAttestationState, SpdmFailure};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::machine::{
     CleanupContext, CleanupState, FailureCause, FailureDetails, FailureSource, MachineState,
@@ -243,12 +243,14 @@ async fn matching_spdm_jobs_poll_latest_machine_results(pool: sqlx::PgPool) -> e
             scenario: "a cancelled job reports only current selected failures from another job",
             job_state: SpdmAttestationState::Waived,
             gpu_0_state: SpdmAttestationState::Passed,
-            gpu_1_state: SpdmAttestationState::Failed("selected current failure".to_string()),
+            gpu_1_state: SpdmAttestationState::Failed(SpdmFailure::unknown(
+                "selected current failure",
+            )),
             expected: Expected::Failed,
         },
         Case {
             scenario: "newer selected passes supersede a failed job and excluded failures",
-            job_state: SpdmAttestationState::Failed("superseded job failure".to_string()),
+            job_state: SpdmAttestationState::Failed(SpdmFailure::unknown("superseded job failure")),
             gpu_0_state: SpdmAttestationState::Passed,
             gpu_1_state: SpdmAttestationState::Passed,
             expected: Expected::Advance,
@@ -329,7 +331,7 @@ async fn matching_spdm_jobs_poll_latest_machine_results(pool: sqlx::PgPool) -> e
             ),
             (
                 "HGX_IRoT_GPU_1",
-                SpdmAttestationState::Failed("historical failure".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("historical failure")),
                 historical_job_id,
                 current_time - chrono::Duration::minutes(2),
             ),
@@ -353,7 +355,7 @@ async fn matching_spdm_jobs_poll_latest_machine_results(pool: sqlx::PgPool) -> e
             ),
             (
                 "ERoT_BMC_0",
-                SpdmAttestationState::Failed("excluded failure".to_string()),
+                SpdmAttestationState::Failed(SpdmFailure::unknown("excluded failure")),
                 current_job_id,
                 current_time,
             ),
@@ -696,7 +698,7 @@ async fn changed_spdm_attesters_retire_jobs_and_restart_attestation(
                 ("HGX_IRoT_GPU_0", SpdmAttestationState::Passed),
                 (
                     "HGX_IRoT_GPU_1",
-                    SpdmAttestationState::Failed("removed device failure".to_string()),
+                    SpdmAttestationState::Failed(SpdmFailure::unknown("removed device failure")),
                 ),
             ],
             selected_devices: &["HGX_IRoT_GPU_0"],
@@ -1049,7 +1051,9 @@ async fn failed_spdm_recovery_checks_current_attesters(pool: PgPool) -> eyre::Re
         Case {
             scenario: "a completed failed job resumes ingestion after fail is replaced by waive",
             states: std::array::from_fn(|_| {
-                Some(SpdmAttestationState::Failed("verification failed".into()))
+                Some(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "verification failed",
+                )))
             }),
             requests: &[
                 model::attestation::spdm::SpdmCancellationTarget::Fail,
@@ -1091,9 +1095,9 @@ async fn failed_spdm_recovery_checks_current_attesters(pool: PgPool) -> eyre::Re
             scenario: "a failed result keeps recovery waiting despite a waiver on another device",
             states: [
                 Some(SpdmAttestationState::Waived),
-                Some(SpdmAttestationState::Failed(
-                    "verification failed".to_string(),
-                )),
+                Some(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "verification failed",
+                ))),
                 Some(SpdmAttestationState::Passed),
             ],
             expected: None,
@@ -1123,7 +1127,9 @@ async fn failed_spdm_recovery_checks_current_attesters(pool: PgPool) -> eyre::Re
             scenario: "an existing lifecycle failure populates an empty failure record",
             states: [
                 Some(SpdmAttestationState::Passed),
-                Some(SpdmAttestationState::Failed("verification failed".into())),
+                Some(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "verification failed",
+                ))),
                 Some(SpdmAttestationState::Passed),
             ],
             recorded_cause: FailureCause::NoError,
@@ -1187,9 +1193,9 @@ async fn failed_spdm_recovery_checks_current_attesters(pool: PgPool) -> eyre::Re
             ("HGX_IRoT_GPU_2", case.states[2].clone()),
             (
                 "HGX_IRoT_GPU_removed",
-                Some(SpdmAttestationState::Failed(
-                    "stale device failure".to_string(),
-                )),
+                Some(SpdmAttestationState::Failed(SpdmFailure::unknown(
+                    "stale device failure",
+                ))),
             ),
         ] {
             let Some(state) = state else { continue };

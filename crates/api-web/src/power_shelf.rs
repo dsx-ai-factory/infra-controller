@@ -102,7 +102,7 @@ pub(super) async fn show_json(state: AxumState<Arc<Api>>) -> Response {
                 .into_response();
         }
     };
-    let _ = serde_json::to_string(&power_shelves);
+    serde_json::to_string(&power_shelves).ok();
     (StatusCode::OK, Json(power_shelves)).into_response()
 }
 

@@ -23,7 +23,7 @@ use carbide_uuid::machine::{DpuMachineId, MachineId};
 use prettytable::{Cell, Row, Table, format, row};
 
 use crate::async_write;
-use crate::errors::CarbideCliResult;
+use crate::errors::{CarbideCliError, CarbideCliResult};
 use crate::machine::network::Args as NetworkCommand;
 use crate::rpc::ApiClient;
 
@@ -51,8 +51,6 @@ fn deny_prefix(config: &ManagedHostNetworkConfigResponse) -> String {
     deny_prefixes.join("\n")
 }
 
-// This diagnostic view preserves the compatibility fields exposed to older agents.
-#[allow(deprecated)]
 async fn show_dpu_network_config(
     api_client: &ApiClient,
     output_file: &mut Box<dyn tokio::io::AsyncWrite + Unpin>,
@@ -60,6 +58,16 @@ async fn show_dpu_network_config(
     output_format: OutputFormat,
 ) -> CarbideCliResult<()> {
     let config = api_client.0.get_managed_host_network_config(dpu_id).await?;
+    render_dpu_network_config(&config, output_file, output_format).await
+}
+
+// This diagnostic view preserves the compatibility fields exposed to older agents.
+#[allow(deprecated)]
+async fn render_dpu_network_config(
+    config: &ManagedHostNetworkConfigResponse,
+    output_file: &mut Box<dyn tokio::io::AsyncWrite + Unpin>,
+    output_format: OutputFormat,
+) -> CarbideCliResult<()> {
     match output_format {
         OutputFormat::Json => {
             println!("{}", serde_json::to_string(&config)?);
@@ -114,7 +122,7 @@ async fn show_dpu_network_config(
             table.add_row(row!["VPC VNI", config.vpc_vni()]);
             table.add_row(row!["Internet L3 VNI", config.internet_l3_vni()]);
             table.add_row(row!["Route Servers", config.route_servers.join(", ")]);
-            table.add_row(row!["Deny Prefixes", deny_prefix(&config)]);
+            table.add_row(row!["Deny Prefixes", deny_prefix(config)]);
             table.add_row(row!["Network Pinger", config.dpu_network_pinger_type()]);
             table.add_row(row!["Host Interface ID", config.host_interface_id()]);
             table.add_row(row![
@@ -198,8 +206,8 @@ async fn show_dpu_network_config(
                 async_write!(output_file, "{}", table)?;
             }
         }
-        _ => {
-            todo!()
+        OutputFormat::Csv => {
+            return Err(CarbideCliError::NotImplemented(output_format.to_string()));
         }
     }
 
@@ -342,4 +350,25 @@ pub(crate) async fn show_dpu_status(
         async_write!(output_file, "{}", table)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn render_dpu_network_config_rejects_csv_output_format() {
+        let mut output: Box<dyn tokio::io::AsyncWrite + Unpin> = Box::new(tokio::io::sink());
+        let err = render_dpu_network_config(
+            &ManagedHostNetworkConfigResponse::default(),
+            &mut output,
+            OutputFormat::Csv,
+        )
+        .await
+        .expect_err("CSV output format should return an error instead of panicking");
+        assert!(
+            matches!(err, CarbideCliError::NotImplemented(ref fmt) if fmt == "CSV output format"),
+            "unexpected error: {err:?}"
+        );
+    }
 }

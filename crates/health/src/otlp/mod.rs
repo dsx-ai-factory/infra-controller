@@ -1007,7 +1007,7 @@ mod tests {
                 .send(())
                 .map_err(|_| std::io::Error::other("replacement connection task stopped"))?;
 
-            let _ = release_rx.await;
+            release_rx.await.ok();
 
             drop(stream);
 

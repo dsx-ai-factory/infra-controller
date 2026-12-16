@@ -14,7 +14,10 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/stretchr/testify/require"
+
+	"github.com/NVIDIA/infra-controller/rest-api/openapi"
 )
 
 // synthSpec is a minimal three-operation OpenAPI document that drives
@@ -72,33 +75,66 @@ func TestHandler_RejectsLongPollGET(t *testing.T) {
 }
 
 func TestHandler_ToolsListAndJSONResponse(t *testing.T) {
-	server, err := BuildServer([]byte(synthSpec), Options{BaseURL: "http://example.test", Org: "x"})
-	require.NoError(t, err)
-	ts := httptest.NewServer(NewHandler(server))
-	defer ts.Close()
-
-	resp := mcpPost(t, ts.URL, "", jsonrpcRequest(1, "tools/list", map[string]any{}))
-	defer resp.Body.Close()
-
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	ctype := resp.Header.Get("Content-Type")
-	require.True(t, strings.HasPrefix(ctype, "application/json"),
-		"response Content-Type must be application/json, never text/event-stream (got %q)", ctype)
-
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	tools := decodeToolList(t, body)
-
-	wantNames := []string{
-		"nico_get_all_foo",
-		"nico_get_foo",
-		"nico_get_foo_status_history",
+	tests := []struct {
+		name  string
+		spec  []byte
+		check func(*testing.T, []string, []rpcTool)
+	}{
+		{
+			name: "synthetic spec",
+			spec: []byte(synthSpec),
+			check: func(t *testing.T, names []string, _ []rpcTool) {
+				require.ElementsMatch(t, []string{"nico_get_all_foo", "nico_get_foo", "nico_get_foo_status_history"}, names)
+			},
+		},
+		{
+			name: "embedded production spec",
+			spec: openapi.Spec,
+			check: func(t *testing.T, names []string, tools []rpcTool) {
+				require.Len(t, names, 131)
+				require.Contains(t, names, "nico_get_metadata")
+				require.Contains(t, names, "nico_get_all_site")
+				require.NotContains(t, names, "nico_create_site")
+				for _, tool := range tools {
+					if tool.Name != "nico_get_all_site" {
+						continue
+					}
+					require.Contains(t, tool.InputSchema.Properties, "pageNumber")
+					pageNumber := tool.InputSchema.Properties["pageNumber"]
+					require.NotNil(t, pageNumber)
+					require.Equal(t, "integer", pageNumber.Type)
+					require.NotNil(t, pageNumber.Minimum)
+					require.Equal(t, float64(1), *pageNumber.Minimum)
+					require.NotNil(t, pageNumber.Maximum)
+					require.Equal(t, float64(21474836), *pageNumber.Maximum)
+				}
+			},
+		},
 	}
-	gotNames := make([]string, 0, len(tools))
-	for _, tool := range tools {
-		gotNames = append(gotNames, tool.Name)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, err := BuildServer(tt.spec, Options{BaseURL: "http://example.test", Org: "x"})
+			require.NoError(t, err)
+			ts := httptest.NewServer(NewHandler(server))
+			defer ts.Close()
+
+			resp := mcpPost(t, ts.URL, "", jsonrpcRequest(1, "tools/list", map[string]any{}))
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			ctype := resp.Header.Get("Content-Type")
+			require.True(t, strings.HasPrefix(ctype, "application/json"),
+				"response Content-Type must be application/json, never text/event-stream (got %q)", ctype)
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			tools := decodeToolList(t, body)
+			names := make([]string, 0, len(tools))
+			for _, tool := range tools {
+				names = append(names, tool.Name)
+			}
+			tt.check(t, names, tools)
+		})
 	}
-	require.ElementsMatch(t, wantNames, gotNames)
 }
 
 func TestHandler_ToolsCall_RejectsOutOfRangeParam(t *testing.T) {
@@ -513,8 +549,9 @@ func jsonrpcRequest(id int, method string, params map[string]any) []byte {
 }
 
 type rpcTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	InputSchema jsonschema.Schema `json:"inputSchema"`
 }
 
 func decodeToolList(t *testing.T, body []byte) []rpcTool {

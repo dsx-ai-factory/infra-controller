@@ -109,6 +109,7 @@ struct RedfishSimState {
     next_bmc_factory_reset: Option<tokio::sync::oneshot::Sender<BmcFactoryResetRequest>>,
     next_ipmi_access_error: Option<String>,
     job_state_sequence: VecDeque<JobState>,
+    next_job_state_error: Option<RedfishError>,
     /// Offset (in seconds) applied to the BMC `DateTime` returned by
     /// `get_manager`, relative to the controller's `Utc::now()`. Defaults to 0
     /// (perfectly in sync); tests set it to simulate a BMC clock that is out of
@@ -288,6 +289,9 @@ struct RedfishSimHostState {
     /// `is_boot_order_setup` check.
     is_boot_order_setup: Option<bool>,
     bmc_reset_unavailable_polls: usize,
+    boss_decommission_results: VecDeque<Result<Option<String>, RedfishError>>,
+    boss_create_results: VecDeque<Result<Option<String>, RedfishError>>,
+    boss_create_requests: Vec<(String, String)>,
 }
 
 impl Default for RedfishSimHostState {
@@ -303,6 +307,9 @@ impl Default for RedfishSimHostState {
             http_dev1_enabled: true,
             is_boot_order_setup: None,
             bmc_reset_unavailable_polls: 0,
+            boss_decommission_results: VecDeque::new(),
+            boss_create_results: VecDeque::new(),
+            boss_create_requests: Vec::new(),
         }
     }
 }
@@ -485,6 +492,11 @@ impl RedfishSim {
         self.state.lock().unwrap().job_state_sequence = VecDeque::from(states);
     }
 
+    /// Fails one job lookup without changing the job's reported state sequence.
+    pub fn fail_next_job_state_read(&self, error: RedfishError) {
+        self.state.lock().unwrap().next_job_state_error = Some(error);
+    }
+
     /// Sets the BOSS controller and drive data returned to cleanup tests.
     pub fn set_boss_controller(&self, boss_controller: Option<BossController>) {
         self.state.lock().unwrap().boss_controller = boss_controller;
@@ -493,6 +505,47 @@ impl RedfishSim {
     /// Fails the next BOSS controller read so callers can test rediscovery fallback.
     pub fn fail_next_boss_controller_read(&self, error: RedfishError) {
         self.state.lock().unwrap().next_boss_controller_error = Some(error);
+    }
+
+    /// Scripts decommission results for one host so tests can exercise repeated failures and recovery.
+    pub fn script_boss_decommission(
+        &self,
+        host: &str,
+        results: impl IntoIterator<Item = Result<Option<String>, RedfishError>>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_string())
+            .or_default()
+            .boss_decommission_results = results.into_iter().collect();
+    }
+
+    /// Scripts create-volume results for one host so tests can distinguish submission from polling.
+    pub fn script_boss_create(
+        &self,
+        host: &str,
+        results: impl IntoIterator<Item = Result<Option<String>, RedfishError>>,
+    ) {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .entry(host.to_string())
+            .or_default()
+            .boss_create_results = results.into_iter().collect();
+    }
+
+    /// Returns the controller and volume names of attempted BOSS writes for one host.
+    pub fn boss_create_requests(&self, host: &str) -> Vec<(String, String)> {
+        self.state
+            .lock()
+            .unwrap()
+            .hosts
+            .get(host)
+            .map(|host| host.boss_create_requests.clone())
+            .unwrap_or_default()
     }
 
     pub fn set_is_bios_setup(&self, ready: bool) {
@@ -1138,7 +1191,7 @@ impl Redfish for RedfishSimClient {
     fn get_power_metrics<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::power::Power, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn power<'a>(
@@ -1250,7 +1303,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::model::thermal::Thermal, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn machine_setup<'a>(
@@ -1346,13 +1399,13 @@ impl Redfish for RedfishSimClient {
     fn setup_serial_console<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn serial_console_status<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<libredfish::Status, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_boot_options<'a>(
@@ -1409,7 +1462,7 @@ impl Redfish for RedfishSimClient {
     }
 
     fn clear_tpm<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn bios<'a>(
@@ -1431,18 +1484,18 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _values: HashMap<String, serde_json::Value>,
     ) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pending<'a>(
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<HashMap<String, serde_json::Value>, RedfishError>>
     {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn clear_pending<'a>(&'a self) -> libredfish::RedfishFuture<'a, Result<(), RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn pcie_devices<'a>(
@@ -1826,7 +1879,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Assembly, RedfishError>> {
-        Box::pin(async move { todo!() })
+        Box::pin(async move { unimplemented!() })
     }
 
     fn get_manager_ethernet_interfaces<'a>(
@@ -2463,6 +2516,9 @@ impl Redfish for RedfishSimClient {
     ) -> libredfish::RedfishFuture<'a, Result<JobState, RedfishError>> {
         Box::pin(async move {
             let mut state = self.state.lock().unwrap();
+            if let Some(error) = state.next_job_state_error.take() {
+                return Err(error);
+            }
             Ok(state
                 .job_state_sequence
                 .pop_front()
@@ -2568,7 +2624,7 @@ impl Redfish for RedfishSimClient {
         _id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<NetworkAdapter, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2595,7 +2651,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<UpdateService, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2631,7 +2687,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<GPUSensors>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2639,7 +2695,7 @@ impl Redfish for RedfishSimClient {
         &'a self,
     ) -> libredfish::RedfishFuture<'a, Result<Vec<Drives>, RedfishError>> {
         Box::pin(async move {
-            todo!();
+            unimplemented!();
         })
     }
 
@@ -2782,26 +2838,30 @@ impl Redfish for RedfishSimClient {
         controller_id: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
         Box::pin(async move {
-            self.state
-                .lock()
-                .unwrap()
-                .hosts
-                .get_mut(&self._host)
-                .unwrap()
-                .actions
+            let mut state = self.state.lock().unwrap();
+            let host = state.hosts.get_mut(&self._host).unwrap();
+            host.actions
                 .push(RedfishSimAction::DecommissionStorageController {
                     controller_id: controller_id.to_string(),
                 });
-            Ok(None)
+            host.boss_decommission_results
+                .pop_front()
+                .unwrap_or(Ok(None))
         })
     }
 
     fn create_storage_volume<'a>(
         &'a self,
-        _controller_id: &'a str,
-        _volume_name: &'a str,
+        controller_id: &'a str,
+        volume_name: &'a str,
     ) -> libredfish::RedfishFuture<'a, Result<Option<String>, RedfishError>> {
-        Box::pin(async move { Ok(None) })
+        Box::pin(async move {
+            let mut state = self.state.lock().unwrap();
+            let host = state.hosts.get_mut(&self._host).unwrap();
+            host.boss_create_requests
+                .push((controller_id.to_string(), volume_name.to_string()));
+            host.boss_create_results.pop_front().unwrap_or(Ok(None))
+        })
     }
 
     fn is_boot_order_setup<'a>(

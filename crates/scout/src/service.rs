@@ -788,7 +788,7 @@ impl FirmwareScriptLookup {
             .name("firmware-receipt".into())
             .spawn(move || {
                 let _permit = permit;
-                let _ = send.send(read());
+                send.send(read()).ok();
             })?;
         Ok(receive)
     }

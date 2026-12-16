@@ -27,6 +27,7 @@ use component_manager::power_shelf_manager::{
 use db::{TransactionVending as _, power_shelf as db_power_shelf};
 use mac_address::MacAddress;
 use model::component_manager::PowerAction;
+use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::power_shelf::{
     PowerShelf, PowerShelfControllerState, PowerShelfMaintenanceOperation,
     PowerShelfMaintenanceRequest,
@@ -36,8 +37,10 @@ use state_controller::state_handler::{
 };
 
 use crate::context::PowerShelfStateHandlerContextObjects;
+
 /// Handles the Maintenance state for a power shelf, dispatching on the
-/// requested operation (`PowerOn` / `PowerOff`).
+/// requested operation (`PowerOn` / `PowerOff`). Failures retain the request,
+/// so later iterations retry until a call succeeds.
 pub async fn handle_maintenance(
     power_shelf_id: &PowerShelfId,
     state: &mut PowerShelf,
@@ -49,6 +52,23 @@ pub async fn handle_maintenance(
         unreachable!("handle_maintenance called with non-Maintenance state");
     };
     let request = request.as_ref();
+
+    // Replace a failed attempt between calls, without cancelling in-flight work
+    // or guessing the identity of a legacy state's unrecorded request.
+    if matches!(
+        state.controller_state_outcome,
+        Some(PersistentStateHandlerOutcome::Error { .. })
+    ) && let (Some(original), Some(pending)) =
+        (request, state.power_shelf_maintenance_requested.as_ref())
+        && original != pending
+    {
+        return Ok(StateHandlerOutcome::transition(
+            PowerShelfControllerState::Maintenance {
+                operation: pending.operation,
+                request: Some(pending.clone()),
+            },
+        ));
+    }
 
     let pool = ctx.services.db_pool.clone();
     db::cm_action::resume(
@@ -111,9 +131,10 @@ async fn handle_power_off(
 
 /// Common driver for component-manager-backed power maintenance operations.
 /// Builds a `PowerShelfEndpoint` with the power shelf's BMC connection details
-/// and dispatches `power_control` against the configured backend. Returns to
-/// `Ready` on success or transitions to `Error` on failure. In both terminal
-/// cases only the completed request is cleared. A replacement remains pending.
+/// and dispatches `power_control` against the configured backend. Success
+/// returns to `Ready` and clears only the completed request, so a replacement
+/// remains pending. A failure returns an error that keeps the shelf in
+/// `Maintenance` with its request for the next iteration to retry.
 async fn invoke_power_operation(
     power_shelf_id: &PowerShelfId,
     state: &PowerShelf,
@@ -122,53 +143,30 @@ async fn invoke_power_operation(
     action: PowerAction,
     operation_label: &'static str,
 ) -> Result<StateHandlerOutcome<PowerShelfControllerState>, StateHandlerError> {
-    let Some(component_manager) = ctx.services.component_manager.as_ref() else {
-        return finish_maintenance_with_error(
-            power_shelf_id,
-            request,
-            ctx,
-            format!(
-                "PowerShelf {} maintenance ({}): component manager not configured",
-                power_shelf_id, operation_label
-            ),
-        )
-        .await;
+    let failure = |cause: &dyn std::fmt::Display| {
+        StateHandlerError::GenericError(eyre::eyre!(
+            "PowerShelf {power_shelf_id} maintenance ({operation_label}): {cause}"
+        ))
     };
 
-    let Some(rack_id) = state.rack_id.as_ref() else {
-        return finish_maintenance_with_error(
-            power_shelf_id,
-            request,
-            ctx,
-            format!(
-                "PowerShelf {} maintenance ({}): power shelf has no rack association",
-                power_shelf_id, operation_label
-            ),
-        )
-        .await;
-    };
+    let component_manager = ctx
+        .services
+        .component_manager
+        .as_ref()
+        .ok_or_else(|| failure(&"component manager not configured"))?;
 
-    let endpoint = match build_power_shelf_endpoint(
+    let rack_id = state
+        .rack_id
+        .as_ref()
+        .ok_or_else(|| failure(&"power shelf has no rack association"))?;
+
+    let endpoint = build_power_shelf_endpoint(
         power_shelf_id,
         state,
         ctx.services.credential_manager.as_ref(),
     )
     .await
-    {
-        Ok(endpoint) => endpoint,
-        Err(cause) => {
-            return finish_maintenance_with_error(
-                power_shelf_id,
-                request,
-                ctx,
-                format!(
-                    "PowerShelf {} maintenance ({}): {}",
-                    power_shelf_id, operation_label, cause
-                ),
-            )
-            .await;
-        }
-    };
+    .map_err(|cause| failure(&cause))?;
 
     match component_manager
         .power_shelf
@@ -213,17 +211,9 @@ async fn invoke_power_operation(
                 summary = %summary,
                 "Power shelf power control returned a non-success result",
             );
-            let cause = format!(
-                "PowerShelf {} maintenance ({}): power control failed: {}",
-                power_shelf_id, operation_label, summary
-            );
-            finish_maintenance_with_error(power_shelf_id, request, ctx, cause).await
+            Err(failure(&format_args!("power control failed: {summary}")))
         }
         Err(error) => {
-            let cause = format!(
-                "PowerShelf {} maintenance ({}): power control failed: {}",
-                power_shelf_id, operation_label, error
-            );
             tracing::warn!(
                 power_shelf_id = %power_shelf_id,
                 rack_id = %rack_id,
@@ -232,7 +222,12 @@ async fn invoke_power_operation(
                 error = %error,
                 "Power shelf power control transport error",
             );
-            finish_maintenance_with_error(power_shelf_id, request, ctx, cause).await
+            let context = format!(
+                "PowerShelf {power_shelf_id} maintenance ({operation_label}): power control failed: {error}"
+            );
+            Err(StateHandlerError::GenericError(
+                eyre::Report::new(error).wrap_err(context),
+            ))
         }
     }
 }
@@ -299,23 +294,6 @@ async fn lookup_bmc_credentials(
             "failed to read BMC credentials for {bmc_mac}: {error}"
         )),
     }
-}
-
-/// Acknowledge the failed request so it does not retry indefinitely. A newer
-/// request remains available to the `Error` state's maintenance admission.
-async fn finish_maintenance_with_error(
-    power_shelf_id: &PowerShelfId,
-    request: Option<&PowerShelfMaintenanceRequest>,
-    ctx: &mut StateHandlerContext<'_, PowerShelfStateHandlerContextObjects>,
-    cause: String,
-) -> Result<StateHandlerOutcome<PowerShelfControllerState>, StateHandlerError> {
-    finish_maintenance(
-        power_shelf_id,
-        request,
-        ctx,
-        PowerShelfControllerState::Error { cause },
-    )
-    .await
 }
 
 async fn finish_maintenance(

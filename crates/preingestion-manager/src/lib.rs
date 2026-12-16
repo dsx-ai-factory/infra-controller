@@ -25,10 +25,11 @@ mod rack_firmware;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::default::Default;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -130,7 +131,7 @@ struct PreingestionManagerStatic {
     bfb_rshim_copier: Arc<BfbRshimCopier>,
     bfb_copy_state: Arc<BfbCopyManager>,
     bfb_copy_limiter: Arc<Semaphore>,
-    ntp_servers: Vec<Ipv4Addr>,
+    ntp_servers: Vec<IpAddr>,
     rack_firmware: Option<RackFirmwareDependencies>,
     component_manager: Option<ComponentManager>,
 
@@ -177,7 +178,7 @@ impl PreingestionManager {
         upload_limiter: Option<Arc<Semaphore>>,
         credential_reader: Option<Arc<dyn CredentialReader>>,
         work_lock_manager_handle: WorkLockManagerHandle,
-        ntp_servers: Vec<Ipv4Addr>,
+        ntp_servers: Vec<IpAddr>,
         instrumentation: Instrumentation,
     ) -> PreingestionManager {
         let hold_period = config
@@ -802,24 +803,39 @@ impl PreingestionManagerStatic {
                 "Checking firmware version against preingestion minimum"
             );
 
-            // The comparison fails only when one side has no numeric part: a
-            // placeholder such as "N/A" from a BMC that is still settling. That is
-            // not a satisfied minimum; treat it as a component that cannot be checked.
-            let Ok(cmp) = version_compare::compare(current, min_preingestion) else {
-                tracing::debug!(
-                    bmc_ip_address = %endpoint.address,
-                    firmware_type = ?fwtype,
-                    inventory_id = %inventory.id,
-                    ?current,
-                    ?min_preingestion,
-                    "The reported version cannot be compared with the preingestion minimum; this component cannot be checked"
-                );
+            // With the generic format, the comparison fails only when one side has
+            // no numeric part: a placeholder such as "N/A" from a BMC that is still
+            // settling. That is not a satisfied minimum; treat it as a component
+            // that cannot be checked.
+            let Some(cmp) = desc.compare_versions(current, min_preingestion) else {
+                if desc.version_format.is_some() {
+                    // A version outside the configured format usually means a
+                    // catalog error, such as a matcher for the wrong inventory entry.
+                    tracing::warn!(
+                        bmc_ip_address = %endpoint.address,
+                        firmware_type = ?fwtype,
+                        inventory_id = %inventory.id,
+                        ?current,
+                        ?min_preingestion,
+                        version_format = ?desc.version_format,
+                        "The reported version or the preingestion minimum does not match the component's version format; this component cannot be checked"
+                    );
+                } else {
+                    tracing::debug!(
+                        bmc_ip_address = %endpoint.address,
+                        firmware_type = ?fwtype,
+                        inventory_id = %inventory.id,
+                        ?current,
+                        ?min_preingestion,
+                        "The reported version cannot be compared with the preingestion minimum; this component cannot be checked"
+                    );
+                }
                 not_checked.push(format!(
                     "{fwtype:?}: {current} cannot be compared with {min_preingestion}"
                 ));
                 continue;
             };
-            if cmp == version_compare::Cmp::Lt {
+            if cmp == Ordering::Less {
                 tracing::info!(
                     bmc_ip_address = %endpoint.address,
                     firmware_type = ?fwtype,
@@ -2047,6 +2063,8 @@ impl PreingestionManagerStatic {
             }
         };
 
+        // Send servers in configured order: some BMCs keep only the first few
+        // entries, so the operator's ordering decides which ones survive.
         let ntp_servers: Vec<String> = self
             .ntp_servers
             .iter()

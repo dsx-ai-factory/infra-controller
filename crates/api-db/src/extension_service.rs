@@ -1164,6 +1164,26 @@ pub async fn find_version_info_of_known_service(
     }
 }
 
+/// Reads the soft-deleted V1 so deletion can recover the DPUService namespace on retry.
+pub async fn find_deleted_dpf_helm_chart_version(
+    db: impl DbReader<'_>,
+    service_id: ExtensionServiceId,
+) -> DatabaseResult<ExtensionServiceVersionInfo> {
+    // The delete request retires V1 in the same transaction as the service row.
+    let mut builder = sqlx::QueryBuilder::new(format!(
+        "SELECT {} FROM extension_service_versions
+         WHERE deleted IS NOT NULL AND split_part(version, '-', 1) = 'V1'
+           AND service_id = ",
+        ExtensionServiceVersionInfo::db_table_columns(),
+    ));
+    builder.push_bind(service_id);
+    builder
+        .build_query_as()
+        .fetch_one(db)
+        .await
+        .map_err(|error| DatabaseError::query(builder.sql(), error))
+}
+
 /// Finds version infos for a given extension service, optionally filtered by version numbers.
 ///
 /// # Parameters
@@ -3077,6 +3097,7 @@ mod test_batched_lookups {
 
     /// Inventory enumeration and exact snapshots retain deletion intent until the
     /// controller confirms finalization, while ordinary active services remain visible.
+    /// The retired V1 stays readable by cleanup so it can locate the DPUService.
     #[crate::sqlx_test]
     async fn inventory_ids_retain_in_progress_deletion(pool: sqlx::PgPool) {
         let [(active_id, _), (deleting_id, version)] =
@@ -3108,6 +3129,24 @@ mod test_batched_lookups {
         .execute(&mut *txn)
         .await
         .expect("order active service before DPF registration");
+
+        // Store the Helm definition as text so cleanup can recover the full version after deletion.
+        let helm_data = r#"{
+            "repoURL":"oci://registry.example.com/charts",
+            "chartName":"test-service",
+            "chartVersion":"1.0.0",
+            "serviceID":"test-service",
+            "deployInCluster":false,
+            "security":{"privileged":false},
+            "namespace":"tenant-workloads",
+            "values":{"payload":"\u0000"}
+        }"#;
+        sqlx::query("UPDATE extension_service_versions SET data = $1 WHERE service_id = $2")
+            .bind(helm_data)
+            .bind(deleting_id)
+            .execute(&mut *txn)
+            .await
+            .expect("store Helm definition before deletion");
         request_dpf_helm_chart_deletion(
             &mut txn,
             deleting_id,
@@ -3117,6 +3156,15 @@ mod test_batched_lookups {
         )
         .await
         .expect("record deletion intent");
+
+        // Cleanup must recover the retired V1 intact, including escaped NULs in Helm values.
+        let retired = find_deleted_dpf_helm_chart_version(txn.as_mut(), deleting_id)
+            .await
+            .expect("read retired V1");
+        assert_eq!(
+            retired.data, helm_data,
+            "the retired Helm definition is available for namespace recovery"
+        );
 
         for finalized in [false, true] {
             if finalized {

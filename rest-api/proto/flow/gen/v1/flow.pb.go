@@ -17528,8 +17528,10 @@ func (x *FirmwareOperations) GetTasks() *FirmwareTaskDetailsList {
 }
 
 // Core stored and backend work, preserving their separate availability.
-// Nested Core targets/results are forwarded unchanged; consumers must treat
-// their absence as unsupported evidence, not completed or empty work.
+// Nested Core targets/results retain their recorded metadata, except unsafe or
+// malformed action object IDs are withheld for display. Their target kind and
+// other metadata remain available. Missing nested evidence is unsupported,
+// not completed or empty work.
 type FirmwareActionDetails struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Result:

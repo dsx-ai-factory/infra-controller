@@ -504,9 +504,31 @@ func (f *fixtureRun) teardown() error {
 }
 
 func (f *fixtureRun) beforeWrite() error {
-	if err := f.in.safety(f.end); err != nil {
-		return err
+	_, err := f.beforeWriteAt()
+	return err
+}
+
+// beforeWriteAt is beforeWrite that also reports whether it waited for a
+// failed REST read.
+func (f *fixtureRun) beforeWriteAt() (bool, error) {
+	for waited := false; ; waited = true {
+		safe, err := f.in.waitSafeAt(f.end)
+		if err == nil {
+			err = f.checkBeforeWrite()
+		}
+		if !isPending(err) {
+			return waited || safe, err
+		}
+		ctx, cancel := context.WithDeadline(f.in.ctx, f.end)
+		e := waitInstance(ctx, f.in.t.cfg.Probe.PollSeconds, f.in.healthStop)
+		cancel()
+		if e != nil {
+			return true, errors.Join(e, err)
+		}
 	}
+}
+
+func (f *fixtureRun) checkBeforeWrite() error {
 	if f.in.fixtureRESTClosed {
 		return nil
 	}

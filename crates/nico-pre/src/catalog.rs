@@ -29,14 +29,13 @@ use crate::checklists::Checklist;
 pub(crate) fn text() -> String {
     let mut out = String::new();
     let (total, done) = totals();
-    let _ = writeln!(out, "{total} checks, {done} implemented");
+    writeln!(out, "{total} checks, {done} implemented").ok();
     for cl in Checklist::ALL {
-        let _ = writeln!(out);
-        let _ = writeln!(out, "{}", cl.name());
+        writeln!(out, "\n{}", cl.name()).ok();
         let width = cl.checks().iter().map(|c| c.id.len()).max().unwrap_or(0);
         for c in cl.checks() {
             let mark = if c.implemented() { "✓" } else { "·" };
-            let _ = writeln!(out, "  {mark} {:<width$}  {}", c.id, c.expected);
+            writeln!(out, "  {mark} {:<width$}  {}", c.id, c.expected).ok();
         }
     }
     out
@@ -54,34 +53,33 @@ pub(crate) fn markdown() -> String {
          `src/checklists/`. Do not edit; change the table entry and regenerate with\n\n\
          ```bash\ncargo run -q -p nico-pre -- checks --format md > crates/nico-pre/CHECKS.md\n```\n\n",
     );
-    let _ = writeln!(
+    writeln!(
         out,
         "{total} checks, {done} implemented. A check that is registered but not written yet \
          prints as a ⚠ row until it lands."
-    );
+    )
+    .ok();
     for cl in Checklist::ALL {
         let checks = cl.checks();
         let done = checks.iter().filter(|c| c.implemented()).count();
-        let _ = writeln!(out);
-        let _ = writeln!(
+        writeln!(
             out,
-            "## {} ({done} of {} implemented)",
+            "\n## {} ({done} of {} implemented)",
             cl.name(),
             checks.len()
-        );
+        )
+        .ok();
         for c in checks {
-            let _ = writeln!(out);
-            let _ = writeln!(out, "### {}", c.id);
-            let _ = writeln!(out);
+            writeln!(out, "\n### {}\n", c.id).ok();
             let status = if c.implemented() {
                 "implemented"
             } else {
                 "not implemented yet"
             };
-            let _ = writeln!(out, "- Status: {status}");
-            let _ = writeln!(out, "- Expected: {}", c.expected);
+            writeln!(out, "- Status: {status}").ok();
+            writeln!(out, "- Expected: {}", c.expected).ok();
             for line in c.detail.lines() {
-                let _ = writeln!(out, "- {line}");
+                writeln!(out, "- {line}").ok();
             }
         }
     }

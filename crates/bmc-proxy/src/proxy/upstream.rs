@@ -1461,19 +1461,24 @@ mod tests {
 
         let mut none = UpstreamBody::None;
         assert!(none.is_replayable());
-        let _ = none.attach(post(), CLASS_BUDGET).expect("first attach");
-        let _ = none
-            .attach(post(), CLASS_BUDGET)
-            .expect("bodyless requests replay freely");
+        assert!(none.attach(post(), CLASS_BUDGET).is_ok(), "first attach");
+        assert!(
+            none.attach(post(), CLASS_BUDGET).is_ok(),
+            "bodyless requests replay freely"
+        );
 
         let mut buffered = UpstreamBody::prepare(&HeaderMap::new(), Body::from("payload"))
             .await
             .expect("small bodies buffer");
         assert!(buffered.is_replayable());
-        let _ = buffered.attach(post(), CLASS_BUDGET).expect("first attach");
-        let _ = buffered
-            .attach(post(), CLASS_BUDGET)
-            .expect("a buffered body replays for the credential-refresh retry");
+        assert!(
+            buffered.attach(post(), CLASS_BUDGET).is_ok(),
+            "first attach"
+        );
+        assert!(
+            buffered.attach(post(), CLASS_BUDGET).is_ok(),
+            "a buffered body replays for the credential-refresh retry"
+        );
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1487,9 +1492,10 @@ mod tests {
             !streamed.is_replayable(),
             "a streamed body must never be replayed"
         );
-        let _ = streamed
-            .attach(post(), CLASS_BUDGET)
-            .expect("first attach consumes the stream");
+        assert!(
+            streamed.attach(post(), CLASS_BUDGET).is_ok(),
+            "first attach consumes the stream"
+        );
         let Err(err) = streamed.attach(post(), CLASS_BUDGET) else {
             panic!("a consumed stream cannot be attached again");
         };

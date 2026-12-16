@@ -389,7 +389,7 @@ impl MetricsManager {
     /// Makes the instrumentation framework's registry part of every
     /// subsequent /metrics response. A second call is ignored.
     pub fn expose_framework_registry(&self, registry: Registry) {
-        let _ = self.framework_registry.set(registry);
+        self.framework_registry.set(registry).ok();
     }
 
     pub fn export_metrics(&self) -> Result<String, HealthError> {

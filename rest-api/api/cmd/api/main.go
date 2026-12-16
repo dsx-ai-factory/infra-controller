@@ -22,6 +22,7 @@ import (
 	cdb "github.com/NVIDIA/infra-controller/rest-api/db/pkg/db"
 
 	cotel "github.com/NVIDIA/infra-controller/rest-api/common/pkg/otel"
+	csm "github.com/NVIDIA/infra-controller/rest-api/site-manager/pkg/sites"
 
 	"github.com/NVIDIA/infra-controller/rest-api/api/internal/config"
 	capis "github.com/NVIDIA/infra-controller/rest-api/api/internal/server"
@@ -100,6 +101,19 @@ func run(ctx context.Context) (retErr error) {
 			retErr = errors.Join(retErr, fmt.Errorf("failed to shut down tracing: %w", err))
 		}
 	}()
+
+	// The handlers gate their Site Manager calls on this same setting, so a
+	// deployment that makes none is not given an identity to present.
+	if cfg.GetSiteManagerEnabled() {
+		// Site Manager authorizes its callers by the SPIFFE identity in their
+		// client certificate, so the identity is configured before anything
+		// calls it.
+		releaseSiteManager, serr := csm.ConfigureClient(cfg.GetSiteManagerClientOptions())
+		if serr != nil {
+			return fmt.Errorf("failed to configure the Site Manager client: %w", serr)
+		}
+		defer releaseSiteManager()
+	}
 
 	dbConfig := cfg.GetDBConfig()
 
