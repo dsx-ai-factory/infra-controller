@@ -198,34 +198,39 @@ struct PageRequest {
 type EntryLocation = (ODataId, usize, usize);
 
 /// Fields that tell two entries read from one URI apart after a log reset.
-/// The listed and individual bodies differ on purpose, so only the fields both
-/// carry are compared, never the full records.
+/// The listed and individual bodies differ on purpose, so only fields both
+/// carry are compared, each against itself, never the full records.
 struct Occurrence {
     id: String,
-    timestamp: Option<String>,
+    event_timestamp: Option<String>,
+    created: Option<String>,
 }
 
 impl Occurrence {
     fn of(entry: &LogEntry) -> Self {
         Self {
             id: entry.id.clone(),
-            timestamp: entry
-                .event_timestamp
-                .as_ref()
-                .or(entry.created.as_ref())
-                .map(ToString::to_string),
+            event_timestamp: entry.event_timestamp.as_ref().map(ToString::to_string),
+            created: entry.created.as_ref().map(ToString::to_string),
         }
     }
 
-    /// `None` when a timestamp missing from either read leaves the reads unconfirmed.
+    /// `None` when no timestamp is present in both reads to confirm a match.
     fn compare(&self, other: &Self) -> Option<bool> {
         if self.id != other.id {
             return Some(false);
         }
 
-        let (a, b) = self.timestamp.as_ref().zip(other.timestamp.as_ref())?;
-
-        Some(a == b)
+        [
+            self.event_timestamp
+                .as_ref()
+                .zip(other.event_timestamp.as_ref()),
+            self.created.as_ref().zip(other.created.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(a, b)| a == b)
+        .reduce(|all, same| all && same)
     }
 }
 
@@ -1795,6 +1800,42 @@ mod tests {
             &["psu6 off", "stripped"],
         )
         .await;
+    }
+
+    #[test]
+    fn occurrences_compare_each_timestamp_only_with_itself() {
+        let occurrence = |event_timestamp: Option<&str>, created: Option<&str>| Occurrence {
+            id: "1".to_string(),
+            event_timestamp: event_timestamp.map(str::to_string),
+            created: created.map(str::to_string),
+        };
+
+        check_values(
+            [
+                Check {
+                    scenario: "EventTimestamp on one side only is not compared with Created",
+                    input: (
+                        occurrence(Some("T5"), Some("T0")),
+                        occurrence(None, Some("T0")),
+                    ),
+                    expect: Some(true),
+                },
+                Check {
+                    scenario: "a differing shared timestamp is a mismatch",
+                    input: (
+                        occurrence(Some("T5"), Some("T0")),
+                        occurrence(Some("T6"), Some("T0")),
+                    ),
+                    expect: Some(false),
+                },
+                Check {
+                    scenario: "no shared timestamp is unconfirmed",
+                    input: (occurrence(Some("T5"), None), occurrence(None, Some("T0"))),
+                    expect: None,
+                },
+            ],
+            |(listed, own)| listed.compare(&own),
+        );
     }
 
     #[tokio::test]
