@@ -27,6 +27,7 @@ use component_manager::nv_switch_manager::{SwitchComponentResult, SwitchEndpoint
 use db::{TransactionVending as _, switch as db_switch};
 use mac_address::MacAddress;
 use model::component_manager::PowerAction;
+use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::switch::{
     ConfigureCertificateState, Switch, SwitchControllerState, SwitchMaintenanceOperation,
     SwitchMaintenanceRequest,
@@ -45,6 +46,8 @@ use crate::context::SwitchStateHandlerContextObjects;
 
 /// Handles the Maintenance state for a switch, dispatching on the requested
 /// operation (`PowerOn` / `PowerOff` / `Reset` / `ReconfigureCertificate`).
+/// Power-control failures retain the request, so later iterations retry until a
+/// call succeeds. A lost reset response can therefore repeat the reset.
 pub async fn handle_maintenance(
     switch_id: &SwitchId,
     state: &mut Switch,
@@ -59,6 +62,23 @@ pub async fn handle_maintenance(
         unreachable!("handle_maintenance called with non-Maintenance state");
     };
     let request = request.as_ref();
+
+    // Replace a failed power attempt between calls, without cancelling
+    // in-flight work or guessing the identity of a legacy state's unrecorded
+    // request. Certificate reconfiguration keeps its existing behavior.
+    if *operation != SwitchMaintenanceOperation::ReconfigureCertificate
+        && matches!(
+            state.controller_state_outcome,
+            Some(PersistentStateHandlerOutcome::Error { .. })
+        )
+        && let (Some(original), Some(pending)) =
+            (request, state.switch_maintenance_requested.as_ref())
+        && original != pending
+    {
+        return Ok(StateHandlerOutcome::transition(
+            SwitchControllerState::maintenance_for_request(pending.clone()),
+        ));
+    }
 
     let pool = ctx.services.db_pool.clone();
     db::cm_action::resume(
@@ -298,6 +318,10 @@ async fn finish_maintenance_outcome(
     }
 }
 
+/// Dispatches a component-manager power operation. Success returns to
+/// `success_state` and clears only the completed request, so a replacement
+/// remains pending. A failure returns an error that keeps the switch in
+/// `Maintenance` with its request for the next iteration to retry.
 async fn invoke_power_operation(
     switch_id: &SwitchId,
     state: &Switch,
@@ -306,47 +330,31 @@ async fn invoke_power_operation(
     action: PowerAction,
     success_state: SwitchControllerState,
 ) -> Result<StateHandlerOutcome<SwitchControllerState>, StateHandlerError> {
-    let Some(component_manager) = ctx.services.component_manager.as_ref() else {
-        return finish_maintenance_with_error(
-            switch_id,
-            request,
-            ctx,
-            format!(
-                "Switch {switch_id} maintenance ({action:?}): component manager not configured"
-            ),
-        )
-        .await;
+    let failure = |cause: &dyn std::fmt::Display| {
+        StateHandlerError::GenericError(eyre::eyre!(
+            "switch {switch_id} maintenance ({action:?}): {cause}"
+        ))
     };
 
-    let Some(rack_id) = state.rack_id.as_ref() else {
-        return finish_maintenance_with_error(
-            switch_id,
-            request,
-            ctx,
-            format!("Switch {switch_id} maintenance ({action:?}): switch has no rack association"),
-        )
-        .await;
-    };
+    let component_manager = ctx
+        .services
+        .component_manager
+        .as_ref()
+        .ok_or_else(|| failure(&"component manager not configured"))?;
 
-    let endpoint = match build_switch_endpoint(
+    let rack_id = state
+        .rack_id
+        .as_ref()
+        .ok_or_else(|| failure(&"switch has no rack association"))?;
+
+    let endpoint = build_switch_endpoint(
         switch_id,
         state,
         &ctx.services.db_pool,
         ctx.services.credential_manager.as_ref(),
     )
     .await
-    {
-        Ok(endpoint) => endpoint,
-        Err(cause) => {
-            return finish_maintenance_with_error(
-                switch_id,
-                request,
-                ctx,
-                format!("Switch {switch_id} maintenance ({action:?}): {cause}"),
-            )
-            .await;
-        }
-    };
+    .map_err(|cause| failure(&cause))?;
 
     match component_manager
         .nv_switch
@@ -385,15 +393,9 @@ async fn invoke_power_operation(
                 summary = %summary,
                 "Switch power control returned a non-success result",
             );
-            let cause = format!(
-                "Switch {switch_id} maintenance ({action:?}): power control failed: {summary}"
-            );
-            finish_maintenance_with_error(switch_id, request, ctx, cause).await
+            Err(failure(&format_args!("power control failed: {summary}")))
         }
         Err(error) => {
-            let cause = format!(
-                "Switch {switch_id} maintenance ({action:?}): power control failed: {error}"
-            );
             tracing::warn!(
                 switch_id = %switch_id,
                 rack_id = %rack_id,
@@ -402,7 +404,12 @@ async fn invoke_power_operation(
                 error = %error,
                 "Switch power control transport error",
             );
-            finish_maintenance_with_error(switch_id, request, ctx, cause).await
+            let context = format!(
+                "switch {switch_id} maintenance ({action:?}): power control failed: {error}"
+            );
+            Err(StateHandlerError::GenericError(
+                eyre::Report::new(error).wrap_err(context),
+            ))
         }
     }
 }

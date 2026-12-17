@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use nv_redfish_server_core::FiniteF64;
 use serde_json::json;
 
 use crate::state::update::{HostFirmwareConfig, UpdateModeConfig};
@@ -26,6 +27,51 @@ use crate::{BootOptionKind, Callbacks, hw, redfish};
 pub(crate) struct GenericAmi<'a> {
     pub(crate) product_serial_number: Cow<'a, str>,
     pub(crate) nics: Vec<(hw::nic::SlotNumber, hw::nic::Nic<'a>)>,
+}
+
+const STORAGE_ID: &str = "NVMeSSD";
+
+/// Two backplane enclosures that each number bays from zero, so `Drive.Id`
+/// collides across enclosures and consumers must key by `@odata.id`.
+fn storage_backplanes() -> impl Iterator<Item = (String, Vec<String>)> {
+    const BACKPLANES: u8 = 2;
+    const BAYS_PER_BACKPLANE: u8 = 4;
+    (0..BACKPLANES).map(|group| {
+        let bays = (0..BAYS_PER_BACKPLANE)
+            .map(|bay| format!("Disk.Bay.{bay}"))
+            .collect();
+        (format!("NVMeSSD.0.Group.{group}.StorageBackplane"), bays)
+    })
+}
+
+/// Intentionally omits fields real backplanes leave null (`MediaType`,
+/// `Revision`, `FailurePredicted`).
+fn healthy_drive(
+    backplane_id: &str,
+    drive_id: &str,
+    group: usize,
+    bay: usize,
+) -> redfish::drive::Drive {
+    let resource = redfish::drive::chassis_resource(backplane_id, drive_id);
+    redfish::drive::builder(&resource)
+        .manufacturer("Solidigm")
+        .model("SOLIDIGM SSDPF2KX153T1")
+        .serial_number(format!("MOCK{group}{bay:02}00GK15PFGN"))
+        .protocol(redfish::schema::protocol::Protocol::Nvme)
+        .capacity_bytes(15_362_991_415_296)
+        .predicted_media_life_left_percent(
+            FiniteF64::try_from(98.0).expect("finite media life percentage"),
+        )
+        .status_indicator(redfish::schema::drive::StatusIndicator::Ok)
+        .status(redfish::resource::Status::Ok.into())
+        .physical_location(
+            redfish::schema::resource::Location::new().part_location(
+                redfish::schema::resource::PartLocation::new()
+                    .location_type(redfish::schema::resource::LocationType::Bay)
+                    .location_ordinal_value(bay as i64),
+            ),
+        )
+        .build()
 }
 
 impl GenericAmi<'_> {
@@ -78,6 +124,22 @@ impl GenericAmi<'_> {
     ) -> redfish::computer_system::Config<C> {
         let system_id = "Self";
 
+        let mut storage = redfish::storage::Storage::new(STORAGE_ID);
+        for (chassis_id, bays) in storage_backplanes() {
+            storage.enclosures.push(Cow::Owned(
+                redfish::chassis::resource(&chassis_id)
+                    .odata_id
+                    .into_owned(),
+            ));
+            storage.drives.extend(bays.iter().map(|bay| {
+                Cow::Owned(
+                    redfish::drive::chassis_resource(&chassis_id, bay)
+                        .odata_id
+                        .into_owned(),
+                )
+            }));
+        }
+
         let boot_opt_builder = |id: &str| {
             redfish::boot_option::builder(&redfish::boot_option::resource(system_id, id))
                 .boot_option_reference(id)
@@ -120,7 +182,7 @@ impl GenericAmi<'_> {
                 bios_mode: redfish::computer_system::BiosMode::Generic,
                 oem: redfish::computer_system::Oem::Generic,
                 log_services: None,
-                storage: None,
+                storage: Some(vec![storage]),
                 processors: None,
                 memory: None,
                 base_bios: Some(
@@ -155,13 +217,31 @@ impl GenericAmi<'_> {
             })
             .collect();
 
+        let backplanes = storage_backplanes()
+            .enumerate()
+            .map(|(group, (backplane_id, bays))| {
+                let drives = bays
+                    .iter()
+                    .enumerate()
+                    .map(|(bay, drive_id)| healthy_drive(&backplane_id, drive_id, group, bay))
+                    .collect();
+                redfish::chassis::SingleChassisConfig {
+                    id: backplane_id.into(),
+                    chassis_type: redfish::schema::chassis::ChassisType::StorageEnclosure,
+                    drives: Some(drives),
+                    ..redfish::chassis::SingleChassisConfig::defaults()
+                }
+            });
+
         redfish::chassis::ChassisConfig {
-            chassis: vec![redfish::chassis::SingleChassisConfig {
+            chassis: std::iter::once(redfish::chassis::SingleChassisConfig {
                 id: chassis_id.into(),
                 chassis_type: redfish::schema::chassis::ChassisType::Component,
                 pcie_devices: Some(pcie_devices),
                 ..redfish::chassis::SingleChassisConfig::defaults()
-            }],
+            })
+            .chain(backplanes)
+            .collect(),
         }
     }
 

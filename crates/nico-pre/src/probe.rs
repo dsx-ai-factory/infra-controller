@@ -198,7 +198,7 @@ static SHARED: OnceLock<Runner> = OnceLock::new();
 /// Sets the runner the checks use, from the command line. Set once, before a checklist runs; a
 /// second call changes nothing.
 pub(crate) fn configure(runner: Runner) {
-    let _ = SHARED.set(runner);
+    SHARED.set(runner).ok();
 }
 
 /// The runner a check uses: the one the command line configured, else the defaults. A test that
@@ -391,7 +391,7 @@ impl Runner {
             let bytes = bytes.to_vec();
             // A command that exits without reading its input closes the pipe: not an error.
             thread::spawn(move || {
-                let _ = pipe.write_all(&bytes);
+                pipe.write_all(&bytes).ok();
             });
         }
 
@@ -407,8 +407,8 @@ impl Runner {
                 }
             }
             if started.elapsed() >= self.timeout {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill().ok();
+                child.wait().ok();
                 // The readers are not waited for: a process the command started may still hold
                 // the pipes, and the timeout is the answer. They end when the pipes close.
                 return Err(RunError::TimedOut {
@@ -600,8 +600,8 @@ impl Runner {
                 Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
                 Ok(Some(_)) => break,
                 _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.kill().ok();
+                    child.wait().ok();
                     break;
                 }
             }
@@ -838,7 +838,7 @@ fn read_capped<R: Read + Send + 'static>(stream: Option<R>, cap: usize) -> Reade
                 }
             }
         }
-        let _ = finished.send(());
+        finished.send(()).ok();
     });
     Reader { state, done }
 }

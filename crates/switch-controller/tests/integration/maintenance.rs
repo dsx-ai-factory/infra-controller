@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-//! Switch maintenance admission, completion, and request replacement.
+//! Switch maintenance admission, completion, retry, and request replacement.
 
 use carbide_secrets::credentials::{
     BmcCredentialType, CredentialKey, CredentialWriter, Credentials,
@@ -31,8 +31,10 @@ use carbide_uuid::switch::SwitchId;
 use component_manager::mock::MockNvSwitchManager;
 use component_manager::nv_switch_manager::ConfigureSwitchCertificateJobStatus;
 use db::{TransactionVending as _, switch as db_switch};
+use librms::RackManagerError;
 use librms::protos::rack_manager as rms;
 use model::component_manager::ConfigureSwitchCertificateState;
+use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::switch::{
     ConfigureCertificateState, ConfiguringState, Switch, SwitchControllerState,
     SwitchMaintenanceOperation,
@@ -395,48 +397,18 @@ async fn reset_preserves_restart_intent_through_queue_and_controller_reload(pool
 #[sqlx_test]
 async fn preserves_replacement_maintenance_after_power_completion(pool: sqlx::PgPool) {
     let env = ControllerEnv::new(pool.clone()).await;
-    let switch_id = new_switch(&env, None, None).await.unwrap();
-    let rack = env
-        .harness
-        .create_rack(RackProfileId::new(TEST_RMS_RACK_PROFILE_ID))
-        .await;
-    let bmc_mac_address = load_switch(&env, &switch_id).await.bmc_mac_address.unwrap();
-    for key in [
-        CredentialKey::BmcCredentials {
-            credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
-        },
-        CredentialKey::SwitchNvosAdmin { bmc_mac_address },
-    ] {
-        env.test_credential_manager
-            .set_credentials(
-                &key,
-                &Credentials::UsernamePassword {
-                    username: "admin".into(),
-                    password: "password".into(),
-                },
-            )
-            .await
-            .unwrap();
-    }
-    let mut txn = pool.txn_begin().await.unwrap();
-    set_switch_rack_id(&mut txn, &switch_id, &rack.id)
-        .await
-        .unwrap();
-    set_switch_controller_state(&mut txn, &switch_id, SwitchControllerState::Ready)
-        .await
-        .unwrap();
-    txn.commit().await.unwrap();
+    let switch_id = create_dispatchable_switch(&env).await;
 
+    // A request arriving during dispatch survives completion and replaces a
+    // failed operation before another RMS attempt.
     for succeeds in [true, false] {
         request_switch_maintenance_via_cm(&env, &switch_id, SwitchMaintenanceOperation::PowerOn)
             .await;
         env.run_switch_controller_iteration().await;
-        let original = load_switch(&env, &switch_id)
-            .await
-            .switch_maintenance_requested
-            .unwrap();
+        let entered = load_switch(&env, &switch_id).await;
+        let original = entered.switch_maintenance_requested.clone().unwrap();
         assert_eq!(
-            load_switch(&env, &switch_id).await.controller_state.value,
+            entered.controller_state.value,
             SwitchControllerState::maintenance_for_request(original.clone())
         );
         env.rms_sim
@@ -469,21 +441,38 @@ async fn preserves_replacement_maintenance_after_power_completion(pool: sqlx::Pg
         .expect("blocked power call and replacement request should finish");
 
         let completed = load_switch(&env, &switch_id).await;
-        assert!(matches!(
-            (succeeds, completed.controller_state.value),
-            (true, SwitchControllerState::Ready) | (false, SwitchControllerState::Error { .. })
-        ));
+        if succeeds {
+            assert_eq!(
+                completed.controller_state.value,
+                SwitchControllerState::Ready
+            );
+        } else {
+            assert_failed_attempt(&entered, &completed, "injected power response");
+        }
         let replacement = completed.switch_maintenance_requested.unwrap();
         assert_ne!(original, replacement);
         assert_eq!(
             replacement.operation,
             SwitchMaintenanceOperation::PowerOff { graceful: true }
         );
+        let dispatched = env
+            .rms_sim
+            .submitted_batch_set_power_state_requests()
+            .await
+            .len();
 
         env.run_switch_controller_iteration().await;
         assert_eq!(
             load_switch(&env, &switch_id).await.controller_state.value,
             SwitchControllerState::maintenance_for_request(replacement)
+        );
+        assert_eq!(
+            env.rms_sim
+                .submitted_batch_set_power_state_requests()
+                .await
+                .len(),
+            dispatched,
+            "superseded operation was dispatched again"
         );
         env.rms_sim
             .queue_batch_set_power_state_response(Ok(rms::BatchSetPowerStateResponse {
@@ -506,6 +495,112 @@ async fn preserves_replacement_maintenance_after_power_completion(pool: sqlx::Pg
             rms::PowerOperation::Off as i32
         );
     }
+}
+
+/// The reported RMS outage: a transport failure leaves the admitted PowerOn
+/// pending, and a later iteration dispatches it again once RMS responds.
+#[sqlx_test]
+async fn power_on_retries_after_rms_transport_failure(pool: sqlx::PgPool) {
+    let env = ControllerEnv::new(pool.clone()).await;
+    let switch_id = create_dispatchable_switch(&env).await;
+    request_switch_maintenance_via_cm(&env, &switch_id, SwitchMaintenanceOperation::PowerOn).await;
+    env.run_switch_controller_iteration().await;
+    let entered = load_switch(&env, &switch_id).await;
+    let request = entered.switch_maintenance_requested.clone().unwrap();
+
+    env.rms_sim
+        .queue_batch_set_power_state_response(Err(RackManagerError::ApiInvocationError(
+            tonic::Status::unavailable("injected RMS outage"),
+        )))
+        .await;
+    env.run_switch_controller_iteration().await;
+    let failed = load_switch(&env, &switch_id).await;
+    assert_failed_attempt(&entered, &failed, "injected RMS outage");
+    assert_eq!(failed.switch_maintenance_requested, Some(request));
+
+    env.rms_sim
+        .queue_batch_set_power_state_response(Ok(rms::BatchSetPowerStateResponse {
+            response: Some(rms::NodeBatchResponse {
+                status: rms::ReturnCode::Success as i32,
+                ..Default::default()
+            }),
+        }))
+        .await;
+    env.run_switch_controller_iteration().await;
+    let completed = load_switch(&env, &switch_id).await;
+    assert_eq!(
+        completed.controller_state.value,
+        SwitchControllerState::Ready
+    );
+    assert!(completed.switch_maintenance_requested.is_none());
+
+    env.run_switch_controller_iteration().await;
+    let operations: Vec<i32> = env
+        .rms_sim
+        .submitted_batch_set_power_state_requests()
+        .await
+        .iter()
+        .map(|request| request.operation)
+        .collect();
+    assert_eq!(operations, vec![rms::PowerOperation::On as i32; 2]);
+}
+
+/// Create a Ready switch in an RMS-backed rack with BMC and NVOS credentials,
+/// so maintenance reaches RMS.
+async fn create_dispatchable_switch(env: &ControllerEnv) -> SwitchId {
+    let switch_id = new_switch(env, None, None).await.unwrap();
+    let rack = env
+        .harness
+        .create_rack(RackProfileId::new(TEST_RMS_RACK_PROFILE_ID))
+        .await;
+    let bmc_mac_address = load_switch(env, &switch_id).await.bmc_mac_address.unwrap();
+    for key in [
+        CredentialKey::BmcCredentials {
+            credential_type: BmcCredentialType::BmcRoot { bmc_mac_address },
+        },
+        CredentialKey::SwitchNvosAdmin { bmc_mac_address },
+    ] {
+        env.test_credential_manager
+            .set_credentials(
+                &key,
+                &Credentials::UsernamePassword {
+                    username: "admin".into(),
+                    password: "password".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let mut txn = env.pool.txn_begin().await.unwrap();
+    set_switch_rack_id(&mut txn, &switch_id, &rack.id)
+        .await
+        .unwrap();
+    set_switch_controller_state(&mut txn, &switch_id, SwitchControllerState::Ready)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    switch_id
+}
+
+/// A failed attempt keeps the saved maintenance state for retry and persists
+/// an error outcome that names the failure.
+fn assert_failed_attempt(entered: &Switch, failed: &Switch, message: &str) {
+    assert_eq!(
+        failed.controller_state.value,
+        entered.controller_state.value
+    );
+    assert_eq!(
+        failed.controller_state.version,
+        entered.controller_state.version
+    );
+    let Some(PersistentStateHandlerOutcome::Error { err, .. }) = &failed.controller_state_outcome
+    else {
+        panic!(
+            "failed attempt must persist an error outcome, got {:?}",
+            failed.controller_state_outcome
+        );
+    };
+    assert!(err.contains(message), "{err}");
 }
 
 #[sqlx_test]

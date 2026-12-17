@@ -98,4 +98,17 @@ pub trait Power<B: Bmc>: Send + Sync {
             .chassis_reset(cx, chassis_id, reset_type)
             .await
     }
+
+    /// When the system last restarted at or after `since`, compared to the
+    /// whole second, as the BMC reports it; `None` when it reports no restart
+    /// since then. A platform reading a paged source reads only its first
+    /// page, so `None` does not prove the system did not restart.
+    /// [`PlatformError::Unsupported`] on a platform that reports no restarts.
+    async fn restarted_since(
+        &self,
+        cx: &OpCx<'_, B>,
+        since: SystemTime,
+    ) -> Result<Option<SystemTime>, PlatformError> {
+        self.standard().restarted_since(cx, since).await
+    }
 }

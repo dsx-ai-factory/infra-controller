@@ -150,7 +150,6 @@ fn provisioning_mock() -> MockDpfOperations {
     mock.expect_set_dpu_node_host_machine_id()
         .returning(|_, _| Ok(()));
     mock.expect_register_dpu_node().returning(|_| Ok(()));
-    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     mock.expect_is_reboot_required().returning(|_| Ok(false));
     mock.expect_get_dpu_phase_observation()
         .returning(|_, _| Ok(phase_observation(DpuPhase::Ready)));
@@ -178,6 +177,11 @@ enum DpfCrs {
 }
 
 async fn reset_controller_env(pool: sqlx::PgPool, crs: DpfCrs) -> TestEnv {
+    env_with_dpf_mock(pool, reset_controller_mock(crs)).await
+}
+
+/// DPF teardown and credential cleanup needed to re-enter provisioning.
+fn reset_controller_mock(crs: DpfCrs) -> MockDpfOperations {
     let mut mock = provisioning_mock();
     mock.expect_force_delete_host().returning(|_, _| Ok(()));
     mock.expect_delete_host_bmc_credential_secrets()
@@ -185,7 +189,7 @@ async fn reset_controller_env(pool: sqlx::PgPool, crs: DpfCrs) -> TestEnv {
     mock.expect_snapshot_host()
         .returning(move |_| Ok(host_dpf_snapshot(crs)));
 
-    env_with_dpf_mock(pool, mock).await
+    mock
 }
 
 /// A present CR set must match the fixture's DPU count. An incomplete set
@@ -224,7 +228,10 @@ fn host_dpf_snapshot(crs: DpfCrs) -> HostDpfSnapshot {
     }
 }
 
-async fn env_with_dpf_mock(pool: sqlx::PgPool, mock: MockDpfOperations) -> TestEnv {
+async fn env_with_dpf_mock(pool: sqlx::PgPool, mut mock: MockDpfOperations) -> TestEnv {
+    // Provisioning can release several times on its way to Ready. Tests that
+    // need to count those calls install their expectation before this default.
+    mock.expect_release_maintenance_hold().returning(|_| Ok(()));
     let dpf_sdk: Arc<dyn DpfOperations> = Arc::new(mock);
 
     let mut config = get_config();
@@ -1209,6 +1216,121 @@ async fn reset_waits_for_bmc_credential_secrets_before_reingestion(pool: sqlx::P
             .await
             .reset_requested
             .is_none()
+    );
+}
+
+/// A reset accepted after a NIC flash must re-provision the DPU even when
+/// NodeEffect records a service notification and the host still owns its NIC slot.
+#[crate::sqlx_test]
+async fn reset_reingestion_releases_the_provisioning_hold_during_idle_nic_recovery(
+    pool: sqlx::PgPool,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+    use model::machine::{DpfState, DpuInitState, MachineState};
+    use model::machine_pending_action::{MachinePendingActionActor, MachinePendingActionKind};
+
+    let releases = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&releases);
+    let mut mock = reset_controller_mock(DpfCrs::Gone);
+    mock.expect_release_maintenance_hold().returning(move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+    let env = env_with_dpf_mock(pool, mock).await;
+    let host = dpf_ingested_host(&env).await;
+    let id = *host.id;
+    let dpu = host.dpu_ids[0];
+    host.mark_machine_for_updates().await;
+
+    // A completed flash has a verified card but still owes a fresh check after
+    // rediscovery. Reset may take over here without discarding that obligation.
+    let card = model::test_support::nic_firmware::verified_card("reset-card-guid", "ConnectX-7");
+    let mut txn = env.db_txn().await;
+    db::machine::update_state(
+        &mut txn,
+        &id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::WaitingForDiscovery,
+        },
+    )
+    .await
+    .unwrap();
+    let retained = db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+        baseline.idle_update = Some(NicFirmwareIdleUpdate::Started);
+        baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+            cards: vec![card.identity.clone()],
+            submitted: vec![card.selector.clone()],
+        });
+        baseline.remember_current([card]);
+        baseline.clone()
+    })
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+
+    env.api
+        .trigger_managed_host_reset(reset_request(id.into(), Mode::Set))
+        .await
+        .unwrap();
+    env.run_machine_state_controller_iteration_until_state_condition_with_requeue(
+        &id,
+        16,
+        false,
+        |machine| {
+            matches!(machine.current_state(), ManagedHostState::DPUInit { dpu_states }
+            if matches!(dpu_states.states.get(&dpu), Some(DpuInitState::DpfStates {
+                state: DpfState::WaitingForReady { .. }
+            })))
+        },
+    )
+    .await;
+    assert!(
+        host.host()
+            .db_machine(&env.pool)
+            .await
+            .reset_requested
+            .is_none()
+    );
+
+    // The watcher records this action for any NodeEffect, including the hold
+    // owned by provisioning. Its ordinary release must still run exactly once.
+    let before = releases.load(Ordering::SeqCst);
+    let action = db::machine_pending_action::request(
+        &mut env.pool.acquire().await.unwrap(),
+        &id,
+        MachinePendingActionKind::DpuServiceSync,
+    )
+    .await
+    .unwrap();
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(
+        matches!(host_state(&env, &host).await, ManagedHostState::DPUInit { dpu_states }
+        if matches!(dpu_states.states.get(&dpu), Some(DpuInitState::DpfStates {
+            state: DpfState::DeviceReady
+        })))
+    );
+    assert_eq!(releases.load(Ordering::SeqCst), before + 1);
+    let history = db::machine_pending_action::find_all_for_machine(&env.pool, &id)
+        .await
+        .unwrap();
+    let completed = history
+        .iter()
+        .find(|record| record.requested_at == action.requested_at)
+        .unwrap();
+    assert_eq!(
+        completed.completed_by,
+        Some(MachinePendingActionActor::Automatic)
+    );
+    assert!(completed.completed_at.is_some());
+    assert_eq!(
+        db::nic_firmware::baseline::find(&env.pool, id)
+            .await
+            .unwrap(),
+        Some(retained)
     );
 }
 

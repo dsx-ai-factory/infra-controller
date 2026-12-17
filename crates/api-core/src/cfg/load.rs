@@ -488,6 +488,10 @@ pub fn parse_carbide_config_with_deferred_diagnostics(
         config.firmware_global.downloads.max_download_bytes,
     )
     .wrap_err("invalid firmware_global.nic_firmware_cache_capacity_bytes configuration")?;
+    for (name, firmware) in &config.host_models {
+        carbide_firmware::config::validate_preingest_minimums(name, &firmware.components)
+            .wrap_err_with(|| format!("invalid host_models.{name} configuration"))?;
+    }
 
     if let Some(config) = &config.dsx_exchange_event_bus {
         config.periodic_state_republish.validate()?;
@@ -908,6 +912,33 @@ request_timeout_seconds = 5"#
                         => FailsWith(
                             "invalid firmware_global.downloads configuration: max_concurrent_downloads must be between 1 and 16".to_string(),
                         ),
+                }
+            );
+            Ok(())
+        })
+    }
+
+    /// Verifies site NTP configuration accepts IPv6 and mixed-family lists.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn ntp_servers_configuration_accepts_ipv6_and_mixed() {
+        figment::Jail::expect_with(|jail| {
+            scenarios!(
+                run = |settings| {
+                    jail.create_file(
+                        "config.toml",
+                        &format!("{}\n{settings}\n", include_str!("test_data/min_config.toml")),
+                    ).unwrap();
+                    parse_carbide_config(Path::new("config.toml"), None)
+                        .map(|config| config.ntp_servers.clone())
+                        .map_err(|error| format!("{error:#}"))
+                };
+                "ntp_servers configuration" {
+                    r#"ntp_servers = ["2001:db8::123"]"# => Yields(vec!["2001:db8::123".parse().unwrap()]),
+                    r#"ntp_servers = ["192.0.2.1", "2001:db8::123"]"# => Yields(vec![
+                        "192.0.2.1".parse().unwrap(),
+                        "2001:db8::123".parse().unwrap(),
+                    ]),
                 }
             );
             Ok(())
@@ -1471,6 +1502,50 @@ route_targets_on_exports_by_prefix = [{ prefix = "::/0", route_targets = [] }]"#
             );
             Ok(())
         })
+    }
+
+    /// A `host_models` minimum that does not match the component's version format stops
+    /// configuration loading; a matching minimum loads.
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn host_models_preingest_minimum_must_match_version_format() {
+        for (minimum, loads) in [("97.10.7E.00.03", true), ("97.10.7E.00.3", false)] {
+            figment::Jail::expect_with(|jail| {
+                let config_text = format!(
+                    r#"{}
+[host_models.sr680a]
+vendor = "Lenovo"
+model = "ThinkSystem SR680a V4"
+
+[host_models.sr680a.components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+preingest_upgrade_when_below = "{minimum}"
+version_format = "vbios"
+"#,
+                    include_str!("test_data/min_config.toml")
+                );
+                jail.create_file("config.toml", &config_text)?;
+
+                let result = parse_carbide_config(Path::new("config.toml"), None);
+                if loads {
+                    let config = result.expect("a minimum that matches the format must load");
+                    let gpu = &config.host_models["sr680a"].components
+                        [&model::firmware::FirmwareComponentType::Gpu];
+                    assert_eq!(gpu.preingest_upgrade_when_below.as_deref(), Some(minimum));
+                } else {
+                    let error = result.expect_err("a mismatched minimum must be rejected");
+                    let message = format!("{error:#}");
+                    assert!(
+                        message.contains("invalid host_models.sr680a configuration")
+                            && message.contains(
+                                "preingest_upgrade_when_below does not match version_format"
+                            ),
+                        "{message}"
+                    );
+                }
+                Ok(())
+            });
+        }
     }
 
     #[test]

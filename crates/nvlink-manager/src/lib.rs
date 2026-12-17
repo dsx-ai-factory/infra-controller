@@ -3514,11 +3514,8 @@ impl NvlPartitionMonitor {
             }
             let Some(instance) = &mh.instance else {
                 // For machines with no instance, check if machine is in admin network and any cleanup is required
-                let _ = self.check_machine_and_handle_gpu_removals(
-                    mh,
-                    partition_ctx,
-                    GpuRemovalMode::Idle,
-                );
+                self.check_machine_and_handle_gpu_removals(mh, partition_ctx, GpuRemovalMode::Idle)
+                    .ok();
                 continue;
             };
             metrics.num_instances_scanned += 1;

@@ -2157,10 +2157,14 @@ mod tests {
             .expect("build Vault client settings");
         let client = VaultClient::new(settings).expect("create Vault client");
 
-        let _ = vaultrs::auth::kubernetes::login(&client, "kubernetes", "nico", "jwt").await;
+        vaultrs::auth::kubernetes::login(&client, "kubernetes", "nico", "jwt")
+            .await
+            .ok();
         let data = HashMap::from([("key", "value")]);
-        let _ = kv2::set(&client, "secret", "machines/test", &data).await;
-        let _ = pki::cert::generate(&client, "pki", "nico", None).await;
+        kv2::set(&client, "secret", "machines/test", &data)
+            .await
+            .ok();
+        pki::cert::generate(&client, "pki", "nico", None).await.ok();
 
         let requests = requests
             .recv_timeout(Duration::from_secs(5))

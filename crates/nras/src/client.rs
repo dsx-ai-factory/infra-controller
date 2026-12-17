@@ -21,7 +21,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use carbide_instrument::red;
 use serde_json as sj;
 
-use crate::{DeviceAttestationInfo, NrasError, VerifierResponseJwt};
+use crate::{DeviceAttestationInfo, InvalidResultKind, NrasError, VerifierResponseJwt};
 
 /// Submits device evidence to a remote verifier.
 #[async_trait]
@@ -167,8 +167,9 @@ impl VerifierClient for NrasVerifierClient {
                 || segments
                     .any(|segment| segment.is_empty() || URL_SAFE_NO_PAD.decode(segment).is_err())
             {
-                return Err(NrasError::Jwt(
-                    "expected a compact JWT with three non-empty Base64url segments".to_string(),
+                return Err(NrasError::invalid_result(
+                    InvalidResultKind::Malformed,
+                    "expected a compact JWT with three non-empty Base64url segments",
                 ));
             }
             Ok(response_text)

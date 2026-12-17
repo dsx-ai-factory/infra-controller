@@ -903,6 +903,7 @@ mod tests {
                 .unwrap();
             let explore_config = ExploreConfig {
                 boot_interface_mac: None,
+                boot_address_family: carbide_network::ip::IpAddressFamily::Ipv4,
                 error_classifier: &|_| None,
                 retry_timeout: std::time::Duration::ZERO,
                 collect_chassis_assembly: &|_| false,

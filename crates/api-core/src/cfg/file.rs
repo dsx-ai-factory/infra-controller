@@ -271,7 +271,7 @@ pub struct CarbideConfig {
 
     /// NTP server IP addresses for the site.
     #[serde(default)]
-    pub ntp_servers: Vec<Ipv4Addr>,
+    pub ntp_servers: Vec<IpAddr>,
 
     /// Route server IP addresses for L2VPN (Ethernet
     /// Virtual) network support on DPUs.
@@ -2409,7 +2409,7 @@ impl DpfConfig {
 }
 
 fn default_dpf_bfb_url() -> String {
-    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb".to_string()
+    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.1-20_26.11_ubuntu-24.04_64k_prod.bfb".to_string()
 }
 
 fn default_dpf_deployment_name() -> String {
@@ -4418,10 +4418,10 @@ pub struct SwitchStateControllerConfig {
     pub controller: StateControllerConfig,
 
     /// Switch services that receive installed mTLS certificates during RMS
-    /// `configure_switch_certificate` calls initiated by the switch state
-    /// machine or the direct `ComponentConfigureSwitchCertificate` RPC path.
-    /// The switch state machine omits primary-only cluster applications on
-    /// non-primary switches; the direct RPC is unchanged. Rack
+    /// `configure_switch_certificate` calls initiated by switch preingestion,
+    /// the switch state machine, or the direct `ComponentConfigureSwitchCertificate` RPC path.
+    /// Preingestion and non-primary switches omit primary-only cluster applications;
+    /// the direct RPC uses the full list. Rack
     /// `ConfigureNmxCluster` uses the effective list for the primary NMX-T
     /// binding, but applies gNMI only when explicitly listed.
     ///
@@ -4905,6 +4905,7 @@ impl Default for DpuConfig {
                                         Regex::new("BMC_Firmware").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_BMC_VERSION)],
                                 },
                             ),
@@ -4915,6 +4916,7 @@ impl Default for DpuConfig {
                                         Regex::new("Bluefield_FW_ERoT").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_CEC_VERSION)],
                                 },
                             ),
@@ -4925,6 +4927,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_NIC").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_NIC_VERSION)],
                                 },
                             ),
@@ -4935,6 +4938,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_UEFI").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_UEFI_VERSION)],
                                 },
                             ),
@@ -4956,6 +4960,7 @@ impl Default for DpuConfig {
                                         Regex::new("BMC_Firmware").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![
                                         // BF-24.10-33 (DOCA 2.9) is the expected BMC FW that we expect on BF3s after ingesting them
                                         FirmwareEntry::standard(BF3_BMC_VERSION),
@@ -4970,6 +4975,7 @@ impl Default for DpuConfig {
                                     ),
 
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_CEC_VERSION)],
                                 },
                             ),
@@ -4980,6 +4986,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_NIC").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_NIC_VERSION)],
                                 },
                             ),
@@ -4990,6 +4997,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_UEFI").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_UEFI_VERSION)],
                                 },
                             ),

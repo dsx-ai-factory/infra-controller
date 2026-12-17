@@ -149,7 +149,7 @@ fn convert_udev_to_mac(udev: String) -> Result<String, HardwareEnumerationError>
         .map_err(|_| HardwareEnumerationError::InvalidMacAddress(udev.clone()))?;
     // add colons
     let mut mac = chunks.into_iter().fold(String::new(), |mut s, chunk| {
-        let _ = write!(s, "{chunk}:");
+        write!(s, "{chunk}:").ok();
         s
     });
     // remove trailing colon from the above format

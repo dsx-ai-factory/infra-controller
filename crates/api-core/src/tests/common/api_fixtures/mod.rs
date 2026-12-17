@@ -248,6 +248,8 @@ pub(in crate::tests) struct TestEnvOverrides {
     /// Replaces top-level claims to exercise incomplete or unrecognised appraisals.
     pub(in crate::tests) nras_appraisal_claim_overrides:
         Option<Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>>,
+    /// An error to return instead of the appraisal, such as a failed signature check.
+    pub(in crate::tests) nras_parse_error: Option<Arc<StdMutex<Option<NrasError>>>>,
     pub(in crate::tests) vpc_prefixes_drain_period: Option<chrono::Duration>,
     pub(in crate::tests) dhcp_lease_expiry_handling: Option<bool>,
 }
@@ -356,6 +358,23 @@ pub(crate) struct TestEnv {
 }
 
 impl TestEnv {
+    /// Reopen Core on this fixture's database with its existing BMCs and secrets.
+    /// The new API and controllers use the supplied site configuration.
+    pub(in crate::tests) fn restart_with_config(
+        &self,
+        config: CarbideConfig,
+    ) -> impl std::future::Future<Output = TestEnv> {
+        Box::pin(create_test_env_with_overrides_inner(
+            self.pool.clone(),
+            TestEnvOverrides {
+                config: Some(Box::new(config)),
+                ..TestEnvOverrides::no_network_segments()
+            },
+            self.redfish_sim.clone(),
+            self.test_credential_manager.clone(),
+        ))
+    }
+
     /// Returns the default admin network segment used by most tests.
     pub(in crate::tests) fn admin_segment(&self) -> NetworkSegmentId {
         *self
@@ -1246,6 +1265,7 @@ pub(in crate::tests) struct VerifierSimImpl {
     appraisal_error_details: Arc<StdMutex<Option<serde_json::Value>>>,
     appraisal_nonce_override: Arc<StdMutex<Option<serde_json::Value>>>,
     appraisal_claim_overrides: Arc<StdMutex<serde_json::Map<String, serde_json::Value>>>,
+    parse_error: Arc<StdMutex<Option<NrasError>>>,
 }
 
 #[async_trait::async_trait]
@@ -1259,6 +1279,9 @@ impl Verifier for VerifierSimImpl {
         _nras_config: &nras::Config,
         state: &VerifierResponseJwt,
     ) -> Result<EarClaims, NrasError> {
+        if let Some(error) = self.parse_error.lock().unwrap().clone() {
+            return Err(error);
+        }
         // Preserve each submitted label and nonce so the controller can bind the
         // appraisal to the device and request it is processing.
         let devices: Vec<(String, String)> = serde_json::from_str(state.as_ref()).unwrap();
@@ -1363,12 +1386,38 @@ pub(in crate::tests) fn create_test_env_with_overrides(
     db_pool: sqlx::PgPool,
     overrides: TestEnvOverrides,
 ) -> impl std::future::Future<Output = TestEnv> {
-    Box::pin(create_test_env_with_overrides_inner(db_pool, overrides))
+    Box::pin(async move {
+        let credential_manager = Arc::new(TestCredentialManager::default());
+        // Production site setup writes these version-zero UEFI defaults once.
+        for key in [
+            CredentialKey::HostUefi {
+                credential_type: CredentialType::SiteDefault,
+            },
+            CredentialKey::DpuUefi {
+                credential_type: CredentialType::SiteDefault,
+            },
+        ] {
+            credential_manager
+                .set_credentials(
+                    &key,
+                    &Credentials::UsernamePassword {
+                        username: "".to_string(),
+                        password: "notforprod".to_string(),
+                    },
+                )
+                .await
+                .expect("seed site UEFI credential");
+        }
+        create_test_env_with_overrides_inner(db_pool, overrides, Arc::default(), credential_manager)
+            .await
+    })
 }
 
 async fn create_test_env_with_overrides_inner(
     db_pool: sqlx::PgPool,
     overrides: TestEnvOverrides,
+    redfish_sim: Arc<RedfishSim>,
+    credential_manager: Arc<TestCredentialManager>,
 ) -> TestEnv {
     let db_pool = create_pool(db_pool).await;
     let cancel_token = CancellationToken::new();
@@ -1385,8 +1434,6 @@ async fn create_test_env_with_overrides_inner(
     .await
     .expect("work_lock_manager failed to start: no availble connections?");
 
-    let credential_manager = Arc::new(TestCredentialManager::default());
-
     let firmware_object_fetcher = overrides
         .firmware_object_fetcher
         .clone()
@@ -1400,33 +1447,6 @@ async fn create_test_env_with_overrides_inner(
         chained_reader,
         credential_manager.clone(),
     ));
-
-    let redfish_sim = Arc::new(RedfishSim::default());
-
-    // Seed the site-wide host and DPU UEFI site-default credentials (version 0).
-    // These are written during site setup in production; tests don't run that.
-    // UEFI setup reads the site-wide credential through the credential manager,
-    // so a missing credential surfaces as a hard error. Seed centrally so every
-    // machine-driving test has them regardless of fixture.
-    for key in [
-        CredentialKey::HostUefi {
-            credential_type: CredentialType::SiteDefault,
-        },
-        CredentialKey::DpuUefi {
-            credential_type: CredentialType::SiteDefault,
-        },
-    ] {
-        credential_manager
-            .set_credentials(
-                &key,
-                &Credentials::UsernamePassword {
-                    username: "".to_string(),
-                    password: "notforprod".to_string(),
-                },
-            )
-            .await
-            .expect("seed site UEFI credential");
-    }
 
     let nvlink_for_nmxc_sim = overrides
         .config
@@ -1723,6 +1743,7 @@ async fn create_test_env_with_overrides_inner(
             .nras_appraisal_nonce_override
             .unwrap_or_else(|| Arc::new(StdMutex::new(None))),
         appraisal_claim_overrides: overrides.nras_appraisal_claim_overrides.unwrap_or_default(),
+        parse_error: overrides.nras_parse_error.unwrap_or_default(),
     };
 
     let spdm_swap = SwapHandler {

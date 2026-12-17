@@ -40,6 +40,7 @@ import (
 	"github.com/uptrace/bun"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	temporalClient "go.temporal.io/sdk/client"
 	tmocks "go.temporal.io/sdk/mocks"
 	tp "go.temporal.io/sdk/temporal"
@@ -430,6 +431,10 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 	explicitFamilyMismatchBody, err := json.Marshal(model.APIVpcPrefixCreateRequest{Name: "explicit-family-mismatch", VpcID: vpc1.ID.String(), IPBlockID: cutil.GetPtr(ipbV6.ID.String()), Prefix: cutil.GetPtr("10.40.0.0/24")})
 	require.NoError(t, err)
 
+	const nullLabelsPrefix = "192.168.250.0/30"
+	nullLabelsBody := fmt.Appendf(nil, `{"name":"null-labels","vpcId":%q,"ipBlockId":%q,"prefix":%q,"labels":null}`,
+		vpc1.ID.String(), ipb1.ID.String(), nullLabelsPrefix)
+
 	// OTEL Spanner configuration
 	ctx = common.TestCommonTraceProviderSetup(t, ctx)
 
@@ -634,6 +639,16 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			expectedStatus: http.StatusCreated,
 			expectedIpam:   true,
 			expectedPrefix: "10.20.10.0/24",
+		},
+		{
+			name:           "explicit null labels create an unlabeled prefix",
+			reqOrgName:     tnOrg1,
+			reqBody:        nullLabelsBody,
+			user:           tnu,
+			expectedStatus: http.StatusCreated,
+			expectedIpam:   true,
+			expectedPrefix: nullLabelsPrefix,
+			expectedLabels: map[string]string{},
 		},
 		{
 			name:             "automatic allocation avoids explicit reservation across VPCs",
@@ -874,9 +889,12 @@ func TestVpcPrefixHandler_Create(t *testing.T) {
 			assert.Equal(t, resp.Name, temporalReq.Metadata.Name)
 			assert.Equal(t, *resp.Prefix, temporalReq.Config.Prefix)
 			if tc.expectedLabels != nil {
-				require.Len(t, temporalReq.Metadata.Labels, 1)
-				assert.Equal(t, "owner", temporalReq.Metadata.Labels[0].GetKey())
-				assert.Equal(t, "networking", temporalReq.Metadata.Labels[0].GetValue())
+				assert.Len(t, temporalReq.Metadata.Labels, len(tc.expectedLabels))
+				for _, label := range temporalReq.Metadata.Labels {
+					expected, ok := tc.expectedLabels[label.GetKey()]
+					assert.True(t, ok, "unexpected label %q", label.GetKey())
+					assert.Equal(t, expected, label.GetValue())
+				}
 			}
 
 			if tc.verifyChildSpanner {
@@ -1963,12 +1981,8 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 	assert.Nil(t, err)
 
 	clearLabelsBody, err := json.Marshal(model.APIVpcPrefixUpdateRequest{
-		Name:   cutil.GetPtr("test-vpcprefix-updated-1"),
 		Labels: map[string]string{},
 	})
-	assert.Nil(t, err)
-
-	okBody3, err := json.Marshal(model.APIVpcPrefixUpdateRequest{Name: cutil.GetPtr("test-vpcprefix-2")})
 	assert.Nil(t, err)
 
 	// OTEL Spanner configuration
@@ -2078,6 +2092,16 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedPrefix:     *vpcprefix.Prefix,
 		},
 		{
+			name:           "explicit null labels preserve stored labels while applying a name change",
+			reqOrgName:     tnOrg1,
+			reqBody:        []byte(`{"name":"test-vpcprefix-renamed","labels":null}`),
+			user:           tnu,
+			id:             vpcprefix.ID,
+			expectedStatus: http.StatusOK,
+			expectedName:   "test-vpcprefix-renamed",
+			expectedLabels: map[string]string{"owner": "original"},
+		},
+		{
 			name:           "success when name is updated with non-clashing value",
 			reqOrgName:     tnOrg1,
 			reqBody:        okBody1,
@@ -2090,7 +2114,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{"owner": "networking"},
 		},
 		{
-			name:           "success when an empty labels object clears labels",
+			name:           "empty labels clear labels and null name preserves the name",
 			reqOrgName:     tnOrg1,
 			reqBody:        clearLabelsBody,
 			user:           tnu,
@@ -2100,9 +2124,9 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			expectedLabels: map[string]string{},
 		},
 		{
-			name:           "success case when name is updated with the same value",
+			name:           "omitted labels preserve stored labels when the name is unchanged",
 			reqOrgName:     tnOrg1,
-			reqBody:        okBody3,
+			reqBody:        []byte(`{"name":"test-vpcprefix-2"}`),
 			user:           tnu,
 			id:             vpcprefix2.ID,
 			expectedErr:    false,
@@ -2175,6 +2199,7 @@ func TestVpcPrefixHandler_Update(t *testing.T) {
 			require.NoError(t, err)
 			persistedVpcPrefix, err := cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, vpcPrefixID, nil)
 			require.NoError(t, err)
+			assert.Equal(t, tc.expectedName, persistedVpcPrefix.Name)
 			assert.Equal(t, cdbm.Labels(tc.expectedLabels), persistedVpcPrefix.Labels)
 
 			require.Equal(t, tscCallCount+1, len(tsc.Calls))
@@ -2336,52 +2361,50 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	var timeoutOriginal *cdbm.VpcPrefix
 	var timeoutOriginalDetails []cdbm.StatusDetail
 	var timeoutCause error
-	var timeoutObserved struct {
-		startContext, waitContext                                         context.Context
-		startBounded, terminationBounded                                  bool
-		startBudget, terminationBudget                                    time.Duration
-		options                                                           temporalClient.StartWorkflowOptions
-		terminationTarget, terminationRun                                 string
-		terminationErr, readErr, detailReadErr, beginErr, lockErr, endErr error
-		stored                                                            *cdbm.VpcPrefix
-		storedDetails                                                     []cdbm.StatusDetail
-	}
+	var timeoutStartContext, timeoutWaitContext context.Context
+	var timeoutStartBounded, timeoutTerminationBounded bool
+	var timeoutStartBudget, timeoutTerminationBudget time.Duration
+	var timeoutOptions temporalClient.StartWorkflowOptions
+	var timeoutTerminationTarget, timeoutTerminationRun string
+	var timeoutTerminationErr, timeoutReadErr, timeoutDetailReadErr, timeoutBeginErr, timeoutLockErr, timeoutEndErr error
+	var timeoutStored *cdbm.VpcPrefix
+	var timeoutStoredDetails []cdbm.StatusDetail
 	wrunTimeout := &tmocks.WorkflowRun{}
 	wrunTimeout.On("GetID").Return("workflow-with-timeout")
 	wrunTimeout.On("GetRunID").Return("run-with-timeout")
 	wrunTimeout.On("Get", mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
-		timeoutObserved.waitContext = args.Get(0).(context.Context)
+		timeoutWaitContext = args.Get(0).(context.Context)
 	}).Return(func(context.Context, interface{}) error { return timeoutCause })
 	tscWithTimeout.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
 		"DeleteVpcPrefix", mock.Anything).Run(func(args mock.Arguments) {
 		// Record observations without stopping a handler that still owns a transaction.
-		timeoutObserved.startContext = args.Get(0).(context.Context)
-		deadline, bounded := timeoutObserved.startContext.Deadline()
-		timeoutObserved.startBounded = bounded
-		timeoutObserved.startBudget = time.Until(deadline)
-		timeoutObserved.options = args.Get(1).(temporalClient.StartWorkflowOptions)
+		timeoutStartContext = args.Get(0).(context.Context)
+		deadline, bounded := timeoutStartContext.Deadline()
+		timeoutStartBounded = bounded
+		timeoutStartBudget = time.Until(deadline)
+		timeoutOptions = args.Get(1).(temporalClient.StartWorkflowOptions)
 	}).Return(wrunTimeout, nil)
-	tscWithTimeout.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	tscWithTimeout.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, "timeout occurred executing DeleteVpcPrefix workflow for VPCPrefix").Run(func(args mock.Arguments) {
 		terminationContext := args.Get(0).(context.Context)
-		timeoutObserved.terminationErr = terminationContext.Err()
+		timeoutTerminationErr = terminationContext.Err()
 		deadline, bounded := terminationContext.Deadline()
-		timeoutObserved.terminationBounded = bounded
-		timeoutObserved.terminationBudget = time.Until(deadline)
-		timeoutObserved.terminationTarget = args.String(1)
-		timeoutObserved.terminationRun = args.String(2)
+		timeoutTerminationBounded = bounded
+		timeoutTerminationBudget = time.Until(deadline)
+		timeoutTerminationTarget = args.String(1)
+		timeoutTerminationRun = args.String(2)
 		// Read and probe now so later assertions measure state at termination, not after Handle.
-		timeoutObserved.stored, timeoutObserved.readErr = cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, timeoutOriginal.ID, nil)
-		timeoutObserved.storedDetails, _, timeoutObserved.detailReadErr = cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil,
+		timeoutStored, timeoutReadErr = cdbm.NewVpcPrefixDAO(dbSession).GetByID(ctx, nil, timeoutOriginal.ID, nil)
+		timeoutStoredDetails, _, timeoutDetailReadErr = cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, nil,
 			cdbm.StatusDetailFilterInput{EntityIDs: []string{timeoutOriginal.ID.String()}}, paginator.PageInput{})
 		lockTx, lockErr := cdb.BeginTx(ctx, dbSession, nil)
-		timeoutObserved.beginErr = lockErr
+		timeoutBeginErr = lockErr
 		if lockErr != nil {
 			return
 		}
-		timeoutObserved.lockErr = lockTx.AcquireAdvisoryLock(ctx,
+		timeoutLockErr = lockTx.AcquireAdvisoryLock(ctx,
 			cdbm.TenantIPBlockLockID(timeoutOriginal.TenantID, *timeoutOriginal.IPBlockID), false)
-		timeoutObserved.endErr = lockTx.Rollback()
-	}).Return(nil)
+		timeoutEndErr = lockTx.Rollback()
+	}).Return(serviceerror.NewNotFound("run closed"))
 
 	// Cancel the real wait context while Get returns an unrelated error to exercise context state.
 	cancelRequestCtx, cancelRequest := context.WithCancel(ctx)
@@ -2406,7 +2429,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 	}).Return(errors.New("workflow result unavailable after cancellation"))
 	tscWithCancellation.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
 		"DeleteVpcPrefix", mock.Anything).Return(wrunCanceled, nil)
-	tscWithCancellation.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+	tscWithCancellation.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, "timeout occurred executing DeleteVpcPrefix workflow for VPCPrefix").Run(func(args mock.Arguments) {
 		canceledTerminationErr = args.Get(0).(context.Context).Err()
 	}).Return(nil)
 
@@ -2514,28 +2537,28 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 		tscWithTimeout.AssertNumberOfCalls(t, "TerminateWorkflow", 1)
 		_, inheritedDeadline := ctx.Deadline()
 		require.False(t, inheritedDeadline, "the handler must supply the workflow deadline")
-		require.NotNil(t, timeoutObserved.startContext)
-		require.Same(t, timeoutObserved.startContext, timeoutObserved.waitContext)
-		require.True(t, timeoutObserved.startBounded)
-		require.Greater(t, timeoutObserved.startBudget, cutil.WorkflowExecutionTimeout,
+		require.NotNil(t, timeoutStartContext)
+		require.Same(t, timeoutStartContext, timeoutWaitContext)
+		require.True(t, timeoutStartBounded)
+		require.Greater(t, timeoutStartBudget, cutil.WorkflowExecutionTimeout,
 			"the caller must leave time to receive the server's execution timeout")
-		require.LessOrEqual(t, timeoutObserved.startBudget, cutil.WorkflowContextTimeout)
-		require.Equal(t, cutil.WorkflowExecutionTimeout, timeoutObserved.options.WorkflowExecutionTimeout)
-		require.NoError(t, timeoutObserved.terminationErr)
-		require.True(t, timeoutObserved.terminationBounded)
-		require.Positive(t, timeoutObserved.terminationBudget)
-		require.LessOrEqual(t, timeoutObserved.terminationBudget, cutil.WorkflowContextNewAfterTimeout)
-		require.Equal(t, "workflow-with-timeout", timeoutObserved.terminationTarget)
-		require.Equal(t, "run-with-timeout", timeoutObserved.terminationRun)
-		require.NoError(t, timeoutObserved.readErr)
-		require.NotNil(t, timeoutObserved.stored)
-		require.Equal(t, timeoutOriginal.Status, timeoutObserved.stored.Status)
-		require.Equal(t, timeoutOriginal.Updated, timeoutObserved.stored.Updated)
-		require.NoError(t, timeoutObserved.detailReadErr)
-		require.ElementsMatch(t, timeoutOriginalDetails, timeoutObserved.storedDetails)
-		require.NoError(t, timeoutObserved.beginErr)
-		require.NoError(t, timeoutObserved.lockErr)
-		require.NoError(t, timeoutObserved.endErr)
+		require.LessOrEqual(t, timeoutStartBudget, cutil.WorkflowContextTimeout)
+		require.Equal(t, cutil.WorkflowExecutionTimeout, timeoutOptions.WorkflowExecutionTimeout)
+		require.NoError(t, timeoutTerminationErr)
+		require.True(t, timeoutTerminationBounded)
+		require.Positive(t, timeoutTerminationBudget)
+		require.LessOrEqual(t, timeoutTerminationBudget, cutil.WorkflowContextNewAfterTimeout)
+		require.Equal(t, "workflow-with-timeout", timeoutTerminationTarget)
+		require.Equal(t, "run-with-timeout", timeoutTerminationRun)
+		require.NoError(t, timeoutReadErr)
+		require.NotNil(t, timeoutStored)
+		require.Equal(t, timeoutOriginal.Status, timeoutStored.Status)
+		require.Equal(t, timeoutOriginal.Updated, timeoutStored.Updated)
+		require.NoError(t, timeoutDetailReadErr)
+		require.ElementsMatch(t, timeoutOriginalDetails, timeoutStoredDetails)
+		require.NoError(t, timeoutBeginErr)
+		require.NoError(t, timeoutLockErr)
+		require.NoError(t, timeoutEndErr)
 	}
 
 	tests := []struct {
@@ -2632,6 +2655,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 		// A server execution timeout retains the same rollback and cleanup contract as local expiry.
 		{
 			name:               "Temporal workflow timeout rolls back before termination",
+			expectedErrorMsg:   cutil.GetPtr("Failed to perform VPCPrefix DeleteVpcPrefix - timeout occurred executing workflow on Site"),
 			reqOrgName:         tnOrg1,
 			user:               tnu,
 			id:                 vpcp1.ID,
@@ -2646,6 +2670,7 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 		// Local waiting can expire without a server timeout response and still needs exact-run cleanup.
 		{
 			name:               "local workflow deadline rolls back before termination",
+			expectedErrorMsg:   cutil.GetPtr("Failed to perform VPCPrefix DeleteVpcPrefix - timeout occurred executing workflow on Site"),
 			reqOrgName:         tnOrg1,
 			user:               tnu,
 			id:                 vpcp1.ID,
@@ -2659,15 +2684,16 @@ func TestVpcPrefixHandler_Delete(t *testing.T) {
 		},
 		// An unrelated Get error still needs exact-run termination when the caller canceled its wait.
 		{
-			name:           "canceled workflow context terminates despite unrelated wait error",
-			reqOrgName:     tnOrg1,
-			user:           tnu,
-			id:             vpcp1.ID,
-			expectedErr:    true,
-			expectedStatus: http.StatusInternalServerError,
-			clientPool:     scpWithCancellation,
-			tClient:        tscWithCancellation,
-			requestContext: cancelRequestCtx,
+			name:             "canceled workflow context terminates despite unrelated wait error",
+			expectedErrorMsg: cutil.GetPtr("Failed to perform VPCPrefix DeleteVpcPrefix - timeout occurred executing workflow on Site"),
+			reqOrgName:       tnOrg1,
+			user:             tnu,
+			id:               vpcp1.ID,
+			expectedErr:      true,
+			expectedStatus:   http.StatusInternalServerError,
+			clientPool:       scpWithCancellation,
+			tClient:          tscWithCancellation,
+			requestContext:   cancelRequestCtx,
 			check: func(t *testing.T) {
 				require.ErrorIs(t, canceledWaitErr, context.Canceled)
 				require.NoError(t, canceledTerminationErr)

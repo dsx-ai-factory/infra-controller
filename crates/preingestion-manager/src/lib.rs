@@ -21,14 +21,16 @@ mod errors;
 mod metrics;
 mod nvos_password_rotation;
 mod rack_firmware;
+mod switch_certificate_rotation;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::default::Default;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -130,13 +132,18 @@ struct PreingestionManagerStatic {
     bfb_rshim_copier: Arc<BfbRshimCopier>,
     bfb_copy_state: Arc<BfbCopyManager>,
     bfb_copy_limiter: Arc<Semaphore>,
-    ntp_servers: Vec<Ipv4Addr>,
+    ntp_servers: Vec<IpAddr>,
     rack_firmware: Option<RackFirmwareDependencies>,
     component_manager: Option<ComponentManager>,
 
     // Bound individual requests; firmware jobs may outlive these deadlines.
     rack_firmware_submission_timeout: Duration,
     rack_firmware_status_timeout: Duration,
+
+    // Like rack firmware: 60s to submit, 30s to poll, including backend preparation
+    // and retries per call. Remote TLS jobs may outlive these request deadlines.
+    switch_certificate_submission_timeout: Duration,
+    switch_certificate_status_timeout: Duration,
 }
 
 #[derive(Clone)]
@@ -150,6 +157,7 @@ struct RackFirmwareDependencies {
 struct ComponentManager {
     component_manager: Arc<BackendComponentManager>,
     credential_manager: Arc<dyn CredentialManager>,
+    switch_mtls_services: Vec<i32>,
 }
 
 impl db::TransactionVending for PreingestionManagerStatic {
@@ -177,7 +185,7 @@ impl PreingestionManager {
         upload_limiter: Option<Arc<Semaphore>>,
         credential_reader: Option<Arc<dyn CredentialReader>>,
         work_lock_manager_handle: WorkLockManagerHandle,
-        ntp_servers: Vec<Ipv4Addr>,
+        ntp_servers: Vec<IpAddr>,
         instrumentation: Instrumentation,
     ) -> PreingestionManager {
         let hold_period = config
@@ -209,6 +217,8 @@ impl PreingestionManager {
                 component_manager: None,
                 rack_firmware_submission_timeout: Duration::from_secs(60),
                 rack_firmware_status_timeout: Duration::from_secs(30),
+                switch_certificate_submission_timeout: Duration::from_secs(60),
+                switch_certificate_status_timeout: Duration::from_secs(30),
                 config,
             }),
             metric_holder,
@@ -240,15 +250,22 @@ impl PreingestionManager {
         self
     }
 
-    /// Configure the component backend and credential store for preingestion work.
+    /// Configure the component backend, credential store, and effective switch
+    /// mTLS service list for preingestion work. Primary-only services are deferred
+    /// until a primary switch has been selected after ingestion.
     pub fn with_component_manager(
         mut self,
         component_manager: Arc<BackendComponentManager>,
         credential_manager: Arc<dyn CredentialManager>,
+        switch_mtls_services: Vec<i32>,
     ) -> Self {
         Arc::make_mut(&mut self.static_info).component_manager = Some(ComponentManager {
             component_manager,
             credential_manager,
+            switch_mtls_services: component_manager::config::switch_mtls_services_for_role(
+                &switch_mtls_services,
+                false,
+            ),
         });
         self
     }
@@ -456,18 +473,7 @@ async fn one_endpoint(
     // Main state machine match.
     let delayed_upgrade = match &endpoint.preingestion_state {
         PreingestionState::Initial => {
-            // Kick off a one-shot BMC reset before the time-sync / firmware
-            // checks so pairing sees a stable BMC.
-            static_info
-                .with_txn(|txn| {
-                    db::explored_endpoints::set_preingestion_initial_bmc_reset(
-                        endpoint.address,
-                        InitialBmcResetPhase::Start { attempts: 0 },
-                        txn,
-                    )
-                    .boxed()
-                })
-                .await??;
+            static_info.start_preingestion(endpoint).await?;
             false
         }
         PreingestionState::InitialBMCReset { phase } => {
@@ -523,6 +529,12 @@ async fn one_endpoint(
         PreingestionState::NvosPasswordRotation { rotation_state } => {
             static_info
                 .rotate_switch_nvos_password(endpoint, rotation_state)
+                .await?;
+            false
+        }
+        PreingestionState::SwitchCertificateRotation { rotation_state } => {
+            static_info
+                .rotate_switch_certificates(endpoint, rotation_state)
                 .await?;
             false
         }
@@ -645,6 +657,60 @@ impl PreingestionManagerStatic {
             .await
             .map(drop)
             .map_err(|error| error.to_string())
+    }
+
+    async fn start_preingestion(
+        &self,
+        endpoint: &ExploredEndpoint,
+    ) -> PreingestionManagerResult<()> {
+        if let Some(interface) =
+            db::machine_interface::find_by_ip(&self.database_connection, endpoint.address).await?
+            && let Some(primary_address) = interface.primary_bmc_address()
+            && primary_address != endpoint.address
+        {
+            let primary = db::explored_endpoints::find_by_ips(
+                &self.database_connection,
+                vec![primary_address],
+            )
+            .await?
+            .pop();
+            let primary_state = primary.as_ref().map(|primary| &primary.preingestion_state);
+            if primary_state == Some(&PreingestionState::Complete) {
+                self.with_txn(|txn| {
+                    db::explored_endpoints::set_preingestion_complete(endpoint.address, txn).boxed()
+                })
+                .await??;
+                tracing::info!(
+                    bmc_ip_address = %endpoint.address,
+                    bmc_mac_address = %interface.mac_address,
+                    primary_bmc_ip_address = %primary_address,
+                    "Skipping preingestion because the primary BMC address completed it",
+                );
+            } else {
+                // Complete endpoints are eligible for ingestion, so the alias must
+                // wait until the primary has actually finished the work.
+                tracing::info!(
+                    bmc_ip_address = %endpoint.address,
+                    bmc_mac_address = %interface.mac_address,
+                    primary_bmc_ip_address = %primary_address,
+                    ?primary_state,
+                    "Waiting for preingestion on the primary BMC address",
+                );
+            }
+            return Ok(());
+        }
+
+        // Kick off a one-shot BMC reset before time-sync and firmware checks.
+        self.with_txn(|txn| {
+            db::explored_endpoints::set_preingestion_initial_bmc_reset(
+                endpoint.address,
+                InitialBmcResetPhase::Start { attempts: 0 },
+                txn,
+            )
+            .boxed()
+        })
+        .await??;
+        Ok(())
     }
 
     /// Connects to the BMC at `address` through the configured `bmc_backend`,
@@ -802,24 +868,39 @@ impl PreingestionManagerStatic {
                 "Checking firmware version against preingestion minimum"
             );
 
-            // The comparison fails only when one side has no numeric part: a
-            // placeholder such as "N/A" from a BMC that is still settling. That is
-            // not a satisfied minimum; treat it as a component that cannot be checked.
-            let Ok(cmp) = version_compare::compare(current, min_preingestion) else {
-                tracing::debug!(
-                    bmc_ip_address = %endpoint.address,
-                    firmware_type = ?fwtype,
-                    inventory_id = %inventory.id,
-                    ?current,
-                    ?min_preingestion,
-                    "The reported version cannot be compared with the preingestion minimum; this component cannot be checked"
-                );
+            // With the generic format, the comparison fails only when one side has
+            // no numeric part: a placeholder such as "N/A" from a BMC that is still
+            // settling. That is not a satisfied minimum; treat it as a component
+            // that cannot be checked.
+            let Some(cmp) = desc.compare_versions(current, min_preingestion) else {
+                if desc.version_format.is_some() {
+                    // A version outside the configured format usually means a
+                    // catalog error, such as a matcher for the wrong inventory entry.
+                    tracing::warn!(
+                        bmc_ip_address = %endpoint.address,
+                        firmware_type = ?fwtype,
+                        inventory_id = %inventory.id,
+                        ?current,
+                        ?min_preingestion,
+                        version_format = ?desc.version_format,
+                        "The reported version or the preingestion minimum does not match the component's version format; this component cannot be checked"
+                    );
+                } else {
+                    tracing::debug!(
+                        bmc_ip_address = %endpoint.address,
+                        firmware_type = ?fwtype,
+                        inventory_id = %inventory.id,
+                        ?current,
+                        ?min_preingestion,
+                        "The reported version cannot be compared with the preingestion minimum; this component cannot be checked"
+                    );
+                }
                 not_checked.push(format!(
                     "{fwtype:?}: {current} cannot be compared with {min_preingestion}"
                 ));
                 continue;
             };
-            if cmp == version_compare::Cmp::Lt {
+            if cmp == Ordering::Less {
                 tracing::info!(
                     bmc_ip_address = %endpoint.address,
                     firmware_type = ?fwtype,
@@ -2047,6 +2128,8 @@ impl PreingestionManagerStatic {
             }
         };
 
+        // Send servers in configured order: some BMCs keep only the first few
+        // entries, so the operator's ordering decides which ones survive.
         let ntp_servers: Vec<String> = self
             .ntp_servers
             .iter()

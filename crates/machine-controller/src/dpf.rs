@@ -121,6 +121,21 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
     /// Release the maintenance hold on a DPU node.
     async fn release_maintenance_hold(&self, node_name: &str) -> Result<(), DpfError>;
 
+    /// Identify the held maintenance object for this DPUNode, or return
+    /// `None` when the hold is absent or released.
+    async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError>;
+
+    /// Release the observed object revision. Its deletion satisfies this
+    /// release, and a changed revision requires a new admission decision.
+    async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError>;
+
     /// Reprovision a DPU (delete DPU CR; operator creates a new one that waits on node effect).
     async fn reprovision_dpu(&self, dpu_device_name: &str, node_name: &str)
     -> Result<(), DpfError>;
@@ -275,23 +290,26 @@ pub trait DpfOperations: Send + Sync + std::fmt::Debug {
         service: &DetachedDpuServiceDefinition,
     ) -> Result<DpuServiceObservation, DpfError>;
 
-    /// Get any observed DPUService by name for ownership and convergence checks.
+    /// Get a DPUService by name and namespace for ownership and convergence checks.
     async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError>;
 
-    /// Apply an RFC 6902 JSON Patch to a detached DPUService.
+    /// Apply an RFC 6902 JSON Patch to a detached DPUService in the supplied namespace.
     async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError>;
 
-    /// Delete the exact detached DPUService identified by Kubernetes preconditions.
+    /// Delete the detached DPUService in the supplied namespace using Kubernetes preconditions.
     async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError>;
 
@@ -1280,6 +1298,23 @@ impl DpfOperations for DpfSdkOps {
         self.sdk.release_maintenance_hold(node_name).await
     }
 
+    async fn observe_maintenance_hold(
+        &self,
+        node_name: &str,
+    ) -> Result<Option<DpfResourcePreconditions>, DpfError> {
+        self.sdk.observe_maintenance_hold(node_name).await
+    }
+
+    async fn release_observed_maintenance_hold(
+        &self,
+        node_name: &str,
+        observed: &DpfResourcePreconditions,
+    ) -> Result<(), DpfError> {
+        self.sdk
+            .release_observed_maintenance_hold(node_name, observed)
+            .await
+    }
+
     async fn force_delete_host(
         &self,
         node_id: &str,
@@ -1525,25 +1560,30 @@ impl DpfOperations for DpfSdkOps {
     async fn get_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
     ) -> Result<Option<DpuServiceObservation>, DpfError> {
-        self.sdk.get_dpu_service(service_name).await
+        self.sdk.get_dpu_service(service_name, namespace).await
     }
 
     async fn patch_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         patch: serde_json::Value,
     ) -> Result<DpuServiceObservation, DpfError> {
-        self.sdk.patch_dpu_service(service_name, patch).await
+        self.sdk
+            .patch_dpu_service(service_name, namespace, patch)
+            .await
     }
 
     async fn delete_dpu_service(
         &self,
         service_name: &str,
+        namespace: &str,
         preconditions: &DpfDeletePreconditions,
     ) -> Result<(), DpfError> {
         self.sdk
-            .delete_dpu_service(service_name, preconditions)
+            .delete_dpu_service(service_name, namespace, preconditions)
             .await
     }
 

@@ -20,7 +20,6 @@ use carbide_network::ip::{IdentifyAddressFamily, IpAddressFamily};
 use carbide_uuid::machine::{MachineId, MachineInterfaceId};
 use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::switch::SwitchId;
-use ipnetwork::IpNetwork;
 use mac_address::MacAddress;
 use model::allocation_type::{AllocationType, AssignStaticResult};
 use model::machine_interface::InterfaceType;
@@ -582,29 +581,13 @@ pub async fn find_reserved(
         .map_err(|e| DatabaseError::query(query, e))
 }
 
-/// Find MAC reservations within the prefix, whether active or parked. SVI
-/// selection must exclude both states because teardown retains the same owner.
-pub(crate) async fn reserved_addresses_in_prefix(
-    conn: impl DbReader<'_>,
-    prefix: IpNetwork,
-) -> Result<Vec<IpAddr>, DatabaseError> {
-    let query = "SELECT address FROM machine_interface_addresses
-        WHERE reserved_by_mac IS NOT NULL AND address BETWEEN $1::inet AND $2::inet";
-    sqlx::query_scalar(query)
-        .bind(prefix.network())
-        .bind(prefix.broadcast())
-        .fetch_all(conn)
-        .await
-        .map_err(|e| DatabaseError::query(query, e))
-}
-
-/// Whether an address has a MAC reservation, including an active interface.
-pub(crate) async fn is_reserved(
+/// An interface address row still owns its IP after teardown parks it for a MAC.
+pub(crate) async fn is_owned(
     conn: impl DbReader<'_>,
     address: IpAddr,
 ) -> Result<bool, DatabaseError> {
-    let query = "SELECT EXISTS (SELECT 1 FROM machine_interface_addresses
-        WHERE address = $1::inet AND reserved_by_mac IS NOT NULL)";
+    let query =
+        "SELECT EXISTS (SELECT 1 FROM machine_interface_addresses WHERE address = $1::inet)";
     sqlx::query_scalar(query)
         .bind(address)
         .fetch_one(conn)
@@ -1865,11 +1848,7 @@ mod tests {
                 create_test_interface(&mut txn, segment, mac, &format!("protected-{index}"))
                     .await?;
             insert(&mut txn, interface_id, address, allocation_type).await?;
-            // Designated SVI selection uses this query, not the fallback pool
-            // reader. It must recognize a marker before the address is parked.
-            assert!(!is_reserved(&mut *txn, address).await?);
             assert!(mark_reserved(&mut txn, interface_id, IpAddressFamily::Ipv4).await?);
-            assert!(is_reserved(&mut *txn, address).await?);
             assert!(
                 !delete_by_interface_family(
                     &mut txn,

@@ -31,9 +31,13 @@ use db::TransactionVending as _;
 use libredfish::{PowerState, SystemPowerControl};
 use model::DpuModel;
 use model::firmware::{
-    FirmwareComponentType, FirmwareEntry, FirmwareFileArtifact, HostFirmwareConfig,
+    Firmware, FirmwareComponentType, FirmwareEntry, FirmwareFileArtifact, FirmwareVersionFormat,
+    HostFirmwareConfig,
 };
-use model::site_explorer::{InitialResetPhase, PowerDrainState, PreingestionState};
+use model::site_explorer::{
+    ComputerSystem, EndpointExplorationReport, EndpointType, InitialResetPhase, Inventory,
+    PowerDrainState, PreingestionState, Service,
+};
 use rpc::forge::DhcpDiscovery;
 use tokio::io::AsyncWriteExt;
 
@@ -1148,6 +1152,124 @@ async fn test_preingestion_bmc_upgrade_uses_runtime_host_firmware_config(
         .remove(0);
     assert_eq!(saved.preingestion_state, PreingestionState::RecheckVersions);
     assert!(saved.waiting_for_explorer_refresh);
+
+    Ok(())
+}
+
+/// Lenovo ThinkSystem SR680a V4 reports its HGX bundle as `ExpBoard_1` with hexadecimal VBIOS bytes.
+/// The vbios format must handle it correctly
+#[sqlx_test]
+async fn test_preingestion_threshold_uses_component_version_format(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    const MODEL: &str = "ThinkSystem SR680a V4";
+    const OLD_BUNDLE: &str = "97.10.64.00.0C";
+    const TARGET_BUNDLE: &str = "97.10.7E.00.03";
+
+    let env = TestHarness::builder(pool.clone()).build().await;
+    let domain = env.test_domain().await;
+    let nc = env.network_controller();
+    let underlay = nc.create_underlay_segment(&domain).await;
+
+    // The gpu entry as an operator writes it in metadata.toml.
+    let mut config = default_config::get();
+    let catalog: Firmware = toml::from_str(&format!(
+        r#"
+vendor = "Lenovo"
+model = "{MODEL}"
+ordering = ["gpu"]
+
+[components.gpu]
+current_version_reported_as = "^ExpBoard_1$"
+preingest_upgrade_when_below = "{TARGET_BUNDLE}"
+version_format = "vbios"
+
+[[components.gpu.known_firmware]]
+version = "{TARGET_BUNDLE}"
+default = true
+filename = "/dev/null"
+"#
+    ))?;
+    assert_eq!(
+        catalog.components[&FirmwareComponentType::Gpu].version_format,
+        Some(FirmwareVersionFormat::Vbios)
+    );
+    config.host_models.insert("sr680a-v4".to_string(), catalog);
+
+    let mgr = PreingestionManager::new(
+        pool.clone(),
+        config.preingestion_manager(),
+        Arc::new(RedfishSim::default()),
+        env.test_meter.meter(),
+        None,
+        None,
+        None,
+        env.api().work_lock_manager_handle(),
+        config.ntp_servers.clone(),
+        env.api().instrumentation().clone(),
+    );
+
+    let response = env
+        .api()
+        .discover_dhcp(
+            DhcpDiscovery::builder("02:00:00:00:06:80", underlay.relay_address)
+                .vendor_string("Lenovo")
+                .tonic_request(),
+        )
+        .await?
+        .into_inner();
+    let address: IpAddr = response.address.parse()?;
+
+    // The SR680a V4 exploration report from the issue, reduced to the
+    // ExpBoard_1 inventory entry that the gpu component matches.
+    let report = EndpointExplorationReport {
+        endpoint_type: EndpointType::Bmc,
+        vendor: Some(bmc_vendor::BMCVendor::Lenovo),
+        model: Some(MODEL.to_string()),
+        systems: vec![ComputerSystem {
+            manufacturer: Some("Lenovo".to_string()),
+            model: Some(MODEL.to_string()),
+            ..Default::default()
+        }],
+        service: vec![Service {
+            id: String::new(),
+            inventories: vec![Inventory {
+                id: "ExpBoard_1".to_string(),
+                version: Some(OLD_BUNDLE.to_string()),
+                ..Default::default()
+            }],
+        }],
+        ..Default::default()
+    };
+    let mut txn = pool.txn_begin().await?;
+    common::insert_endpoint_report(&mut txn, &response.address, &report).await?;
+    txn.commit().await?;
+
+    let mut state = None;
+    for _ in 0..4 {
+        mgr.run_single_iteration().await?;
+        let endpoint = db::explored_endpoints::find_all_by_ip(address, &pool)
+            .await?
+            .remove(0);
+        if matches!(
+            endpoint.preingestion_state,
+            PreingestionState::UpgradeFirmwareWait { .. } | PreingestionState::Complete
+        ) {
+            state = Some(endpoint.preingestion_state);
+            break;
+        }
+    }
+    match state {
+        Some(PreingestionState::UpgradeFirmwareWait {
+            final_version,
+            upgrade_type,
+            ..
+        }) => {
+            assert_eq!(final_version, TARGET_BUNDLE);
+            assert_eq!(upgrade_type, FirmwareComponentType::Gpu);
+        }
+        other => panic!("SR680a V4 with {OLD_BUNDLE} must start a gpu round, got {other:?}"),
+    }
 
     Ok(())
 }

@@ -123,9 +123,9 @@ impl Callbacks for SwitchCallbacks {
     }
 
     fn state_refresh_indication(&self) {
-        let _ = self
-            .mailbox
-            .send(SwitchMessage::Bmc(BmcCommand::StateRefreshIndication));
+        self.mailbox
+            .send(SwitchMessage::Bmc(BmcCommand::StateRefreshIndication))
+            .ok();
     }
 }
 
@@ -297,7 +297,7 @@ impl SwitchActor {
             .name(&format!("Switch {mat_id}"))
             .spawn(actor.run(self))
             .unwrap();
-        let _ = mailbox.send(SwitchMessage::Run);
+        mailbox.send(SwitchMessage::Run).ok();
 
         SwitchHandle(Arc::new(SwitchActorHandle {
             mailbox,
@@ -690,12 +690,12 @@ impl ActorCallbacks<SwitchMessage> for SwitchActor {
             }
             #[cfg(test)]
             SwitchMessage::InboxBarrier(reply) => {
-                let _ = reply.send(());
+                reply.send(()).ok();
             }
             SwitchMessage::Bmc(BmcCommand::SetSystemPower { request, reply }) => {
                 let result = self.set_system_power(request);
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             SwitchMessage::Bmc(BmcCommand::DeviceEffect { effect, reply }) => {
@@ -708,7 +708,7 @@ impl ActorCallbacks<SwitchMessage> for SwitchActor {
                     ))),
                 };
                 if let Some(reply) = reply {
-                    let _ = reply.send(result);
+                    reply.send(result).ok();
                 }
             }
             SwitchMessage::Bmc(BmcCommand::StateRefreshIndication) => {
@@ -916,7 +916,7 @@ impl SwitchHandle {
     }
 
     pub(crate) async fn abort_and_wait(&self) -> eyre::Result<()> {
-        let _ = self.0.mailbox.send(SwitchMessage::Stop);
+        self.0.mailbox.send(SwitchMessage::Stop).ok();
         let join_handle = self.0.join_handle.lock().unwrap().take();
         if let Some(join_handle) = join_handle {
             match join_handle.await {

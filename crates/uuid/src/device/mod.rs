@@ -234,6 +234,16 @@ impl DeviceId {
         Self::Machine(MachineId::default())
     }
 
+    /// Whether this is a placeholder value produced by [`Default`] when prost
+    /// decodes an empty `DeviceId` or empty inner ID message.
+    pub fn is_placeholder(&self) -> bool {
+        match self {
+            Self::Machine(id) => id.is_placeholder(),
+            Self::Switch(id) => id.is_placeholder(),
+            Self::PowerShelf(id) => id.is_placeholder(),
+        }
+    }
+
     /// The kind of device this id names, independent of the id value itself.
     /// Useful for kind-labeled messages, since [`DeviceId`]'s own [`Display`]
     /// prints only the bare id without its kind.
@@ -459,5 +469,27 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn identifies_empty_protobuf_placeholders() {
+        value_scenarios!(
+            run = |bytes: &[u8]| DeviceId::decode(bytes).unwrap().is_placeholder();
+            "empty messages decode to placeholders" {
+                &[][..] => true,
+                // Tag 1 (machine_id), length 0.
+                &[0x0a, 0x00][..] => true,
+                // Tag 2 (switch_id), length 0.
+                &[0x12, 0x00][..] => true,
+                // Tag 3 (power_shelf_id), length 0.
+                &[0x1a, 0x00][..] => true,
+            }
+        );
+        for valid in [MACHINE_ID, SWITCH_ID, POWER_SHELF_ID] {
+            assert!(
+                !DeviceId::from_str(valid).unwrap().is_placeholder(),
+                "{valid} is not a placeholder"
+            );
+        }
     }
 }

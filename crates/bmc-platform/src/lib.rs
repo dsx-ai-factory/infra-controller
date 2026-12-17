@@ -17,10 +17,10 @@
 
 //! Contracts and resource interpretation shared by BMC drivers and exploration.
 //!
-//! A capability whose operations have a spec-compliant Redfish form defaults
-//! every operation to the driver named by its `standard` method, so a vendor
-//! or model driver implements only its deviations. The standard behavior
-//! itself lives with the drivers.
+//! Vendor and model drivers can delegate standard Redfish operations to their
+//! capability's `standard` driver. For BIOS and persistent boot order, an IPv4
+//! request uses the selected driver's existing provisioning policy without an
+//! additional protocol check. IPv6 requires explicit driver support.
 //! Shared boot-option predicates and persistent-order reads let drivers and
 //! exploration identify the same firmware entry; mutation policy stays in drivers.
 //!
@@ -38,16 +38,18 @@ mod transport;
 
 pub use capabilities::{
     Accounts, Attestation, Bios, BiosAttributePattern, BiosDiff, BiosSettings, BiosStatus,
-    BmcControl, BootController, BootInterfaceSelector, BootOrder, BootOrderStatus, BootProgress,
-    BootProgressTypes, Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState,
-    ConsoleStatus, Dpu, DpuStatus, EscapeSeq, EvidenceProgress, Firmware, FirmwareComponent,
-    FirmwareFile, FirmwareUpload, FixedBiosSettings, HostPrivilegeLevel, HpeBootOrder, ImageUpdate,
-    Lockdown, LockdownDesiredState, LockdownScope, LockdownState, LockdownStatus, ManagerSettings,
-    ManagerSettingsDiff, ManagerSettingsStatus, NicMode, NonEmptyBytes, NonEmptyBytesError, Power,
-    RshimState, SecureBoot, SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus,
-    gbx00_http_boot_option_matches, gbx00_ordered_boot_options, hpe_http_boot_option_matches,
-    matches_http_ipv4_device_path,
+    BmcControl, BootController, BootInterfaceSelector, BootOrder, BootOrderEntry, BootOrderStatus,
+    BootProgress, BootProgressTypes, Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError,
+    ConsoleState, ConsoleStatus, CurrentBootOrder, Dpu, DpuStatus, EscapeSeq, EvidenceProgress,
+    Firmware, FirmwareComponent, FirmwareFile, FirmwareUpload, FixedBiosSettings,
+    HostPrivilegeLevel, HpeBootOrder, ImageUpdate, Lockdown, LockdownDesiredState, LockdownScope,
+    LockdownState, LockdownStatus, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus,
+    NicMode, NonEmptyBytes, NonEmptyBytesError, OemBootOrder, Power, RshimState, SecureBoot,
+    SecureBootStatus, SshShellSpec, Storage, SuperNic, TimeStatus, gbx00_http_boot_option_matches,
+    gbx00_ordered_boot_options, hpe_http_boot_option_matches, matches_http_ipv4_device_path,
 };
+/// The address family requested for host network boot, independent of the BMC address.
+pub use carbide_network::ip::IpAddressFamily;
 pub use error::{AuthError, PlatformError, UnreachableCause};
 pub use identity::{
     ChassisIdentity, FirmwareInventoryIdentity, ManagerIdentity, PlatformIdentity,

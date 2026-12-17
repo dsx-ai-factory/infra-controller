@@ -30,3 +30,9 @@ Before rolling out the new boot artifacts, retest any site-specific
 [discovery cloud-init snippets](../../docs/provisioning/discovery-os-cloud-init.md)
 that install packages or depend on kernel modules. Run them during a discovery
 boot with the new Scout image on each architecture where you use them.
+
+### `libredfish` deprecation
+
+NICo v2.5 deprecates the `libredfish` backend. It remains the supported default during the migration to the [BMC Driver Platform](../../docs/architecture/redfish/bmc_driver_platform.md). Once the migration is complete, NICo will remove `libredfish` and the temporary `bmc_backend` configuration key.
+
+Preview driver selection, then verify BMC connectivity with `bmc_backend = "drivers"` in a test deployment before rolling it out to production. Refer to [Configuring BMC Drivers](../../docs/configuration/bmc-drivers.md) for migration steps and [Adding Support for New Hardware](../../docs/development/new_hardware_support.md) for hardware qualification.
