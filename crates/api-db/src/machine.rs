@@ -51,6 +51,7 @@ use model::firmware_baseline::FirmwareBaselineScope;
 use model::hardware_info::{
     MachineInventory, MachineNvLinkInfo, mnnvl_gpu_name_sql_like_conditions,
 };
+use model::health::HealthReportSources;
 use model::instance::status::extension_service::InstanceExtensionServiceStatusObservation;
 use model::machine::infiniband::MachineInfinibandStatusObservation;
 use model::machine::machine_search_config::MachineSearchConfig;
@@ -2458,6 +2459,22 @@ pub async fn clear_attestation_standing_waiver(
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
     Ok(true)
+}
+
+/// Reads the stored report sources without locking the machine row. A missing
+/// machine returns `None`. SQL NULL and JSON null return empty report sources.
+/// Query and decoding errors propagate to the caller.
+pub async fn find_health_reports(
+    db: impl DbReader<'_>,
+    machine_id: &MachineId,
+) -> DatabaseResult<Option<HealthReportSources>> {
+    let query = "SELECT COALESCE(health_reports, 'null'::jsonb) FROM machines WHERE id = $1";
+    let reports = sqlx::query_scalar::<_, sqlx::types::Json<Option<HealthReportSources>>>(query)
+        .bind(machine_id)
+        .fetch_optional(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))?;
+    Ok(reports.map(|stored| stored.0.unwrap_or_default()))
 }
 
 pub async fn insert_health_report(
@@ -5635,6 +5652,53 @@ mod test {
         assert_eq!(host_ids, expected_host_ids);
 
         txn.rollback().await?;
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn find_health_reports_distinguishes_missing_empty_and_invalid(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let id = machine_id(1, MachineType::Host);
+        let mut txn = pool.txn_begin().await?;
+        assert_eq!(super::find_health_reports(txn.as_mut(), &id).await?, None);
+        super::create(
+            txn.as_mut(),
+            None,
+            &id,
+            ManagedHostState::Ready,
+            None,
+            super::CURRENT_STATE_MODEL_VERSION,
+        )
+        .await?;
+
+        for (case, stored) in [
+            ("SQL NULL", None),
+            ("JSON null", Some(serde_json::Value::Null)),
+        ] {
+            sqlx::query("UPDATE machines SET health_reports = $1 WHERE id = $2")
+                .bind(stored)
+                .bind(id)
+                .execute(txn.as_mut())
+                .await?;
+            assert_eq!(
+                super::find_health_reports(txn.as_mut(), &id).await?,
+                Some(super::HealthReportSources::default()),
+                "{case}",
+            );
+        }
+
+        sqlx::query(
+            r#"UPDATE machines SET health_reports = '{"merges":{"bad":{}}}' WHERE id = $1"#,
+        )
+        .bind(id)
+        .execute(txn.as_mut())
+        .await?;
+        let result = super::find_health_reports(txn.as_mut(), &id).await;
+        assert!(
+            matches!(&result, Err(crate::DatabaseError::Sqlx(error)) if matches!(error.source, sqlx::Error::ColumnDecode { .. })),
+            "expected a column decode error, got {result:?}",
+        );
         Ok(())
     }
 
