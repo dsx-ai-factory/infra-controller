@@ -6505,6 +6505,34 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 		assert.Equal(t, common.DefaultIpxeScript, os.GetIpxe().GetIpxeScript())
 		assert.False(t, os.RunProvisioningInstructionsOnEveryBoot)
 	}
+	// A boot flag set directly on the Site reaches these Instances through inventory.
+	osTemplatedIpxe := testInstanceBuildOperatingSystem(t, dbSession, "test-operating-system-templated-ipxe", tn1, cdbm.OperatingSystemTypeTemplatedIPXE, false, nil, false, cdbm.OperatingSystemStatusReady, tnu1)
+	testInstanceBuildOperatingSystemSiteAssociation(t, dbSession, st1.ID, osTemplatedIpxe.ID)
+	osImageSite1 := testInstanceBuildOperatingSystem(t, dbSession, "test-operating-system-image-site-1", tn1, cdbm.OperatingSystemTypeImage, false, nil, false, cdbm.OperatingSystemStatusReady, tnu1)
+	testInstanceBuildOperatingSystemSiteAssociation(t, dbSession, st1.ID, osImageSite1.ID)
+	buildSiteBootFlagInstance := func(name string, osID uuid.UUID) *cdbm.Instance {
+		inst := testInstanceBuildInstance(t, dbSession, name, tn1.ID, ip.ID, st1.ID, &ist1.ID, vpc1.ID, cutil.GetPtr(mc1.ID), &osID, nil, cdbm.InstanceStatusReady)
+		inst, err := cdbm.NewInstanceDAO(dbSession).Update(ctx, nil, cdbm.InstanceUpdateInput{
+			InstanceID:                inst.ID,
+			InstanceUpdateCommonInput: cdbm.InstanceUpdateCommonInput{AlwaysBootWithCustomIpxe: cutil.GetPtr(true)},
+		})
+		require.NoError(t, err)
+		return inst
+	}
+	instTemplatedIpxeBootFlag := buildSiteBootFlagInstance("test-instance-templated-ipxe-boot-flag", osTemplatedIpxe.ID)
+	instImageBootFlag := buildSiteBootFlagInstance("test-instance-image-boot-flag", osImageSite1.ID)
+	checkSiteKeepsBootFlag := func(t *testing.T, os *corev1.InstanceOperatingSystemConfig) {
+		assert.True(t, os.RunProvisioningInstructionsOnEveryBoot)
+	}
+	setSite1ImageBasedOperatingSystem := func(enabled bool) func(t *testing.T) {
+		return func(t *testing.T) {
+			_, err := cdbm.NewSiteDAO(dbSession).Update(ctx, nil, cdbm.SiteUpdateInput{
+				SiteID: st1.ID,
+				Config: &cdbm.SiteConfigUpdateInput{ImageBasedOperatingSystem: cutil.GetPtr(enabled)},
+			})
+			require.NoError(t, err)
+		}
+	}
 	checkStoredDhcpOptionSet := func(id uuid.UUID, want *uuid.UUID) func(t *testing.T) {
 		return func(t *testing.T) {
 			got, err := cdbm.NewInstanceDAO(dbSession).GetByID(ctx, nil, id, nil, false)
@@ -6586,6 +6614,36 @@ func TestUpdateInstanceHandler_Handle(t *testing.T) {
 				respCode:              http.StatusOK,
 				checkSiteOs:           checkSiteBootsFromIpxeOnce,
 				afterHandle:           checkStoredDhcpOptionSet(instDhcpClearOS.ID, nil),
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update keeps a boot flag set on Site for a Templated iPXE Instance on an unrelated change",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("test-instance-templated-ipxe-boot-flag-renamed")},
+				reqInstance:           instTemplatedIpxeBootFlag.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteKeepsBootFlag,
+			},
+			verifySiteControllerRequest: true,
+		},
+		{
+			name:   "test Instance update keeps a boot flag set on Site for an Image Instance on an unrelated change",
+			fields: fields{dbSession: dbSession, tc: tc, scp: scp, cfg: cfg},
+			args: args{
+				reqData:               &model.APIInstanceUpdateRequest{Name: cutil.GetPtr("test-instance-image-boot-flag-renamed")},
+				reqInstance:           instImageBootFlag.ID.String(),
+				cleanInstanceToStatus: cdbm.InstanceStatusReady,
+				reqOrg:                tnOrg1,
+				reqUser:               tnu1,
+				respCode:              http.StatusOK,
+				checkSiteOs:           checkSiteKeepsBootFlag,
+				beforeHandle:          setSite1ImageBasedOperatingSystem(true),
+				afterHandle:           setSite1ImageBasedOperatingSystem(false),
 			},
 			verifySiteControllerRequest: true,
 		},

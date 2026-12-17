@@ -2821,7 +2821,9 @@ func (uih UpdateInstanceHandler) buildInstanceUpdateRequestOsConfig(c echo.Conte
 			}, osID, nil
 		case cdbm.OperatingSystemTypeImage:
 			return &corev1.InstanceOperatingSystemConfig{
-				PhoneHomeEnabled: phoneHomeEnabled,
+				// Only a flag set directly on the Site can be true for an Image Operating System.
+				RunProvisioningInstructionsOnEveryBoot: alwaysBootWithCustomIpxe,
+				PhoneHomeEnabled:                       phoneHomeEnabled,
 				Variant: &corev1.InstanceOperatingSystemConfig_OsImageId{
 					OsImageId: &corev1.UUID{
 						Value: os.ID.String(),
