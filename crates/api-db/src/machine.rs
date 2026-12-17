@@ -3940,20 +3940,36 @@ pub async fn has_recorded_managed_host_failure(
     conn: impl DbReader<'_>,
     host_id: &HostMachineId,
 ) -> Result<bool, DatabaseError> {
-    let query = "SELECT failure_details FROM machines
+    Ok(recorded_managed_host_failure(conn, host_id)
+        .await?
+        .is_some())
+}
+
+/// Read the first failure blocking this host's maintenance. Prefer the host, then
+/// the lowest attached data-DPU ID. Decode every selected row so a malformed
+/// failure stays visible even when another machine has a known failure.
+///
+/// # Arguments
+/// * `conn` - Reader for the caller's snapshot.
+/// * `host_id` - Host whose failure and data-interface DPU failures are relevant.
+pub async fn recorded_managed_host_failure(
+    conn: impl DbReader<'_>,
+    host_id: &HostMachineId,
+) -> DatabaseResult<Option<(MachineId, FailureDetails)>> {
+    let query = "SELECT id, failure_details FROM machines
                  WHERE id = $1 OR id IN (
                      SELECT attached_dpu_machine_id FROM machine_interfaces
                      WHERE machine_id = $1 AND interface_type != 'Bmc'
                        AND attached_dpu_machine_id IS NOT NULL
-                 )";
-    let failures: Vec<sqlx::types::Json<FailureDetails>> = sqlx::query_scalar(query)
+                 ) ORDER BY (id = $1) DESC, id";
+    let failures: Vec<(MachineId, sqlx::types::Json<FailureDetails>)> = sqlx::query_as(query)
         .bind(host_id)
         .fetch_all(conn)
         .await
         .map_err(|error| DatabaseError::query(query, error))?;
-    Ok(failures
-        .iter()
-        .any(|details| details.cause != model::machine::FailureCause::NoError))
+    Ok(failures.into_iter().find_map(|(id, details)| {
+        (details.cause != model::machine::FailureCause::NoError).then_some((id, details.0))
+    }))
 }
 
 /// Recheck the lifecycle owner under Instance -> History -> Machine locks.

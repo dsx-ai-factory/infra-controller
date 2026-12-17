@@ -1098,6 +1098,11 @@ service Forge {
   // Get desired firmware for each device using stored host observations.
   rpc GetDesiredNicFirmware(GetDesiredNicFirmwareRequest) returns (GetDesiredNicFirmwareResponse);
 
+  // Queue the configured NIC firmware for one idle host. Operator access is required.
+  rpc RequestNicFirmwareUpdate(RequestNicFirmwareUpdateRequest) returns (NicFirmwareUpdateStatus);
+  // Read the saved request and host progress without contacting Scout. Operator access is required.
+  rpc GetNicFirmwareUpdateStatus(GetNicFirmwareUpdateStatusRequest) returns (NicFirmwareUpdateStatus);
+
   // Create A SKU to be assigned to a machine so the machine hardware can be validated.
   rpc CreateSku(SkuList) returns (SkuIdList);
   // Generate a SKU from the hardware inventory of a machine.
@@ -15645,4 +15650,65 @@ message NicFirmwareDispatchStatus {
     // such an attempt it requires manual intervention.
     optional google.protobuf.Timestamp reconcile_after = 5;
   }
+}
+
+// Queue an unassigned, allocatable Ready host for its configured NIC firmware.
+// Disabled updates, an ineligible host or conflicting maintenance return FAILED_PRECONDITION.
+// Temporary contention for the controller or its dependencies returns UNAVAILABLE.
+// Repeating an eligible pending request preserves its initiator, timing and preparation.
+// The pending request leaves the host allocatable. Allocation can withdraw it before
+// the update manager resolves and freezes the plan under its shared admission rules.
+// Exceeding the database or RPC deadline returns DEADLINE_EXCEEDED. Core may
+// have saved the request before the reply was lost. Read status before retrying.
+message RequestNicFirmwareUpdateRequest {
+  // Required stable or predicted host ID. Missing or non-host IDs return INVALID_ARGUMENT.
+  // With updates enabled, Core returns UNAVAILABLE if SKU replacement blocks the
+  // catalog lock before host lookup. If the lookup finds no host, Core returns NOT_FOUND.
+  common.MachineId machine_id = 1;
+}
+
+// Read the saved request and controller progress even when new updates are disabled.
+message GetNicFirmwareUpdateStatusRequest {
+  // Required stable or predicted host ID. Missing or non-host IDs return INVALID_ARGUMENT.
+  // An unknown host returns NOT_FOUND.
+  common.MachineId machine_id = 1;
+}
+
+// Lifecycle of the idle request on this host.
+enum NicFirmwareUpdateState {
+  NIC_FIRMWARE_UPDATE_STATE_UNSPECIFIED = 0; // Never emitted by Core.
+  // Core clears the request after completion, withdrawal, or finding the NICs current.
+  NIC_FIRMWARE_UPDATE_STATE_NO_REQUEST = 1;
+  // The manager is preparing or waiting to reserve this host.
+  NIC_FIRMWARE_UPDATE_STATE_PENDING = 2;
+  // Maintenance has reserved the host, including subsequent rediscovery.
+  NIC_FIRMWARE_UPDATE_STATE_STARTED = 3;
+}
+
+// Current request and host progress read together. NO_REQUEST alone is not proof
+// of convergence. Use GetDesiredNicFirmware for the configured selection.
+message NicFirmwareUpdateStatus {
+  // Host queried. Always present on success.
+  common.MachineId machine_id = 1;
+  // Whether this host has a pending or started idle request.
+  NicFirmwareUpdateState state = 2;
+  // Source that queued the request. Check presence before reading the enum:
+  // an absent field and AdminCli have the same default accessor value.
+  // Absent when no idle request is saved.
+  optional UpdateInitiator initiator = 3;
+  // When the host was queued. Absent without a request or a recorded queue time.
+  optional google.protobuf.Timestamp requested_at = 4;
+  // When maintenance reserved the host. Absent until started or for older records.
+  optional google.protobuf.Timestamp started_at = 5;
+  // Current machine-controller state.
+  string host_state = 6;
+  // Last recorded state-controller outcome, when available.
+  optional ControllerStateReason state_reason = 7;
+  // Preparation or scheduling wait, or a diagnostic from this request's operation.
+  // A saved blocker describes the last assessment. Absent without an idle request.
+  optional string diagnostic = 8;
+  // Present while the host is in NicFirmwareUpdating for this started idle request.
+  optional string operation_id = 9;
+  // Human-readable phase of that operation, when present.
+  optional string phase = 10;
 }
