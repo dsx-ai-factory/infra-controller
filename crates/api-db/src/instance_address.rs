@@ -846,13 +846,11 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
             .collect::<Vec<_>>();
 
         if host_interfaces_in_instance_segment.len() > 1 {
-            tracing::error!(
-                "Managed host has multiple interfaces in the desired network segment. Cannot know which to assign to the instance config."
-            );
-            return Err(DatabaseError::FindOneReturnedManyResultsError(
-                self.network_segment_id
-                    .map(uuid::Uuid::from)
-                    .unwrap_or_default(),
+            return Err(DatabaseError::InvalidConfiguration(
+                ConfigValidationError::InvalidValue(format!(
+                    "machine {} has multiple host interfaces on network segment {}; cannot choose a MAC/IP for the instance",
+                    machine.id, network_prefix.segment_id,
+                )),
             ));
         }
 
