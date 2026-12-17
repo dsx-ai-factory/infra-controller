@@ -777,7 +777,7 @@ func buildActionCommandWithOptions(spec *Spec, ro resolvedOp, subResource string
 			}
 			for name, prop := range schema.Properties {
 				resolved := spec.ResolveSchema(prop)
-				if resolved == nil || resolved.Type == "object" {
+				if resolved == nil || spec.isObjectBodyField(resolved) {
 					continue
 				}
 				wrapInList := false

@@ -18937,7 +18937,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UpdatePowerStateRequest'
+              $ref: '#/components/schemas/UpdateTrayPowerStateRequest'
             examples:
               power-on:
                 value:
@@ -19123,6 +19123,8 @@ paths:
         Updating NVOS on a selected NVSwitch also schedules a graceful restart of compute trays in that switch's rack, including trays outside the firmware selection.
 
         Org must have an Infrastructure Provider entity. User must have authorization role with `PROVIDER_ADMIN` suffix.
+
+        When deviceCredentialOverrides are supplied, an existing power action after successful firmware work on the same tray also uses the supplied login pairs for direct dispatch. Related compute restarts use those compute trays' configured credentials.
       requestBody:
         required: true
         content:
@@ -34319,6 +34321,19 @@ components:
             on the owning rack for rack-scoped components) are reported as not
             ready by their persisted status. Intended for operator-supervised
             maintenance.
+        deviceCredentialOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/DeviceCredentialOverrides'
+            - type: 'null'
+          writeOnly: true
+          description: |-
+            Optional device logins for direct tray power dispatch. Power status
+            uses inventory. NVOS credentials require NVSwitch trays.
+            After a timeout, check existing tasks before retrying. Each retry
+            with credentials is independent and can repeat the operation.
+            Requires overrideReadinessCheck to be true. Omission or null uses
+            configured credentials. This field applies only to tray power
+            endpoints. The same supplied pairs apply to each tray that reaches dispatch.
     BatchRackFirmwareUpdateRequest:
       title: BatchRackFirmwareUpdateRequest
       type: object
@@ -35943,7 +35958,7 @@ components:
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional device logins shared by all directly dispatched tray targets.
+            Supplied device logins apply to firmware dispatch and status polling.
             Requires overrideReadinessCheck=true. Omitted or null preserves
             configured credential lookup. Rack firmware endpoints ignore this field.
             Unsupported for
@@ -36042,6 +36057,79 @@ components:
           state: 'Off'
         - siteId: 550e8400-e29b-41d4-a716-446655440000
           state: Cycle
+    UpdateTrayPowerStateRequest:
+      title: UpdateTrayPowerStateRequest
+      type: object
+      description: Request body for single-tray power control operations
+      required:
+        - siteId
+        - state
+      properties:
+        executionMode:
+          $ref: '#/components/schemas/ExecutionMode'
+        siteId:
+          type: string
+          format: uuid
+          description: ID of the Site
+        state:
+          type: string
+          enum:
+            - 'On'
+            - 'Off'
+            - Cycle
+            - ForceOff
+            - ForceCycle
+            - ACPowerCycle
+            - 'on'
+            - 'off'
+            - cycle
+            - forceoff
+            - forcecycle
+            - acpowercycle
+          description: |-
+            Power control state to apply:
+            - `On`: Power on the target(s)
+            - `Off`: Graceful power off
+            - `Cycle`: Graceful power cycle (restart)
+            - `ForceOff`: Forced power off (immediate)
+            - `ForceCycle`: Forced power cycle (immediate restart)
+            - `ACPowerCycle`: Remove and restore AC power (unsupported on Viking systems)
+
+            Exact lowercase forms are also accepted for compatibility.
+        ruleId:
+          type: string
+          format: uuid
+          description: |-
+            Optional Operation Rule UUID. When set, pins this operation to the
+            named rule and overrides Flow's default rule resolution.
+        overrideReadinessCheck:
+          type: boolean
+          default: false
+          description: |-
+            When true, proceed even if one or more target components (or hosts
+            on the owning rack for rack-scoped components) are reported as not
+            ready by their persisted status. Intended for operator-supervised
+            maintenance.
+        deviceCredentialOverrides:
+          oneOf:
+            - $ref: '#/components/schemas/DeviceCredentialOverrides'
+            - type: 'null'
+          writeOnly: true
+          description: |-
+            Optional device logins for direct tray power dispatch. Power status
+            uses inventory. NVOS credentials require NVSwitch trays.
+            After a timeout, check existing tasks before retrying. Each retry
+            with credentials is independent and can repeat the operation.
+            Requires overrideReadinessCheck to be true. Omission or null uses
+            configured credentials.
+      example:
+        siteId: 550e8400-e29b-41d4-a716-446655440000
+        state: Cycle
+        overrideReadinessCheck: true
+        deviceCredentialOverrides:
+          nvos:
+            username: operator
+            password: example-nvos-password
     UpdatePowerStateResponse:
       title: UpdatePowerStateResponse
       type: object
@@ -36067,7 +36155,7 @@ components:
         Device login overrides, separate from firmware file-download authentication.
         At least one non-null pair is required. Supplied pairs take precedence over
         stored credentials; authentication failures do not fall back. Omitted pairs
-        retain configured lookup. Used for both dispatch and status polling.
+        retain configured lookup.
         Values are write-only and never returned by task reads.
       properties:
         bmc:
@@ -36281,7 +36369,7 @@ components:
             - type: 'null'
           writeOnly: true
           description: |-
-            Optional device logins shared by all directly dispatched tray targets.
+            Supplied device logins apply to firmware dispatch and status polling.
             Requires overrideReadinessCheck=true. Omitted or null preserves
             configured credential lookup. Rack firmware endpoints ignore this field.
             Unsupported for

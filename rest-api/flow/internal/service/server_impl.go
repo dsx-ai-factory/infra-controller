@@ -860,7 +860,7 @@ func (rs *FlowServerImpl) PowerOnRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -870,7 +870,7 @@ func (rs *FlowServerImpl) PreviewPowerOnRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOnInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -880,7 +880,7 @@ func (rs *FlowServerImpl) PowerOffRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -890,7 +890,7 @@ func (rs *FlowServerImpl) PreviewPowerOffRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerOffInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -900,7 +900,7 @@ func (rs *FlowServerImpl) PowerResetRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -910,7 +910,7 @@ func (rs *FlowServerImpl) PreviewPowerResetRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode,
+		req.GetRuleId(), powerResetInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -921,7 +921,7 @@ func (rs *FlowServerImpl) ACPowerCycleRack(
 ) (*pb.SubmitTaskResponse, error) {
 	return rs.handlePowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode,
+		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -931,7 +931,7 @@ func (rs *FlowServerImpl) PreviewACPowerCycleRack(
 ) (*pb.PreviewTaskResponse, error) {
 	return rs.previewPowerControlTask(
 		ctx, req.GetTargetSpec(), req.GetDescription(), req.GetQueueOptions(),
-		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode,
+		req.GetRuleId(), acPowerCycleInfo(req), req.ExecutionMode, req.GetDeviceCredentialOverrides(),
 	)
 }
 
@@ -1136,6 +1136,7 @@ func (rs *FlowServerImpl) powerControlRequest(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*operation.Request, error) {
 	if rs.taskManager == nil {
 		return nil, errors.New("task manager is not available")
@@ -1151,6 +1152,16 @@ func (rs *FlowServerImpl) powerControlRequest(
 
 	if ruleID != nil {
 		info.RuleID = ruleID.String()
+	}
+
+	if credentials != nil {
+		if !info.OverrideReadinessCheck {
+			return nil, status.Error(codes.InvalidArgument, "device credential overrides require override_readiness_check")
+		}
+		info.DeviceCredentials, err = firmwareauth.EncryptPowerDeviceCredentials(rs.dataCipher, credentials)
+		if err != nil {
+			return nil, protectedAuthenticationStatusError(err)
+		}
 	}
 
 	// Convert pb.OperationTargetSpec to internal operation.Request
@@ -1176,8 +1187,9 @@ func (rs *FlowServerImpl) handlePowerControlTask(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*pb.SubmitTaskResponse, error) {
-	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode)
+	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode, credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -1203,8 +1215,9 @@ func (rs *FlowServerImpl) previewPowerControlTask(
 	pbRuleID *pb.UUID,
 	info *operations.PowerControlTaskInfo,
 	executionMode pb.ExecutionMode,
+	credentials *pb.DeviceCredentialOverrides,
 ) (*pb.PreviewTaskResponse, error) {
-	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode)
+	req, err := rs.powerControlRequest(targetSpec, description, queueOptions, pbRuleID, info, executionMode, credentials)
 	if err != nil {
 		return nil, err
 	}
@@ -1685,12 +1698,21 @@ func (rs *FlowServerImpl) UpgradeFirmware(
 		}
 		info.DeviceCredentials, err = firmwareauth.EncryptDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
 		if err != nil {
-			return nil, firmwareAuthenticationStatusError(err)
+			return nil, protectedAuthenticationStatusError(err)
+		}
+	}
+	if req.GetReuseCredentialsForTargetPower() {
+		if info.DeviceCredentials == nil || len(targetSpec.GetComponents().GetTargets()) != 1 {
+			return nil, status.Error(codes.InvalidArgument, "power credential reuse requires overrides and one explicit component target")
+		}
+		info.PostFirmwarePowerCredentials, err = firmwareauth.EncryptPowerDeviceCredentials(rs.dataCipher, req.GetDeviceCredentialOverrides())
+		if err != nil {
+			return nil, protectedAuthenticationStatusError(err)
 		}
 	}
 	err = rs.encryptFirmwareAuthenticationData(info, req.GetAuthenticationData())
 	if err != nil {
-		return nil, firmwareAuthenticationStatusError(err)
+		return nil, protectedAuthenticationStatusError(err)
 	}
 
 	// Parse optional time parameters for scheduled upgrade
@@ -1746,7 +1768,7 @@ func (rs *FlowServerImpl) encryptFirmwareAuthenticationData(
 	return nil
 }
 
-func firmwareAuthenticationStatusError(err error) error {
+func protectedAuthenticationStatusError(err error) error {
 	if firmwareauth.IsInvalidData(err) {
 		return status.Error(codes.InvalidArgument, err.Error())
 	}

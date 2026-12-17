@@ -461,6 +461,35 @@ func TestGeneratedCommandInfos(t *testing.T) {
 		run  func(*testing.T)
 	}{
 		{
+			name: "tray-only power credentials",
+			run: func(t *testing.T) {
+				spec, err := ParseSpec(openapi.Spec)
+				require.NoError(t, err)
+				expected := map[string]bool{
+					"power-control-tray": true, "power-control-trays": true,
+					"power-control-rack": false, "power-control-racks": false,
+					"power-control-nvlink-domain": false, "power-control-nvlink-domains": false,
+				}
+				for _, info := range GeneratedCommandInfos(spec) {
+					want, ok := expected[info.OperationID]
+					if !ok {
+						continue
+					}
+					delete(expected, info.OperationID)
+					var names []string
+					for _, field := range info.BodyFormFields {
+						names = append(names, field.JSONName)
+					}
+					if want {
+						assert.Contains(t, names, "deviceCredentialOverrides", info.Name)
+					} else {
+						assert.NotContains(t, names, "deviceCredentialOverrides", info.Name)
+					}
+				}
+				require.Empty(t, expected)
+			},
+		},
+		{
 			name: "concise aliases",
 			run: func(t *testing.T) {
 				spec, err := ParseSpec(openapi.Spec)
@@ -1270,6 +1299,45 @@ func testNewApp_DpuExtensionServiceServiceVpcInterfaces(t *testing.T) {
 			assert.JSONEq(t, test.body, string(<-receivedBodies))
 		})
 	}
+}
+
+func testNewAppTrayCredentialObjectFlags(t *testing.T) {
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	tray := app.Command("tray")
+	require.NotNil(t, tray)
+	for _, action := range []string{"power", "power-all", "firmware", "firmware-all"} {
+		t.Run(action, func(t *testing.T) {
+			command := tray.Command(action)
+			require.NotNil(t, command)
+			require.NotNil(t, command.Action)
+			var names []string
+			for _, flag := range command.Flags {
+				names = append(names, flag.Names()...)
+			}
+			assert.NotContains(t, names, "device-credential-overrides")
+			assert.Contains(t, names, "data-file")
+			assert.Contains(t, names, "override-readiness-check")
+		})
+	}
+}
+
+func testNewAppTrayPowerCredentialDataFile(t *testing.T) {
+	const body = `{"state":"Cycle","siteId":"60189e9c-7d12-438c-b9ca-6998d9c364b1","overrideReadinessCheck":true,"deviceCredentialOverrides":{"nvos":{"username":"operator","password":"example"}}}`
+	requestPath := filepath.Join(t.TempDir(), "power.json")
+	require.NoError(t, os.WriteFile(requestPath, []byte(body), 0600))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, err := io.ReadAll(r.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, body, string(data))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"taskIds":[]}`)
+	}))
+	t.Cleanup(server.Close)
+	app, err := NewApp(openapi.Spec)
+	require.NoError(t, err)
+	require.NoError(t, app.Run([]string{"nicocli", "--base-url", server.URL, "--org", "test-org", "--token", "test-token",
+		"tray", "power", "--data-file", requestPath, "90189e9c-7d12-438c-b9ca-6998d9c364b1"}))
 }
 
 // TestBuildActionCommand_UsageTextUsesBinaryName guards against regressing the
@@ -2472,6 +2540,8 @@ func TestNewApp(t *testing.T) {
 		{name: "preserves repeated query flags", run: testNewAppPreservesRepeatedQueryFlags},
 		{name: "preserves repeated filters across pages", run: testNewAppListAllPreservesRepeatedFilters},
 		{name: "power commands", run: testNewAppPowerCommands},
+		{name: "tray credential object flags", run: testNewAppTrayCredentialObjectFlags},
+		{name: "tray power credential data file", run: testNewAppTrayPowerCredentialDataFile},
 		{name: "firmware commands", run: testNewAppFirmwareCommands},
 		{
 			name: "array enum values in help",
