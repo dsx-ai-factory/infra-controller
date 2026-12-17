@@ -195,6 +195,7 @@ drivers! {
         LiteOnPowerShelfPower = "liteon-power-shelf-power" => power::liteon::power_shelf::LiteOnPowerShelfPower,
         NvidiaBlueFieldPower = "nvidia-bluefield-power" => power::nvidia::bluefield::BlueFieldPower,
         NvidiaBlueField4Power = "nvidia-bluefield4-power" => power::nvidia::bluefield4::BlueField4Power,
+        NvidiaGbx00Power = "nvidia-gbx00-power" => power::nvidia::openbmc::Gbx00Power,
         NvidiaGh200Power = "nvidia-gh200-power" => power::nvidia::openbmc::Gh200Power,
         NvidiaOpenBmcPower = "nvidia-openbmc-power" => power::nvidia::openbmc::OpenBmcPower,
         SupermicroSmcPower = "supermicro-smc-power" => power::supermicro::smc::SmcPower,
@@ -208,6 +209,7 @@ drivers! {
         SupermicroSmcBmcControl = "supermicro-smc-bmc-control" => bmc_control::supermicro::smc::SmcBmcControl,
     }
     Bios as bios, with_bios: Bios = bios::standard::StandardBios {
+        AmiIngrasysVeraRubinBios = "ami-ingrasys-vera-rubin-bios" => bios::ami::ingrasys_vera_rubin::IngrasysVeraRubinBios,
         AmiMegaRacBios = "ami-megarac-bios" => bios::ami::megarac::MegaRacBios,
         DellIdracBios = "dell-idrac-bios" => bios::dell::idrac::IdracBios,
         GigaComputingAmiBios = "giga-computing-ami-bios" => bios::giga_computing::ami::GigaComputingAmiBios,
@@ -227,6 +229,7 @@ drivers! {
         SupermicroSmcBios = "supermicro-smc-bios" => bios::supermicro::smc::SmcBios,
     }
     BootOrder as boot_order, with_boot_order: BootOrder = boot_order::standard::StandardBootOrder {
+        AmiIngrasysVeraRubinBootOrder = "ami-ingrasys-vera-rubin-boot-order" => boot_order::ami::ingrasys_vera_rubin::IngrasysVeraRubinBootOrder,
         AmiMegaRacBootOrder = "ami-megarac-boot-order" => boot_order::ami::megarac::MegaRacBootOrder,
         DellIdracBootOrder = "dell-idrac-boot-order" => boot_order::dell::idrac::IdracBootOrder,
         HpeIloBootOrder = "hpe-ilo-boot-order" => boot_order::hpe::ilo::IloBootOrder,

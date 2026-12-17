@@ -202,9 +202,7 @@ pub(super) async fn check_host_boot_config(
         RequiredBootInterface::Wait(outcome) => return Ok(outcome),
     };
 
-    if let BackendBmc::Libredfish(client) = bmc {
-        log_host_config(client.as_ref(), mh_snapshot).await;
-    }
+    log_host_config(ctx.services, bmc, mh_snapshot).await;
 
     let inspection =
         inspect_host_boot_config(ctx.services, bmc, mh_snapshot, &boot_interface).await?;

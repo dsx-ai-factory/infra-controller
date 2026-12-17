@@ -35,7 +35,11 @@ pub use bios::{Bios, BiosDiff, BiosSettings, BiosStatus};
 pub use bmc_control::{
     BmcControl, ManagerSettings, ManagerSettingsDiff, ManagerSettingsStatus, TimeStatus,
 };
-pub use boot_order::{BootInterfaceSelector, BootOrder, BootOrderStatus};
+pub use boot_order::{
+    BootInterfaceSelector, BootOrder, BootOrderEntry, BootOrderStatus, CurrentBootOrder,
+    HpeBootOrder, OemBootOrder, gbx00_http_boot_option_matches, gbx00_ordered_boot_options,
+    hpe_http_boot_option_matches, matches_http_ipv4_device_path,
+};
 pub use console::{
     Console, ConsoleFallback, ConsoleSpec, ConsoleSpecError, ConsoleState, ConsoleStatus,
     EscapeSeq, NonEmptyBytes, NonEmptyBytesError, SshShellSpec,

@@ -2031,6 +2031,7 @@ async fn live_mlx_hardware_dispatch_survives_a_lost_caller(pool: sqlx::PgPool) {
         machine_id: host_id,
         instance_id: carbide_uuid::instance::InstanceId::new(),
         bmc: current.status.bmc_info,
+        first_attempt_at: None,
         last_attempt_at: Some(chrono::Utc::now()),
         reconcile_after: Some(chrono::Utc::now() + chrono::Duration::minutes(9)),
     };

@@ -451,6 +451,7 @@ async fn admin_power_blocks_only_a_pending_instance_reboot_with_the_queue_disabl
         machine_id: *host.id,
         instance_id: carbide_uuid::instance::InstanceId::new(),
         bmc: host.db_machine(&env.pool).await.status.bmc_info,
+        first_attempt_at: None,
         last_attempt_at: None,
         reconcile_after: None,
     };

@@ -163,10 +163,17 @@ impl Fixture {
         self
     }
 
-    pub(crate) async fn build(self) -> FixtureBmc {
+    /// Expose the same documents over either in-process or real HTTP transport
+    /// so tests of reply decoding do not replace the production decoder.
+    pub(crate) fn into_router(self) -> (Router, PlatformIdentity) {
         let router = Router::new()
             .fallback(respond)
             .with_state(Arc::new(self.responses));
+        (router, self.identity)
+    }
+
+    pub(crate) async fn build(self) -> FixtureBmc {
+        let (router, identity) = self.into_router();
         let client = AxumRouterHttpClient::new(router);
         let bmc = Arc::new(HttpBmc::new(
             client.clone(),
@@ -181,7 +188,7 @@ impl Fixture {
             bmc,
             root,
             client,
-            identity: self.identity,
+            identity,
         }
     }
 }
@@ -210,6 +217,11 @@ impl FixtureBmc {
         OpCx::new(self.bmc.as_ref(), &self.root, &self.identity)
     }
 
+    /// Every request issued since the last call.
+    pub(crate) fn requests(&self) -> Vec<RecordedRequest> {
+        self.client.take_requests()
+    }
+
     /// Every request other than `GET` issued since the last call.
     pub(crate) fn writes(&self) -> Vec<RecordedRequest> {
         self.client
@@ -231,6 +243,14 @@ pub(crate) fn path(request: &RecordedRequest) -> &str {
         .uri
         .strip_prefix("https://bmc.test")
         .unwrap_or(&request.uri)
+}
+
+/// The value of query parameter `key` in the request URI.
+pub(crate) fn query(request: &RecordedRequest, key: &str) -> Option<String> {
+    Url::parse(&request.uri)
+        .ok()?
+        .query_pairs()
+        .find_map(|(name, value)| (name == key).then(|| value.into_owned()))
 }
 
 async fn respond(State(responses): State<Responses>, method: Method, uri: Uri) -> Response {

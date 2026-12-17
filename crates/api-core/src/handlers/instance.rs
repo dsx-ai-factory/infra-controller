@@ -1296,6 +1296,7 @@ pub(crate) async fn invoke_power(
                 machine_id,
                 instance_id,
                 bmc: bmc.clone(),
+                first_attempt_at: None,
                 last_attempt_at: None,
                 reconcile_after: None,
             },
