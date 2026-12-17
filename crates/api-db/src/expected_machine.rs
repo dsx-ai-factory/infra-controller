@@ -698,31 +698,33 @@ pub async fn find_mac_for_delete(
 
     lock_table_for_update(txn).await?;
 
-    let (mac, id) = match selector {
+    match selector {
         ExpectedMachineSelector::Id(id) => {
             let query = "SELECT bmc_mac_address FROM expected_machines WHERE id=$1 FOR UPDATE";
-            let mac = sqlx::query_scalar(query)
+            sqlx::query_scalar(query)
                 .bind(id)
-                .fetch_optional(&mut *txn)
+                .fetch_optional(txn)
                 .await
-                .map_err(|err| DatabaseError::query(query, err))?;
-            (mac, id.to_string())
+                .map_err(|err| DatabaseError::query(query, err))?
+                .ok_or_else(|| DatabaseError::NotFoundError {
+                    kind: "expected_machine",
+                    id: id.to_string(),
+                })
         }
         ExpectedMachineSelector::BmcMacAddress(mac) => {
             let query =
                 "SELECT bmc_mac_address FROM expected_machines WHERE bmc_mac_address=$1 FOR UPDATE";
-            let stored_mac = sqlx::query_scalar(query)
+            sqlx::query_scalar(query)
                 .bind(mac)
-                .fetch_optional(&mut *txn)
+                .fetch_optional(txn)
                 .await
-                .map_err(|err| DatabaseError::query(query, err))?;
-            (stored_mac, mac.to_string())
+                .map_err(|err| DatabaseError::query(query, err))?
+                .ok_or_else(|| DatabaseError::NotFoundError {
+                    kind: "expected_machine",
+                    id: mac.to_string(),
+                })
         }
-    };
-    mac.ok_or(DatabaseError::NotFoundError {
-        kind: "expected_machine",
-        id,
-    })
+    }
 }
 
 /// Lists distinct blocking BMC MACs in order so removal can report them consistently.
