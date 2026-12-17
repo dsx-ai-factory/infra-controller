@@ -22,7 +22,6 @@ use ::rpc::{Timestamp, forge as rpc};
 use carbide_firmware::FirmwareConfigSnapshot;
 use carbide_machine_controller::has_packaged_scout_script;
 use chrono::TimeZone;
-use itertools::Itertools;
 use model::firmware::{
     DesiredFirmwareVersions, FirmwareComponent, FirmwareComponentType, FirmwareEntry,
     FirmwareFileArtifact, HostFirmwareConfig, ScoutConfig,
@@ -143,26 +142,24 @@ pub(crate) async fn get_desired_firmware_versions(
 pub(super) async fn load_desired_firmware_version_entries(
     api: &Api,
 ) -> Result<Vec<rpc::DesiredFirmwareVersionEntry>, CarbideError> {
-    effective_host_firmware_snapshot(api)
-        .await?
+    let firmware = effective_host_firmware_snapshot(api).await?;
+    Ok(firmware
         .into_values()
         .map(|firmware| {
             let vendor = firmware.vendor;
             let model = firmware.model.clone();
             let component_versions = DesiredFirmwareVersions::from(firmware).versions;
 
-            Ok::<_, serde_json::Error>(rpc::DesiredFirmwareVersionEntry {
+            rpc::DesiredFirmwareVersionEntry {
                 vendor: vendor.to_string(),
                 model,
-                // Launder firmware.components through serde::value to convert FirmwareComponentType
-                // to String (serde is configured to lowercase it.)
-                component_versions: serde_json::from_value(serde_json::to_value(
-                    component_versions,
-                )?)?,
-            })
+                component_versions: component_versions
+                    .into_iter()
+                    .map(|(component, version)| (component.config_name().into_owned(), version))
+                    .collect(),
+            }
         })
-        .try_collect()
-        .map_err(CarbideError::from)
+        .collect())
 }
 
 pub(crate) async fn upsert_host_firmware_config(
