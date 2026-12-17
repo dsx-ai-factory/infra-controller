@@ -845,22 +845,27 @@ impl<ID: MachineIdSubtypeTrait> AssignIpsFrom<(&Machine<ID>, &NetworkPrefix)>
             })
             .collect::<Vec<_>>();
 
-        if host_interfaces_in_instance_segment.len() > 1 {
-            tracing::error!(
-                "Managed host has multiple interfaces in the desired network segment. Cannot know which to assign to the instance config."
-            );
-            return Err(DatabaseError::FindOneReturnedManyResultsError(
-                self.network_segment_id
-                    .map(uuid::Uuid::from)
-                    .unwrap_or_default(),
-            ));
-        }
-
-        let Some(inband_host_interface) = host_interfaces_in_instance_segment.into_iter().next()
-        else {
-            return Err(DatabaseError::InvalidConfiguration(
-                ConfigValidationError::NetworkSegmentUnavailableOnHost,
-            ));
+        // Several host NICs can share one segment. The host boots and installs through its
+        // primary NIC, so that is the one the instance uses.
+        let inband_host_interface = match host_interfaces_in_instance_segment.as_slice() {
+            [] => {
+                return Err(DatabaseError::InvalidConfiguration(
+                    ConfigValidationError::NetworkSegmentUnavailableOnHost,
+                ));
+            }
+            [interface] => *interface,
+            interfaces => interfaces
+                .iter()
+                .copied()
+                .find(|interface| interface.primary_interface)
+                .ok_or_else(|| {
+                    DatabaseError::InvalidConfiguration(ConfigValidationError::InvalidValue(
+                        format!(
+                            "machine {} has multiple host interfaces on network segment {} and none is primary; cannot choose a MAC/IP for the instance",
+                            machine.id, network_prefix.segment_id,
+                        ),
+                    ))
+                })?,
         };
 
         let matching_addresses = inband_host_interface

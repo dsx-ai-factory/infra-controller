@@ -868,8 +868,7 @@ async fn test_zero_dpu_instance_allocation_auto(
     let free_before = (prefix.free_ip_count, prefix.free_ip_count_v2);
     assert_eq!(free_before, (251, Some(251)));
 
-    let instance = crate::handlers::instance::allocate(
-        env.api.as_ref(),
+    let allocation_request = || {
         tonic::Request::new(forge::InstanceAllocationRequest {
             machine_id: Some(stable_host_id(&zero_dpu_host)),
             instance_type_id: None,
@@ -908,11 +907,77 @@ async fn test_zero_dpu_instance_allocation_auto(
             metadata: None,
             allow_unhealthy_machine: false,
             external_validation_request_id: None,
-        }),
+        })
+    };
+
+    // A second data NIC on the same segment must not become a second
+    // auto-configured interface or be misreported as an unknown segment.
+    sqlx::query(
+        "INSERT INTO machine_interfaces (
+            machine_id, segment_id, mac_address, primary_interface, hostname,
+            association_type, interface_type)
+         VALUES ($1, $2, '02:00:00:10:25:00', false, 'second-inband', 'Machine', 'Data')",
     )
-    .await
-    .expect("zero-DPU instance allocation with auto: true should succeed")
-    .into_inner();
+    .bind(zero_dpu_host.host_snapshot.id)
+    .bind(host_inband_segment.id)
+    .execute(&pool)
+    .await?;
+
+    let segments = db::instance_network_config::batch_get_inband_segments_by_machine_ids(
+        &pool,
+        &[zero_dpu_host.host_snapshot.id],
+    )
+    .await?;
+    assert_eq!(
+        segments[&zero_dpu_host.host_snapshot.id],
+        vec![host_inband_segment.id],
+    );
+
+    // Without a primary NIC there is no safe choice, so the allocation is refused.
+    let set_primary = "UPDATE machine_interfaces SET primary_interface = $2 WHERE id = $1";
+    sqlx::query(set_primary)
+        .bind(interfaces[0].id)
+        .bind(false)
+        .execute(&pool)
+        .await?;
+    let error = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect_err("two host NICs on one segment and no primary is ambiguous");
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    assert!(
+        error.message().contains("multiple host interfaces"),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&host_inband_segment.id.to_string()),
+        "{error}"
+    );
+    assert!(
+        error
+            .message()
+            .contains(&zero_dpu_host.host_snapshot.id.to_string()),
+        "{error}"
+    );
+    let instance_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM instances WHERE machine_id = $1")
+            .bind(zero_dpu_host.host_snapshot.id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(instance_count, 0, "failed allocation must roll back");
+
+    // With a primary NIC the instance uses it, even though both NICs stay linked.
+    sqlx::query(set_primary)
+        .bind(interfaces[0].id)
+        .bind(true)
+        .execute(&pool)
+        .await?;
+
+    let instance = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
+        .await
+        .expect("zero-DPU instance allocation with auto: true should succeed")
+        .into_inner();
     let instance_id = instance.id.expect("allocated instance should have an id");
 
     // Make sure getting the Machine over RPC has the correct instance network restrictions. While
@@ -977,6 +1042,11 @@ async fn test_zero_dpu_instance_allocation_auto(
         "status should reflect one resolved interface for the single HostInband segment"
     );
     assert_eq!(status_interfaces[0].vpc_id, Some(flat_vpc_id));
+    assert_eq!(
+        status_interfaces[0].mac_address.as_deref(),
+        Some(host_mac.to_string().as_str()),
+        "the instance must use the primary NIC"
+    );
 
     let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
         &env.pool,
