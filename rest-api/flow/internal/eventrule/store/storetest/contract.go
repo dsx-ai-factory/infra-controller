@@ -59,10 +59,11 @@ func testRuleLifecycle(t *testing.T, factory RuleBindingFactory) {
 	loaded, err := rules.GetByID(ctx, rule.ID)
 	require.NoError(t, err)
 	require.Equal(t, created, loaded)
+	originalName := rule.Name
 	loaded.Name = "caller mutation"
 	reloaded, err := rules.GetByID(ctx, rule.ID)
 	require.NoError(t, err)
-	assert.Equal(t, "test", reloaded.Name)
+	assert.Equal(t, originalName, reloaded.Name)
 
 	require.NoError(t, rules.UpdateMetadata(ctx, rule.ID, eventrule.RuleMetadata{
 		Name:        "updated",
@@ -275,7 +276,7 @@ func newRule(eventType eventrule.Type) *eventrule.Rule {
 	return &eventrule.Rule{
 		ID:        uuid.New(),
 		Origin:    eventrule.RuleOriginPersisted,
-		Name:      "test",
+		Name:      "test-" + uuid.NewString(),
 		EventType: eventType,
 		Policy: eventrule.Policy{
 			Actions: []eventrule.Action{
