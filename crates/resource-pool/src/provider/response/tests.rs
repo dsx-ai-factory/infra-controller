@@ -4,6 +4,7 @@
 use carbide_resource_pool_api::v1 as wire;
 use carbide_test_support::Outcome::{Fails, Yields};
 use carbide_test_support::scenarios;
+use prost::Message;
 use wire::operation_status::State;
 
 fn pool() -> wire::PoolBinding {
@@ -170,6 +171,81 @@ fn allocate_correlates_complete_operation_and_selection() {
             }) => Fails,
         }
     );
+}
+
+/// Both allocation replies fit on the wire. A new assignment whose recovery
+/// reply exceeds the limit by one byte must be rejected before attachment.
+/// Lookup can still inspect an existing assignment by its pool and handle.
+#[test]
+fn allocation_acceptance_requires_a_recoverable_response_size() {
+    let limit = super::MAX_MESSAGE_BYTES;
+    let request = wire::AllocateRequest {
+        operation: Some(operation()),
+        requested_value: None,
+    };
+    let exact_request = wire::AllocateExactRequest {
+        operation: Some(operation()),
+        value: Some(42_i64.into()),
+    };
+    let recovered = |allocation| wire::RecoverResponse {
+        operation_identity: Some(identity()),
+        operation_status: Some(status(State::Allocated(allocation))),
+    };
+    let mut sample = allocation();
+    sample.allocation_id = "h".repeat(limit);
+    let recovery_overhead = recovered(sample).encoded_len() - limit;
+
+    for (extra, expected_error) in [
+        (0, None),
+        (1, Some("allocation recovery response exceeds 4 MiB")),
+    ] {
+        let mut assignment = allocation();
+        assignment.allocation_id = "h".repeat(limit - recovery_overhead + extra);
+        assert_eq!(recovered(assignment.clone()).encoded_len(), limit + extra);
+        let reply = wire::AllocateResponse {
+            allocation: Some(assignment),
+        };
+        assert!(reply.encoded_len() <= limit);
+        for (method, result) in [
+            ("Allocate", super::allocate(&request, &reply)),
+            (
+                "AllocateExact",
+                super::allocate_exact(
+                    &exact_request,
+                    &wire::AllocateExactResponse {
+                        allocation: reply.allocation.clone(),
+                    },
+                ),
+            ),
+        ] {
+            let error = match result {
+                Ok(()) => None,
+                Err(super::InvalidResponse(reason)) => Some(reason),
+                Err(other) => panic!("unexpected error: {other}"),
+            };
+            assert_eq!(
+                error, expected_error,
+                "{method}: recovery size is limit + {extra}"
+            );
+        }
+
+        let lookup_request = wire::LookupRequest {
+            pool: Some(pool()),
+            allocation_id: reply
+                .allocation
+                .as_ref()
+                .expect("assignment")
+                .allocation_id
+                .clone(),
+        };
+        let lookup_reply = wire::LookupResponse {
+            allocation: reply.allocation,
+        };
+        assert!(lookup_request.encoded_len() <= limit);
+        assert!(lookup_reply.encoded_len() <= limit);
+        super::lookup(&lookup_request, &lookup_reply)
+            .expect("an existing assignment remains inspectable even when recovery cannot fit");
+    }
 }
 
 #[test]

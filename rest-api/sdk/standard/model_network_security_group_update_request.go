@@ -30,7 +30,7 @@ type NetworkSecurityGroupUpdateRequest struct {
 	StatefulEgress *bool `json:"statefulEgress,omitempty"`
 	// Update rules of the Network Security Group. The rules will be replaced with the rules sent in the request. Any rules not included in the request will be removed. To retain existing rules, fetch them first and include them.
 	Rules []NetworkSecurityGroupRule `json:"rules,omitempty"`
-	// User-defined key-value labels for the Network Security Group
+	// Omitting `labels` or sending `null` preserves existing labels. A supplied object replaces all existing labels; an empty object clears them.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -201,9 +201,9 @@ func (o *NetworkSecurityGroupUpdateRequest) SetRules(v []NetworkSecurityGroupRul
 	o.Rules = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *NetworkSecurityGroupUpdateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -255,7 +255,7 @@ func (o NetworkSecurityGroupUpdateRequest) ToMap() (map[string]interface{}, erro
 	if !IsNil(o.Rules) {
 		toSerialize["rules"] = o.Rules
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

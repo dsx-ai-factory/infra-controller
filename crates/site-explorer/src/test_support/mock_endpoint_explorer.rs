@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bmc_platform::{LockdownDesiredState, PowerState, ResetType};
+use bmc_platform::{IpAddressFamily, LockdownDesiredState, PowerState, ResetType};
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_secrets::credentials::Credentials;
 use futures_util::future::BoxFuture;
@@ -45,6 +45,8 @@ type BmcRootCredentialLoader = dyn Fn(MacAddress) -> BoxFuture<'static, Result<C
 pub struct EndpointExplorationCall {
     pub ip_address: IpAddr,
     pub boot_interface: Option<BootInterfaceTarget>,
+    /// HTTP boot family requested for the host, independent of the BMC address.
+    pub boot_address_family: IpAddressFamily,
     pub sitewide_bmc_password_version: Option<u32>,
     pub planned_root: Option<Result<(), EndpointExplorationError>>,
 }
@@ -243,6 +245,7 @@ impl EndpointExplorer for MockEndpointExplorer {
         _expected: Option<&ExpectedEntity>,
         _last_error: Option<&EndpointExplorationError>,
         boot_interface: Option<&BootInterfaceTarget>,
+        boot_address_family: IpAddressFamily,
         credentials: EndpointCredentials<'_>,
     ) -> Result<EndpointExplorationReport, EndpointExplorationError> {
         tracing::info!(%bmc_ip_address, "Endpoint is getting explored");
@@ -253,6 +256,7 @@ impl EndpointExplorer for MockEndpointExplorer {
             .push(EndpointExplorationCall {
                 ip_address: bmc_ip_address.ip(),
                 boot_interface: boot_interface.cloned(),
+                boot_address_family,
                 sitewide_bmc_password_version: sitewide_bmc_password
                     .ok()
                     .map(|password| password.version),

@@ -899,6 +899,7 @@ dependencies = [
  "arc-swap",
  "carbide-instrument",
  "carbide-ipmi",
+ "carbide-network",
  "carbide-redfish",
  "carbide-secrets",
  "carbide-site-explorer",
@@ -967,6 +968,7 @@ name = "bmc-platform"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "carbide-network",
  "carbide-test-support",
  "mac_address",
  "nv-redfish 0.25.0",

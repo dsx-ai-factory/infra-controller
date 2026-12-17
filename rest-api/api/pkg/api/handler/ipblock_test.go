@@ -3970,6 +3970,7 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 				want  map[string]string
 			}{
 				{"omitted labels preserve them", map[string]any{"name": "renamed"}, map[string]string{"owner": "team"}},
+				{"null labels preserve them", map[string]any{"name": "renamed-with-null-labels", "labels": nil}, map[string]string{"owner": "team"}},
 				{"supplied labels replace them", map[string]any{"labels": map[string]string{"env": "prod"}}, map[string]string{"env": "prod"}},
 				{"empty labels clear them", map[string]any{"labels": map[string]string{}}, map[string]string{}},
 			} {
@@ -3978,6 +3979,11 @@ func checkTenantIPBlockLifecycle(t *testing.T, method string) {
 				stored, err := cdbm.NewIPBlockDAO(f.session).GetByID(context.Background(), nil, uuid.MustParse(created.ID), nil)
 				require.NoError(t, err)
 				require.Equal(t, cdbm.Labels(step.want), stored.Labels, step.name)
+				if name, ok := step.patch["name"].(string); ok {
+					require.Equal(t, name, updated.Name, step.name)
+					require.Equal(t, name, stored.Name, step.name)
+					require.Equal(t, name, f.core.Metadata.GetName(), step.name)
+				}
 				require.Len(t, coreLabels(), len(step.want), step.name)
 				for key, value := range step.want {
 					require.Equal(t, value, coreLabels()[key], step.name)

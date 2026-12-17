@@ -1642,7 +1642,7 @@ func TestReplaceAllExpectedRacksHandler_Handle(t *testing.T) {
 	tests := []struct {
 		name             string
 		requestBody      model.APIReplaceAllExpectedRacksRequest
-		setupBefore      func()
+		setupBefore      func(t *testing.T)
 		setupContext     func(c echo.Context)
 		expectedStatus   int
 		expectedRackIDs  []string
@@ -1686,7 +1686,7 @@ func TestReplaceAllExpectedRacksHandler_Handle(t *testing.T) {
 			shouldCheckCount: true,
 		},
 		{
-			name: "successful replace from 3 to 2 entries (scoped to site)",
+			name: "replacement does not preserve old labels when labels is null",
 			requestBody: model.APIReplaceAllExpectedRacksRequest{
 				SiteID: site.ID.String(),
 				ExpectedRacks: []*model.APIExpectedRackCreateRequest{
@@ -1701,6 +1701,14 @@ func TestReplaceAllExpectedRacksHandler_Handle(t *testing.T) {
 						RackProfileID: "profile-replace-102",
 					},
 				},
+			},
+			setupBefore: func(t *testing.T) {
+				_, err := cdbm.NewExpectedRackDAO(dbSession).Create(ctx, nil, cdbm.ExpectedRackCreateInput{
+					ExpectedRackID: uuid.New(), SiteID: site.ID, RackID: "replace-rack-101",
+					RackProfileID: "legacy-profile", Labels: cdbm.Labels{"location.room": "old-room"},
+					CreatedBy: dbUser.ID,
+				})
+				require.NoError(t, err)
 			},
 			setupContext: func(c echo.Context) {
 				c.Set("user", createMockUser(org))
@@ -1824,7 +1832,7 @@ func TestReplaceAllExpectedRacksHandler_Handle(t *testing.T) {
 				}
 			}
 			if tt.setupBefore != nil {
-				tt.setupBefore()
+				tt.setupBefore(t)
 			}
 			var before []cdbm.ExpectedRack
 			if tt.expectedStatus == http.StatusBadGateway {

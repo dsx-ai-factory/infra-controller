@@ -19,7 +19,7 @@
 
 use std::time::{Duration, Instant};
 
-use bmc_platform::{Capability, ConsoleSpec, EvidenceProgress, PlatformError};
+use bmc_platform::{Capability, ConsoleSpec, EvidenceProgress, IpAddressFamily, PlatformError};
 
 use super::context::CheckCx;
 use super::errors::failed;
@@ -154,9 +154,10 @@ async fn bios_status(cx: &CheckCx<'_>) -> Checked {
     let status = cx
         .bmc()
         .bios()?
-        .status(
+        .status_for_family(
             &cx.inputs().bios_profile,
             cx.inputs().boot_interface().as_ref(),
+            IpAddressFamily::Ipv4,
         )
         .await?;
     Ok(difference_detail(status.differences.iter().map(|diff| {
@@ -174,7 +175,11 @@ async fn infinite_boot(cx: &CheckCx<'_>) -> Step {
 
 async fn boot_order_status(cx: &CheckCx<'_>) -> Step {
     let selector = cx.inputs().required_boot_interface()?;
-    let status = cx.bmc().boot_order()?.status(&selector).await?;
+    let status = cx
+        .bmc()
+        .boot_order()?
+        .status_for_family(&selector, IpAddressFamily::Ipv4)
+        .await?;
     Ok(boot_order_summary(status))
 }
 
