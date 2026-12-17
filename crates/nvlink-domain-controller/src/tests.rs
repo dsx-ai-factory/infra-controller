@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use carbide_uuid::nvlink::NvLinkDomainId;
 use db::TransactionVending as _;
 use db::nvlink_domain::{self, lifecycle};
 use model::controller_outcome::PersistentStateHandlerOutcome;
@@ -14,20 +15,50 @@ use model::nvlink_domain::{
 use state_controller::controller::StateController;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 use crate::{
     NvLinkDomainStateControllerIO, NvLinkDomainStateHandler, NvLinkDomainStateHandlerServices,
 };
 
+mod firmware;
+mod nmx;
+mod nvos;
 mod power_sequence;
+mod requests;
+
+/// Fetcher for tests whose rack profiles select no firmware object.
+#[derive(Debug)]
+pub(crate) struct NoFirmwareObject;
+
+#[async_trait::async_trait]
+impl carbide_rack_controller::firmware_object::FirmwareObjectFetcher for NoFirmwareObject {
+    async fn fetch(&self, url: &str, _timeout: std::time::Duration) -> Result<String, String> {
+        Err(format!("no firmware object is served at {url}"))
+    }
+}
+
+/// Services with no firmware source or backend configured.
+pub(crate) fn test_services(db_pool: sqlx::PgPool) -> NvLinkDomainStateHandlerServices {
+    NvLinkDomainStateHandlerServices {
+        db_pool,
+        rack_profiles: Default::default(),
+        firmware_object_fetcher: Arc::new(NoFirmwareObject),
+        credential_manager: Arc::new(
+            carbide_secrets::test_support::credentials::TestCredentialManager::default(),
+        ),
+        rack_firmware_update_manager: None,
+        nvos_update_manager: None,
+        component_manager: None,
+        switch_mtls_services: Vec::new(),
+    }
+}
 
 #[carbide_macros::sqlx_test]
 async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
     sqlx::query("INSERT INTO expected_rack_groups (rack_group_id, topology, racks) VALUES ('group', 'topology', '[{\"rack_id\":\"rack-a\",\"members\":[]}]')")
         .execute(&pool).await.unwrap();
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: "group".parse().unwrap(),
         name: Some("domain-a".into()),
         members: vec![NvLinkDomainMember {
@@ -39,13 +70,13 @@ async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
     let mut txn = pool.txn_begin().await.unwrap();
     lifecycle::create(&mut txn, &domain).await.unwrap();
     let legacy = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         members: vec![],
         ..domain.clone()
     };
     nvlink_domain::create(&mut txn, &legacy).await.unwrap();
     let empty = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         members: vec![],
         ..domain.clone()
     };
@@ -57,7 +88,7 @@ async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
 
     controller.run_single_iteration().await;
     controller.run_single_iteration().await;
-    let initial = lifecycle::find_snapshot(&pool, domain.id)
+    let initial = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
@@ -70,13 +101,13 @@ async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
         Some(PersistentStateHandlerOutcome::Wait { .. })
     ));
     assert!(
-        lifecycle::find_snapshot(&pool, legacy.id)
+        lifecycle::find_snapshot(&pool, &legacy.id)
             .await
             .unwrap()
             .is_none()
     );
 
-    let empty_snapshot = lifecycle::find_snapshot(&pool, empty.id)
+    let empty_snapshot = lifecycle::find_snapshot(&pool, &empty.id)
         .await
         .unwrap()
         .unwrap();
@@ -88,17 +119,17 @@ async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
         Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason == "waiting for declared domain members"));
 
     let mut txn = pool.txn_begin().await.unwrap();
-    nvlink_domain::delete(&mut txn, domain.id).await.unwrap();
+    nvlink_domain::delete(&mut txn, &domain.id).await.unwrap();
     txn.commit().await.unwrap();
     controller.run_single_iteration().await;
     assert!(
-        lifecycle::find_snapshot(&pool, domain.id)
+        lifecycle::find_snapshot(&pool, &domain.id)
             .await
             .unwrap()
             .is_none()
     );
     let replacement = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         ..domain
     };
     let mut txn = pool.txn_begin().await.unwrap();
@@ -111,6 +142,14 @@ async fn controller_releases_positions_during_discovery(pool: sqlx::PgPool) {
 async fn controller(
     pool: &sqlx::PgPool,
     tasks: &mut JoinSet<()>,
+) -> StateController<NvLinkDomainStateControllerIO> {
+    controller_with_services(pool, tasks, test_services(pool.clone())).await
+}
+
+pub(crate) async fn controller_with_services(
+    pool: &sqlx::PgPool,
+    tasks: &mut JoinSet<()>,
+    services: NvLinkDomainStateHandlerServices,
 ) -> StateController<NvLinkDomainStateControllerIO> {
     let lock_manager = db::work_lock_manager::start(
         tasks,
@@ -127,9 +166,7 @@ async fn controller(
             &carbide_instrument::Instrumentation::noop(),
         )
         .processor_id("domain-controller-test".to_string())
-        .services(Arc::new(NvLinkDomainStateHandlerServices {
-            db_pool: pool.clone(),
-        }))
+        .services(Arc::new(services))
         .state_handler(Arc::new(NvLinkDomainStateHandler))
         .build_for_manual_iterations(CancellationToken::new())
         .unwrap()
@@ -145,7 +182,7 @@ async fn discovery_domain(pool: &sqlx::PgPool) -> NvLinkDomain {
     .await
     .unwrap();
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: "group".parse().unwrap(),
         name: None,
         members: vec![
@@ -173,7 +210,7 @@ async fn discovery_resumes_and_gates_only_declared_members(pool: sqlx::PgPool) {
     let mut tasks = JoinSet::new();
     let mut controller = controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
-    let discovering = lifecycle::find_snapshot(&pool, domain.id)
+    let discovering = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
@@ -213,7 +250,7 @@ async fn discovery_resumes_and_gates_only_declared_members(pool: sqlx::PgPool) {
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.unwrap();
         controller.run_single_iteration().await;
-        let snapshot = lifecycle::find_snapshot(&pool, domain.id)
+        let snapshot = lifecycle::find_snapshot(&pool, &domain.id)
             .await
             .unwrap()
             .unwrap();
@@ -237,7 +274,7 @@ async fn discovery_resumes_and_gates_only_declared_members(pool: sqlx::PgPool) {
         UPDATE switches SET controller_state='{"state":"ready"}' WHERE slot_number=2;"#)
         .execute(&pool).await.unwrap();
     controller.run_single_iteration().await;
-    let configured = lifecycle::find_snapshot(&pool, domain.id)
+    let configured = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
@@ -256,43 +293,39 @@ async fn discovery_resumes_and_gates_only_declared_members(pool: sqlx::PgPool) {
     assert_eq!(configured.domain.members, domain.members);
     assert_eq!(configured.config.value, discovering.config.value);
     assert_eq!(configured.config.version, discovering.config.version);
+    // The member rack has no profile, so it has no firmware source to apply.
     controller.run_single_iteration().await;
-    let repeated = lifecycle::find_snapshot(&pool, domain.id)
+    let skipped = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(
-        repeated.controller_state.value,
-        configured.controller_state.value
+        skipped.controller_state.value,
+        NvLinkDomainState::Maintenance {
+            maintenance_state: model::rack::RackMaintenanceState::NVOSUpdate {
+                nvos_update: model::rack::NvosUpdateState::Start,
+            },
+        }
     );
-    assert_eq!(
-        repeated.controller_state.version,
-        configured.controller_state.version
-    );
-    assert!(matches!(repeated.controller_state_outcome,
-        Some(PersistentStateHandlerOutcome::Wait { reason, .. }) if reason == "waiting for domain maintenance"));
+    assert!(skipped.firmware_upgrade_jobs.is_empty());
 
     let mut txn = pool.txn_begin().await.unwrap();
-    nvlink_domain::delete(&mut txn, domain.id).await.unwrap();
+    nvlink_domain::delete(&mut txn, &domain.id).await.unwrap();
     txn.commit().await.unwrap();
     controller.run_single_iteration().await;
-    let deleted = lifecycle::find_snapshot(&pool, domain.id)
+    let deleted = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(deleted.controller_state.value, NvLinkDomainState::Deleting);
     assert_eq!(deleted.domain.members, domain.members);
     controller.run_single_iteration().await;
-    let retained = lifecycle::find_snapshot(&pool, domain.id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(retained.controller_state.value, NvLinkDomainState::Deleting);
-    assert_eq!(
-        retained.controller_state.version,
-        deleted.controller_state.version
+    assert!(
+        lifecycle::find_snapshot(&pool, &domain.id)
+            .await
+            .unwrap()
+            .is_none()
     );
-    assert_eq!(retained.domain.members, domain.members);
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
 }
@@ -303,17 +336,17 @@ async fn discovery_records_resolution_errors_and_retries_after_repair(pool: sqlx
     let mut tasks = JoinSet::new();
     let mut controller = controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
-    let discovering = lifecycle::find_snapshot(&pool, domain.id)
+    let discovering = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
     sqlx::query("UPDATE nvlink_domain_members SET rack_index=99 WHERE domain_id=$1")
-        .bind(domain.id)
+        .bind(domain.id.clone())
         .execute(&pool)
         .await
         .unwrap();
     controller.run_single_iteration().await;
-    let failed = lifecycle::find_snapshot(&pool, domain.id)
+    let failed = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
@@ -328,12 +361,12 @@ async fn discovery_records_resolution_errors_and_retries_after_repair(pool: sqlx
     assert!(matches!(failed.controller_state_outcome,
         Some(PersistentStateHandlerOutcome::Error { err, .. }) if err.contains("rack index 99 is outside rack group")));
     sqlx::query("UPDATE nvlink_domain_members SET rack_index=0 WHERE domain_id=$1")
-        .bind(domain.id)
+        .bind(domain.id.clone())
         .execute(&pool)
         .await
         .unwrap();
     controller.run_single_iteration().await;
-    let repaired = lifecycle::find_snapshot(&pool, domain.id)
+    let repaired = lifecycle::find_snapshot(&pool, &domain.id)
         .await
         .unwrap()
         .unwrap();
@@ -363,7 +396,7 @@ async fn managed_domain_retries_all_positions_after_conflict(pool: sqlx::PgPool)
         component_type: NvLinkDomainMemberType::Switch,
     };
     let other = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(uuid::Uuid::new_v4().to_string()),
         rack_group_id: group_id.clone(),
         name: None,
         members: vec![switch.clone()],
@@ -372,23 +405,23 @@ async fn managed_domain_retries_all_positions_after_conflict(pool: sqlx::PgPool)
     lifecycle::create_default_if_missing(&mut txn, &group_id)
         .await
         .unwrap();
-    let id = lifecycle::find_ids(txn.as_pgconn()).await.unwrap()[0];
+    let id = lifecycle::find_ids(txn.as_pgconn()).await.unwrap()[0].clone();
     nvlink_domain::create(&mut txn, &other).await.unwrap();
     txn.commit().await.unwrap();
     let mut tasks = JoinSet::new();
     let mut controller = controller(&pool, &mut tasks).await;
     controller.run_single_iteration().await;
-    let blocked = lifecycle::find_snapshot(&pool, id).await.unwrap().unwrap();
+    let blocked = lifecycle::find_snapshot(&pool, &id).await.unwrap().unwrap();
     assert_eq!(blocked.controller_state.value, NvLinkDomainState::Created);
     assert!(blocked.domain.members.is_empty());
     assert!(
         matches!(blocked.controller_state_outcome, Some(PersistentStateHandlerOutcome::Error { err, .. }) if err.contains("rack 1 Switch slot 3"))
     );
     let mut txn = pool.txn_begin().await.unwrap();
-    nvlink_domain::delete(&mut txn, other.id).await.unwrap();
+    nvlink_domain::delete(&mut txn, &other.id).await.unwrap();
     txn.commit().await.unwrap();
     controller.run_single_iteration().await;
-    let initialized = lifecycle::find_snapshot(&pool, id).await.unwrap().unwrap();
+    let initialized = lifecycle::find_snapshot(&pool, &id).await.unwrap().unwrap();
     assert_eq!(
         initialized.controller_state.value,
         NvLinkDomainState::Discovering
