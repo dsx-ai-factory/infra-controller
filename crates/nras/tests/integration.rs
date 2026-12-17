@@ -184,6 +184,59 @@ async fn keystore_parsing_error_returns_jwk_err() {
 
 // --> parser <--
 #[test]
+fn parser_rejects_invalid_signatures_and_expired_tokens() {
+    let tamper_signature = |token: &str| {
+        let start = token.rfind('.').expect("JWT signature separator") + 1;
+        let mut bytes = token.as_bytes().to_vec();
+        bytes[start] = if bytes[start] == b'A' { b'B' } else { b'A' };
+        String::from_utf8(bytes).expect("JWT remains ASCII")
+    };
+    let invalid_overall = tamper_signature(GOOD_JWT);
+    let invalid_device = tamper_signature(GOOD_DEVICES_JWT);
+    let keystore = mks::MockKeyStore::new_with_key(JWK_X, JWK_Y);
+
+    for (name, overall, device, validate_expiry, expected) in [
+        (
+            "overall signature",
+            invalid_overall.as_str(),
+            GOOD_DEVICES_JWT,
+            false,
+            "InvalidSignature",
+        ),
+        (
+            "device signature",
+            GOOD_JWT,
+            invalid_device.as_str(),
+            false,
+            "InvalidSignature",
+        ),
+        (
+            "expired signed token",
+            GOOD_JWT,
+            GOOD_DEVICES_JWT,
+            nras::Config::default().validate_jwt_expiry,
+            "ExpiredSignature",
+        ),
+    ] {
+        let config = nras::Config {
+            validate_jwt_expiry: validate_expiry,
+            ..Default::default()
+        };
+        let outcome = nras::RawAttestationOutcome {
+            overall_outcome: ("JWT".to_string(), overall.to_string()),
+            devices_outcome: stdcol::HashMap::from([("GPU-0".to_string(), device.to_string())]),
+        };
+        let error = nras::Parser::new_with_config(&config)
+            .parse_attestation_outcome(&outcome, &keystore)
+            .expect_err(name);
+        assert!(
+            matches!(&error, NrasError::Jwt(message) if message.ends_with(expected)),
+            "{name}: expected {expected}, got {error:?}"
+        );
+    }
+}
+
+#[test]
 fn parser_malformed_jwt_returns_jwt_error() {
     // set up
     let mock_keystore = mks::MockKeyStore::new_with_key(JWK_X, JWK_Y);
@@ -350,4 +403,47 @@ async fn happy_path_one_gpu_returns_processed_attestation_outcome() {
 
     // verify
     assert!(parsed_outcome.attestation_passed);
+}
+
+/// Removing `x5c` forces both signed fixture tokens to use the JWK coordinates.
+/// Their historical expiry is ignored; signature verification still runs.
+#[tokio::test]
+async fn coordinate_only_jwks_verifies_signed_attestation() {
+    let mut server = mockito::Server::new_async().await;
+    let mut jwks: serde_json::Value = serde_json::from_str(GOOD_JWKS_RESPONSE).unwrap();
+    jwks["keys"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("x5c")
+        .expect("fixture includes a certificate chain");
+    let response = server
+        .mock("GET", "/keystore")
+        .with_status(200)
+        .with_header("content-type", "application/json")
+        .with_body(jwks.to_string())
+        .create_async()
+        .await;
+    let config = nras::Config {
+        nras_jwks_url: format!("{}/keystore", server.url()),
+        validate_jwt_expiry: false,
+        ..Default::default()
+    };
+    let keystore = nras::NrasKeyStore::new_with_config(&config)
+        .await
+        .expect("load coordinate-only key");
+    let raw_outcome = nras::RawAttestationOutcome {
+        overall_outcome: ("JWT".to_string(), GOOD_JWT.to_string()),
+        devices_outcome: stdcol::HashMap::from([(
+            "GPU-0".to_string(),
+            GOOD_DEVICES_JWT.to_string(),
+        )]),
+    };
+
+    let parsed = nras::Parser::new_with_config(&config)
+        .parse_attestation_outcome(&raw_outcome, &keystore)
+        .expect("verify ES384 signatures from JWK coordinates");
+
+    assert!(parsed.attestation_passed);
+    assert_eq!(parsed.devices["GPU-0"]["ueid"], "0x1234567890ABCDEF");
+    response.assert_async().await;
 }
