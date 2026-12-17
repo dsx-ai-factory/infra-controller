@@ -220,8 +220,10 @@ command's own arguments (without `-W`), so OpenSSH decides the user and the host
 they cannot be told, which includes a command written with shell syntax (a variable, quotes, a
 substitution, a glob, `~`) that a shell would read differently. A `ProxyCommand` that is a proxy
 program known to ask no password of its own (`tsh`, `nc`, `ncat`, `netcat`, `socat`, `corkscrew`,
-`connect`) is passed; any other program, and any wrapper such as `env ssh` or `sudo ssh`, is
-refused, since it may run `ssh` itself. Two
+`connect`) is passed, unless it is told to start a program: a `socat` address of type `EXEC`,
+`SYSTEM` or `SHELL`, or an `ncat`, `nc` or `netcat` option `-e`, `-c`, `--exec`, `--sh-exec` or
+`--lua-exec`. Such a command, any other program, and any wrapper such as `env ssh` or `sudo ssh`,
+is refused, since it may run `ssh` itself. Two
 hosts whose names make the same `NICO_PRE_SSH_PASSWORD_` variable do not share its password: the
 first gets it, and the second is told and asked.
 
