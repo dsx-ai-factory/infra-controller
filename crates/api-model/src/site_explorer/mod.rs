@@ -1748,6 +1748,8 @@ pub enum EndpointExplorationError {
         details: String,
         response_body: Option<String>,
         response_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        firmware_inventory_only: bool,
     },
 
     /// Missing DPU BIOS attributes; retained for reading stored exploration errors.
@@ -1810,6 +1812,9 @@ impl EndpointExplorationError {
                 firmware_inventory_only: true,
                 ..
             } | EndpointExplorationError::RedfishError {
+                firmware_inventory_only: true,
+                ..
+            } | EndpointExplorationError::VikingFWInventoryForbiddenError {
                 firmware_inventory_only: true,
                 ..
             }
@@ -4462,6 +4467,7 @@ mod tests {
                         details: "forbidden".to_string(),
                         response_body: None,
                         response_code: Some(403),
+                        firmware_inventory_only: false,
                     },
                     expect: expected_error_behavior(
                         ErrorCode::nico(SiteExplorer, 131),
@@ -4711,6 +4717,7 @@ mod tests {
             details: "HTTP 403 at /redfish/v1/UpdateService/FirmwareInventory".to_string(),
             response_body: None,
             response_code: Some(403),
+            firmware_inventory_only: false,
         };
 
         let serialized = serde_json::to_value(&error).expect("error serializes");

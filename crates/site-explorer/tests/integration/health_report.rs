@@ -516,6 +516,12 @@ async fn test_site_explorer_firmware_inventory_failure_keeps_host_allocatable(
         response_code: None,
         firmware_inventory_only,
     };
+    let forbidden_inventory = EndpointExplorationError::VikingFWInventoryForbiddenError {
+        details: "HTTP 403".to_string(),
+        response_body: None,
+        response_code: Some(403),
+        firmware_inventory_only: true,
+    };
     let without_firmware = |error| {
         Ok(EndpointExplorationReport {
             service: vec![],
@@ -549,6 +555,11 @@ async fn test_site_explorer_firmware_inventory_failure_keeps_host_allocatable(
         (
             "broken inventory entry",
             without_firmware(redfish_error(true)),
+            vec![],
+        ),
+        (
+            "refused inventory",
+            without_firmware(forbidden_inventory),
             vec![],
         ),
         (

@@ -1212,6 +1212,7 @@ pub(crate) fn map_redfish_error(error: RedfishError) -> EndpointExplorationError
                 ),
                 response_body: Some(response_body.clone()),
                 response_code: Some(status_code.as_u16()),
+                firmware_inventory_only: false,
             }
         }
         RedfishError::HTTPErrorCode {
@@ -1340,6 +1341,7 @@ fn map_nv_redfish_explore_error(
                                 ),
                                 response_body: Some(text),
                                 response_code: Some(status.as_u16()),
+                                firmware_inventory_only,
                             }
                         }
                         http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
@@ -1499,11 +1501,19 @@ mod tests {
                 status: http::StatusCode::SERVICE_UNAVAILABLE,
                 text: String::new(),
             };
+            let forbidden = BmcError::InvalidResponse {
+                url: format!("{url}/redfish/v1/UpdateService/FirmwareInventory")
+                    .parse()
+                    .unwrap(),
+                status: http::StatusCode::FORBIDDEN,
+                text: String::new(),
+            };
             let broken_entry = serde_json::from_str::<Value>("{").unwrap_err();
 
             for err in [
                 Error::Bmc(timeout),
                 Error::Bmc(unavailable),
+                Error::Bmc(forbidden),
                 Error::Json(broken_entry),
             ] {
                 let err = Box::new(err);
@@ -1529,6 +1539,18 @@ mod tests {
                 }
             }
         }
+
+        let unauthorized = bmc_explorer::Error::FirmwareInventory {
+            context: "firmware inventories",
+            err: Box::new(Error::Bmc(BmcError::InvalidResponse {
+                url: url.parse().unwrap(),
+                status: http::StatusCode::UNAUTHORIZED,
+                text: String::new(),
+            })),
+            report: Box::default(),
+        };
+        let error = report_without_firmware_inventory(unauthorized).unwrap_err();
+        assert!(error.is_unauthorized(), "{error:?}");
     }
 
     /// Both mappers keep a 403 for an unlicensed request as a Redfish error
