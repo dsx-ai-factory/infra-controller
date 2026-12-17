@@ -1426,7 +1426,6 @@ mod index_template_tests {
         );
 
         let index = Index {
-            version: "test-version",
             config,
             missing_default_credentials: Vec::new(),
         };
@@ -1443,5 +1442,10 @@ mod index_template_tests {
         // Catalog rendering is present.
         assert!(html.contains("attestation_enabled"));
         assert!(html.contains("site_explorer"));
+        // The sidebar footer shows the build version.
+        assert!(html.contains(&format!(
+            r#"<code id="nico-version" title="{0}">{0}</code>"#,
+            Index::nico_version()
+        )));
     }
 }
