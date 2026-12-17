@@ -177,7 +177,9 @@ pub struct IbFabricDefinition {
     pub remote_pool: Option<String>,
     /// Limit for each connect, read, and write of a request to this fabric's
     /// UFM, such as `"30s"`. Omission uses 10 seconds. Raise it for a UFM that
-    /// answers slowly, for example during its periodic fabric analysis.
+    /// answers slowly, for example during its periodic fabric analysis. Zero
+    /// is rejected at startup. Core reads this value only at startup, so a
+    /// change takes effect after Core restarts.
     #[serde(
         default = "IbFabricDefinition::default_request_timeout",
         deserialize_with = "IbFabricDefinition::deserialize_request_timeout",
