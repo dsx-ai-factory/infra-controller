@@ -3302,13 +3302,19 @@ fn need_host_fw_upgrade(
     endpoint: &ExploredEndpoint,
     fw_info: &Firmware,
     firmware_type: FirmwareComponentType,
+    upgrading: bool,
 ) -> Option<FirmwareEntry> {
     // Determining if we've disabled upgrades for this host is determined in machine_update_manager, not here; if it was disabled, nothing kicks it out of Ready.
 
     // First, find all current versions for this component. Some component types,
     // such as CX7, have several firmware inventory entries.
     let current_versions = endpoint.find_all_versions(fw_info, firmware_type);
-    if current_versions.is_empty() {
+    // A blank version is unknown, not wrong. But on the component this
+    // reprovision is upgrading it means the new firmware was never confirmed,
+    // so it still needs the upgrade.
+    let unconfirmed =
+        upgrading && endpoint.matching_inventories_without_version(fw_info, firmware_type) > 0;
+    if current_versions.is_empty() && !unconfirmed {
         // Not listed, so we couldn't do an upgrade
         return None;
     }
@@ -3321,9 +3327,10 @@ fn need_host_fw_upgrade(
         .iter()
         .find(|firmware| {
             firmware.default
-                && current_versions
-                    .iter()
-                    .any(|v| v.as_str() != firmware.version)
+                && (unconfirmed
+                    || current_versions
+                        .iter()
+                        .any(|v| v.as_str() != firmware.version))
         })
         .cloned()
 }
@@ -12507,6 +12514,12 @@ impl HostUpgradeState {
             return Self::relock_and_complete(state, ctx, machine_id, scenario).await;
         };
 
+        // Only the repeat check comes after an upgrade of `current_firmware_type`.
+        let upgraded_type = match details {
+            HostReprovisionState::CheckingFirmwareRepeatV2 { .. } => current_firmware_type,
+            _ => None,
+        };
+
         for firmware_type in fw_info.ordering() {
             // ordering() will give a list of firmware types in the order they should be installed.
             // So, `firmware_type` may not be equal to `current_firmware_type` inside this loop.
@@ -12520,9 +12533,12 @@ impl HostUpgradeState {
                 0
             };
 
-            if let Some(to_install) =
-                need_host_fw_upgrade(&explored_endpoint, &fw_info, firmware_type)
-            {
+            if let Some(to_install) = need_host_fw_upgrade(
+                &explored_endpoint,
+                &fw_info,
+                firmware_type,
+                upgraded_type == Some(firmware_type),
+            ) {
                 let scout_script = crate::scout_firmware_scripts::find_scout_script(
                     &ctx.services.site_config.pxe_public_base_url,
                     fw_info.vendor,
@@ -13807,7 +13823,12 @@ impl HostUpgradeState {
         };
 
         let current_versions = endpoint.find_all_versions(&fw_info, *firmware_type);
-        if current_versions.is_empty() {
+        // Entries the BMC lists without a version have not reported the new
+        // firmware yet (some BMCs blank them for a while after an upgrade), so
+        // they keep the host waiting like a version that does not match.
+        let unreported_versions =
+            endpoint.matching_inventories_without_version(&fw_info, *firmware_type);
+        if current_versions.is_empty() && unreported_versions == 0 {
             tracing::error!(%machine_id, "Could no longer find current versions");
             return Ok(StateHandlerOutcome::transition(scenario.actual_new_state(
                 HostReprovisionState::CheckingFirmwareRepeatV2 {
@@ -13818,13 +13839,15 @@ impl HostUpgradeState {
             )));
         };
 
-        let versions_match_final_version = current_versions.iter().all(|v| *v == final_version);
+        let versions_match_final_version =
+            unreported_versions == 0 && current_versions.iter().all(|v| *v == final_version);
         if !versions_match_final_version {
             tracing::warn!(
                 %machine_id,
                 bmc_ip_address = %endpoint.address,
                 %final_version,
                 current_versions = ?current_versions,
+                unreported_versions,
                 "Not all firmware versions match"
             );
         }
@@ -13846,7 +13869,12 @@ impl HostUpgradeState {
             {
                 if *reset_retry_count >= MAX_NEW_FIRMWARE_REPORTED_RESET_RETRIES {
                     let reason = format!(
-                        "firmware version did not converge after completed update for {firmware_type}: expected {final_version}, found {current_versions:?} after {reset_retry_count} reset retries"
+                        "firmware version did not converge after completed update for {firmware_type}: expected {final_version}, found {current_versions:?}{} after {reset_retry_count} reset retries",
+                        if unreported_versions > 0 {
+                            format!(" and {unreported_versions} without a version")
+                        } else {
+                            String::new()
+                        }
                     );
                     tracing::warn!(
                         %machine_id,
@@ -17203,7 +17231,7 @@ mod tests {
             boot_interface_id: None,
         };
 
-        let to_install = need_host_fw_upgrade(&endpoint, &fw_info, firmware_type)
+        let to_install = need_host_fw_upgrade(&endpoint, &fw_info, firmware_type, false)
             .expect("stale CX7 inventory should require upgrade");
 
         assert_eq!(to_install.version, target_version);
