@@ -15,21 +15,13 @@
  * limitations under the License.
  */
 
-use std::fs;
-use std::fs::File;
-use std::io::Write;
-use std::process::Command;
-
-use byteorder::{BigEndian, ByteOrder};
 use carbide_machine_controller::{MeasuringOutcome, handle_measuring_state};
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::MeasurementReportId;
 use chrono::Utc;
 use db::db_read::AsDbReader;
 use model::machine::MeasuringState;
-use rsa::pkcs1::{EncodeRsaPublicKey, LineEnding};
 use sqlx::PgConnection;
-use temp_dir::TempDir;
 
 use crate::attestation::get_ek_cert_by_machine_id;
 use crate::{CarbideError, CarbideResult};
@@ -139,92 +131,6 @@ pub(crate) fn verify_quote_state(
     }
 }
 
-pub(crate) fn cli_make_cred(
-    pub_key: rsa::PublicKey,
-    ak_name_serialized: &Vec<u8>,
-    session_key: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), CarbideError> {
-    // now construct the temp directory
-    let tmp_dir = TempDir::with_prefix("make_cred")
-        .map_err(|e| CarbideError::AttestBindKeyError(format!("could not create TempDir: {e}")))?;
-    let tmp_dir_path = tmp_dir.path();
-
-    // create a file to write the EK key to
-    let ek_file_path = tmp_dir_path.join("ek.dat");
-    let mut ek_file = File::create(&ek_file_path)
-        .map_err(|e| CarbideError::AttestBindKeyError(format!("could not create EK file: {e}")))?;
-
-    // serialize the public key to a PEM format and write it to the file
-    let pem_pub_key = pub_key.to_pkcs1_pem(LineEnding::default()).map_err(|e| {
-        CarbideError::AttestBindKeyError(format!(
-            "could not convert EK RsaPublicKey to PEM format: {e}"
-        ))
-    })?;
-
-    ek_file.write_all(pem_pub_key.as_bytes()).map_err(|e| {
-        CarbideError::AttestBindKeyError(format!("could not write EK pub to PEM file: {e}"))
-    })?;
-
-    // now write AK name to the file in hexadecimal format
-    let ak_name_hex = hex::encode(ak_name_serialized);
-
-    let session_key_path = tmp_dir_path.join("session_key.dat");
-    let session_key_path_str = session_key_path.to_str().ok_or_else(|| {
-        CarbideError::AttestBindKeyError("could not join seession_key_path".to_string())
-    })?;
-
-    let mut session_key_file = File::create(&session_key_path).map_err(|e| {
-        CarbideError::AttestBindKeyError(format!("could not create file for session key: {e}"))
-    })?;
-    session_key_file.write_all(session_key).map_err(|e| {
-        CarbideError::AttestBindKeyError(format!("could not write session key to file: {e}"))
-    })?;
-
-    // construct the command to execute make_credential
-    let ek_file_path_str = ek_file_path.to_str().ok_or_else(|| {
-        CarbideError::AttestBindKeyError("could not convert ek_file_path to str".to_string())
-    })?;
-
-    let cred_out_path = tmp_dir_path.join("mkcred.out");
-    let cred_out_path_str = cred_out_path.to_str().ok_or_else(|| {
-        CarbideError::AttestBindKeyError("could not join cred_out_path".to_string())
-    })?;
-
-    let cmd_str = format!(
-        "tpm2 makecredential -u {ek_file_path_str} -s {session_key_path_str} -n {ak_name_hex} -o {cred_out_path_str} -G rsa -V --tcti=none"
-    );
-
-    tracing::debug!(
-        command = %cmd_str,
-        "make credential command",
-    );
-    // execute the makecredential command
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg(cmd_str)
-        .output()
-        .map_err(|e| {
-            CarbideError::AttestBindKeyError(format!(
-                "could not execute makecredential command: {e}"
-            ))
-        })?;
-
-    if !output.stderr.is_empty() {
-        tracing::error!(
-            error = %String::from_utf8_lossy(output.stderr.as_slice()),
-            "tpm2 makecredential returned error",
-        );
-    }
-
-    let creds = fs::read(cred_out_path).map_err(|e| {
-        CarbideError::AttestBindKeyError(format!("could not create creds file: {e}"))
-    })?;
-
-    let (cred_blob, encr_secret) = extract_cred_secret(&creds)?;
-
-    Ok((cred_blob, encr_secret))
-}
-
 #[cfg_attr(not(feature = "linux-build"), allow(unused_variables))]
 pub(crate) fn verify_signature(
     ak_pub: &[u8],
@@ -267,42 +173,6 @@ pub(crate) fn verify_pcr_hash(attestation: &[u8], pcr_values: &[Vec<u8>]) -> Car
     {
         Err(attestation_unsupported_error())
     }
-}
-
-fn extract_cred_secret(creds: &[u8]) -> CarbideResult<(Vec<u8>, Vec<u8>)> {
-    let magic_header_offset: usize = 8; // 4 bytes for magic number and 4 bytes for version
-
-    // get length for cred blob
-    // read cred blob
-    let cred_blob_offset: usize = 2;
-    let secret_offset: usize = 2;
-
-    if creds.len() < magic_header_offset + cred_blob_offset {
-        return Err(CarbideError::AttestBindKeyError(format!(
-            "creds file is too short: {0} bytes",
-            creds.len()
-        )));
-    }
-
-    let cred_blob_size_bytes =
-        &creds[magic_header_offset..(magic_header_offset + cred_blob_offset)];
-    let cred_blob_size = BigEndian::read_u16(cred_blob_size_bytes);
-
-    let cred_blob_end_idx: usize =
-        magic_header_offset + cred_blob_offset + usize::from(cred_blob_size);
-
-    if creds.len() < cred_blob_end_idx + secret_offset - 1 {
-        return Err(CarbideError::AttestBindKeyError(format!(
-            "creds file is too short: {0} bytes",
-            creds.len()
-        )));
-    }
-    let cred_blob = Vec::from(&creds[magic_header_offset + cred_blob_offset..cred_blob_end_idx]);
-
-    // read secret
-    let secret = Vec::from(&creds[cred_blob_end_idx + secret_offset..]);
-
-    Ok((cred_blob, secret))
 }
 
 /// event_log_to_string converts the input event log (which
@@ -526,20 +396,6 @@ mod tests {
     use carbide_instrument::testing::{MetricsCapture, capture_logs};
 
     use super::*;
-
-    #[test]
-    fn test_extract_cred_secret_buffer_too_short_panics() {
-        let creds = [12, 13, 15];
-        let res = extract_cred_secret(&creds);
-
-        match res {
-            Ok(..) => panic!("Failed: Should have received an error"),
-            Err(e) => assert_eq!(
-                e.to_string(),
-                "attest bind key error: creds file is too short: 3 bytes"
-            ),
-        }
-    }
 
     /// Every failing verification writes one WARN line (the event log as a
     /// field) AND moves the failure counter under its cause label; a passing

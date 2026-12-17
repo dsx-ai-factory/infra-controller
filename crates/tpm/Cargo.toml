@@ -18,7 +18,7 @@
 [package]
 name = "tpm"
 version = "0.1.0"
-description = "RSA-2048/SHA-256 TPM 2.0 wire encodings and credential activation"
+description = "TPM 2.0 measured boot wire encodings and RSA credential protection"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -26,12 +26,17 @@ repository.workspace = true
 
 [dependencies]
 aws-lc-rs = { workspace = true }
+rustls-pki-types = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 hex = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+base64 = { workspace = true }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true

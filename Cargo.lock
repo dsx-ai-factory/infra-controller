@@ -1298,7 +1298,6 @@ dependencies = [
  "bmc-platform",
  "bmc-runtime",
  "bmc-vendor",
- "byteorder",
  "carbide-api-db",
  "carbide-api-model",
  "carbide-authn",
@@ -12490,8 +12489,11 @@ name = "tpm"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
+ "base64 0.22.1",
  "hex",
+ "rustls-pki-types",
  "sha2 0.11.0",
+ "tempfile",
  "thiserror 2.0.18",
  "zeroize",
 ]
