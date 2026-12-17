@@ -16,8 +16,201 @@
  */
 
 //! `nico-pre-stage`: the staging host can run setup.sh and reach every site controller and BMC.
+//!
+//! The checks here run from the host `nico-pre` runs on, usually the staging host. Those that
+//! need a later stage of the bring-up are in a scope: a run without it defers them.
 
-use crate::harness::Check;
+mod api;
+mod dhcp_relay_path;
+mod mh_oob_gateways;
+
+use std::sync::OnceLock;
+
+use crate::check::{Row, Status};
+use crate::harness::{self, Check, Ctx};
+
+/// The OOB gateway check: reachable before Core, and part of the post-Core run as well.
+const MH_OOB_GATEWAYS: &str = "stage.reach.mh-oob-gateways";
+
+/// Which checks can run at a stage of the bring-up, as `--scope` selects them. The others are
+/// reported as deferred, naming the scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Scope {
+    /// What needs Core deployed (`setup.sh` phase 6): the NICo API answers on its VIP, and a DHCP
+    /// request sent to the gateway of a managed-host segment is forwarded to the NICo DHCP server.
+    /// Before Core nothing holds the VIP and there is no DHCP server to answer; a run without
+    /// this scope defers the checks. The OOB gateway check needs no Core and runs without a scope
+    /// too, and a run of this scope includes it, so the post-Core run covers all three.
+    CoreInstalled,
+    /// Every check of the table, the staged ones included, whatever the stage of the bring-up.
+    All,
+}
+
+impl Scope {
+    fn name(self) -> &'static str {
+        match self {
+            Scope::CoreInstalled => "core-installed",
+            Scope::All => "all",
+        }
+    }
+
+    /// Where in the bring-up the checks of a staged scope become possible, for the text that
+    /// defers them.
+    fn stage(self) -> &'static str {
+        match self {
+            Scope::CoreInstalled => "after setup.sh phase 6, with Core deployed",
+            Scope::All => "",
+        }
+    }
+
+    /// The checks of the scope. `All` names none here: it takes every check, see [`Scope::includes`].
+    fn checks(self) -> &'static [&'static str] {
+        match self {
+            Scope::CoreInstalled => &["stage.dhcp.relay-path", "stage.reach.api"],
+            Scope::All => &[],
+        }
+    }
+
+    /// Whether a run with this scope runs the check `id`. The OOB gateway check is admitted here
+    /// and not listed in [`Scope::checks`]: it needs no Core, so a run without a scope must not
+    /// defer it, which listing it as a check of the staged scope would do.
+    fn includes(self, id: &str) -> bool {
+        self == Scope::All
+            || (self == Scope::CoreInstalled && id == MH_OOB_GATEWAYS)
+            || self.checks().contains(&id)
+    }
+
+    /// The staged scope that holds the check `id`, if any.
+    fn staged_for(id: &str) -> Option<Scope> {
+        [Scope::CoreInstalled]
+            .into_iter()
+            .find(|s| s.checks().contains(&id))
+    }
+}
+
+static SCOPE: OnceLock<Option<Scope>> = OnceLock::new();
+
+/// Sets the scope of this run, from the command line. Set once, before the checklist runs.
+pub(crate) fn configure_scope(scope: Option<Scope>) {
+    SCOPE.set(scope).ok();
+}
+
+fn scope() -> Option<Scope> {
+    #[cfg(test)]
+    if let Some(scope) = TEST_SCOPE.with(|slot| slot.get()) {
+        return scope;
+    }
+    SCOPE.get().copied().flatten()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SCOPE: std::cell::Cell<Option<Option<Scope>>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with `scope` as this run's scope on this thread.
+#[cfg(test)]
+fn with_test_scope<T>(scope: Option<Scope>, f: impl FnOnce() -> T) -> T {
+    /// Clears the override when `f` returns or panics, so a failed test leaves nothing behind.
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SCOPE.with(|slot| slot.set(None));
+        }
+    }
+    TEST_SCOPE.with(|slot| slot.set(Some(scope)));
+    let _reset = Reset;
+    f()
+}
+
+/// Whether a run with `scope` leaves the check `id` out: with a scope, a check it does not
+/// include; without one, a check of a staged scope.
+fn is_outside(scope: Option<Scope>, id: &str) -> bool {
+    match scope {
+        Some(scope) => !scope.includes(id),
+        None => Scope::staged_for(id).is_some(),
+    }
+}
+
+/// Why the check `id` is not run.
+fn deferral(scope: Option<Scope>, id: &str) -> String {
+    match (scope, Scope::staged_for(id)) {
+        (Some(scope), _) => format!("outside --scope {}", scope.name()),
+        (None, Some(staged)) => format!("needs --scope {} ({})", staged.name(), staged.stage()),
+        (None, None) => String::new(),
+    }
+}
+
+/// Runs the stage table. Without a scope the checks of no scope run and each staged check is
+/// reported as deferred; with a scope only its checks run and the rest are deferred; `all` runs
+/// the table. A check named in `--only` that the run leaves out is an error that says so.
+pub(super) fn run(ctx: &Ctx, only: &[String], skip: &[String]) -> Vec<Row> {
+    let scope = scope();
+    let outside = |id: &str| is_outside(scope, id);
+    let known = |id: &str| CHECKS.iter().any(|c| c.id == id);
+    let mut rows: Vec<Row> = only
+        .iter()
+        .filter(|id| known(id) && outside(id))
+        .map(|id| {
+            let (expected, fix) = match (scope, Scope::staged_for(id)) {
+                (Some(_), _) => (
+                    "a check inside the --scope of this run",
+                    "run it without --scope, or name a check of the scope (`nico-pre checks` lists the ids)".to_string(),
+                ),
+                (None, staged) => (
+                    "a check of a run without --scope",
+                    staged.map_or(String::new(), |s| {
+                        format!("run it with `--scope {}` {}", s.name(), s.stage())
+                    }),
+                ),
+            };
+            Row::error(id.clone(), expected, deferral(scope, id)).with_fix(fix)
+        })
+        .collect();
+    let inside: Vec<Check> = CHECKS
+        .iter()
+        .filter(|c| !outside(c.id))
+        .map(|c| Check {
+            id: c.id,
+            expected: c.expected,
+            detail: c.detail,
+            run: c.run,
+        })
+        .collect();
+    // Argument errors (an unknown id, an id in both lists) are found against the whole table, so
+    // they are said whatever the scope leaves out; the lists the harness gets hold only ids it
+    // runs, so none is said twice.
+    rows.extend(harness::argument_rows(CHECKS, only, skip));
+    let only_inside: Vec<String> = only
+        .iter()
+        .filter(|id| known(id) && !outside(id) && !skip.contains(id))
+        .cloned()
+        .collect();
+    let skip_inside: Vec<String> = skip
+        .iter()
+        .filter(|id| known(id) && !outside(id) && !only.contains(id))
+        .cloned()
+        .collect();
+    if only.is_empty() || !only_inside.is_empty() {
+        rows.extend(harness::run(&inside, ctx, &only_inside, &skip_inside));
+    }
+    if only.is_empty() {
+        rows.extend(
+            CHECKS
+                .iter()
+                .filter(|c| outside(c.id) && !skip.iter().any(|s| s == c.id))
+                .map(|c| {
+                    Row::new(
+                        c.id,
+                        Status::Skip,
+                        c.expected,
+                        format!("deferred: {}", deferral(scope, c.id)),
+                    )
+                }),
+        );
+    }
+    rows
+}
 
 pub(crate) const CHECKS: &[Check] = &[
     Check {
@@ -141,4 +334,265 @@ pub(crate) const CHECKS: &[Check] = &[
                  naming every host.",
         run: None,
     },
+    Check {
+        id: "stage.reach.mh-oob-gateways",
+        expected: "this host reaches the gateway of every managed-host OOB segment",
+        detail: "Reads: each `network.segments.managedHostBmc` gateway (the BMC and the DPU OOB \
+                 port of every managed host are served through it); `ping -c 3 -W 2` on the host \
+                 `nico-pre` runs on, usually the staging host. One reply is enough.\n\
+                 Pass: every gateway answers; observed `this host reaches the gateway of every \
+                 managed-host OOB segment (2 gateways)`.\n\
+                 Warn: a gateway that does not answer and says nothing (ICMP may be filtered \
+                 there); fix: allow echo from this host, or check the path another way.\n\
+                 Fail: no route, or a router on the way answers \"unreachable\"; observed names \
+                 the gateway, its segment and ping's words; fix: this host's route toward the \
+                 segment, or the ToR's advertisement of its prefix.\n\
+                 Skip: no `managedHostBmc` segment is stated. No `ping` on this host is an \
+                 error, not a pass.\n\
+                 It needs no Core, so a run without a scope runs it, and `--scope core-installed` \
+                 includes it with the two checks that do need Core.\n\
+                 It shows what this host can reach, not what a host inside the segment can; the \
+                 site controllers' view of the same gateways is `fabric.bmc-segments.gateway`.\n\
+                 Test: the verdict over each way a gateway can answer (answers, silent, \
+                 unreachable, no `ping`, no segment), over a stand-in `ssh` that is this host.",
+        run: Some(mh_oob_gateways::run),
+    },
+    Check {
+        id: "stage.reach.api",
+        expected: "this host reaches the API VIP and the service there accepts a TLS handshake",
+        detail: "Reads: `network.serviceVips.api`; the external gRPC port of the `nico-api` \
+                 Service (443, or `nico-api.externalService.port` in the Core values); one \
+                 `python3` program on the host `nico-pre` runs on connects to it and completes a \
+                 TLS handshake offering `h2`, without verifying the certificate.\n\
+                 Pass: the connection and the handshake succeed; observed `this host connects to \
+                 10.10.126.208:443, where the API VIP is, and the service accepts a TLS handshake \
+                 (negotiated protocol h2, certificate not verified)`. A TLS service, not \
+                 proof that it is the NICo API: the protocol it selects is the only hint.\n\
+                 Fail: no connection (refused, no route, timed out), or a connection with no TLS \
+                 handshake (another service holds the address, or the port is not the external \
+                 gRPC port); observed names the address, the port and the reason; fix: this \
+                 host's route to the VIP, a firewall, MetalLB holding the VIP, that `nico-api` is \
+                 deployed.\n\
+                 Skip: never. No `python3` on this host is an error, not a pass. Run without \
+                 `--scope core-installed` it is deferred (before `setup.sh` phase 6 nothing holds \
+                 the VIP).\n\
+                 It shows what this host sees, not what a DPU sees: that is \
+                 `ingest.mh-dpu-oob.api` (planned for v2.7).\n\
+                 Test: the program's output read in each case (handshake, refused, handshake \
+                 refused, no `python3`, unreadable); the script carries the address and the port; \
+                 the whole check over a stand-in `ssh` that is this host.",
+        run: Some(api::run),
+    },
+    Check {
+        id: "stage.dhcp.relay-path",
+        expected: "a DHCP request that reaches the gateway of a managed-host segment as a routed packet is forwarded to the NICo DHCP server",
+        detail: "Reads: each `network.segments.managedHostBmc` gateway; `serviceVips.dhcp`. From \
+                 this host, with `python3` (standard library only; it uses source port 68 when it \
+                 may and any port when not), one client-style DHCPDISCOVER goes to each gateway on \
+                 UDP 67 (hops 0, no relay address, no Option 82), from its own locally \
+                 administered MAC and with a vendor class (option 60) that is not valid UTF-8, \
+                 turning bad at an index of its own for each gateway. A \
+                 gateway that forwards it as a relay sends it on to the DHCP server, whose hook \
+                 rejects it before it calls the API and logs \"Invalid UTF-8 byte string for \
+                 vendor_class\" with that index; nothing is allocated and no interface is \
+                 created. A line with the packet's index in the `nico-dhcp` pod's log in \
+                 `nico-system` (read with `kubectl` on the first site controller that can list \
+                 the pods, counted before each packet and after it, both from one instant: a \
+                 minute before the first read, by the controller's clock) shows that this packet \
+                 arrived.\n\
+                 Pass: every gateway's packet left its line; observed `2 gateways forwarded a \
+                 routed DHCP request to a NICo DHCP pod (managedHostBmc[dc1-m01-ipmitor-01] \
+                 10.10.250.1, managedHostBmc[dc1-m02-ipmitor-01] 10.10.250.129); the address a \
+                 gateway relays to is not seen, the configured one is 10.10.126.194; logs read \
+                 from sc1`. The line shows that a `nico-dhcp` pod received the packet, not which \
+                 address the gateway sent it to: a gateway still relaying to an old address that \
+                 reaches the same pods passes.\n\
+                 Warn: a gateway's packet left no line; observed names the gateways and says \
+                 the path is not validated, since a gateway that does not forward routed \
+                 requests and a broken path from it to the DHCP server look the same here; fix: \
+                 make the gateway of each managed-host segment forward a DHCP request that \
+                 arrives as a routed packet to the DHCP server, with its own address as the relay \
+                 address, or check the path from a host in the segment.\n\
+                 Fail: no `nico-dhcp` pod exists.\n\
+                 Skip: `serviceVips.dhcp` is an IPv6 address; no site controller stated; no \
+                 `managedHostBmc` segment with an IPv4 gateway. Run without `--scope \
+                 core-installed` it is deferred (before `setup.sh` phase 6 there is no DHCP \
+                 server). No controller that can run `kubectl`, or a host without `python3` or \
+                 that cannot send the packet, is an error, not a pass.\n\
+                 The contract it tests: the gateway of each managed-host segment is reachable \
+                 from the host the tool runs on and forwards a DHCP request that arrives as a \
+                 routed packet to the DHCP server. Nothing is sent back to the sender, so it says \
+                 nothing about the path from the DHCP server back to the gateway, and the relay \
+                 address and Option 82 the gateway adds are not seen. The packet's own index ties \
+                 the line to it, so other DHCP traffic does not count for a gateway; a pod restart \
+                 or a log rotation between the send and the read can still hide the line. The marker \
+                 is not unique to a run: two runs against the same DHCP server at the same moment \
+                 that picked the same marker (one in 200) could count each other's line, so run \
+                 one at a time.\n\
+                 Test: the sender run here against a local socket (relay and client addresses \
+                 zero, hops 0, the MAC, the vendor class, no Option 82); the whole check over a \
+                 stand-in `ssh` with each outcome (all forwarded, none, one of two, no DHCP pod, \
+                 no `python3`) and the order of the sends.",
+        run: Some(dhcp_relay_path::run),
+    },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::Example;
+    use crate::probe::{self, Runner};
+
+    fn ids(rows: &[Row]) -> Vec<&str> {
+        rows.iter().map(|r| r.id.as_str()).collect()
+    }
+
+    const STAGED: &str = "stage.dhcp.relay-path";
+
+    /// Without a scope the checks that need Core are one deferred result each, naming the scope
+    /// and the stage; the others run as before (here not written yet, or skipped by name when
+    /// they would run a process on this host).
+    #[test]
+    fn a_run_without_a_scope_defers_the_staged_checks() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let skip = vec!["stage.reach.mh-oob-gateways".to_string()];
+            let rows = with_test_scope(None, || run(ctx, &[], &skip));
+            assert_eq!(rows.len(), CHECKS.len() - 1);
+            for r in &rows {
+                if Scope::staged_for(&r.id).is_some() {
+                    assert_eq!(r.status, Status::Skip, "{}", r.id);
+                    assert_eq!(
+                        r.observed,
+                        "deferred: needs --scope core-installed (after setup.sh phase 6, with Core deployed)"
+                    );
+                } else {
+                    assert_eq!(
+                        (r.status, r.observed.as_str()),
+                        (Status::Warn, "not implemented yet"),
+                        "{}",
+                        r.id
+                    );
+                }
+            }
+            assert_eq!(
+                Scope::CoreInstalled.checks(),
+                ["stage.dhcp.relay-path", "stage.reach.api"]
+            );
+        });
+    }
+
+    /// With `core-installed` only its checks run (`stage.dhcp.relay-path` over an `ssh` that
+    /// always fails, so it answers with an error and no packet leaves this host; the other is
+    /// skipped by name); the rest are deferred, naming the scope. `--only` naming a check the run
+    /// leaves out is an error that says so.
+    #[test]
+    fn the_core_scope_runs_its_checks_only() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let failing = Runner::default().with_ssh_program("false");
+            // The API check and the OOB gateway check (which pings from this host) are skipped by
+            // name so no process leaves it.
+            let skip = vec!["stage.reach.api".to_string(), MH_OOB_GATEWAYS.to_string()];
+            let rows = probe::with_test_runner(failing.clone(), || {
+                with_test_scope(Some(Scope::CoreInstalled), || run(ctx, &[], &skip))
+            });
+            assert_eq!(rows.len(), CHECKS.len() - 2);
+            for r in &rows {
+                if r.id == STAGED {
+                    assert_eq!(r.status, Status::Error, "{r:?}");
+                } else {
+                    assert_eq!(r.status, Status::Skip, "{}", r.id);
+                    assert_eq!(r.observed, "deferred: outside --scope core-installed");
+                }
+            }
+
+            let only = vec![STAGED.to_string()];
+            let rows = with_test_scope(None, || run(ctx, &only, &[]));
+            assert_eq!(ids(&rows), [STAGED]);
+            assert_eq!(rows[0].status, Status::Error);
+            assert!(
+                rows[0]
+                    .fix
+                    .as_deref()
+                    .is_some_and(|f| f.contains("--scope core-installed")),
+                "{rows:?}"
+            );
+
+            let other = vec!["stage.reach.ssh".to_string()];
+            let rows = with_test_scope(Some(Scope::CoreInstalled), || run(ctx, &other, &[]));
+            assert_eq!(rows[0].status, Status::Error);
+            assert_eq!(rows[0].observed, "outside --scope core-installed");
+
+            // `all` leaves nothing out: the staged check runs.
+            let rows = probe::with_test_runner(failing, || {
+                with_test_scope(Some(Scope::All), || run(ctx, &only, &[]))
+            });
+            assert_eq!(ids(&rows), [STAGED]);
+            assert_eq!(rows[0].status, Status::Error);
+            assert!(!rows[0].observed.contains("--scope"), "{rows:?}");
+        });
+    }
+
+    /// An unknown `--skip` id, and an id named in both `--only` and `--skip`, are reported even
+    /// when `--only` names a check the scope leaves out.
+    #[test]
+    fn argument_errors_are_found_whatever_the_scope_leaves_out() {
+        let example = Example::new();
+        example.with_ctx(|ctx| {
+            let only = vec![STAGED.to_string()];
+            let skip = vec!["stage.typo".to_string()];
+            let rows = with_test_scope(None, || run(ctx, &only, &skip));
+            let observed: Vec<(&str, &str)> = rows
+                .iter()
+                .map(|r| (r.id.as_str(), r.observed.as_str()))
+                .collect();
+            assert!(
+                observed.contains(&("stage.typo", "unknown check id")),
+                "{observed:?}"
+            );
+            // The out-of-scope id is answered once, as before.
+            assert_eq!(
+                rows.iter().filter(|r| r.id == STAGED).count(),
+                1,
+                "{rows:?}"
+            );
+
+            let both = vec![STAGED.to_string()];
+            let rows = with_test_scope(None, || run(ctx, &both, &both));
+            assert!(
+                rows.iter()
+                    .any(|r| r.id == STAGED && r.observed == "named in both --only and --skip"),
+                "{rows:?}"
+            );
+        });
+    }
+
+    /// The OOB gateway check needs no Core: a run without a scope does not defer it, and the
+    /// post-Core run includes it with the two staged checks, three in all.
+    #[test]
+    fn the_oob_gateway_check_runs_without_a_scope_and_in_the_core_scope() {
+        assert_eq!(Scope::staged_for(MH_OOB_GATEWAYS), None);
+        assert!(!is_outside(None, MH_OOB_GATEWAYS));
+        assert!(Scope::CoreInstalled.includes(MH_OOB_GATEWAYS));
+        assert!(!is_outside(Some(Scope::CoreInstalled), MH_OOB_GATEWAYS));
+        let in_scope: Vec<&str> = CHECKS
+            .iter()
+            .map(|c| c.id)
+            .filter(|id| Scope::CoreInstalled.includes(id))
+            .collect();
+        assert_eq!(
+            in_scope,
+            [
+                "stage.reach.mh-oob-gateways",
+                "stage.reach.api",
+                "stage.dhcp.relay-path"
+            ]
+            .iter()
+            .copied()
+            .filter(|id| in_scope.contains(id))
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(in_scope.len(), 3, "{in_scope:?}");
+    }
+}
