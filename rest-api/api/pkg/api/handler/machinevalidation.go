@@ -171,8 +171,7 @@ func (handler CreateMachineValidationTestHandler) Handle(c echo.Context) error {
 
 	// get newly created test
 	createdTest, err := getMachineValidationTest(ctx, c, logger, temporalClient, createProtoResponse.GetTestId(), createProtoResponse.GetVersion())
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to synchronously execute Temporal workflow to get MachineValidationTest")
+	if createdTest == nil {
 		return err
 	}
 
@@ -328,8 +327,7 @@ func (handler UpdateMachineValidationTestHandler) Handle(c echo.Context) error {
 
 	// get updated test
 	updatedTest, err := getMachineValidationTest(ctx, c, logger, temporalClient, updateProtoResponse.GetTestId(), updateProtoResponse.GetVersion())
-	if err != nil {
-		logger.Error().Err(err).Msg("failed to synchronously execute Temporal workflow to get MachineValidationTest")
+	if updatedTest == nil {
 		return err
 	}
 

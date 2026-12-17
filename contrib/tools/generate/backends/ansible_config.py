@@ -313,6 +313,10 @@ SKIP_PATHS = {
     '/v2/org/{org}/nico/machine/instance-type/stats/summary',
     '/v2/org/{org}/nico/machine/instance-type/stats',
     '/v2/org/{org}/nico/tenant/instance-type/stats',
+    # Machine validation tests: the org-scoped collection has no list GET, which the
+    # generated modules call first
+    '/v2/org/{org}/nico/machine-validation/test',
+    '/v2/org/{org}/nico/machine-validation/test/{testId}/version/{version}',
     # Rack action sub-paths (generated explicitly via ACTION_MODULES)
     '/v2/org/{org}/nico/rack/validation',
     '/v2/org/{org}/nico/rack/{id}/validation',

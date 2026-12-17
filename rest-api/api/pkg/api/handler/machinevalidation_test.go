@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -135,6 +136,17 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 
 	scpClientWithTimeout.Mock.On("TerminateWorkflow", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 
+	scpClientWithFailedRead := &tmocks.Client{}
+
+	failedReadWorkflowRun := &tmocks.WorkflowRun{}
+	failedReadWorkflowRun.On("GetID").Return(getWorkflowID)
+	failedReadWorkflowRun.Mock.On("Get", mock.Anything, mock.Anything).Return(errors.New("site unavailable"))
+
+	scpClientWithFailedRead.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"AddMachineValidationTest", mock.Anything).Return(createWorkflowRun, nil)
+	scpClientWithFailedRead.Mock.On("ExecuteWorkflow", mock.Anything, mock.AnythingOfType("internal.StartWorkflowOptions"),
+		"GetMachineValidationTests", mock.Anything).Return(failedReadWorkflowRun, nil)
+
 	tests := []struct {
 		name           string
 		reqOrgName     string
@@ -221,6 +233,19 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			scpClient:      scpClientWithTimeout,
 		},
 		{
+			name:       "error when the created test cannot be read back",
+			reqOrgName: ipOrg1,
+			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
+				Name:    testName,
+				Command: testCommand,
+				Args:    testArgs,
+			},
+			user:           pvu,
+			expectedErr:    true,
+			expectedStatus: http.StatusInternalServerError,
+			scpClient:      scpClientWithFailedRead,
+		},
+		{
 			name:       "no error",
 			reqOrgName: ipOrg1,
 			reqBodyModel: &model.APIMachineValidationTestCreateRequest{
@@ -294,6 +319,7 @@ func TestCreateMachineValidationTestHandler(t *testing.T) {
 			assert.Nil(t, err)
 			assert.Equal(t, tc.expectedErr, rec.Code != http.StatusCreated)
 			assert.Equal(t, tc.expectedStatus, rec.Code)
+			assert.True(t, json.Valid(rec.Body.Bytes()), "got %s", rec.Body.String())
 			if !tc.expectedErr {
 				apiResponse := &model.APIMachineValidationTest{}
 				err := json.Unmarshal(rec.Body.Bytes(), apiResponse)

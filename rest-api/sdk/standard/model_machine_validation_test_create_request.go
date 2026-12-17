@@ -22,7 +22,7 @@ import (
 // checks if the MachineValidationTestCreateRequest type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &MachineValidationTestCreateRequest{}
 
-// MachineValidationTestCreateRequest Request to register a Machine validation test. With `plugin`, `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs` and `isEnabled` must be omitted. Without `plugin`, `command` and `args` are required.
+// MachineValidationTestCreateRequest Request to register a Machine validation plugin. Include `plugin` and omit `command`, `args`, `containerImgName`, `isExecuteInHost`, `containerArgs`, and `isEnabled`.
 type MachineValidationTestCreateRequest struct {
 	// ID of the Site that runs the validation test.
 	SiteId string `json:"siteId"`
@@ -48,7 +48,7 @@ type MachineValidationTestCreateRequest struct {
 	ExternalConfigFile NullableString `json:"externalConfigFile,omitempty"`
 	// Precondition checked before the test runs.
 	PreCondition NullableString `json:"preCondition,omitempty"`
-	// Test timeout in seconds. Defaults to 7200. With `plugin`, it must be between 1 and 86400.
+	// Test timeout in seconds. For plugins, specify a value from 1 to 86400. Defaults to 7200.
 	Timeout NullableInt64 `json:"timeout,omitempty"`
 	// File that receives additional standard output from the test.
 	ExtraOutputFile NullableString `json:"extraOutputFile,omitempty"`

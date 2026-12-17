@@ -178,6 +178,28 @@ func (a *MachineAPIService) ApproveMachineValidationTestFullHostExecute(r ApiApp
 			}
 			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
 			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
@@ -213,9 +235,29 @@ func (r ApiCreateMachineValidationTestRequest) Execute() (*MachineValidationTest
 /*
 CreateMachineValidationTest Create a Machine validation test
 
-Register a Machine validation test on the Site named by `siteId` and return the created revision.
+Register a Machine validation plugin on the Site named by `siteId` and return the created revision.
 
-A request with `plugin` registers the next revision of the plugin test with that name. A plugin revision starts unverified and disabled: verify it, approve full host access when `plugin.hostAccessFull` is true, then enable it. Without `plugin`, `command` and `args` are required, and the Site can reject the request when it accepts only plugin tests.
+Registering a plugin with an existing plugin test name creates its next revision. Each new revision starts unverified and disabled. If the revision requests full host access, approve that access first. Qualify the revision with an on-demand run that specifies `allowedTests` and `runUnverifiedTests`. Confirm that the run selected the intended revision and inspect the result before marking it verified and enabling it. Refer to [Approve access, qualify, verify, and enable](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md#4-qualify-verify-approve-and-enable).
+
+With `nicocli`, put the request body in a file and run `nicocli machine validation test create --data-file ./validation-plugin.json`:
+
+```json
+
+	{
+	  "siteId": "60189e9c-7d12-438c-b9ca-6998d9c364b1",
+	  "name": "basic-machine-validation",
+	  "contexts": ["OnDemand"],
+	  "plugin": {
+	    "image": "nvcr.io/nvidia/machine-validation-basic-plugin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+	    "entrypoint": ["/nico-machine-validation-default-plugin"],
+	    "privileged": true,
+	    "hostAccessFull": true
+	  }
+	}
+
+```
+
+Replace the Site ID, the registry path and the digest with your own.
 
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -3597,7 +3639,7 @@ type ApiGetMachineValidationTestRequest struct {
 	version    string
 }
 
-// ID of the Site
+// ID of the Site. In &#x60;nicocli&#x60;, supply &#x60;--site-id&#x60;.
 func (r ApiGetMachineValidationTestRequest) SiteId(siteId string) ApiGetMachineValidationTestRequest {
 	r.siteId = &siteId
 	return r
@@ -4964,7 +5006,7 @@ UpdateMachineValidationTest Update a Machine validation test revision
 
 Update a Machine validation test revision and return it.
 
-A request that sets `isEnabled` and no other field enables or disables the revision. To enable a plugin revision, it must be verified, and a revision whose `plugin.hostAccessFull` is true must also have full host approval. Enabling a plugin revision disables every other enabled revision of the same test.
+Send `siteId` and `isEnabled` to enable or disable the revision. Create a new revision to change the plugin or its settings. Before enabling a plugin revision, mark it verified and, if it requests full host access, approve that access. Enabling a plugin revision disables every other enabled revision of the same test.
 
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -5095,6 +5137,28 @@ func (a *MachineAPIService) UpdateMachineValidationTestExecute(r ApiUpdateMachin
 			}
 			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
 			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
 		}
 		return localVarReturnValue, localVarHTTPResponse, newErr
 	}
@@ -5132,7 +5196,7 @@ func (r ApiVerifyMachineValidationTestRequest) Execute() (*MachineValidationTest
 /*
 VerifyMachineValidationTest Verify a Machine validation test revision
 
-Mark a Machine validation test revision as verified and return the updated revision.
+Mark a Machine validation test revision as verified and return the updated revision. This records your assessment and doesn't run the plugin, so qualify the revision with an on-demand run first.
 
 Org must have an Infrastructure Provider entity that owns the Site. User must have authorization role with `PROVIDER_ADMIN` suffix.
 
@@ -5255,6 +5319,28 @@ func (a *MachineAPIService) VerifyMachineValidationTestExecute(r ApiVerifyMachin
 			return localVarReturnValue, localVarHTTPResponse, newErr
 		}
 		if localVarHTTPResponse.StatusCode == 500 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 503 {
+			var v NICoAPIError
+			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
+			if err != nil {
+				newErr.error = err.Error()
+				return localVarReturnValue, localVarHTTPResponse, newErr
+			}
+			newErr.error = formatErrorMessage(localVarHTTPResponse.Status, &v)
+			newErr.model = v
+			return localVarReturnValue, localVarHTTPResponse, newErr
+		}
+		if localVarHTTPResponse.StatusCode == 504 {
 			var v NICoAPIError
 			err = a.client.decode(&v, localVarBody, localVarHTTPResponse.Header.Get("Content-Type"))
 			if err != nil {

@@ -22,7 +22,7 @@ import (
 // checks if the MachineValidationPlugin type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &MachineValidationPlugin{}
 
-// MachineValidationPlugin Container plugin that runs a Machine validation test revision
+// MachineValidationPlugin Container plugin that runs a Machine validation test revision using the [standard plugin contract](https://github.com/dsx-ai-factory/infra-controller/blob/main/docs/provisioning/machine-validation.md).
 type MachineValidationPlugin struct {
 	// Container image reference with an explicit registry hostname and a `@sha256:` digest. Site policy must approve the registry.
 	Image string `json:"image"`
