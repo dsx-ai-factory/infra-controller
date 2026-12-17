@@ -961,16 +961,15 @@ async fn test_zero_dpu_instance_allocation_auto(
 
     // A second data NIC on the same segment must not become a second
     // auto-configured interface or be misreported as an unknown segment.
-    let duplicate_interface_id: uuid::Uuid = sqlx::query_scalar(
+    sqlx::query(
         "INSERT INTO machine_interfaces (
             machine_id, segment_id, mac_address, primary_interface, hostname,
             association_type, interface_type)
-         VALUES ($1, $2, '02:00:00:10:25:00', false, 'duplicate-inband', 'Machine', 'Data')
-         RETURNING id",
+         VALUES ($1, $2, '02:00:00:10:25:00', false, 'second-inband', 'Machine', 'Data')",
     )
     .bind(zero_dpu_host.host_snapshot.id)
     .bind(host_inband_segment.id)
-    .fetch_one(&pool)
+    .execute(&pool)
     .await?;
 
     let segments = db::instance_network_config::batch_get_inband_segments_by_machine_ids(
@@ -983,9 +982,16 @@ async fn test_zero_dpu_instance_allocation_auto(
         vec![host_inband_segment.id],
     );
 
+    // Without a primary NIC there is no safe choice, so the allocation is refused.
+    let set_primary = "UPDATE machine_interfaces SET primary_interface = $2 WHERE id = $1";
+    sqlx::query(set_primary)
+        .bind(interfaces[0].id)
+        .bind(false)
+        .execute(&pool)
+        .await?;
     let error = crate::handlers::instance::allocate(env.api.as_ref(), allocation_request())
         .await
-        .expect_err("two host NICs on one segment have ambiguous MAC/IP ownership");
+        .expect_err("two host NICs on one segment and no primary is ambiguous");
     assert_eq!(error.code(), tonic::Code::InvalidArgument);
     assert!(
         error.message().contains("multiple host interfaces"),
@@ -1010,8 +1016,10 @@ async fn test_zero_dpu_instance_allocation_auto(
             .await?;
     assert_eq!(instance_count, 0, "failed allocation must roll back");
 
-    sqlx::query("DELETE FROM machine_interfaces WHERE id = $1")
-        .bind(duplicate_interface_id)
+    // With a primary NIC the instance uses it, even though both NICs stay linked.
+    sqlx::query(set_primary)
+        .bind(interfaces[0].id)
+        .bind(true)
         .execute(&pool)
         .await?;
 
@@ -1085,6 +1093,11 @@ async fn test_zero_dpu_instance_allocation_auto(
         "status should reflect one resolved interface for the single HostInband segment"
     );
     assert_eq!(status_interfaces[0].vpc_id, Some(flat_vpc_id));
+    assert_eq!(
+        status_interfaces[0].mac_address.as_deref(),
+        Some(host_mac.to_string().as_str()),
+        "the instance must use the primary NIC"
+    );
 
     let addresses = db::instance_address::find_all_by_instance_id_and_segment_id(
         &env.pool,
