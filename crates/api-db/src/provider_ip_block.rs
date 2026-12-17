@@ -652,22 +652,21 @@ fn networks(set: &IpSet) -> impl Iterator<Item = IpNetwork> {
 
 /// Exclude whole CIDR ranges so an IPv6 grant never needs a per-candidate scan.
 /// Only roots wide enough to contain a requested prefix affect its admission.
-async fn exclude_ineligible_space(
+async fn ineligible_space(
     conn: &mut PgConnection,
     grant: &ProviderIpBlock,
     owner: Option<&str>,
     selection: GrantPrefixSelection<'_>,
-    used: &mut Vec<IpNetwork>,
-) -> DatabaseResult<()> {
+) -> DatabaseResult<IpSet> {
     let (length, fabric) = match selection {
         GrantPrefixSelection::Ipv4Subnet(length, fabric)
         | GrantPrefixSelection::VpcPrefix(length, fabric) => (length, fabric),
-        GrantPrefixSelection::Exact(_) => return Ok(()),
+        GrantPrefixSelection::Exact(_) => return Ok(IpSet::new_empty()),
     };
     let subnet = matches!(selection, GrantPrefixSelection::Ipv4Subnet(..));
     if !subnet && grant.root_site_prefix_id.is_some() {
         // The grant supplies an explicit operator parent, already checked for readiness.
-        return Ok(());
+        return Ok(IpSet::new_empty());
     }
     let grant_range = network_prefix(grant.prefix)?;
     let mut outside_fabric = IpSet::new_empty();
@@ -681,12 +680,18 @@ async fn exclude_ineligible_space(
             outside_fabric.remove(&network_prefix(*net)?);
         }
     }
-    if subnet {
-        used.extend(networks(&outside_fabric));
-        if !fabric.require_operator_root || grant.root_site_prefix_id.is_some() {
-            return Ok(());
-        }
+    if subnet && (!fabric.require_operator_root || grant.root_site_prefix_id.is_some()) {
+        return Ok(outside_fabric);
     }
+    let mut excluded = IpSet::new_empty();
+    let mut uncovered = if fabric.require_operator_root {
+        if subnet {
+            excluded = outside_fabric;
+        }
+        IpSet::from(grant_range)
+    } else {
+        outside_fabric
+    };
 
     crate::site_prefix::lock_operator_managed_site_prefix_attachments(conn).await?;
     let rootless_owner = owner.filter(|_| !subnet && !fabric.require_operator_root);
@@ -708,11 +713,6 @@ async fn exclude_ineligible_space(
             .fetch_all(&mut *conn)
             .await
             .map_err(|e| DatabaseError::query(sql, e))?;
-    let mut uncovered = if fabric.require_operator_root {
-        IpSet::from(grant_range)
-    } else {
-        outside_fabric
-    };
     let mut operator_ranges = IpSet::new_empty();
     for (range, authority, state) in roots {
         let prefix = network_prefix(range)?;
@@ -727,16 +727,20 @@ async fn exclude_ineligible_space(
         // must have exactly one matching operator parent and it must be Ready.
         if !subnet {
             if state != SitePrefixLifecycleState::Ready || operator_ranges.contains(prefix) {
-                used.push(range);
+                excluded.add(prefix);
             }
             operator_ranges.add(prefix);
         }
     }
-    used.extend(networks(&uncovered));
-    Ok(())
+    for prefix in uncovered.get_prefixes() {
+        excluded.add(prefix);
+    }
+    Ok(excluded)
 }
 
 /// Choose space while the caller holds the overlap lock through resource persistence.
+/// For a length request, distinguish occupied capacity from free space that
+/// cannot be admitted by the fabric or attached to an eligible SitePrefix.
 pub async fn select_for_vpc(
     conn: &mut PgConnection,
     grant_id: Uuid,
@@ -793,7 +797,19 @@ async fn select_for_vpc_with_adoption(
     .await?;
     let mut used = child_prefixes(&mut *conn, grant.id, None).await?;
     used.extend(occupied_prefixes(&mut *conn, grant.prefix, Admission::New, adopted).await?);
-    exclude_ineligible_space(conn, &grant, owner.as_deref(), selection, &mut used).await?;
+    if let PrefixSelection::Length(length) = request {
+        let excluded = ineligible_space(conn, &grant, owner.as_deref(), selection).await?;
+        if excluded.contains(network_prefix(grant.prefix)?) {
+            // Preserve invalid-length and physical exhaustion errors before
+            // reporting that otherwise free space cannot be admitted.
+            select(grant.prefix, request, used)?;
+            return Err(DatabaseError::FailedPrecondition(format!(
+                "grant {} has no eligible /{length} prefix under the site fabric and SitePrefix admission rules",
+                grant.id
+            )));
+        }
+        used.extend(networks(&excluded));
+    }
     Ok((
         select(grant.prefix, request, used)?,
         grant.root_site_prefix_id,

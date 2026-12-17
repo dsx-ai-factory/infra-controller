@@ -620,6 +620,69 @@ async fn grant_selection_respects_retiring_and_nested_operator_roots(pool: PgPoo
 }
 
 #[sqlx_test]
+async fn rootless_grant_selection_requires_explicit_tenant_lineage_or_operator_coverage(
+    pool: PgPool,
+) {
+    let harness = TestHarness::builder(pool)
+        .with_api_builder_fn(|builder| builder.with_site_fabric_prefixes(vec![]))
+        .build()
+        .await;
+    let api = harness.api();
+    let owner = "rootless-grant-owner";
+    tenant(api, owner).await;
+    let vpc = tenant_vpc(api, owner, "rootless VPC").await;
+    let cidr = "10.64.0.0/24";
+    let root = source(api, cidr).await;
+    let allocation = allocation(owner, &root, Value::PrefixLength(24));
+    let grant = allocation.grants[0].id.clone();
+    api.create_provider_ip_allocation(Request::new(allocation))
+        .await
+        .unwrap();
+    api.create_site_prefix(Request::new(pb::SitePrefixCreationRequest {
+        id: Some(carbide_uuid::site_prefix::SitePrefixId::new()),
+        tenant_organization_id: owner.into(),
+        prefix: cidr.into(),
+        metadata: Some(pb::Metadata {
+            name: "tenant range".into(),
+            ..Default::default()
+        }),
+    }))
+    .await
+    .unwrap();
+    let request = pb::CreateVpcPrefixFromIpBlockRequest {
+        vpc_prefix: Some(pb::VpcPrefixCreationRequest {
+            vpc_id: Some(vpc),
+            ..Default::default()
+        }),
+        grant_id: grant,
+        selection: Some(pb::ProviderPrefixSelection {
+            value: Some(Value::PrefixLength(26)),
+        }),
+    };
+    let error = api
+        .create_vpc_prefix_from_ip_block(Request::new(request.clone()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::FailedPrecondition, "{error}");
+    assert!(error.message().contains("no eligible /26"), "{error}");
+
+    // A unique Ready operator parent takes precedence over the tenant range.
+    let mut txn = harness.db_txn().await;
+    let covered = "10.64.0.192/26";
+    db::site_prefix::reconcile_configured(&mut txn, &[covered.parse().unwrap()])
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let prefix = api
+        .create_vpc_prefix_from_ip_block(Request::new(request))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(prefix.config.unwrap().prefix, covered);
+    assert!(prefix.site_prefix_id.is_some());
+}
+
+#[sqlx_test]
 async fn explicit_prefixes_recover_their_grant_and_enforce_ownership(pool: PgPool) {
     let pools = ResourcePoolBuilder::default()
         .with_vlan_ids(1, 10)
