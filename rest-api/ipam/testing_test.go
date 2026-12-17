@@ -8,15 +8,23 @@ package ipam
 
 import (
 	"context"
+	dbsql "database/sql"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jmoiron/sqlx"
+	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 var (
@@ -263,7 +271,7 @@ func startEtcd() (container testcontainers.Container, s *etcd, err error) {
 	return etcdContainer, db, nil
 }
 
-func startMongodb() (container testcontainers.Container, s *mongodb, err error) {
+func startMongodb(collectionName string) (container testcontainers.Container, s *mongodb, err error) {
 	ctx := context.Background()
 
 	mdbOnce.Do(func() {
@@ -279,8 +287,8 @@ func startMongodb() (container testcontainers.Container, s *mongodb, err error) 
 				// Initialization starts an unauthenticated server first. Require
 				// authorization before using the final server as the fixture.
 				wait.ForExec([]string{
-					`sh`, `-c`, `if command -v mongosh >/dev/null 2>&1; then exec mongosh "$@"; else exec mongo "$@"; fi`,
-					`mongo-readiness`, `--quiet`, `--username`, `testuser`, `--password`, `testuser`,
+					`sh`, `-c`, `if command -v mongosh >/dev/null 2>&1; then exec mongosh "$@"; else exec mongo "$@"; fi`, `--`,
+					`--quiet`, `--username`, `testuser`, `--password`, `testuser`,
 					`--authenticationDatabase`, `admin`, `--eval`,
 					`var opts = db.adminCommand({getCmdLineOpts: 1}); quit(opts.ok === 1 && opts.parsed && opts.parsed.security && opts.parsed.security.authorization === "enabled" ? 0 : 1)`,
 				}).WithPollInterval(time.Second).WithStartupTimeout(120*time.Second),
@@ -296,6 +304,8 @@ func startMongodb() (container testcontainers.Container, s *mongodb, err error) 
 			panic(err.Error())
 		}
 	})
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	ip, err := mdbContainer.Host(ctx)
 	if err != nil {
 		return mdbContainer, nil, err
@@ -306,7 +316,7 @@ func startMongodb() (container testcontainers.Container, s *mongodb, err error) 
 	}
 
 	opts := options.Client()
-	opts.ApplyURI(fmt.Sprintf(`mongodb://%s:%s`, ip, port.Port()))
+	opts.SetHosts([]string{net.JoinHostPort(ip, port.Port())})
 	opts.Auth = &options.Credential{
 		AuthMechanism: `SCRAM-SHA-1`,
 		Username:      `testuser`,
@@ -315,12 +325,19 @@ func startMongodb() (container testcontainers.Container, s *mongodb, err error) 
 
 	c := MongoConfig{
 		DatabaseName:       `go-ipam`,
-		CollectionName:     `prefixes`,
+		CollectionName:     collectionName,
 		MongoClientOptions: opts,
 	}
-	db, err := newMongo(ctx, c)
+	storage, err := NewMongo(ctx, c)
+	if err != nil {
+		return mdbContainer, nil, err
+	}
+	db, ok := storage.(*mongodb)
+	if !ok || db == nil {
+		return mdbContainer, nil, fmt.Errorf("NewMongo returned %T, want non-nil *mongodb", storage)
+	}
 
-	return mdbContainer, db, err
+	return mdbContainer, db, nil
 }
 
 func startKeyDB() (container testcontainers.Container, s *redis, err error) {
@@ -503,7 +520,7 @@ func newKeyDBWithCleanup() (*kvStorage, error) {
 }
 
 func newMongodbWithCleanup() (*docStorage, error) {
-	c, s, err := startMongodb()
+	c, s, err := startMongodb("prefixes")
 	if err != nil {
 		return nil, err
 	}
@@ -552,31 +569,77 @@ func (kv *kvEtcdStorage) cleanup() error {
 
 // cleanup database before test
 func (s *Bundb) cleanup() error {
-	tx, err := s.beginTx(context.Background())
-	if err != nil {
-		return err
-	}
-	_, err = tx.Exec("TRUNCATE TABLE prefixes")
-	if err != nil {
-		return err
-	}
-	return s.commitTx(tx)
+	_, err := s.db.Exec("TRUNCATE TABLE prefixes")
+	return err
 }
 
 // cleanup database before test
 func (sql *sql) cleanup() error {
-	tx := sql.db.MustBegin()
 	_, err := sql.db.Exec("TRUNCATE TABLE prefixes")
-	if err != nil {
-		return err
-	}
-	return tx.Commit()
+	return err
 }
 
 func (ds *docStorage) cleanup() error {
-	ds.lock.Lock()
-	defer ds.lock.Unlock()
-	return ds.mongodb.c.Drop(context.TODO())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	// Clear documents without dropping the unique CIDR index this subtest just ensured.
+	return ds.DeleteAllPrefixes(ctx, "")
+}
+
+func (ds *docStorage) postCleanup() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return ds.mongodb.c.Database().Client().Disconnect(ctx)
+}
+
+func (f *file) postCleanup() error {
+	return os.Remove(f.path)
+}
+
+func (s *sql) postCleanup() error {
+	return s.db.Close()
+}
+
+func (s *Bundb) postCleanup() error {
+	return s.db.Close()
+}
+
+func (kv *kvStorage) postCleanup() error {
+	return kv.rdb.Close()
+}
+
+func (kv *kvEtcdStorage) postCleanup() error {
+	return kv.etcdDB.Close()
+}
+
+func TestSQLFixtureResetFailure(t *testing.T) {
+	type fixture interface {
+		cleanable
+		postCleanable
+	}
+	cases := []struct {
+		name string
+		open func(*dbsql.DB) fixture
+	}{
+		{name: "SQL", open: func(db *dbsql.DB) fixture { return &sql{db: sqlx.NewDb(db, "sqlmock")} }},
+		{name: "Bun", open: func(db *dbsql.DB) fixture { return &Bundb{db: bun.NewDB(db, pgdialect.New())} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			storage := tc.open(db)
+			t.Cleanup(func() {
+				mock.ExpectClose()
+				require.NoError(t, storage.postCleanup())
+				require.NoError(t, mock.ExpectationsWereMet())
+			})
+			resetErr := errors.New("prefix table unavailable")
+			mock.ExpectExec("TRUNCATE TABLE prefixes").WillReturnError(resetErr)
+			require.ErrorIs(t, storage.cleanup(), resetErr)
+			require.Zero(t, db.Stats().InUse, "failed reset must not leave a checked-out transaction")
+		})
+	}
 }
 
 type benchMethod func(b *testing.B, ipam *ipamer)
@@ -586,28 +649,32 @@ func benchWithBackends(b *testing.B, fn benchMethod) {
 		if backend != "" && backend != storageProvider.name {
 			continue
 		}
-		storage := storageProvider.provide()
-
-		if tp, ok := storage.(cleanable); ok {
-			err := tp.cleanup()
-			if err != nil {
-				b.Errorf("error cleaning up before the test: %v", err)
+		b.Run(storageProvider.name, func(b *testing.B) {
+			b.StopTimer()
+			storage := storageProvider.provide()
+			tp, ok := storage.(postCleanable)
+			if ok {
+				b.Cleanup(func() {
+					err := tp.postCleanup()
+					if err != nil {
+						b.Errorf("error cleaning up after the test: %v", err)
+					}
+				})
 			}
-		}
 
-		ipamer := &ipamer{storage: storage}
-		testName := storageProvider.name
+			resetter, ok := storage.(cleanable)
+			if ok {
+				err := resetter.cleanup()
+				if err != nil {
+					b.Fatalf("error cleaning up before the test: %v", err)
+				}
+			}
 
-		b.Run(testName, func(b *testing.B) {
+			ipamer := &ipamer{storage: storage}
+			b.ResetTimer()
+			b.StartTimer()
 			fn(b, ipamer)
 		})
-
-		if tp, ok := storage.(postCleanable); ok {
-			err := tp.postCleanup()
-			if err != nil {
-				b.Errorf("error cleaning up after the test: %v", err)
-			}
-		}
 	}
 }
 
@@ -619,29 +686,29 @@ func testWithBackends(t *testing.T, fn testMethod) {
 		if backend != "" && backend != storageProvider.name {
 			continue
 		}
-		storage := storageProvider.provide()
-
-		tp, ok := storage.(cleanable)
-		if ok {
-			err := tp.cleanup()
-			if err != nil {
-				t.Errorf("error cleaning up, %v", err)
+		t.Run(storageProvider.name, func(t *testing.T) {
+			storage := storageProvider.provide()
+			tp, ok := storage.(postCleanable)
+			if ok {
+				t.Cleanup(func() {
+					err := tp.postCleanup()
+					if err != nil {
+						t.Errorf("error cleaning up after the test: %v", err)
+					}
+				})
 			}
-		}
 
-		ipamer := &ipamer{storage: storage}
-		testName := storageProvider.name
+			resetter, ok := storage.(cleanable)
+			if ok {
+				err := resetter.cleanup()
+				if err != nil {
+					t.Fatalf("error cleaning up before the test: %v", err)
+				}
+			}
 
-		t.Run(testName, func(t *testing.T) {
+			ipamer := &ipamer{storage: storage}
 			fn(t, ipamer)
 		})
-
-		if tp, ok := storage.(postCleanable); ok {
-			err := tp.postCleanup()
-			if err != nil {
-				t.Errorf("error cleaning up after the test: %v", err)
-			}
-		}
 	}
 }
 

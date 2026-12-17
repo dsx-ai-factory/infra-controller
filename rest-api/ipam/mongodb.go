@@ -10,19 +10,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
+	"time"
 
-	"go.mongodb.org/mongo-driver/bson"
-	"go.mongodb.org/mongo-driver/mongo"
-	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const dbIndex = `prefix.cidr`
 const versionKey = `version`
 
+// MongoConfig selects the prefix collection and MongoDB driver v2 client options.
 type MongoConfig struct {
-	DatabaseName       string
-	CollectionName     string
+	// DatabaseName is the database containing the prefix collection.
+	DatabaseName string
+	// CollectionName is required and names the collection in which CIDRs must be unique.
+	CollectionName string
+	// MongoClientOptions uses driver v2 options; nil selects defaults.
+	// An omitted HTTP client uses
+	// `http.DefaultTransport`; the process owns that transport's idle connections.
 	MongoClientOptions *options.ClientOptions
 }
 
@@ -31,19 +39,36 @@ type mongodb struct {
 	lock sync.RWMutex
 }
 
+// NewMongo opens storage on MongoDB 4.4 or later. It checks the connection and
+// ensures the unique CIDR index using `ctx` before returning usable storage.
+// Initialization failures return nil storage and the original error.
 func NewMongo(ctx context.Context, config MongoConfig) (Storage, error) {
-	return newMongo(ctx, config)
+	storage, err := newMongo(ctx, config)
+	if err != nil {
+		// A nil `*mongodb` inside `Storage` would leave a non-nil interface.
+		return nil, err
+	}
+	return storage, nil
 }
 
 func (m *mongodb) Name() string {
 	return "mongodb"
 }
 
-func newMongo(ctx context.Context, config MongoConfig) (*mongodb, error) {
-	m, err := mongo.Connect(ctx, config.MongoClientOptions)
+func newMongo(ctx context.Context, config MongoConfig) (_ *mongodb, err error) {
+	m, err := mongo.Connect(copyMongoClientOptions(config.MongoClientOptions))
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			// Give `Disconnect` its own 10-second driver budget; `ctx` may already
+			// be canceled. Ignore cleanup errors to return the initialization error.
+			cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_ = m.Disconnect(cleanup)
+		}
+	}()
 
 	err = m.Ping(ctx, nil)
 	if err != nil {
@@ -60,6 +85,28 @@ func newMongo(ctx context.Context, config MongoConfig) (*mongodb, error) {
 		return nil, err
 	}
 	return &mongodb{c, sync.RWMutex{}}, nil
+}
+
+// copyMongoClientOptions keeps driver defaulting from modifying the caller's
+// options, including options for the internal key-vault client.
+func copyMongoClientOptions(source *options.ClientOptions) *options.ClientOptions {
+	clientOptions := &options.ClientOptions{}
+	if source != nil {
+		*clientOptions = *source
+	}
+	if clientOptions.HTTPClient == nil {
+		// Supply an HTTP client for AWS authentication without mutating the driver's
+		// shared client. The process owns the default transport and its connections.
+		clientOptions.HTTPClient = &http.Client{}
+	}
+	if clientOptions.AutoEncryptionOptions != nil {
+		encryption := *clientOptions.AutoEncryptionOptions
+		if encryption.KeyVaultClientOptions != nil {
+			encryption.KeyVaultClientOptions = copyMongoClientOptions(encryption.KeyVaultClientOptions)
+		}
+		clientOptions.AutoEncryptionOptions = &encryption
+	}
+	return clientOptions
 }
 
 func (m *mongodb) CreatePrefix(ctx context.Context, prefix Prefix, namespace string) (Prefix, error) {
