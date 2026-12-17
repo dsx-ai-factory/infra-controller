@@ -77,7 +77,8 @@ pub(super) async fn forge_agent_control(
                 error = %e,
                 "Error getting control action",
             );
-            Some(ForgeAgentControlResponse::noop())
+            // A failed poll cannot withdraw the last action offered by the server.
+            Some(ForgeAgentControlResponse::retry())
         }
     }
 }

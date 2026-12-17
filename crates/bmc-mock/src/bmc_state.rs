@@ -85,6 +85,13 @@ pub enum BmcEvent {
     BootCompleted,
 }
 
+/// A device effect requested by firmware at a BMC lifecycle event.
+#[derive(Debug, Eq, PartialEq)]
+pub enum BmcEventEffect {
+    /// A staged BIOS clear was consumed at host boot. The backend should clear its simulated TPM.
+    ClearTpm,
+}
+
 impl<C: Callbacks> BmcState<C> {
     /// Observe power when a delayed restart is ready to dispatch.
     pub(crate) fn power_off_observer(&self) -> impl FnOnce() -> bool + Send + 'static + use<C> {
@@ -217,10 +224,20 @@ impl<C: Callbacks> BmcState<C> {
             .set_simulated_serial_console_ssh_port(port)
     }
 
-    pub fn on_event(&self, event: &BmcEvent) {
-        let system = self.system_state.primary_system_odata_id();
+    /// Applies the lifecycle event and returns device effects for the host backend.
+    pub fn on_event(&self, event: &BmcEvent) -> Vec<BmcEventEffect> {
         match event {
             BmcEvent::PowerOn => {
+                let system = self.system_state.primary_system_odata_id();
+                let effects = if self
+                    .system_state
+                    .controlled_system()
+                    .is_some_and(|system| system.state.bios.apply_pending_tpm_clear())
+                {
+                    vec![BmcEventEffect::ClearTpm]
+                } else {
+                    Vec::new()
+                };
                 self.oem_state.on_power_on();
                 // Move any staged firmware versions into the active inventory so
                 // that site-explorer observes the upgraded version after reset.
@@ -229,9 +246,11 @@ impl<C: Callbacks> BmcState<C> {
                 if let Some(system) = system {
                     self.record_event(LogEntryDraft::powered_on(&system));
                 }
+                effects
             }
             BmcEvent::BootCompleted => {
                 self.on_boot_completed(true);
+                Vec::new()
             }
         }
     }

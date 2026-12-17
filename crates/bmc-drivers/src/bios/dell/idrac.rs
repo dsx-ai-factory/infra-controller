@@ -296,6 +296,44 @@ mod tests {
     use crate::bios::attributes::AttributeValue;
     use crate::test_support::{Fixture, body};
 
+    #[tokio::test]
+    async fn clear_tpm_on_simulated_idrac_is_a_job_applied_on_power_on() {
+        use bmc_mock::{BmcEvent, BmcEventEffect};
+        use bmc_platform::{ManagerIdentity, OperationReference, PlatformIdentity, SystemIdentity};
+
+        let bmc = bmc_mock::test_support::dell_poweredge_r750_bmc().await;
+        let identity = PlatformIdentity {
+            manager: Some(ManagerIdentity {
+                id: "iDRAC.Embedded.1".into(),
+                ..ManagerIdentity::default()
+            }),
+            system: Some(SystemIdentity {
+                id: "System.Embedded.1".into(),
+                ..SystemIdentity::default()
+            }),
+            ..PlatformIdentity::default()
+        };
+        let cx = OpCx::new(bmc.bmc.as_ref(), bmc.service_root.as_ref(), &identity);
+
+        let outcome = IdracBios.clear_tpm(&cx).await.unwrap();
+        let DriverOutcome::Accepted {
+            reference: OperationReference::VendorJob { uri, .. },
+            ..
+        } = outcome
+        else {
+            panic!("expected an accepted iDRAC configuration job");
+        };
+        assert!(
+            uri.to_string()
+                .starts_with("/redfish/v1/Managers/iDRAC.Embedded.1/Oem/Dell/Jobs/JID_")
+        );
+        assert_eq!(
+            bmc.state.on_event(&BmcEvent::PowerOn),
+            [BmcEventEffect::ClearTpm]
+        );
+        assert!(bmc.state.on_event(&BmcEvent::PowerOn).is_empty());
+    }
+
     /// An XE9680's iDRAC accepts a `Bios.ChangePassword` clear and then fails
     /// its configuration job, so with the quirk a clear empties the job
     /// queue, which would refuse the import, and imports the old and empty
