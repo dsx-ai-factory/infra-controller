@@ -84333,9 +84333,13 @@ func (*ForgeAgentControlResponse_Noop) Descriptor() ([]byte, []int) {
 }
 
 type ForgeAgentControlResponse_Reset struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// After resetting the host's non-DPU InfiniBand cards, also disable their
+	// UEFI expansion ROM so they stop offering network boot ahead of the DPU.
+	// Omitted or false leaves the ROM at the value the reset restores.
+	DisableHostNicOptionRom bool `protobuf:"varint,1,opt,name=disable_host_nic_option_rom,json=disableHostNicOptionRom,proto3" json:"disable_host_nic_option_rom,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *ForgeAgentControlResponse_Reset) Reset() {
@@ -84368,10 +84372,20 @@ func (*ForgeAgentControlResponse_Reset) Descriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{410, 2}
 }
 
+func (x *ForgeAgentControlResponse_Reset) GetDisableHostNicOptionRom() bool {
+	if x != nil {
+		return x.DisableHostNicOptionRom
+	}
+	return false
+}
+
 type ForgeAgentControlResponse_Discovery struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As in Reset. Scout reads it only for ordinary discovery; rediscovery
+	// after a NIC firmware update does not reset the cards, so ignores it.
+	DisableHostNicOptionRom bool `protobuf:"varint,1,opt,name=disable_host_nic_option_rom,json=disableHostNicOptionRom,proto3" json:"disable_host_nic_option_rom,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *ForgeAgentControlResponse_Discovery) Reset() {
@@ -84402,6 +84416,13 @@ func (x *ForgeAgentControlResponse_Discovery) ProtoReflect() protoreflect.Messag
 // Deprecated: Use ForgeAgentControlResponse_Discovery.ProtoReflect.Descriptor instead.
 func (*ForgeAgentControlResponse_Discovery) Descriptor() ([]byte, []int) {
 	return file_nico_nico_proto_rawDescGZIP(), []int{410, 3}
+}
+
+func (x *ForgeAgentControlResponse_Discovery) GetDisableHostNicOptionRom() bool {
+	if x != nil {
+		return x.DisableHostNicOptionRom
+	}
+	return false
 }
 
 type ForgeAgentControlResponse_Rebuild struct {
@@ -89199,7 +89220,7 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\x18ForgeAgentControlRequest\x120\n" +
 	"\n" +
 	"machine_id\x18\x01 \x01(\v2\x11.common.MachineIdR\tmachineId\x12H\n" +
-	"!nic_firmware_site_cache_supported\x18\x03 \x01(\bR\x1dnicFirmwareSiteCacheSupportedJ\x04\b\x02\x10\x03R\fcapabilities\"\x8d'\n" +
+	"!nic_firmware_site_cache_supported\x18\x03 \x01(\bR\x1dnicFirmwareSiteCacheSupportedJ\x04\b\x02\x10\x03R\fcapabilities\"\x89(\n" +
 	"\x19ForgeAgentControlResponse\x12R\n" +
 	"\rlegacy_action\x18\x01 \x01(\x0e2-.forge.ForgeAgentControlResponse.LegacyActionR\flegacyAction\x12T\n" +
 	"\x04data\x18\x02 \x01(\v2;.forge.ForgeAgentControlResponse.ForgeAgentControlExtraInfoH\x01R\x04data\x88\x01\x01\x12;\n" +
@@ -89223,9 +89244,11 @@ const file_nico_nico_proto_rawDesc = "" +
 	"\fKeyValuePair\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\x1a\x06\n" +
-	"\x04Noop\x1a\a\n" +
-	"\x05Reset\x1a\v\n" +
-	"\tDiscovery\x1a\t\n" +
+	"\x04Noop\x1aE\n" +
+	"\x05Reset\x12<\n" +
+	"\x1bdisable_host_nic_option_rom\x18\x01 \x01(\bR\x17disableHostNicOptionRom\x1aI\n" +
+	"\tDiscovery\x12<\n" +
+	"\x1bdisable_host_nic_option_rom\x18\x01 \x01(\bR\x17disableHostNicOptionRom\x1a\t\n" +
 	"\aRebuild\x1a\a\n" +
 	"\x05Retry\x1a\t\n" +
 	"\aMeasure\x1a\n" +

@@ -44,6 +44,7 @@ mod stream;
 mod tpm;
 
 pub use cfg::Options;
+pub use deprovision::NicOptionRom;
 pub use discovery::DiscoveryKind;
 pub use platform::ScoutPlatform;
 pub use runtime::ScoutRuntime;
