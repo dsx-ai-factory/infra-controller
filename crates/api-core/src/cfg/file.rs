@@ -353,6 +353,12 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub anycast_site_prefixes: Vec<Ipv4Network>,
 
+    /// Internet links between each DPU and its leaf. When set, a public IP
+    /// attached to an instance is translated on that instance's own DPU.
+    /// Without it public IPs are stored but no DPU renders them.
+    #[serde(default)]
+    pub internet_links: Option<InternetLinksConfig>,
+
     /// An ASN allocated for tenants to use
     /// when they peer with the DPU.
     /// If configured, the DPU will expect the host
@@ -3422,6 +3428,72 @@ pub struct SpdmConfig {
     pub nras_config: Option<nras::Config>,
 }
 
+/// Internet links: one VLAN sub-interface of a DPU uplink per VPC in which the
+/// DPU's instance has a public IP, toward a VRF on the leaf that carries the
+/// same VLANs on every DPU-facing port. The DPU peers with the leaf over eBGP
+/// on the link and translates its instance's public IPs there.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InternetLinksConfig {
+    /// VLANs every DPU-facing leaf port carries for these links. A DPU takes
+    /// the lowest free one for each VPC, so the length of this list caps how
+    /// many VPCs with a public IP one DPU can serve.
+    pub vlans: Vec<u16>,
+    /// IPv4 space for the links, handed out as /31s. The leaf has the even
+    /// address of a /31 and the DPU the odd one. It must not overlap any
+    /// address space tenants can use, because the link sits in the tenant's
+    /// VRF.
+    pub link_pool: Ipv4Network,
+    /// ASN of the leaf on every link.
+    pub peer_asn: u32,
+    /// HBN uplink the sub-interfaces are built on, for example `p0_if`.
+    pub uplink: String,
+}
+
+impl InternetLinksConfig {
+    /// Rejects a section that could never allocate a link or that the DPU
+    /// could not render.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.vlans.is_empty() {
+            return Err("vlans must not be empty".to_string());
+        }
+        let mut seen = BTreeSet::new();
+        for vlan in &self.vlans {
+            if !(1..=4094).contains(vlan) {
+                return Err(format!("VLAN {vlan} must be between 1 and 4094"));
+            }
+            if !seen.insert(*vlan) {
+                return Err(format!("VLAN {vlan} is listed twice"));
+            }
+        }
+        if self.link_pool.prefix() > 31 {
+            return Err(format!("link_pool {} holds no /31", self.link_pool));
+        }
+        if self.link_pool.ip() != self.link_pool.network() {
+            return Err(format!(
+                "link_pool {} is not in canonical form",
+                self.link_pool
+            ));
+        }
+        if self.peer_asn == 0 {
+            return Err("peer_asn must not be 0".to_string());
+        }
+        // The name becomes part of an interface name on the DPU.
+        if self.uplink.is_empty()
+            || !self
+                .uplink
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "uplink {:?} must be a nonempty interface name of letters, digits and underscores",
+                self.uplink
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Fabric Nearest Neighbor (FNN) configuration for L3 VNI-based overlay networking.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -4013,6 +4085,27 @@ impl CarbideConfig {
             )),
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn validate_internet_links(&self) -> eyre::Result<()> {
+        let Some(internet_links) = &self.internet_links else {
+            return Ok(());
+        };
+        internet_links
+            .validate()
+            .map_err(|message| eyre::eyre!("internet_links: {message}"))?;
+        // A link sits in the tenant's VRF, so its addresses must be ones no
+        // tenant can be given.
+        for prefix in &self.site_fabric_prefixes {
+            if let IpNetwork::V4(prefix) = prefix {
+                eyre::ensure!(
+                    !prefix.overlaps(internet_links.link_pool),
+                    "internet_links: link_pool {} overlaps site_fabric_prefixes entry {prefix}",
+                    internet_links.link_pool
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn validate_service_vpc_slots(&self) -> eyre::Result<()> {
@@ -6653,6 +6746,102 @@ path = "credentials.yaml"
             config.anycast_site_prefixes,
             vec!["198.51.100.0/24".parse::<Ipv4Network>().unwrap()]
         );
+    }
+
+    #[test]
+    fn internet_links_are_off_unless_configured() {
+        let base = r#"
+            database_url = "postgres://test"
+            listen = "[::]:1081"
+            asn = 1
+        "#;
+        let absent: CarbideConfig = Figment::new()
+            .merge(Toml::string(base))
+            .extract()
+            .expect("a config without the section must parse");
+        assert_eq!(absent.internet_links, None);
+        assert!(absent.validate_internet_links().is_ok());
+
+        let section = r#"
+            [internet_links]
+            vlans = [3901, 3902]
+            link_pool = "198.51.100.0/24"
+            peer_asn = 65200
+            uplink = "p0_if"
+        "#;
+        let present: CarbideConfig = Figment::new()
+            .merge(Toml::string(&format!("{base}{section}")))
+            .extract()
+            .expect("the section must parse");
+        assert!(present.validate_internet_links().is_ok());
+        assert_eq!(
+            present.internet_links,
+            Some(InternetLinksConfig {
+                vlans: vec![3901, 3902],
+                link_pool: "198.51.100.0/24".parse().unwrap(),
+                peer_asn: 65200,
+                uplink: "p0_if".to_string(),
+            })
+        );
+
+        let unknown_key = Figment::new()
+            .merge(Toml::string(&format!("{base}{section}slot = 1\n")))
+            .extract::<CarbideConfig>();
+        assert!(unknown_key.is_err(), "unknown keys must be refused");
+
+        let mut in_tenant_space = present;
+        in_tenant_space.site_fabric_prefixes = vec!["198.51.100.128/25".parse().unwrap()];
+        let error = in_tenant_space
+            .validate_internet_links()
+            .expect_err("a link pool inside tenant space must be refused");
+        assert!(error.to_string().contains("overlaps"), "{error}");
+    }
+
+    #[test]
+    fn internet_links_validation_rejects_what_cannot_be_allocated_or_rendered() {
+        let valid = InternetLinksConfig {
+            vlans: vec![3901],
+            link_pool: "198.51.100.0/24".parse().unwrap(),
+            peer_asn: 65200,
+            uplink: "p0_if".to_string(),
+        };
+        assert_eq!(valid.validate(), Ok(()));
+
+        type Case = (&'static str, fn(&mut InternetLinksConfig), &'static str);
+        let cases: [Case; 8] = [
+            ("no VLANs", |c| c.vlans = vec![], "vlans"),
+            ("VLAN 0", |c| c.vlans = vec![0], "between 1 and 4094"),
+            ("VLAN 4095", |c| c.vlans = vec![4095], "between 1 and 4094"),
+            ("VLAN twice", |c| c.vlans = vec![3901, 3901], "twice"),
+            (
+                "pool without a /31",
+                |c| c.link_pool = "198.51.100.1/32".parse().unwrap(),
+                "no /31",
+            ),
+            (
+                "pool with host bits",
+                |c| c.link_pool = "198.51.100.1/24".parse().unwrap(),
+                "canonical",
+            ),
+            ("ASN 0", |c| c.peer_asn = 0, "peer_asn"),
+            (
+                "uplink with a space",
+                |c| c.uplink = "p0 if".into(),
+                "uplink",
+            ),
+        ];
+        for (scenario, change, expected) in cases {
+            let mut config = valid.clone();
+            change(&mut config);
+            let error = config.validate().expect_err(scenario);
+            assert!(error.contains(expected), "{scenario}: {error}");
+        }
+
+        let empty_uplink = InternetLinksConfig {
+            uplink: String::new(),
+            ..valid
+        };
+        assert!(empty_uplink.validate().is_err());
     }
 
     #[test]

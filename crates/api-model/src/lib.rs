@@ -71,6 +71,7 @@ pub mod ib_partition;
 pub mod instance;
 pub mod instance_address;
 pub mod instance_type;
+pub mod internet_link;
 pub mod lldp;
 pub mod machine;
 pub mod machine_boot_interface;

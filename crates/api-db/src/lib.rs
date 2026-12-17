@@ -63,6 +63,7 @@ pub mod instance;
 pub mod instance_address;
 pub mod instance_network_config;
 pub mod instance_type;
+pub mod internet_link;
 pub mod ip_allocator;
 pub mod machine;
 pub mod machine_boot_override;

@@ -59,6 +59,7 @@ compatibility parsing does not restore their former behavior.
 | `max_site_prefixes_per_tenant` | `u32` | `8` | `networking` | Maximum tenant-managed SitePrefixes retained for one tenant at this site. Prefixes awaiting removal still count against this limit and keep their CIDR reserved. |
 | `max_site_prefix_isolation_rules` | `u32` | `64` | `networking` | Maximum compacted legacy DPU site-prefix input for new tenant-root admission under mutual isolation; accepts `0` through `64`. Open isolation does not enforce this limit. This is not an FNN route-capacity limit. Refer to [SitePrefix isolation rules](#siteprefix-isolation-rules). |
 | `anycast_site_prefixes` | `Vec<Ipv4Network>` | `[]` | `networking` | Aggregate IPv4 prefixes containing tenant-announced prefixes (e.g., BYOIP). **Deprecated.** Use [`routing_profiles.allowed_anycast_prefixes`](#fnnroutingprofileconfig) instead. |
+| `internet_links` | `Option<InternetLinksConfig>` | — | `networking` | Links between each DPU and its leaf on which the DPU translates its instance's public IPs (see [InternetLinksConfig](#internetlinksconfig)). When unset, public IPs are stored but no DPU renders them. |
 | `common_tenant_host_asn` | `Option<u32>` | — | `networking` | ASN that tenants use to peer with the DPU. If unset, any ASN is accepted. |
 | `vpc_isolation_behavior` | `VpcIsolationBehaviorType` | `MutualIsolation` | `networking` | VPC isolation policy: `mutual_isolation` or `open`. Set at installation; changing it on an existing site is not supported. |
 | `host_naming_strategy` | `HostNamingStrategyKind` | `IpAddress` | `machines` | How new machine hostnames are derived: `ip_address` (IP-derived, e.g. `10-1-2-3`; the default and backwards-compatible), `fun` (stable adjective-noun handles like `wholesale-walrus`), `serial_number` (a machine's hardware serial -- the primary interface gets the bare serial, secondary interfaces get `serial-<mac>`, BMC interfaces stay IP-named), or `mac_address` (each interface's own MAC, e.g. `0a-1b-2c-3d-4e-5f`). Only `fun` leaves existing hostnames unchanged -- it keeps any real name, whether IP-, serial-, or MAC-derived, so after a switch fun names appear only on newly named interfaces; the others re-derive, so switching to one progressively renames interfaces as they reconcile. Junk placeholder serials (e.g. `To Be Filled By O.E.M.`) fall back to the IP name, and `serial_number` errors on duplicate serials rather than assigning a substitute name. |
@@ -1376,6 +1377,17 @@ client-certificate authentication is not used.
 | `max_network_security_group_size` | `u32` | `200` | Max expanded rules per NSG. |
 | `stateful_acls_enabled` | `bool` | `true` | Allow stateful NSG creation and stateless-to-stateful updates, and enable supporting NVUE configuration on DPUs. When disabled, existing stateful NSGs remain editable but behave statelessly. |
 | `policy_overrides` | `Vec<NetworkSecurityGroupRule>` | `[]` | Stateless site rules applied before tenant NSGs; add explicit return rules for bidirectional flows. See the [network security group manual](../../../../docs/manuals/networking/network_security_groups.md). |
+
+### `InternetLinksConfig`
+
+A public IP attached to an instance is translated on that instance's own DPU. The DPU reaches the leaf over a VLAN sub-interface of its uplink, one per VPC in which its instance has a public IP, and peers with the leaf over eBGP on it. The leaf side is configured once per DPU-facing port with the same VLANs.
+
+| Field | Type | Default | Description |
+| ------- | ------ | --------- | ------------- |
+| `vlans` | `Vec<u16>` | required | VLANs every DPU-facing leaf port carries for these links, each between 1 and 4094. A DPU takes the lowest free one per VPC, so the length of the list caps how many VPCs with a public IP one DPU can serve. |
+| `link_pool` | `Ipv4Network` | required | IPv4 space for the links, handed out as /31s. The leaf has the even address and the DPU the odd one. Must not overlap address space tenants can use. |
+| `peer_asn` | `u32` | required | ASN of the leaf on every link. |
+| `uplink` | `String` | required | HBN uplink the sub-interfaces are built on, for example `p0_if`. |
 
 ### `FnnConfig`
 

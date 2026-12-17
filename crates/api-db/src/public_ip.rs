@@ -20,7 +20,9 @@
 //! Explicit result columns keep this table's queries working across column
 //! additions, matching the convention used by the other network tables.
 
+use carbide_uuid::instance::InstanceId;
 use carbide_uuid::public_ip::PublicIpId;
+use carbide_uuid::vpc::VpcId;
 use config_version::ConfigVersion;
 use model::public_ip::{NewPublicIp, PublicIp, PublicIpSearchFilter, PublicIpState};
 use sqlx::{PgConnection, QueryBuilder};
@@ -130,6 +132,24 @@ pub async fn find_by_ids(
         FROM public_ips WHERE id = ANY($1) ORDER BY id";
     sqlx::query_as(query)
         .bind(public_ip_ids)
+        .fetch_all(db)
+        .await
+        .map_err(|error| DatabaseError::query(query, error))
+}
+
+/// Returns the public IPs of the VPC attached to the instance, ordered by
+/// public address so a DPU gets them in a stable order.
+pub async fn find_by_target_instance(
+    db: impl DbReader<'_>,
+    vpc_id: VpcId,
+    instance_id: InstanceId,
+) -> DatabaseResult<Vec<PublicIp>> {
+    let query = "SELECT id, vpc_id, address, target_instance_id, target_private_address, state,
+        name, description, labels, version, created_at, updated_at
+        FROM public_ips WHERE vpc_id = $1 AND target_instance_id = $2 ORDER BY address";
+    sqlx::query_as(query)
+        .bind(vpc_id)
+        .bind(instance_id)
         .fetch_all(db)
         .await
         .map_err(|error| DatabaseError::query(query, error))
@@ -281,6 +301,47 @@ mod tests {
         let mut txn = crate::Transaction::begin(&pool).await?;
         let error = create(second, txn.as_pgconn()).await.unwrap_err();
         assert!(matches!(error, DatabaseError::AlreadyFoundError { .. }));
+
+        Ok(())
+    }
+
+    #[crate::sqlx_test]
+    async fn find_by_target_instance_is_scoped_to_the_vpc_and_ordered_by_address(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let vpc_a = insert_vpc(&pool, "vpc-a").await;
+        let vpc_b = insert_vpc(&pool, "vpc-b").await;
+        let instance_id = InstanceId::new();
+
+        let mut txn = crate::Transaction::begin(&pool).await?;
+        for (vpc_id, address, target_instance, private_address) in [
+            (vpc_a, "203.0.113.12/32", Some(instance_id), "10.0.1.6"),
+            (vpc_a, "203.0.113.11/32", Some(instance_id), "10.0.1.5"),
+            (vpc_b, "203.0.113.13/32", Some(instance_id), "10.0.2.5"),
+            (
+                vpc_a,
+                "203.0.113.14/32",
+                Some(InstanceId::new()),
+                "10.0.1.7",
+            ),
+            (vpc_a, "203.0.113.15/32", None, "10.0.1.8"),
+        ] {
+            let mut value = new_public_ip(vpc_id, address);
+            value.config.target = target_instance.map(|instance_id| PublicIpTarget {
+                instance_id,
+                private_address: private_address.parse().unwrap(),
+            });
+            create(value, txn.as_pgconn()).await?;
+        }
+
+        let found = find_by_target_instance(txn.as_pgconn(), vpc_a, instance_id).await?;
+        assert_eq!(
+            found
+                .iter()
+                .map(|public_ip| public_ip.config.address.to_string())
+                .collect::<Vec<_>>(),
+            vec!["203.0.113.11/32", "203.0.113.12/32"]
+        );
 
         Ok(())
     }

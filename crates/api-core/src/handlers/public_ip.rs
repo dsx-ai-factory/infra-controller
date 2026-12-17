@@ -19,8 +19,10 @@
 //!
 //! These own the control-plane object: reserve an address on a VPC, attach it
 //! to one private address an instance holds in that VPC, look it up, and
-//! release it. Realizing the 1:1 translation on the terminating device is
-//! the configured network backend's responsibility and is not done here.
+//! release it. When the site configures `internet_links`, an attached public
+//! IP also gets an internet link on the DPU that serves the private address,
+//! and that DPU renders the 1:1 translation. Without it the object is stored
+//! and nothing renders it.
 
 use ::rpc::forge as rpc;
 use model::public_ip::{NewPublicIp, PublicIpSearchFilter};
@@ -28,6 +30,7 @@ use tonic::{Request, Response, Status};
 
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
+use crate::handlers::internet_link;
 
 pub(crate) async fn create(
     api: &Api,
@@ -40,36 +43,40 @@ pub(crate) async fn create(
     // Fail with a clear error when the VPC does not exist, rather than letting
     // the insert trip the foreign key.
     let mut reader = api.db_reader();
-    if db::vpc::find_by_id_including_deleted(reader.as_mut(), new_public_ip.config.vpc_id)
+    let vpc = db::vpc::find_by_id_including_deleted(reader.as_mut(), new_public_ip.config.vpc_id)
         .await?
-        .is_none()
-    {
-        return Err(CarbideError::NotFoundError {
+        .ok_or_else(|| CarbideError::NotFoundError {
             kind: "vpc",
             id: new_public_ip.config.vpc_id.to_string(),
-        }
-        .into());
-    }
+        })?;
+    // The target with the segment of the interface that holds its address.
+    let mut attachment = None;
     if let Some(target) = new_public_ip.config.target {
-        let holds_address =
+        let allocation =
             db::instance_address::find_all_by_address(reader.as_mut(), target.private_address)
                 .await?
-                .iter()
-                .any(|allocation| {
+                .into_iter()
+                .find(|allocation| {
                     allocation.instance_id == target.instance_id
                         && allocation.vpc_id == new_public_ip.config.vpc_id
-                });
-        if !holds_address {
-            return Err(CarbideError::FailedPrecondition(format!(
-                "instance {} has no address {} in VPC {}",
-                target.instance_id, target.private_address, new_public_ip.config.vpc_id
-            ))
-            .into());
-        }
+                })
+                .ok_or_else(|| {
+                    CarbideError::FailedPrecondition(format!(
+                        "instance {} has no address {} in VPC {}",
+                        target.instance_id, target.private_address, new_public_ip.config.vpc_id
+                    ))
+                })?;
+        attachment = Some((target, allocation.segment_id));
     }
 
     let mut txn = api.txn_begin().await?;
     let public_ip = db::public_ip::create(new_public_ip, &mut txn).await?;
+    // A public IP reserved without a target needs no link yet.
+    if let Some(config) = &api.runtime_config.internet_links
+        && let Some((target, segment_id)) = attachment
+    {
+        internet_link::allocate_link(&mut txn, config, &vpc, segment_id, target).await?;
+    }
     txn.commit().await?;
 
     Ok(Response::new(rpc::PublicIp::from(public_ip)))
@@ -133,6 +140,12 @@ pub(crate) async fn delete(
             id: id.to_string(),
         })?;
     db::public_ip::delete(&mut txn, id).await?;
+    // Runs without `internet_links` too, so a link from before the section was
+    // removed still goes with its last public IP.
+    if let Some(target) = current.config.target {
+        db::internet_link::release_if_unused(&mut txn, current.config.vpc_id, target.instance_id)
+            .await?;
+    }
     txn.commit().await?;
 
     Ok(Response::new(rpc::PublicIpDeletionResult {

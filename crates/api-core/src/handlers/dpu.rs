@@ -65,7 +65,7 @@ use crate::api::{Api, log_machine_id, log_request_data};
 use crate::cfg::file::VpcIsolationBehaviorType;
 use crate::handlers::astra::{get_astra_config, process_astra_config_status};
 use crate::handlers::utils::{StateHandlerWakeupFailed, WakeupTrigger, convert_and_log_machine_id};
-use crate::handlers::{extension_service, lldp};
+use crate::handlers::{extension_service, internet_link, lldp};
 use crate::vpc_dpu_loopback::{LoopbackInterface, RenderLoopbacks};
 use crate::{CarbideError, cfg, ethernet_virtualization};
 
@@ -917,6 +917,23 @@ async fn render_network_config(
     )
     .await?;
 
+    // Internet links carry the public IPs of the instance this DPU serves, so
+    // a DPU on the admin network gets none.
+    let internet_links = match (&api.runtime_config.internet_links, &snapshot.instance) {
+        (Some(config), Some(instance)) if !use_admin_network => {
+            internet_link::links_for_dpu(
+                &mut txn,
+                config,
+                &dpu_machine_id,
+                instance,
+                is_primary_dpu,
+                device_locator.as_ref(),
+            )
+            .await?
+        }
+        _ => Vec::new(),
+    };
+
     // Service-only DPUs need FNN response settings even while their host-facing mode remains Admin.
     if tenant_interfaces.is_empty() && !service_interfaces.is_empty() {
         network_virtualization_type = VpcVirtualizationType::Fnn;
@@ -1285,6 +1302,7 @@ async fn render_network_config(
         },
         astra_config,
         use_admin_network_changed,
+        internet_links,
     };
 
     // If this all worked, we shouldn't emit a log line
