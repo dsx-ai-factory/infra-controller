@@ -48,16 +48,15 @@ use model::test_support::ManagedHostConfig;
 use rpc::forge::forge_server::Forge;
 use rpc::forge::{self, HealthReportEntry, InsertMachineHealthReportRequest};
 use rpc::forge_agent_control_response::{Action, LegacyAction};
-use rpc::machine_discovery::AttestKeyInfo;
 use rpc::{DiscoveryData, DiscoveryInfo};
 use sqlx::PgConnection;
 use tonic::Request;
 
 use super::dpu::create_machine_inventory;
-use super::tpm_attestation::{AK_NAME_SERIALIZED, AK_PUB_SERIALIZED, EK_PUB_SERIALIZED};
 use super::{discovery_completed, inject_machine_measurements, network_configured};
 use crate::test_support::fixture_config::{FixtureDefault as _, ManagedHostConfigExt as _};
 use crate::test_support::mac_address_pool::EXPECTED_SWITCH_NVOS_MAC_ADDRESS_POOL;
+use crate::test_support::tpm::TEST_TPM;
 use crate::tests::common::api_fixtures::host::host_uefi_setup;
 use crate::tests::common::api_fixtures::network_segment::{
     FIXTURE_ADMIN_NETWORK_SEGMENT_GATEWAY, FIXTURE_HOST_INBAND_NETWORK_SEGMENT_GATEWAY,
@@ -472,11 +471,7 @@ impl<'a> MockExploredHost<'a> {
         let mut discovery_info =
             DiscoveryInfo::try_from(HardwareInfo::from(&self.managed_host)).unwrap();
 
-        discovery_info.attest_key_info = Some(AttestKeyInfo {
-            ek_pub: EK_PUB_SERIALIZED.to_vec(),
-            ak_pub: AK_PUB_SERIALIZED.to_vec(),
-            ak_name: AK_NAME_SERIALIZED.to_vec(),
-        });
+        discovery_info.attest_key_info = Some(TEST_TPM.key_info());
 
         let result = self
             .test_env
