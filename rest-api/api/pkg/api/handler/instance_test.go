@@ -11368,6 +11368,17 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instPartial.ID, nil, &vpcPrefixPrimaryPartial.ID, nil, cdbm.InterfaceStatusPending))
 	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instPartial.ID, nil, &vpcPrefixSecondaryPartial.ID, nil, cdbm.InterfaceStatusPending))
 
+	// Instance whose only Interface references a VPC that has since been deleted,
+	// so NSG propagation details cannot find any VPC for the Instance.
+	mc7 := testInstanceBuildMachine(t, dbSession, ip.ID, st1.ID, cutil.GetPtr(false), nil)
+	assert.NotNil(t, mc7)
+	assert.NotNil(t, testInstanceBuildMachineInstanceType(t, dbSession, mc7, ist1))
+	vpcPrimaryMissing, vpcSecondaryMissing, _, vpcPrefixSecondaryMissing := buildMultiVpcPair("test-get-vpc-primary-missing", "test-get-vpc-secondary-missing", "test-get-vpcprefix-missing-primary", "test-get-vpcprefix-missing-secondary", "192.192.0.0/24", "192.193.0.0/24")
+	instMissingVpc := testInstanceBuildInstance(t, dbSession, "test-instance-get-vpc-missing", tn1.ID, ip.ID, st1.ID, &ist1.ID, vpcPrimaryMissing.ID, cutil.GetPtr(mc7.ID), &os1.ID, nil, cdbm.InstanceStatusReady)
+	assert.NotNil(t, instMissingVpc)
+	assert.NotNil(t, testInstanceBuildInstanceInterface(t, dbSession, instMissingVpc.ID, nil, &vpcPrefixSecondaryMissing.ID, nil, cdbm.InterfaceStatusPending))
+	require.NoError(t, cdbm.NewVpcDAO(dbSession).DeleteByID(ctx, nil, vpcSecondaryMissing.ID))
+
 	setVpcProp := func(vpc *cdbm.Vpc, related []string, unprop []string, status corev1.NetworkSecurityGroupPropagationStatus) {
 		vpc.NetworkSecurityGroupID = &nsg1.ID
 		vpc.NetworkSecurityGroupPropagationDetails = &cdbm.NetworkSecurityGroupPropagationDetails{
@@ -11430,6 +11441,7 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 		expectedPropagationStatus               *string
 		expectSubnet                            bool
 		verifyChildSpanner                      bool
+		respMessage                             string
 	}{
 		{
 			name: "test Instance get API endpoint success",
@@ -11549,6 +11561,24 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 			expectedPropagationDetailedStatus:     cutil.GetPtr(model.APINetworkSecurityGroupPropagationDetailedStatusNone),
 			expectedPropagationStatus:             cutil.GetPtr(model.APINetworkSecurityGroupPropagationStatusSynchronizing),
 			wantErr:                               false,
+		},
+		{
+			name: "test Instance get API endpoint when NSG propagation details find no VPC - renders only the error response",
+			fields: fields{
+				dbSession: dbSession,
+				tc:        tc,
+				cfg:       cfg,
+			},
+			args: args{
+				reqInstance:   instMissingVpc,
+				reqInstanceID: instMissingVpc.ID.String(),
+				reqMachine:    mc7,
+				reqOrg:        tnOrg1,
+				reqUser:       tnu1,
+				respCode:      http.StatusInternalServerError,
+			},
+			respMessage: "Failed to find any VPC for Instance based on Interfaces",
+			wantErr:     false,
 		},
 		{
 			name: "test Instance get API endpoint with inherited nsg partially propagated across associated vpcs - success",
@@ -11753,6 +11783,9 @@ func TestGetInstanceHandler_Handle(t *testing.T) {
 			}
 
 			require.Equal(t, tt.args.respCode, rec.Code)
+			if tt.respMessage != "" {
+				assertSingleAPIErrorResponse(t, ec, rec, tt.args.respCode, tt.respMessage)
+			}
 			if tt.args.respCode != http.StatusOK {
 				return
 			}
@@ -14279,7 +14312,9 @@ func TestInstanceHandler_GetStatusDetails(t *testing.T) {
 		reqInstanceID string
 		reqOrg        string
 		reqUser       *cdbm.User
+		query         url.Values
 		respCode      int
+		respMessage   string
 	}{
 		{
 			name:          "success",
@@ -14287,6 +14322,15 @@ func TestInstanceHandler_GetStatusDetails(t *testing.T) {
 			reqOrg:        tnOrg1,
 			reqUser:       tnu1,
 			respCode:      http.StatusOK,
+		},
+		{
+			name:          "failure invalid pagination renders only the error response",
+			reqInstanceID: inst1.ID.String(),
+			reqOrg:        tnOrg1,
+			reqUser:       tnu1,
+			query:         url.Values{"orderBy": []string{"INVALID_FIELD_ASC"}},
+			respCode:      http.StatusBadRequest,
+			respMessage:   "Failed to validate pagination request data",
 		},
 		{
 			name:          "failure org does not have a Tenant associated",
@@ -14324,8 +14368,7 @@ func TestInstanceHandler_GetStatusDetails(t *testing.T) {
 			req.Header.Set(echo.HeaderContentType, echo.MIMEApplicationJSON)
 			rec := httptest.NewRecorder()
 
-			q := req.URL.Query()
-			req.URL.RawQuery = q.Encode()
+			req.URL.RawQuery = tt.query.Encode()
 
 			ec := e.NewContext(req, rec)
 			ec.SetPath(fmt.Sprintf("/v2/org/%v/nico/instance/%v/status-history", tt.reqOrg, tt.reqInstanceID))
@@ -14337,6 +14380,9 @@ func TestInstanceHandler_GetStatusDetails(t *testing.T) {
 
 			assert.NoError(t, handler.Handle(ec))
 			assert.Equal(t, tt.respCode, rec.Code)
+			if tt.respMessage != "" {
+				assertSingleAPIErrorResponse(t, ec, rec, tt.respCode, tt.respMessage)
+			}
 
 			// only check the rest if the response code is OK
 			if rec.Code == http.StatusOK {

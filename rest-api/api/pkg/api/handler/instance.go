@@ -2584,10 +2584,9 @@ func (uih UpdateInstanceHandler) handleReboot(c echo.Context, logger *zerolog.Lo
 	// Create response
 	apiInstance := model.NewAPIInstance(ui, instance.Site, retifc, ibIfcs, sxas, desds, nvlIfcs, dbskgs, ssds)
 	if ui.NetworkSecurityGroupID == nil {
-		err = AttachVpcNsgPropagationDetailsToApiInstance(c, ctx, logger, uih.dbSession, ui, retifc, apiInstance)
-		if err != nil {
-			logger.Error().Err(err).Msg("failed to attach VPC NSG propagation details to rebooted Instance response")
-			return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC NSG propagation details for Instance", nil)
+		apiErr := AttachVpcNsgPropagationDetailsToApiInstance(ctx, logger, uih.dbSession, ui, retifc, apiInstance)
+		if apiErr != nil {
+			return apiErr.Send(c)
 		}
 	}
 
@@ -4959,9 +4958,9 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 	// the VPC relation, so we can't assume that it's there.
 
 	if ui.NetworkSecurityGroupID == nil {
-		err = AttachVpcNsgPropagationDetailsToApiInstance(c, reqCtx, &logger, uih.dbSession, ui, newdbIfcs, apiInstance)
-		if err != nil {
-			return err
+		apiErr := AttachVpcNsgPropagationDetailsToApiInstance(reqCtx, &logger, uih.dbSession, ui, newdbIfcs, apiInstance)
+		if apiErr != nil {
+			return apiErr.Send(c)
 		}
 	}
 
@@ -4970,8 +4969,8 @@ func (uih UpdateInstanceHandler) Handle(c echo.Context) error {
 }
 
 // AttachVpcNsgPropagationDetailsToApiInstance attaches NSG propagation details to an APIInstance.
-// It returns NewAPIErrorResponse directly.
-func AttachVpcNsgPropagationDetailsToApiInstance(c echo.Context, ctx context.Context, logger *zerolog.Logger, dbSession *cdb.Session, instance *cdbm.Instance, interfaces []cdbm.Interface, apiInstance *model.APIInstance) error {
+// It does not write a response: callers render the returned APIError.
+func AttachVpcNsgPropagationDetailsToApiInstance(ctx context.Context, logger *zerolog.Logger, dbSession *cdb.Session, instance *cdbm.Instance, interfaces []cdbm.Interface, apiInstance *model.APIInstance) *cutil.APIError {
 
 	// If there are no ethernet interfaces, there is no VPC attachment to check for NSG
 	// propagation.
@@ -5002,13 +5001,13 @@ func AttachVpcNsgPropagationDetailsToApiInstance(c echo.Context, ctx context.Con
 	vpcs, _, err := vpcDAO.GetAll(ctx, nil, cdbm.VpcFilterInput{VpcIDs: vpcIDs.ToSlice()}, cdbp.PageInput{Limit: cutil.GetPtr(cdbp.TotalLimit)}, nil)
 	if err != nil {
 		logger.Error().Err(err).Msg("error retrieving VPC DB entity")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to retrieve VPC for Instance", nil)
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to retrieve VPC for Instance", nil)
 	}
 
 	// If we somehow found no VPCs, that's simply incorrect.
 	if len(vpcs) == 0 {
 		logger.Error().Err(err).Msg("no VPC found for Instance based on Interfaces")
-		return cutil.NewAPIErrorResponse(c, http.StatusInternalServerError, "Failed to find any VPC for Instance based on Interfaces", nil)
+		return cutil.NewAPIError(http.StatusInternalServerError, "Failed to find any VPC for Instance based on Interfaces", nil)
 	}
 
 	vpcCountWithNsgTotal := 0
@@ -5302,9 +5301,9 @@ func (gih GetInstanceHandler) Handle(c echo.Context) error {
 
 	// If the instance has no NSG ID, then we need to check if any parent VPC does.
 	if instance.NetworkSecurityGroupID == nil {
-		err = AttachVpcNsgPropagationDetailsToApiInstance(c, ctx, &logger, gih.dbSession, instance, ifcs, ins)
-		if err != nil {
-			return err
+		apiErr := AttachVpcNsgPropagationDetailsToApiInstance(ctx, &logger, gih.dbSession, instance, ifcs, ins)
+		if apiErr != nil {
+			return apiErr.Send(c)
 		}
 	}
 
@@ -6361,12 +6360,5 @@ func (gisdh GetInstanceStatusDetailsHandler) Handle(c echo.Context) error {
 	}
 
 	// handle retrieving and building status details response
-	apiSds, err := handleEntityStatusDetails(ctx, c, gisdh.dbSession, instanceID.String(), logger)
-	if err != nil {
-		return err
-	}
-
-	logger.Info().Msg("finishing API handler")
-
-	return c.JSON(http.StatusOK, apiSds)
+	return sendEntityStatusDetails(ctx, c, gisdh.dbSession, instanceID.String(), logger)
 }
