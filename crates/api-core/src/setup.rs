@@ -127,6 +127,9 @@ use crate::logging::service_health_metrics::{
 };
 use crate::machine_update_manager::MachineUpdateManager;
 use crate::measured_boot::metrics_collector::MeasuredBootMetricsCollector;
+use crate::mqtt_state_change_hook::attestation::{
+    AttestationPublisher, AttestationPublisherParams, MAX_PACKET_SIZE,
+};
 use crate::mqtt_state_change_hook::hook::MqttStateChangeHook;
 use crate::mqtt_state_change_hook::republisher::{
     ManagedHostStateRepublisher, ManagedHostStateRepublisherParams,
@@ -475,8 +478,8 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     let mut resource_pool_monitor = crate::resource_pool::ResourcePoolMonitor::new(
         db_pool.clone(),
-        &carbide_config.resource_pool_backends,
-    )?;
+        crate::resource_pool::configured_providers(&carbide_config.resource_pool_backends)?,
+    );
     let registry = resource_pool_monitor
         .resolve_registry(
             pool_definition_source,
@@ -1097,6 +1100,15 @@ fn scoped_service_interface_names(
 ///
 /// Keeping both results behind this seam prevents API service endpoints from drifting from the
 /// interface inventory validated by the DPF SDK.
+/// Returns whether the deployment uses the topology-free static VF inventory, the only inventory
+/// `dhcp_on_all_static_vfs` changes.
+fn uses_static_vf_inventory(
+    deployment_type: DpuDeploymentType,
+    intercept_bridging: Option<&DpfInterceptBridging>,
+) -> bool {
+    intercept_bridging.is_none() && deployment_type != DpuDeploymentType::Bf4Astra
+}
+
 fn build_dpf_interfaces_and_services(
     carbide_config: &CarbideConfig,
     deployment: &DpfDeploymentConfig,
@@ -1112,13 +1124,16 @@ fn build_dpf_interfaces_and_services(
         carbide_config.dpu_config.num_of_vfs,
         intercept_bridging,
     );
-    // Opt-in: give every static VF a DHCP endpoint. Intercept topologies already chain DHCP on
-    // every selected VF, and Astra keeps its own fixed inventory.
+    // Opt-in: give every static VF a DHCP endpoint and claim VF14 and VF15 with HBN and DHCP.
+    // Intercept topologies already chain DHCP on every selected VF, and Astra keeps its own fixed
+    // inventory.
     let interfaces = if carbide_config.dpf.dhcp_on_all_static_vfs
-        && intercept_bridging.is_none()
-        && deployment_type != DpuDeploymentType::Bf4Astra
+        && uses_static_vf_inventory(deployment_type, intercept_bridging)
     {
-        carbide_dpf::with_dhcp_on_all_static_vfs(interfaces)
+        carbide_dpf::with_static_vfs_through_vf15(
+            carbide_dpf::with_dhcp_on_all_static_vfs(interfaces),
+            carbide_config.dpu_config.num_of_vfs,
+        )
     } else {
         interfaces
     };
@@ -1940,6 +1955,31 @@ async fn initialize_and_start_controllers<'a>(
         txn.commit().await?;
     }
 
+    // A replica that writes attestation results, or a force-delete, can
+    // deadlock with this check. Postgres rolls it back, so it is retried with
+    // a 50, 100, 200, then 400 ms backoff.
+    const MAX_SPDM_STARTUP_ATTEMPTS: u32 = 5;
+    for attempt in 0..MAX_SPDM_STARTUP_ATTEMPTS {
+        match spdm_startup_check(db_pool, carbide_config.spdm.enabled).await {
+            Ok(()) => break,
+            Err(error)
+                if error.is_retryable_transaction_error()
+                    && attempt + 1 < MAX_SPDM_STARTUP_ATTEMPTS =>
+            {
+                let delay = Duration::from_millis(50u64 << attempt);
+                tracing::warn!(
+                    attempt_number = attempt + 1,
+                    retry_delay_milliseconds = delay.as_millis(),
+                    pg_sqlstate = error.pg_sqlstate().as_deref().unwrap_or("unknown"),
+                    error = %error,
+                    "SPDM startup check transaction conflict; retrying",
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
     if let Some(domain_name) = &carbide_config.initial_domain_name
         && db_init::create_initial_domain(db_pool.clone(), domain_name).await?
     {
@@ -2094,8 +2134,9 @@ async fn initialize_and_start_controllers<'a>(
             && config.enabled
         {
             let options = {
-                let defaults =
-                    mqttea::client::ClientOptions::default().with_qos(mqttea::QoS::AtMostOnce);
+                let defaults = mqttea::client::ClientOptions::default()
+                    .with_qos(mqttea::QoS::AtMostOnce)
+                    .with_max_packet_size(MAX_PACKET_SIZE);
 
                 if let Some(provider) = crate::auth::mqtt_auth::build_credentials_provider(
                     &config.auth,
@@ -2168,6 +2209,19 @@ async fn initialize_and_start_controllers<'a>(
                     publish_timeout: config.publish_timeout,
                     config: config.periodic_state_republish.clone(),
                     host_health_config: carbide_config.host_health,
+                },
+            )
+            .start(join_set, cancel_token.clone())?;
+
+            AttestationPublisher::new(
+                client.clone(),
+                AttestationPublisherParams {
+                    instrumentation: api_service.instrumentation.clone(),
+                    db_pool: db_pool.clone(),
+                    work_lock_manager_handle: work_lock_manager_handle.clone(),
+                    topic_prefix: config.topic_prefix.clone(),
+                    publish_timeout: config.publish_timeout,
+                    republish: config.periodic_state_republish.clone(),
                 },
             )
             .start(join_set, cancel_token.clone())?;
@@ -2622,7 +2676,6 @@ async fn initialize_and_start_controllers<'a>(
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: carbide_config.rms.clone(),
-                    rack_validation_config: carbide_config.rack_validation_config.clone(),
                     rack_profiles: carbide_config.rack_profiles.clone(),
                 }
                 .into(),
@@ -2668,6 +2721,16 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(Arc::new(NvLinkDomainStateHandlerServices {
             db_pool: db_pool.clone(),
+            rack_profiles: Arc::new(carbide_config.rack_profiles.clone()),
+            firmware_object_fetcher: firmware_object_fetcher.clone(),
+            credential_manager: credential_manager.clone(),
+            rack_firmware_update_manager: rack_firmware_update_manager.clone(),
+            nvos_update_manager: nvos_update_manager.clone(),
+            component_manager: component_manager.clone().map(Arc::new),
+            switch_mtls_services: carbide_config
+                .switch_state_controller
+                .switch_mtls_services
+                .clone(),
         }))
         .per_object_state_metrics(per_object_state_recorder("nvlink_domain"))
         .iteration_config((&carbide_config.nvlink_domain_state_controller.controller).into())
@@ -2864,8 +2927,13 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
-        Some(manager) => preingestion_manager
-            .with_component_manager(Arc::new(manager.clone()), credential_manager.clone()),
+        Some(manager) => preingestion_manager.with_component_manager(
+            Arc::new(manager.clone()),
+            credential_manager.clone(),
+            carbide_config
+                .switch_state_controller
+                .effective_switch_mtls_services_as_i32(),
+        ),
         None => preingestion_manager,
     };
 
@@ -2921,6 +2989,35 @@ async fn initialize_and_start_controllers<'a>(
     Ok(())
 }
 
+/// With SPDM off, clears the site's attestation state; with SPDM on, records
+/// `SpdmEnabled` for machines whose last message is `SpdmDisabled`.
+async fn spdm_startup_check(
+    db_pool: &sqlx::PgPool,
+    spdm_enabled: bool,
+) -> Result<(), CarbideError> {
+    let mut txn = db_pool.txn_begin().await?;
+    if !spdm_enabled {
+        let machine_ids = db::attestation::health::clear_when_spdm_disabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Cleared attestation results, standing waivers, scheduling decisions, and attestation health alerts because SPDM is disabled",
+            );
+        }
+    } else {
+        let machine_ids = db::attestation::message::record_when_spdm_enabled(&mut txn).await?;
+        txn.commit().await?;
+        if !machine_ids.is_empty() {
+            tracing::info!(
+                machine_count = machine_ids.len(),
+                "Recorded attestation messages because SPDM is enabled again",
+            );
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -2944,12 +3041,16 @@ mod tests {
     };
     use crate::cfg::load::parse_carbide_config;
 
+    /// Verifies `dhcp_on_all_static_vfs` claims VF0-VF15 with HBN and DHCP only for opted-in
+    /// static BF3 and generic-BF4 inventories, and that the omitted setting keeps the established
+    /// VF0-VF13 HBN layout with its VF0-VF7 DHCP subset.
     #[test]
     fn dpf_dhcp_on_all_static_vfs_extends_only_opted_in_static_inventories() {
-        use carbide_dpf::types::DHCP_SERVER_SERVICE_NAME;
+        use carbide_dpf::types::{DHCP_SERVER_SERVICE_NAME, DOCA_HBN_SERVICE_NAME};
 
-        let dhcp_vfs =
-            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition]| {
+        let vfs_with =
+            |interfaces: &[carbide_dpf::types::DpuServiceInterfaceTemplateDefinition],
+             service_name: &str| {
                 interfaces
                     .iter()
                     .filter(|interface| {
@@ -2958,16 +3059,16 @@ mod tests {
                                 .chained_svc_if
                                 .iter()
                                 .flatten()
-                                .any(|(service, _)| service == DHCP_SERVER_SERVICE_NAME)
+                                .any(|(service, _)| service == service_name)
                     })
                     .count()
             };
 
-        // Omitted and false keep the legacy VF0-VF7 DHCP subset; true covers VF0-VF13.
-        for (input, expected) in [
-            ("", 8),
-            ("dhcp_on_all_static_vfs = false", 8),
-            ("dhcp_on_all_static_vfs = true", 14),
+        // (config, HBN VFs, DHCP VFs)
+        for (input, hbn_vfs, dhcp_vfs) in [
+            ("", 14, 8),
+            ("dhcp_on_all_static_vfs = false", 14, 8),
+            ("dhcp_on_all_static_vfs = true", 16, 16),
         ] {
             let mut config = crate::test_support::default_config::get();
             config.dpf = toml::from_str(input).unwrap();
@@ -2980,12 +3081,46 @@ mod tests {
                     None,
                 );
                 assert_eq!(
-                    dhcp_vfs(&interfaces),
-                    expected,
-                    "{input} {deployment_type:?}"
+                    (
+                        vfs_with(&interfaces, DOCA_HBN_SERVICE_NAME),
+                        vfs_with(&interfaces, DHCP_SERVER_SERVICE_NAME),
+                    ),
+                    (hbn_vfs, dhcp_vfs),
+                    "{input:?} {deployment_type:?}"
                 );
             }
         }
+    }
+
+    /// Verifies startup rejects `dhcp_on_all_static_vfs` with a pool that cannot hold the claimed
+    /// endpoints, and accepts the documented configuration.
+    #[test]
+    fn dpf_dhcp_on_all_static_vfs_is_validated_at_startup() {
+        let build = |pool: u32| {
+            let mut config = minimal_carbide_config();
+            config.dpf.dhcp_on_all_static_vfs = true;
+            config.dpf.pf_total_sf_reserved = pool;
+            build_dpf_init_config(
+                &config,
+                &config.dpf.deployments.bf3,
+                DpuDeploymentType::Bf3,
+                None,
+                ServiceVpcSlots::default(),
+                None,
+            )
+        };
+
+        // BF3 chains 37 endpoints with the setting, so smaller pools fail before any write.
+        for pool in [30, 36] {
+            let error = build(pool).expect_err("a pool below BF3's 37 endpoints must fail");
+            assert!(
+                error
+                    .to_string()
+                    .contains("configured DPF managed SFs (37)"),
+                "{error}"
+            );
+        }
+        build(48).expect("the documented 48-SF pool must be accepted");
     }
 
     #[test]

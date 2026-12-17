@@ -262,6 +262,7 @@ impl FirmwareComponentPatch {
         FirmwareComponent {
             current_version_reported_as: Some(self.current_version_reported_as),
             preingest_upgrade_when_below: self.preingest_upgrade_when_below,
+            version_format: None,
             known_firmware: self
                 .known_firmware
                 .into_iter()
@@ -1908,6 +1909,7 @@ mod tests {
         FirmwareComponent {
             current_version_reported_as: Some(Regex::new(regex).unwrap()),
             preingest_upgrade_when_below: None,
+            version_format: None,
             known_firmware,
         }
     }

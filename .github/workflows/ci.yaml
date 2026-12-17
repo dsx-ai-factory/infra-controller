@@ -2433,7 +2433,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
 
       - name: Restore Go caches
@@ -2868,6 +2868,9 @@ jobs:
 
       - name: Test legacy Flow upgrade guard
         run: bash helm-prereqs/tests/setup-legacy-flow-upgrade-guard_test.sh
+
+      - name: Test ESO staged upgrade guard
+        run: bash helm-prereqs/tests/setup-eso-staged-upgrade-guard_test.sh
 
       - name: Test Flow cleanup order
         run: bash helm-prereqs/tests/setup-flow-cleanup-order_test.sh

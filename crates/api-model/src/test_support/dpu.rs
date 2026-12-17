@@ -54,10 +54,13 @@ impl From<&DpuConfig> for HardwareInfo {
             HardwareInfoTemplate::Default => DPU_INFO_JSON,
             HardwareInfoTemplate::Custom(data) => data,
         };
-        let mut info = serde_json::from_slice::<HardwareInfo>(template).unwrap();
-        info.dpu_info.as_mut().unwrap().factory_mac_address = value.host_mac_address.to_string();
-        info.dpu_info.as_mut().unwrap().firmware_version = "24.42.1000".to_string();
-        info.dmi_data.as_mut().unwrap().product_serial = value.serial.clone();
+        let mut info = serde_json::from_slice::<HardwareInfo>(template)
+            .expect("DPU fixture must be valid HardwareInfo JSON");
+        let dpu = info.dpu_info.as_mut().expect("DPU fixture needs dpu_info");
+        dpu.factory_mac_address = value.host_mac_address.to_string();
+        dpu.firmware_version = "24.42.1000".to_string();
+        let dmi = info.dmi_data.as_mut().expect("DPU fixture needs dmi_data");
+        dmi.product_serial = value.serial.clone();
         assert!(info.is_dpu());
         info
     }

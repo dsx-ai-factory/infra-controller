@@ -17,6 +17,7 @@
 
 use std::fmt;
 
+use carbide_network::ip::IpAddressFamily;
 use itertools::Itertools;
 
 pub mod bluefield;
@@ -24,6 +25,7 @@ pub mod dell;
 pub mod gb200;
 pub mod giga_computing_ami;
 pub mod hpe;
+pub mod ingrasys_vera_rubin;
 pub mod lenovo;
 pub mod lenovo_ami;
 pub mod lenovo_gb300;
@@ -56,11 +58,33 @@ pub enum HwType {
     NvSwitch,
     Sushy,
     VeraRubin,
+    /// Ingrasys Vera Rubin compute trays, whose AMI BIOS names its settings
+    /// differently from NVIDIA's.
+    IngrasysVeraRubin,
     /// NVIDIA LP30 compute trays.
     Lpx,
 }
 
 impl HwType {
+    /// Some firmware settings describe the IPv4 profile, including values
+    /// that disable IPv6 HTTP boot. Don't report those values as requirements
+    /// for an IPv6 request. Supermicro supplies its per-port key prefix here.
+    pub(super) fn checks_bios_attr(self, key: &str, family: IpAddressFamily) -> bool {
+        if family == IpAddressFamily::Ipv4 {
+            return true;
+        }
+        let ipv4_boot_attrs: &[BiosAttr] = match self {
+            Self::Ami | Self::LenovoAmi => &lenovo_ami::IPV4_BOOT_ATTRS,
+            Self::GigaComputingAmi => &giga_computing_ami::IPV4_BOOT_ATTRS,
+            Self::Lenovo => &lenovo::IPV4_BOOT_ATTRS,
+            Self::LenovoGb300 => &lenovo_gb300::IPV4_BOOT_ATTRS,
+            Self::Supermicro => &supermicro::IPV4_BOOT_ATTRS,
+            Self::Viking => &viking::IPV4_BOOT_ATTRS,
+            _ => return true,
+        };
+        !ipv4_boot_attrs.iter().any(|attr| attr.key == key)
+    }
+
     pub const fn bmc_vendor(&self) -> Option<bmc_vendor::BMCVendor> {
         match self {
             Self::Ami => None,
@@ -83,6 +107,7 @@ impl HwType {
             Self::Supermicro => Some(bmc_vendor::BMCVendor::Supermicro),
             Self::Viking => Some(bmc_vendor::BMCVendor::Nvidia),
             Self::VeraRubin => Some(bmc_vendor::BMCVendor::Nvidia),
+            Self::IngrasysVeraRubin => Some(bmc_vendor::BMCVendor::Nvidia),
             Self::Lpx => Some(bmc_vendor::BMCVendor::Nvidia),
         }
     }
@@ -115,7 +140,9 @@ impl HwType {
             Self::Supermicro => None,
             Self::Viking => Some(BiosAttr::new_str("NvidiaInfiniteboot", "Enable")),
             // Same EmbeddedUefiShell polarity as GB200 / libredfish NvidiaGBx00.
-            Self::VeraRubin => Some(BiosAttr::new_str("EmbeddedUefiShell", "Disabled")),
+            Self::VeraRubin | Self::IngrasysVeraRubin => {
+                Some(BiosAttr::new_str("EmbeddedUefiShell", "Disabled"))
+            }
             Self::Lpx => None,
         }
     }
@@ -208,6 +235,7 @@ mod tests {
                 HwType::NvSwitch => Some(BMCVendor::Nvidia),
                 HwType::Sushy => Some(BMCVendor::Sushy),
                 HwType::VeraRubin => Some(BMCVendor::Nvidia),
+                HwType::IngrasysVeraRubin => Some(BMCVendor::Nvidia),
                 HwType::Lpx => Some(BMCVendor::Nvidia),
             }
         );

@@ -39,6 +39,7 @@ use clap::Parser;
 use figment::Figment;
 use figment::providers::{Format, Toml};
 use mac_address::MacAddress;
+use machine_a_tron::api_client::ApiClient;
 use machine_a_tron::{
     BmcMockRegistry, ControlState, DeviceStatusConfig, DhcpClient, MachineATron, MachineATronArgs,
     MachineATronConfig, MachineATronContext, SimulatorLifecycle, append_control_routes,
@@ -96,8 +97,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let carbide_api_client =
         CarbideApiClient::new(&api_config, carbide_instrument::Instrumentation::noop());
-    let (dhcp_client, dhcp_service) =
-        DhcpClient::start(&app_config, carbide_api_client.clone().into()).await?;
+    let (dhcp_client, dhcp_service) = DhcpClient::start(
+        &app_config,
+        ApiClient::new(carbide_api_client.clone(), &carbide_client_config),
+    )
+    .await?;
 
     let desired_firmware_versions = carbide_api_client
         .get_desired_firmware_versions()

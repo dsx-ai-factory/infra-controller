@@ -27,6 +27,7 @@ use crate::rpc::ApiClient;
 // dispatch handlers. This is built at the beginning of
 // runtime and then passed to the appropriate dispatcher.
 pub(crate) struct RuntimeContext {
+    pub(crate) color_output: bool,
     pub(crate) api_client: ApiClient,
     pub(crate) config: RuntimeConfig,
     pub(crate) output_file: Box<dyn tokio::io::AsyncWrite + Unpin>,

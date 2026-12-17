@@ -90,7 +90,7 @@ func (rs *FlowServerImpl) CreateTaskSchedule(
 			req.GetOperation().GetUpgradeFirmware().GetAuthenticationData(),
 		)
 		if err != nil {
-			return nil, firmwareAuthenticationStatusError(err)
+			return nil, protectedAuthenticationStatusError(err)
 		}
 	}
 

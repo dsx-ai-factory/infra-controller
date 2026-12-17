@@ -71,7 +71,7 @@ fn invalid_invocations() {
     for args in [
         vec!["create", "group"],
         vec!["create", "group", "--member", "invalid"],
-        vec!["delete", "invalid"],
+        vec!["delete"],
         vec![
             "show",
             "12345678-1234-5678-90ab-cdef01234567",
@@ -86,7 +86,7 @@ fn invalid_invocations() {
 #[tokio::test]
 async fn public_commands_and_output() {
     let domain = forge::NvLinkDomain {
-        id: Some(Uuid::new_v4().into()),
+        id: Some(uuid::Uuid::new_v4().into()),
         rack_group_id: Some(RackGroupId::new("group")),
         name: Some("mini-a".into()),
         status: None,
@@ -209,14 +209,17 @@ async fn public_commands_and_output() {
         domain.rack_group_id
     );
     assert_eq!(calls[1].0, "/forge.Forge/FindNvLinkDomainsByIds");
-    let (_, calls) = dispatch(&["delete", id], OutputFormat::AsciiTable, domain.clone()).await;
-    assert_eq!(calls[0].0, "/forge.Forge/DeleteNvLinkDomain");
-    assert_eq!(
-        forge::NvLinkDomainRequest::decode(calls[0].1.as_slice())
-            .unwrap()
-            .id,
-        domain.id
-    );
+    for domain_id in [id, "rack-group-1"] {
+        let (_, calls) = dispatch(
+            &["delete", domain_id],
+            OutputFormat::AsciiTable,
+            domain.clone(),
+        )
+        .await;
+        assert_eq!(calls[0].0, "/forge.Forge/DeleteNvLinkDomain");
+        let request = forge::NvLinkDomainRequest::decode(calls[0].1.as_slice()).unwrap();
+        assert_eq!(request.id.unwrap().value, domain_id);
+    }
 }
 
 async fn dispatch(
@@ -292,6 +295,7 @@ async fn dispatch(
     };
     let mut captured = CapturedOutput::new();
     let context = RuntimeContext {
+        color_output: false,
         api_client: ApiClient(CarbideApiClient::new(
             &ApiConfig::new(&format!("http://{address}"), &config),
             carbide_instrument::Instrumentation::noop(),

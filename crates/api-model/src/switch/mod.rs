@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use chrono::prelude::*;
@@ -222,7 +222,7 @@ pub struct Switch {
 
     /// Last non-nil NVLink domain observed through the rack's selected NMX-C endpoint.
     /// Failed or nil observations leave the previous value unchanged.
-    pub nvlink_domain_uuid: Option<NvLinkDomainId>,
+    pub nvlink_domain_uuid: Option<NvLinkFabricId>,
 
     /// The rack that this switch is associated with.
     pub rack_id: Option<RackId>,

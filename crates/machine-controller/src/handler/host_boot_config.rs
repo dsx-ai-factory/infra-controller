@@ -31,6 +31,7 @@
 //! - `handle_validation_boot_config_stage` in `machine_validation.rs`.
 
 use bmc_backend::BackendBmc;
+use bmc_platform::IpAddressFamily;
 use carbide_redfish::boot_interface::BootInterfaceTarget;
 use carbide_redfish::state_handler::state_handler_platform_error as platform_error;
 use model::machine::{
@@ -159,9 +160,10 @@ pub(super) async fn inspect_host_boot_config(
         });
     }
 
-    let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, boot_interface)
-        .await
-        .map_err(|e| platform_error("is_boot_order_setup", e))?;
+    let is_boot_order_setup =
+        platform_config::boot_order_in_effect(bmc, boot_interface, IpAddressFamily::Ipv4)
+            .await
+            .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
     Ok(HostBootConfigInspection {
         is_bios_setup,
@@ -202,9 +204,7 @@ pub(super) async fn check_host_boot_config(
         RequiredBootInterface::Wait(outcome) => return Ok(outcome),
     };
 
-    if let BackendBmc::Libredfish(client) = bmc {
-        log_host_config(client.as_ref(), mh_snapshot).await;
-    }
+    log_host_config(ctx.services, bmc, mh_snapshot).await;
 
     let inspection =
         inspect_host_boot_config(ctx.services, bmc, mh_snapshot, &boot_interface).await?;

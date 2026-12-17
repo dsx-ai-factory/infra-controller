@@ -165,6 +165,18 @@ impl BackendBios<'_> {
             Self::Drivers(bios) => bios.infinite_boot_enabled().await,
         }
     }
+
+    /// See [`Bios::enable_infinite_boot`].
+    pub async fn enable_infinite_boot(&self) -> Result<DriverOutcome, PlatformError> {
+        match self {
+            Self::Libredfish(client) => client
+                .enable_infinite_boot()
+                .await
+                .map(|()| DriverOutcome::complete())
+                .map_err(platform_error),
+            Self::Drivers(bios) => bios.enable_infinite_boot().await,
+        }
+    }
 }
 
 #[cfg(test)]

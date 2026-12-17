@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -206,6 +207,7 @@ func (cibph CreateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 			tx,
 			cdbm.NVLinkLogicalPartitionCreateInput{
 				Name:        apiRequest.Name,
+				Labels:      apiRequest.Labels,
 				Description: apiRequest.Description,
 				TenantOrg:   org,
 				SiteID:      site.ID,
@@ -941,6 +943,10 @@ func (uibph UpdateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 		needsUpdate = true
 	}
 
+	if apiRequest.Labels != nil && !maps.Equal(apiRequest.Labels, nvllp.Labels) {
+		needsUpdate = true
+	}
+
 	// get status details for the response
 	sdDAO := cdbm.NewStatusDetailDAO(uibph.dbSession)
 	ssds, _, err := sdDAO.GetAll(ctx, nil, cdbm.StatusDetailFilterInput{EntityIDs: []string{nvllp.ID.String()}}, cdbp.PageInput{Limit: cutil.GetPtr(pagination.MaxPageSize)})
@@ -991,6 +997,7 @@ func (uibph UpdateNVLinkLogicalPartitionHandler) Handle(c echo.Context) error {
 			cdbm.NVLinkLogicalPartitionUpdateInput{
 				NVLinkLogicalPartitionID: nvllpID,
 				Name:                     apiRequest.Name,
+				Labels:                   apiRequest.Labels,
 				Description:              apiRequest.Description,
 			},
 		)

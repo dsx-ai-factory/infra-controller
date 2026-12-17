@@ -33,6 +33,7 @@ use carbide_uuid::machine::{
 };
 use db::ConditionalWrite;
 use db::resource_pool::ResourcePoolAllocationNotOwned;
+use model::attestation_message::WhatChanged;
 use model::bmc_info::BmcInfo;
 use model::bmc_suppression::{BmcSuppressionSource, BmcSuppressionSubsystem};
 use model::hardware_info::MachineNvLinkInfo;
@@ -665,6 +666,13 @@ async fn force_delete_cleanup_txn(
             Vec::new()
         };
         if current {
+            db::attestation::message::record(
+                &mut txn,
+                &machine.id,
+                WhatChanged::MachineRemoved,
+                Vec::new(),
+            )
+            .await?;
             db::machine::force_cleanup(&mut txn, &machine.id).await?;
         }
 
@@ -832,6 +840,13 @@ async fn force_delete_cleanup_txn(
         } else {
             Vec::new()
         };
+        db::attestation::message::record(
+            &mut txn,
+            &dpu_machine.id,
+            WhatChanged::MachineRemoved,
+            Vec::new(),
+        )
+        .await?;
         db::machine::force_cleanup(&mut txn, &dpu_machine.id).await?;
 
         if request.delete_interfaces {
@@ -1459,12 +1474,16 @@ async fn prepare_force_delete_attempt(
     }
 
     let mut retire_initial_firmware = false;
+    let mut retire_idle_update = false;
     if let Some(host_machine) = &host_machine {
         let host_machine_id = host_machine.id;
+        let baseline = db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?;
+        retire_idle_update = baseline
+            .as_ref()
+            .is_some_and(|baseline| baseline.idle_update.is_some());
         // Keep recovery evidence until the firmware operation has finished.
         // A host can then be retired even if later platform discovery cannot finish.
-        if let Some(baseline) =
-            db::nic_firmware::baseline::find(txn.as_pgconn(), host_machine_id).await?
+        if let Some(baseline) = baseline
             && let Some(
                 InitialNicFirmwareStage::Requalifying { .. }
                 | InitialNicFirmwareStage::Checked { .. },
@@ -1499,7 +1518,7 @@ async fn prepare_force_delete_attempt(
                     } => {
                         "operator reconciliation is required; inspect the saved NIC firmware operation before retrying deletion"
                     }
-                    _ => "wait for the initial NIC firmware update and post-flash checks to finish",
+                    _ => "wait for the NIC firmware update and post-flash checks to finish",
                 };
                 return Err(CarbideError::FailedPrecondition(format!(
                     "cannot delete host {host_machine_id}: {recovery} (unresolved firmware writes: {}, lockdown restoration pending: {}, hardware command pending: {hardware_command_pending})",
@@ -1654,14 +1673,17 @@ async fn prepare_force_delete_attempt(
                 None,
             )
             .await?;
-            if retire_initial_firmware {
-                // ForceDeletion commits before external cleanup. Clear the completed
-                // firmware marker with it so a failed cleanup can be retried.
-                db::nic_firmware::baseline::update(&mut *txn, host_machine.id, |baseline| {
+        }
+        if retire_initial_firmware || retire_idle_update {
+            // Entering ForceDeletion ends pending idle work and releases any
+            // reserved slot in the same commit as the retirement.
+            db::nic_firmware::baseline::update(&mut *txn, host_machine.id, |baseline| {
+                if retire_initial_firmware {
                     baseline.initial_preparation = None;
-                })
-                .await?;
-            }
+                }
+                baseline.idle_update = None;
+            })
+            .await?;
         }
         let instance_id = db::instance::find_id_by_machine_id(&mut *txn, &host_machine.id).await?;
         if let Some(instance_id) = instance_id {

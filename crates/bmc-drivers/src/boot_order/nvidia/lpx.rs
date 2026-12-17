@@ -6,14 +6,15 @@
 use async_trait::async_trait;
 use bmc_platform::{
     BootInterfaceSelector, BootOrder, BootOrderStatus, DriverOutcome, OpCx, PlatformError,
-    matches_http_ipv4_device_path,
 };
 use mac_address::MacAddress;
 use nv_redfish::computer_system::BootOption;
 use nv_redfish::core::Bmc;
 
 use crate::boot_order::standard::StandardBootOrder;
-use crate::boot_order::support::{RedfishBootOrderExt as _, boot_order, listed_options, reference};
+use crate::boot_order::support::{
+    RedfishBootOrderExt as _, boot_order, is_http_ipv4_option_for, listed_options, reference,
+};
 
 /// LP30 uses enabled HTTP IPv4 boot options selected by NIC MAC.
 pub(crate) struct LpxBootOrder;
@@ -21,10 +22,7 @@ pub(crate) struct LpxBootOrder;
 /// LP30 requires a device path and rejects disabled entries; the other vendors'
 /// display-name fallbacks and eligibility rules do not apply here.
 fn is_http_option_for<B: Bmc>(option: &BootOption<B>, mac: MacAddress) -> bool {
-    option.enabled() != Some(false)
-        && option
-            .uefi_device_path()
-            .is_some_and(|path| matches_http_ipv4_device_path(path.inner(), mac))
+    option.enabled() != Some(false) && is_http_ipv4_option_for(option, mac)
 }
 
 #[async_trait]
@@ -38,13 +36,7 @@ impl<B: Bmc> BootOrder<B> for LpxBootOrder {
         cx: &OpCx<'_, B>,
         selector: &BootInterfaceSelector,
     ) -> Result<BootOrderStatus, PlatformError> {
-        let mac = cx
-            .boot_interface_mac(selector)
-            .await?
-            .parse()
-            .map_err(|_| PlatformError::InvalidResponse {
-                message: "LP30 boot interface reports an invalid MAC address".to_string(),
-            })?;
+        let mac = cx.boot_interface_mac_address(selector).await?;
         let order = boot_order(cx.system().await?);
         let options = cx.boot_options().await?;
         let listed = listed_options(&order, &options)?;
@@ -62,13 +54,7 @@ impl<B: Bmc> BootOrder<B> for LpxBootOrder {
         cx: &OpCx<'_, B>,
         selector: &BootInterfaceSelector,
     ) -> Result<DriverOutcome, PlatformError> {
-        let mac = cx
-            .boot_interface_mac(selector)
-            .await?
-            .parse()
-            .map_err(|_| PlatformError::InvalidResponse {
-                message: "LP30 boot interface reports an invalid MAC address".to_string(),
-            })?;
+        let mac = cx.boot_interface_mac_address(selector).await?;
         let options = cx.boot_options().await?;
         let option = options
             .iter()

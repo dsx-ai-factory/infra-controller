@@ -6,6 +6,7 @@
 use bmc_explorer::nv_generate_exploration_report;
 use bmc_mock::injection::{Action, Rule, Selector};
 use bmc_mock::test_support;
+use carbide_network::ip::IpAddressFamily;
 use nv_redfish::bmc_http::{BmcCredentials, HttpClient};
 use nv_redfish::core::NoRepair;
 use serde_json::json;
@@ -62,13 +63,15 @@ async fn hpe_reports_the_actual_persistent_http_order() {
     expanded["SerialNumber"] = json!("expanded-inventory");
     expanded["Boot"]["BootOrder"] = json!(["Boot0001"]);
     patch("/redfish/v1/Systems".into(), json!({"Members":[expanded]}));
+    let target_mac = "B8:3F:D2:D7:F7:4A".parse().expect("fixture MAC");
+    let ipv4_nic = (IpAddressFamily::Ipv4, Some(target_mac));
     struct Case {
         name: &'static str,
         order: Option<Vec<&'static str>>,
         first_option: serde_json::Value,
         expected_order: Option<&'static [&'static str]>,
         expected_diff: Option<(&'static str, &'static str)>,
-        targeted: bool,
+        probe: (IpAddressFamily, Option<mac_address::MacAddress>),
     }
     for Case {
         name,
@@ -76,7 +79,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
         first_option,
         expected_order,
         expected_diff,
-        targeted,
+        probe: (boot_address_family, boot_interface_mac),
     } in [
         // A resource Id colliding with a real reference must not shadow it.
         Case {
@@ -85,7 +88,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({"Id":"Boot0001", "BootOptionReference":null, "UefiDevicePath":HTTP}),
             expected_order: Some(&["0001"]),
             expected_diff: None,
-            targeted: true,
+            probe: ipv4_nic,
         },
         // An HTTP-looking name cannot make the same port's PXE entry suitable.
         Case {
@@ -95,7 +98,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
                 "DisplayName":"HTTP IPv4 - B8:3F:D2:D7:F7:4A", "UefiDevicePath":PXE}),
             expected_order: Some(&["0000", "0001"]),
             expected_diff: Some(("Boot0001", "Boot0000")),
-            targeted: true,
+            probe: ipv4_nic,
         },
         // An unlisted eligible duplicate must not hide the actual first match.
         Case {
@@ -104,7 +107,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({"UefiDevicePath":HTTP}),
             expected_order: Some(&["0001"]),
             expected_diff: None,
-            targeted: true,
+            probe: ipv4_nic,
         },
         // Dropping the unknown first reference would falsely promote the second.
         Case {
@@ -113,7 +116,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({}),
             expected_order: None,
             expected_diff: Some(("Boot0001", "missing")),
-            targeted: true,
+            probe: ipv4_nic,
         },
         // Inventory completeness cannot depend on knowing which NIC to check.
         Case {
@@ -122,7 +125,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({}),
             expected_order: None,
             expected_diff: None,
-            targeted: false,
+            probe: (IpAddressFamily::Ipv4, None),
         },
         // Untargeted inventory must still read the complete individual order,
         // not suppress it or reuse the expanded member's shorter order.
@@ -132,7 +135,16 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({"Id":"0000", "BootOptionReference":"Boot0000"}),
             expected_order: Some(&["0000", "0001"]),
             expected_diff: None,
-            targeted: false,
+            probe: (IpAddressFamily::Ipv4, None),
+        },
+        // The same complete inventory is useful even when IPv6 cannot be verified.
+        Case {
+            name: "untargeted IPv6 with populated order",
+            order: Some(vec!["Boot0000", "Boot0001"]),
+            first_option: json!({"Id":"0000", "BootOptionReference":"Boot0000"}),
+            expected_order: Some(&["0000", "0001"]),
+            expected_diff: Some(("IPv6 HTTP", "IPv6 HTTP boot verification is not supported")),
+            probe: (IpAddressFamily::Ipv6, None),
         },
         // A ready first option does not make an unresolved inventory tail complete.
         Case {
@@ -141,7 +153,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({}),
             expected_order: None,
             expected_diff: None,
-            targeted: true,
+            probe: ipv4_nic,
         },
         // Empty reference values must not join into a fabricated complete order.
         Case {
@@ -150,7 +162,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             first_option: json!({"BootOptionReference":""}),
             expected_order: None,
             expected_diff: Some(("Boot0001", "")),
-            targeted: true,
+            probe: ipv4_nic,
         },
         // A failed direct read must not fall back to the stale ready snapshot.
         Case {
@@ -162,7 +174,7 @@ async fn hpe_reports_the_actual_persistent_http_order() {
                 "IPv4 HTTP on B8:3F:D2:D7:F7:4A",
                 "Unable to read the persistent boot order",
             )),
-            targeted: true,
+            probe: ipv4_nic,
         },
     ] {
         patch(format!("{SYSTEM}/BootOptions/Boot0000"), first_option);
@@ -178,7 +190,8 @@ async fn hpe_reports_the_actual_persistent_http_order() {
             remaining: None,
         });
         let config = bmc_explorer::Config {
-            boot_interface_mac: targeted.then(|| "B8:3F:D2:D7:F7:4A".parse().expect("fixture MAC")),
+            boot_address_family,
+            boot_interface_mac,
             ..common::explorer_config()
         };
         let report = nv_generate_exploration_report(
@@ -272,6 +285,56 @@ async fn hpe_reports_the_actual_persistent_http_order() {
         );
         assert!(!status.is_done, "{name}");
     }
+}
+
+/// NICo expects DHCPv4 enabled in both HPE boot profiles. An unsupported boot-order
+/// check must not hide that drift, lockdown, or virtualization settings.
+#[tokio::test]
+async fn unsupported_boot_family_preserves_independent_setup_diffs() {
+    let h = test_support::hpe_proliant_dl380a_gen11_bmc().await;
+    h.state.injection.upsert(Rule {
+        id: "bios-drift".into(),
+        selector: Selector::OdataId("/redfish/v1/Systems/1/Bios".into()),
+        action: Action::JsonMerge(json!({"Attributes": {
+            "UsbBoot":"Enabled", "IntelProcVtd":"Disabled", "Dhcpv4":"Disabled"
+        }})),
+        remaining: None,
+    });
+    let config = bmc_explorer::Config {
+        boot_interface_mac: Some("B8:3F:D2:D7:F7:4A".parse().expect("fixture MAC")),
+        boot_address_family: IpAddressFamily::Ipv6,
+        ..common::explorer_config()
+    };
+    let report = nv_generate_exploration_report(
+        h.service_root.as_ref().clone().restrict_expand().into(),
+        &config,
+    )
+    .await
+    .expect("inventory even without an IPv6 boot check");
+    let status = report.machine_setup_status.expect("HPE setup status");
+    assert!(!status.is_done);
+    assert!(status.diffs.iter().any(|diff| diff.key == "lockdown"));
+    assert!(
+        status
+            .diffs
+            .iter()
+            .any(|diff| diff.key == "IntelProcVtd" && diff.actual == "Disabled")
+    );
+    assert!(status.diffs.iter().any(|diff| diff.key == "Dhcpv4"
+        && diff.expected == "Enabled"
+        && diff.actual == "Disabled"));
+    assert_eq!(
+        status
+            .diffs
+            .iter()
+            .filter(|diff| diff.key == "boot_first")
+            .map(|diff| (diff.expected.as_str(), diff.actual.as_str()))
+            .collect::<Vec<_>>(),
+        [(
+            "IPv6 HTTP on B8:3F:D2:D7:F7:4A",
+            "IPv6 HTTP boot verification is not supported"
+        )]
+    );
 }
 
 /// Each GBx00 dispatch arm must accept the native driver's nonempty HTTP URI.

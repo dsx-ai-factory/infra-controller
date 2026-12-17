@@ -22,7 +22,7 @@ import (
 // checks if the ExpectedRackList type satisfies the MappedNullable interface at compile time
 var _ MappedNullable = &ExpectedRackList{}
 
-// ExpectedRackList Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site.
+// ExpectedRackList Replace-all request body for Expected Racks. The `expectedRacks` array contains the full desired set of Expected Racks for the Site identified by `siteId`. All entries must reference the same `siteId` as the top-level field, and `rackId` values must be unique within the request. The array may be empty to clear all Expected Racks for the Site. Each replacement entry uses only the labels supplied for it. Omitting `labels` or sending `null` or an empty object leaves that entry unlabeled.
 type ExpectedRackList struct {
 	// ID of the Site whose Expected Racks should be replaced
 	SiteId string `json:"siteId"`

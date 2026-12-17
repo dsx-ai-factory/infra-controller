@@ -784,6 +784,34 @@ impl forge::ExpectedInterfaceIpAllocation {
     }
 }
 
+impl forge::SpdmFailureCategory {
+    /// Serialize an optional category by name, such as `Evidence`.
+    pub fn serialize_optional<S>(value: &Option<i32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Some(value) = value else {
+            return serializer.serialize_none();
+        };
+        let category = Self::try_from(*value).map_err(Error::custom)?;
+        serializer.collect_str(&format_args!("{category:?}"))
+    }
+}
+
+impl forge::SpdmFailureReason {
+    /// Serialize an optional reason by name, such as `NonceMismatch`.
+    pub fn serialize_optional<S>(value: &Option<i32>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Some(value) = value else {
+            return serializer.serialize_none();
+        };
+        let reason = Self::try_from(*value).map_err(Error::custom)?;
+        serializer.collect_str(&format_args!("{reason:?}"))
+    }
+}
+
 /*  ****************************************************** */
 // Serialization/deserialization helpers for network
 // security group enums to let admin CLI callers describe
@@ -1101,6 +1129,7 @@ impl forge_agent_control_response::Action {
             Self::MlxAction(_) => "MLX_ACTION",
             Self::FirmwareUpgrade(_) => "FIRMWARE_UPGRADE",
             Self::MlxDeviceInfoReport(_) => "MLX_DEVICE_INFO_REPORT",
+            Self::IdleMlxDeviceInfoReport(_) => "IDLE_MLX_DEVICE_INFO_REPORT",
         }
     }
 }

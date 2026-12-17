@@ -467,9 +467,8 @@ rms:
   ## api-server Service in its default namespace (port 8801), TLS enabled.
   apiUrl: "https://rms-api-server.rack-manager.svc.cluster.local:8801"
   ## Enforce TLS when connecting to RMS. The standard RMS deployment serves
-  ## mTLS (apiServer.tls.enabled + caEnabled) with a certificate minted from
-  ## the ClusterIssuer that signs nico-api's SPIFFE cert (vault-nico-issuer,
-  ## or site-issuer on a site installed without Vault).
+  ## mTLS (apiServer.tls.enabled + caEnabled) with a certificate minted by
+  ## site-issuer, from the site-root CA that also signs nico-api's SPIFFE cert.
   enforceTls: true
   ## Optional mTLS material overrides — paths inside the nico-api container.
   ## Leave empty: the RMS client (nv-rms-client) auto-discovers nico-api's

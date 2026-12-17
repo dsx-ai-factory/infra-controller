@@ -5,23 +5,26 @@
 
 //! Persistence shared by Domain ingestion and maintenance handlers.
 
-use carbide_uuid::rack::RackGroupId;
+use std::collections::BTreeMap;
+
+use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::rack::{RackGroupId, RackId};
 use chrono::{DateTime, Utc};
 use config_version::{ConfigVersion, Versioned};
 use model::controller_outcome::PersistentStateHandlerOutcome;
 use model::nvlink_domain::{
     NvLinkDomain, NvLinkDomainConfig, NvLinkDomainMember, NvLinkDomainSnapshot, NvLinkDomainState,
 };
+use model::rack::{FirmwareUpgradeJob, NvosUpdateJob};
 use sqlx::PgConnection;
 use sqlx::types::Json;
-use uuid::Uuid;
 
 use crate::db_read::DbReader;
 use crate::{ConditionalWrite, ControllerStateNotCurrent, DatabaseError, DatabaseResult};
 
 #[derive(sqlx::FromRow)]
 struct ControllerRow {
-    id: Uuid,
+    id: NvLinkDomainId,
     rack_group_id: RackGroupId,
     name: Option<String>,
     members: Json<Vec<NvLinkDomainMember>>,
@@ -31,6 +34,8 @@ struct ControllerRow {
     controller_state_version: ConfigVersion,
     controller_state_outcome: Option<Json<PersistentStateHandlerOutcome>>,
     deleted: Option<DateTime<Utc>>,
+    firmware_upgrade_jobs: Option<Json<BTreeMap<RackId, FirmwareUpgradeJob>>>,
+    nvos_update_jobs: Option<Json<BTreeMap<RackId, NvosUpdateJob>>>,
 }
 
 /// Create a controller-owned Domain and initial history in the caller's transaction.
@@ -90,7 +95,7 @@ pub async fn create_default_if_missing(
         return Ok(());
     }
     let domain = NvLinkDomain {
-        id: Uuid::new_v4(),
+        id: NvLinkDomainId::new(rack_group_id.as_str()),
         rack_group_id: rack_group_id.clone(),
         name: Some(group.metadata.name).filter(|name| !name.is_empty()),
         members: Vec::new(),
@@ -117,7 +122,7 @@ async fn create_with_config(
     let query = "UPDATE nvlink_domains SET controller_state=$2,
         controller_state_version=$3, version=$3, config=$4 WHERE id=$1";
     let result = sqlx::query(query)
-        .bind(domain.id)
+        .bind(&domain.id)
         .bind(Json(NvLinkDomainState::Created))
         .bind(version)
         .bind(Json(config))
@@ -142,7 +147,7 @@ async fn create_with_config(
 }
 
 /// List adopted Domains, including deletion requests that still hold member positions.
-pub async fn find_ids(reader: impl DbReader<'_>) -> DatabaseResult<Vec<Uuid>> {
+pub async fn find_ids(reader: impl DbReader<'_>) -> DatabaseResult<Vec<NvLinkDomainId>> {
     let query = "SELECT id FROM nvlink_domains WHERE controller_state IS NOT NULL
         AND controller_state_version IS NOT NULL AND version IS NOT NULL ORDER BY id";
     sqlx::query_scalar(query)
@@ -155,10 +160,11 @@ pub async fn find_ids(reader: impl DbReader<'_>) -> DatabaseResult<Vec<Uuid>> {
 /// Missing or unadopted declarations return None.
 pub async fn find_snapshot(
     reader: impl DbReader<'_>,
-    id: Uuid,
+    id: &NvLinkDomainId,
 ) -> DatabaseResult<Option<NvLinkDomainSnapshot>> {
     let query = "SELECT d.id, d.rack_group_id, d.name, d.config, d.version,
         d.controller_state, d.controller_state_version, d.controller_state_outcome, d.deleted,
+        d.firmware_upgrade_jobs, d.nvos_update_jobs,
         COALESCE((SELECT jsonb_agg(jsonb_build_object('rack_index', m.rack_index,
         'slot_index', m.slot_index, 'component_type', m.component_type)
         ORDER BY m.rack_index, m.slot_index, m.component_type)
@@ -181,7 +187,110 @@ pub async fn find_snapshot(
         controller_state: Versioned::new(row.controller_state.0, row.controller_state_version),
         controller_state_outcome: row.controller_state_outcome.map(|outcome| outcome.0),
         deleted: row.deleted,
+        firmware_upgrade_jobs: row
+            .firmware_upgrade_jobs
+            .map(|jobs| jobs.0)
+            .unwrap_or_default(),
+        nvos_update_jobs: row.nvos_update_jobs.map(|jobs| jobs.0).unwrap_or_default(),
     }))
+}
+
+/// Whether the maintenance that posted a rack-firmware device request has
+/// failed, so the device must stop waiting for it: the posting Domain is
+/// outside Maintenance, is being deleted, or no longer exists. A Domain posts
+/// device requests only in Maintenance and leaves it only after its devices
+/// finish, so a request seen outside Maintenance belongs to maintenance that
+/// ended, including one from a deleted Domain whose ID was reused. Racks no longer run maintenance, so a request a
+/// rack posted before upgrade fails once that rack is outside Maintenance.
+pub async fn maintenance_initiator_failed<DB: crate::db_read::AsDbReader>(
+    db: &mut DB,
+    initiator: &str,
+    rack_id: Option<&RackId>,
+) -> DatabaseResult<bool> {
+    if let Some(domain_id) = model::nvlink_domain::nvlink_domain_id_from_initiator(initiator) {
+        return Ok(find_snapshot(db.as_db_reader(), &domain_id)
+            .await?
+            .is_none_or(|domain| {
+                domain.deleted.is_some()
+                    || !matches!(
+                        domain.controller_state.value,
+                        NvLinkDomainState::Maintenance { .. }
+                    )
+            }));
+    }
+    let Some(rack_id) = rack_id else {
+        return Ok(false);
+    };
+    Ok(crate::rack::find_by(
+        db.as_db_reader(),
+        crate::ObjectColumnFilter::One(crate::rack::IdColumn, rack_id),
+    )
+    .await?
+    .pop()
+    .is_some_and(|rack| {
+        !matches!(
+            rack.controller_state.value,
+            model::rack::RackState::Maintenance { .. }
+        )
+    }))
+}
+
+/// Devices whose pending maintenance request was posted by `initiator`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RequestedDevices {
+    pub machine_ids: Vec<carbide_uuid::machine::HostMachineId>,
+    pub switch_ids: Vec<carbide_uuid::switch::SwitchId>,
+    pub power_shelf_ids: Vec<carbide_uuid::power_shelf::PowerShelfId>,
+}
+
+/// Finds every device, in any state, that still holds a reprovisioning request
+/// posted by `initiator`, sorted by ID. Soft-deleted switches and power shelves
+/// are excluded. Membership and inventory are not consulted, so ambiguous or
+/// changed positions do not hide a request.
+pub async fn requested_devices(
+    txn: &mut PgConnection,
+    initiator: &str,
+) -> DatabaseResult<RequestedDevices> {
+    let query = "SELECT id FROM machines
+        WHERE host_reprovisioning_requested->>'initiator' = $1 ORDER BY id";
+    let machine_ids = sqlx::query_scalar(query)
+        .bind(initiator)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let query = "SELECT id FROM switches
+        WHERE deleted IS NULL AND switch_reprovisioning_requested->>'initiator' = $1 ORDER BY id";
+    let switch_ids = sqlx::query_scalar(query)
+        .bind(initiator)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    let query = "SELECT id FROM power_shelves
+        WHERE deleted IS NULL AND power_shelf_reprovisioning_requested->>'initiator' = $1
+        ORDER BY id";
+    let power_shelf_ids = sqlx::query_scalar(query)
+        .bind(initiator)
+        .fetch_all(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(RequestedDevices {
+        machine_ids,
+        switch_ids,
+        power_shelf_ids,
+    })
+}
+
+/// Lock an adopted Domain row until the caller's transaction ends.
+/// Returns false when no such Domain exists.
+pub async fn lock_for_update(txn: &mut PgConnection, id: &NvLinkDomainId) -> DatabaseResult<bool> {
+    let query = "SELECT id FROM nvlink_domains WHERE id=$1 AND controller_state IS NOT NULL
+        AND controller_state_version IS NOT NULL AND version IS NOT NULL FOR UPDATE";
+    let locked: Option<NvLinkDomainId> = sqlx::query_scalar(query)
+        .bind(id)
+        .fetch_optional(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(locked.is_some())
 }
 
 /// Lock a current snapshot until the iteration's state, history, and outcome commit.
@@ -192,8 +301,8 @@ pub async fn lock_snapshot(
 ) -> DatabaseResult<ConditionalWrite<(), ControllerStateNotCurrent>> {
     let query = "SELECT id FROM nvlink_domains WHERE id=$1 AND version=$2
         AND controller_state_version=$3 FOR UPDATE";
-    let id: Option<Uuid> = sqlx::query_scalar(query)
-        .bind(snapshot.domain.id)
+    let id: Option<NvLinkDomainId> = sqlx::query_scalar(query)
+        .bind(&snapshot.domain.id)
         .bind(snapshot.config.version)
         .bind(snapshot.controller_state.version)
         .fetch_optional(txn)
@@ -210,7 +319,7 @@ pub async fn lock_snapshot(
 /// A deletion request prevents transitions other than Deleting.
 pub async fn try_update_controller_state(
     txn: &mut PgConnection,
-    id: Uuid,
+    id: &NvLinkDomainId,
     old_version: ConfigVersion,
     new_version: ConfigVersion,
     new_state: &NvLinkDomainState,
@@ -237,7 +346,7 @@ pub async fn try_update_controller_state(
 /// Save the last iteration's result in the caller's transaction.
 pub async fn update_controller_state_outcome(
     txn: &mut PgConnection,
-    id: Uuid,
+    id: &NvLinkDomainId,
     outcome: PersistentStateHandlerOutcome,
 ) -> DatabaseResult<()> {
     let query = "UPDATE nvlink_domains SET controller_state_outcome=$2 WHERE id=$1";
@@ -256,14 +365,111 @@ pub async fn update_controller_state_outcome(
     Ok(())
 }
 
+/// Replace the Domain's requests on behalf of an API caller and advance the
+/// configuration version, so an in-flight controller iteration that loaded
+/// the older configuration cannot persist over it. The caller holds the row
+/// lock from [`lock_for_update`].
+pub async fn request_config(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    current_version: ConfigVersion,
+    config: &NvLinkDomainConfig,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET config=$2, version=$3 WHERE id=$1 AND version=$4";
+    let result = sqlx::query(query)
+        .bind(id)
+        .bind(Json(config))
+        .bind(current_version.increment())
+        .bind(current_version)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if result.rows_affected() != 1 {
+        return Err(DatabaseError::ConcurrentModificationError(
+            "nvlink_domain",
+            current_version.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Replace the Domain's persisted requests in the caller's transaction.
+/// The caller holds the snapshot lock, so the configuration version is kept.
+pub async fn update_config(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    config: &NvLinkDomainConfig,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET config=$2 WHERE id=$1";
+    update_column(txn, id, query, Some(Json(config))).await
+}
+
+/// Replace the Domain's per-rack firmware jobs in the caller's transaction.
+/// An empty map clears them.
+pub async fn update_firmware_upgrade_jobs(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    jobs: &BTreeMap<RackId, FirmwareUpgradeJob>,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET firmware_upgrade_jobs=$2 WHERE id=$1";
+    update_column(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
+}
+
+/// Replace the Domain's per-rack NVOS jobs in the caller's transaction.
+/// An empty map clears them.
+pub async fn update_nvos_update_jobs(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    jobs: &BTreeMap<RackId, NvosUpdateJob>,
+) -> DatabaseResult<()> {
+    let query = "UPDATE nvlink_domains SET nvos_update_jobs=$2 WHERE id=$1";
+    update_column(txn, id, query, (!jobs.is_empty()).then_some(Json(jobs))).await
+}
+
+async fn update_column<T: serde::Serialize + Send + Sync>(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+    query: &'static str,
+    jobs: Option<Json<T>>,
+) -> DatabaseResult<()> {
+    let result = sqlx::query(query)
+        .bind(id)
+        .bind(jobs)
+        .execute(txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    if result.rows_affected() != 1 {
+        return Err(DatabaseError::NotFoundError {
+            kind: "nvlink_domain",
+            id: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Delete a Domain and release its positions only after deletion is requested and hardware work is known not to have started.
-pub async fn delete_pre_hardware(txn: &mut PgConnection, id: Uuid) -> DatabaseResult<bool> {
+pub async fn delete_pre_hardware(
+    txn: &mut PgConnection,
+    id: &NvLinkDomainId,
+) -> DatabaseResult<bool> {
     let query = "DELETE FROM nvlink_domains WHERE id=$1 AND deleted IS NOT NULL
         AND controller_state IN ($2, $3)";
     let result = sqlx::query(query)
         .bind(id)
         .bind(Json(NvLinkDomainState::Created))
         .bind(Json(NvLinkDomainState::Discovering))
+        .execute(&mut *txn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))?;
+    Ok(result.rows_affected() != 0)
+}
+
+/// Removes a Domain marked for deletion together with its members, releasing
+/// its rack group. Device requests it posted then see their initiator gone.
+pub async fn delete_marked(txn: &mut PgConnection, id: &NvLinkDomainId) -> DatabaseResult<bool> {
+    let query = "DELETE FROM nvlink_domains WHERE id=$1 AND deleted IS NOT NULL";
+    let result = sqlx::query(query)
+        .bind(id)
         .execute(&mut *txn)
         .await
         .map_err(|e| DatabaseError::query(query, e))?;

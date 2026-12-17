@@ -1263,6 +1263,7 @@ pub(crate) async fn create_initial_vpcs(
                 ..Default::default()
             },
             network_security_group_id: None,
+            default_nvlink_logical_partition_id: None,
             routing_profile_type: def.routing_profile_type.clone(),
             routing_profile_overrides: def.routing_profile_overrides.clone(),
             power_resource_group: None,
@@ -1387,29 +1388,51 @@ pub(crate) async fn update_network_segments_svi_ip(
             continue;
         }
 
-        let mut txn = db_pool.txn_begin().await?;
-
-        // This transaction has no other locks yet. Wait for current allocations
-        // instead of leaving a missing SVI until the next server restart.
-        let allocation = async {
-            if segment.config.segment_type != NetworkSegmentType::Tenant {
-                db::machine_interface::lock_network_segments_exclusive(&mut txn, &[segment.id])
-                    .await?;
+        // A separate assignment can be finishing for each missing family.
+        // Allow one wait per missing SVI; repeated traffic must not keep
+        // startup retrying this segment indefinitely.
+        let mut waits_left = segment
+            .prefixes
+            .iter()
+            .filter(|p| p.svi_ip.is_none())
+            .count();
+        loop {
+            let mut txn = db_pool.txn_begin().await?;
+            let allocation = async {
+                if segment.config.segment_type != NetworkSegmentType::Tenant {
+                    db::machine_interface::lock_network_segments_exclusive(&mut txn, &[segment.id])
+                        .await?;
+                }
+                db::network_segment::allocate_svi_ip(&segment, &mut txn).await
             }
-            db::network_segment::allocate_svi_ip(&segment, &mut txn).await
-        }
-        .await;
-        match allocation {
-            Ok(_) => {
-                txn.commit().await?;
-            }
-            Err(err) => {
-                tracing::error!(
-                    network_segment_id = %segment.id,
-                    error = %err,
-                    "Failed to update SVI IP",
-                );
-                txn.rollback().await?;
+            .await;
+            match allocation {
+                Ok(_) => {
+                    txn.commit().await?;
+                    break;
+                }
+                Err(db::DatabaseError::SviAddressBusy(address)) if waits_left > 0 => {
+                    // A manual assignment can still roll back. Release the
+                    // segment and any prefix rows before waiting for it, then
+                    // let a fresh transaction check both owners again.
+                    txn.rollback().await?;
+                    waits_left -= 1;
+                    let mut waiter = db_pool.txn_begin().await?;
+                    let waited =
+                        db::network_segment::lock_static_assignment_address(&mut waiter, address)
+                            .await;
+                    waiter.rollback().await?;
+                    if let Err(error) = waited {
+                        tracing::error!(network_segment_id = %segment.id, %address, %error,
+                            "Failed to wait for a static assignment during SVI backfill");
+                        break;
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(network_segment_id = %segment.id, %error, "Failed to update SVI IP");
+                    txn.rollback().await?;
+                    break;
+                }
             }
         }
     }
@@ -1776,6 +1799,7 @@ async fn reconcile_admin_vpc(
         power_resource_group: None,
         slaac_enabled: false,
         network_security_group_id: None,
+        default_nvlink_logical_partition_id: None,
         network_virtualization_type: carbide_network::virtualization::VpcVirtualizationType::Fnn,
         metadata: Metadata {
             name: "admin".to_string(),

@@ -277,9 +277,9 @@ The DPU configuration that is applied can be understood as coming from two diffe
   change the desired overlay network configuration. For example, the tenant can
   select the VPC prefix and configure the virtual function (VF) interfaces.
 - **Site controller and host lifecycle**: The site controller updates parts of
-  the network configuration during the host lifecycle. Provisioning moves host
-  networking from the admin overlay to the tenant overlay. Release moves it
-  back to the admin overlay.
+  the network configuration during the host lifecycle. On release, managed DPUs
+  remove the host's tenant attachments. Only the primary DPU configures a
+  host-facing admin port. See [Network Cleanup](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants).
 
 In order to separate these concerns, NICo internally uses two different configuration data structs and associated version numbers (`instance_network_config` versus `managedhost_network_config`). It can thereby distinguish whether a setting that is required by the tenant has not been applied, compared to whether a setting that is required by the control plane has not been applied.
 
@@ -326,14 +326,18 @@ sequenceDiagram
 
 ## Host isolation
 
-One important requirement for NICo is that Hosts/DPUs that are not confirmed to be part of the site are isolated from the remaining hosts on the site.
+When a `GetManagedHostNetworkConfig` request fails, the DPU agent logs the
+failure, retries the request, and retains any previously accepted network
+configuration. NICo can return `NOT_FOUND` when it no longer recognizes a
+DPU. The agent converts the gRPC status into an error message before checking
+the result, so this status follows the same retry path and leaves the cached
+configuration in place.
 
-A DPU might get isolated from the cluster without the DPU software stack being erased (e.g. by site operators removing the knowledge of the DPU from the site database).
-
-In order to satisfy the isolation requirements and to prevent unknown DPUs on the site from using resources (e.g. IPs on overlay networks), an additional mechanism is implemented: If the `GetManagedHostNetworkConfig` gRPC API call returns a `NotFound` error, the dpu-agent will configure the DPU/Host into an isolated mode.
-The isolated configuration is only applied when the site controller is unaware of the DPU and its expected configuration. In case of any other errors (for example, intermittent communication issues), the DPU retains its last known configuration.
-
-> **Note:** This is not the only mechanism that NICo utilizes to provide security on the networking layer. In addition to this, ACLs and routing table separation are used to implement secure virtual private networks (VPCs).
+A failed lookup is insufficient evidence of host isolation. During normal
+release, confirm that each managed DPU reports the desired configuration
+version. Refer to
+[Network Cleanup (Between Tenants)](../operations/tenant-lifecycle-cleanup.md#network-cleanup-between-tenants)
+for the release gates and verification commands.
 
 ## Appendix
 

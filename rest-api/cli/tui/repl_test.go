@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,7 +73,26 @@ func TestMatchGeneratedAutocompleteItemRejectsAmbiguousNames(t *testing.T) {
 	assert.Equal(t, "machine-2", item.ID)
 }
 
-func TestGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) {
+// TestGetAllSuggestions keeps command routing, resource names and option parsing
+// together so generated completion changes preserve manual and sibling commands.
+func TestGetAllSuggestions(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "canonical resource fetchers", run: testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers},
+		{name: "dependent path", run: testGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent},
+		{name: "parent-scoped association", run: testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames},
+		{name: "manual alias", run: testGetAllSuggestions_PreservesManualAliasCompletion},
+		{name: "value flags", run: testGetAllSuggestions_GeneratedResourceAfterValueFlag},
+	} {
+		t.Run(test.name, test.run)
+	}
+}
+
+// testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers preserves name
+// insertion for commands whose resolvers accept names instead of exact IDs.
+func testGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) {
 	tests := []struct {
 		name         string
 		command      string
@@ -81,6 +101,7 @@ func TestGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 		item         NamedItem
 	}{
 		{
+			// The OpenAPI acronym must select the registered resource fetcher.
 			name:         "InfiniBand acronym",
 			command:      "infiniband-partition delete",
 			input:        "infiniband-partition delete fab",
@@ -88,6 +109,7 @@ func TestGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 			item:         NamedItem{Name: "fabric-a", ID: "ib-1"},
 		},
 		{
+			// NVLink's mixed capitalization has a separate canonicalization rule.
 			name:         "NVLink acronym",
 			command:      "nvlink-logical-partition update",
 			input:        "nvlink-logical-partition update train",
@@ -95,11 +117,20 @@ func TestGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 			item:         NamedItem{Name: "training-fabric", ID: "nvlink-1"},
 		},
 		{
+			// New generated resources must not depend on the manual alias map.
 			name:         "newly registered iPXE resource",
 			command:      "ipxe-template get",
 			input:        "ipxe-template get boot",
 			resourceType: "ipxe-template",
 			item:         NamedItem{Name: "boot-template", ID: "ipxe-1"},
+		},
+		{
+			// The firmware selector policy must not change sibling rack completion.
+			name:         "rack power keeps display names",
+			command:      "rack power-state get",
+			input:        "rack power-state get friendly",
+			resourceType: "rack",
+			item:         NamedItem{Name: "friendly-rack", ID: "rack-a"},
 		},
 	}
 
@@ -126,10 +157,14 @@ func TestGetAllSuggestions_GeneratedResourcesUseCanonicalFetchers(t *testing.T) 
 	}
 }
 
-func TestGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *testing.T) {
-	requestPath := make(chan string, 1)
+// testGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent ensures
+// the second selector fetches only children of the resolved first resource.
+func testGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *testing.T) {
+	// Missing or duplicate requests must fail assertions without blocking cleanup.
+	var requestCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestPath <- r.URL.Path
+		requestCount.Add(1)
+		assert.Equal(t, "/v2/org/acme/nico/allocation/allocation-1", r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, `{
 			"allocationConstraints": [{
@@ -158,15 +193,11 @@ func TestGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *tes
 		[]string{"allocation constraint update"},
 	)
 
+	assert.Equal(t, int32(1), requestCount.Load())
 	require.Equal(
 		t,
 		[]string{`allocation constraint update workload-a "InstanceType / gpu.large"`},
 		suggestions,
-	)
-	assert.Equal(
-		t,
-		"/v2/org/acme/nico/allocation/allocation-1",
-		<-requestPath,
 	)
 	args, err := splitCommandArguments(
 		suggestions[0][len("allocation constraint update "):],
@@ -175,10 +206,13 @@ func TestGetAllSuggestions_GeneratedDependentSecondPathUsesResolvedParent(t *tes
 	assert.Equal(t, []string{"workload-a", "InstanceType / gpu.large"}, args)
 }
 
-func TestGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames(t *testing.T) {
-	requestPath := make(chan string, 1)
+// testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames keeps
+// machine-name suggestions limited to the selected instance type's associations.
+func testGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames(t *testing.T) {
+	var requestCount atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestPath <- r.URL.Path
+		requestCount.Add(1)
+		assert.Equal(t, "/v2/org/acme/nico/instance/type/instance-type-1/machine", r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(
 			w,
@@ -208,19 +242,17 @@ func TestGetAllSuggestions_GeneratedAssociationUsesParentScopedMachineNames(t *t
 		[]string{"instance-type machine-association delete"},
 	)
 
+	assert.Equal(t, int32(1), requestCount.Load())
 	assert.Equal(
 		t,
 		[]string{"instance-type machine-association delete gpu.large host-one"},
 		suggestions,
 	)
-	assert.Equal(
-		t,
-		"/v2/org/acme/nico/instance/type/instance-type-1/machine",
-		<-requestPath,
-	)
 }
 
-func TestGetAllSuggestions_PreservesManualAliasCompletion(t *testing.T) {
+// testGetAllSuggestions_PreservesManualAliasCompletion protects aliases that
+// still use the manual resource map instead of generated command metadata.
+func testGetAllSuggestions_PreservesManualAliasCompletion(t *testing.T) {
 	cache := NewCache()
 	resolver := NewResolver(cache)
 	resolver.RegisterFetcher("machine", func(context.Context) ([]NamedItem, error) {
@@ -237,7 +269,9 @@ func TestGetAllSuggestions_PreservesManualAliasCompletion(t *testing.T) {
 	assert.Equal(t, []string{"machine dpu get host-one"}, suggestions)
 }
 
-func TestGetAllSuggestions_GeneratedResourceAfterValueFlag(t *testing.T) {
+// testGetAllSuggestions_GeneratedResourceAfterValueFlag retains complete options
+// without treating an option's unfinished value as a resource selector.
+func testGetAllSuggestions_GeneratedResourceAfterValueFlag(t *testing.T) {
 	cache := NewCache()
 	resolver := NewResolver(cache)
 	resolver.RegisterFetcher("machine", func(context.Context) ([]NamedItem, error) {

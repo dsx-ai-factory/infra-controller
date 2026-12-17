@@ -24,10 +24,11 @@
 //! operation, outcome}`. The pool wraps every client it hands out
 //! ([`super::implementation`]), so the one decorator covers every consumer
 //! -- machine-controller, spdm-controller, site-explorer, preingestion, and
-//! the rest -- without touching their call sites. The `operation` label is
-//! the trait method's own name, or a fixed compile-time label for a direct
-//! operation that needs response metadata unavailable through the trait. It
-//! is never a URL or other wire data.
+//! the rest -- without touching their call sites. The `operation` label
+//! normally matches the trait method name. Family-aware boot methods keep
+//! the labels of their original BIOS and boot-order operations. Direct calls
+//! that need response metadata unavailable through the trait also have fixed
+//! labels. None of these labels come from URLs or other wire data.
 //!
 //! This backend's `outcome` has a third value beyond the shared helper's
 //! ok/error: `unsupported`, for calls a vendor answers with a local
@@ -37,8 +38,8 @@
 //! Two kinds of methods are written out by hand rather than by the
 //! delegation macro. Password-bearing operations supply their password
 //! arguments to the instrumentation boundary, which sanitizes returned errors.
-//! [`Redfish::ac_powercycle_supported_by_power`] is a local capability check
-//! with no BMC I/O to meter, so it delegates plainly.
+//! Local capability checks perform no BMC I/O, so they delegate without
+//! recording an external call.
 //!
 //! All decorated consumers receive categorical NICo failure diagnostics without
 //! URLs or response text. Enabled dependency logs are separate from this boundary.
@@ -67,9 +68,9 @@ use libredfish::standard::RedfishStandard;
 use libredfish::{
     Assembly, BiosProfileType, BiosProfileVendor, Boot, BootInterfaceRef, BootOptions,
     BootOverride, BossController, Chassis, Collection, EnabledDisabled, EthernetInterface,
-    JobState, MachineSetupStatus, ManagerResetType, NetworkAdapter, NetworkDeviceFunction,
-    NetworkPort, PCIeDevice, PowerState, Redfish, RedfishError, RedfishFuture, Resource, RoleId,
-    SpxNicModelAndName, Status, SystemPowerControl,
+    HttpBootFamily, JobState, MachineSetupStatus, ManagerResetType, NetworkAdapter,
+    NetworkDeviceFunction, NetworkPort, PCIeDevice, PowerState, Redfish, RedfishError,
+    RedfishFuture, Resource, RoleId, SpxNicModelAndName, Status, SystemPowerControl,
 };
 
 /// The `backend` label every Redfish external call records under.
@@ -207,16 +208,18 @@ async fn instrumented_redfish_call<'a, T>(
 }
 
 /// Generates the delegating trait methods: each one passes its arguments to
-/// the inner client and records the RED triad with the method's own name as
-/// the `operation` label. Entries are the trait's signatures with the return
-/// type written as the `Ok` type only; the macro restores the
+/// the inner client and records the RED triad. The method name is the
+/// `operation` label unless an alias keeps an existing metric series.
+/// Entries give the `Ok` type; the macro restores the
 /// `RedfishFuture<Result<_, RedfishError>>` shell.
 macro_rules! delegate_with_red {
+    (@operation $method:ident => $alias:ident) => { stringify!($alias) };
+    (@operation $method:ident) => { stringify!($method) };
     ($(
         fn $method:ident<$lt:lifetime>(
             & $selflt:lifetime self
             $(, $arg:ident : $ty:ty )* $(,)?
-        ) -> $ok:ty;
+        ) -> $ok:ty $(=> $alias:ident)?;
     )+) => {
         $(
             fn $method<$lt>(
@@ -224,7 +227,7 @@ macro_rules! delegate_with_red {
                 $(, $arg : $ty )*
             ) -> RedfishFuture<$lt, Result<$ok, RedfishError>> {
                 Box::pin(self.instrumented_redfish(
-                    stringify!($method),
+                    delegate_with_red!(@operation $method $(=> $alias)?),
                     [],
                     self.inner.$method($( $arg ),*),
                 ))
@@ -291,6 +294,14 @@ impl Redfish for InstrumentedRedfish {
             selected_profile: BiosProfileType,
             oem_manager_profiles: &'a BiosProfileVendor,
         ) -> Option<String>;
+        fn machine_setup_for_http_boot<'a>(
+            &'a self,
+            boot_interface: Option<BootInterfaceRef<'a>>,
+            bios_profiles: &'a BiosProfileVendor,
+            selected_profile: BiosProfileType,
+            oem_manager_profiles: &'a BiosProfileVendor,
+            family: HttpBootFamily,
+        ) -> Option<String> => machine_setup;
         fn machine_setup_status<'a>(
             &'a self,
             boot_interface: Option<BootInterfaceRef<'a>>,
@@ -298,6 +309,11 @@ impl Redfish for InstrumentedRedfish {
         fn set_enable_onboard_nics<'a>(&'a self, enable_onboard_nics: EnabledDisabled) -> ();
         fn are_onboard_nics_enabled<'a>(&'a self) -> Option<EnabledDisabled>;
         fn is_bios_setup<'a>(&'a self, boot_interface: Option<BootInterfaceRef<'a>>) -> bool;
+        fn is_bios_setup_for_http_boot<'a>(
+            &'a self,
+            boot_interface: Option<BootInterfaceRef<'a>>,
+            family: HttpBootFamily,
+        ) -> bool => is_bios_setup;
         fn set_machine_password_policy<'a>(&'a self) -> ();
         fn lockdown<'a>(&'a self, target: EnabledDisabled) -> ();
         fn lockdown_status<'a>(&'a self) -> Status;
@@ -374,6 +390,11 @@ impl Redfish for InstrumentedRedfish {
             &'a self,
             boot_interface: BootInterfaceRef<'a>,
         ) -> Option<String>;
+        fn set_http_boot_first<'a>(
+            &'a self,
+            boot_interface: BootInterfaceRef<'a>,
+            family: HttpBootFamily,
+        ) -> Option<String> => set_boot_order_dpu_first;
         fn get_update_service<'a>(&'a self) -> UpdateService;
         fn get_base_mac_address<'a>(&'a self) -> Option<String>;
         fn lockdown_bmc<'a>(&'a self, target: EnabledDisabled) -> ();
@@ -399,6 +420,11 @@ impl Redfish for InstrumentedRedfish {
             volume_name: &'a str,
         ) -> Option<String>;
         fn is_boot_order_setup<'a>(&'a self, boot_interface: BootInterfaceRef<'a>) -> bool;
+        fn is_http_boot_first<'a>(
+            &'a self,
+            boot_interface: BootInterfaceRef<'a>,
+            family: HttpBootFamily,
+        ) -> bool => is_boot_order_setup;
         fn get_component_integrities<'a>(&'a self) -> ComponentIntegrities;
         fn get_firmware_for_component<'a>(
             &'a self,
@@ -497,7 +523,7 @@ impl Redfish for InstrumentedRedfish {
         ))
     }
 
-    // MARK: - Local capability check
+    // MARK: - Local capability checks
 
     fn ac_powercycle_supported_by_power(&self) -> bool {
         // No BMC I/O happens here, so there is no external call to meter.

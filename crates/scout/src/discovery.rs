@@ -25,7 +25,7 @@ use crate::client::create_forge_client;
 
 /// Post-flash discovery repeats registration without resetting mlxconfig parameters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DiscoveryKind {
+pub enum DiscoveryKind {
     Initial,
     AfterFirmwareUpdate,
 }

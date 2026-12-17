@@ -80,9 +80,10 @@ service Forge {
 
   // VPC
   rpc CreateVpc(VpcCreationRequest) returns (Vpc);
-  // Returns the committed VPC, or prevents this ID from being created and waits
-  // for unfinished allocation cleanup. Safe to repeat after a lost reply.
-  rpc CancelVpcCreation(CancelVpcCreationRequest) returns (CancelVpcCreationResponse);
+  // DEPRECATED: VPC creation no longer persists cancellation tracking state.
+  rpc CancelVpcCreation(CancelVpcCreationRequest) returns (CancelVpcCreationResponse) {
+    option deprecated = true;
+  }
   rpc UpdateVpc(VpcUpdateRequest) returns (VpcUpdateResult);
   // Changes an FNN VPC's named profile and active VNI while retaining the old
   // allocation. Success means Core committed, not that the dataplane converged.
@@ -673,7 +674,11 @@ service Forge {
   // Expected Machine Management
   // Add expected machine
   rpc AddExpectedMachine(ExpectedMachine) returns (google.protobuf.Empty);
-  // Delete expected machine
+  // Delete one expected machine. Unless the request skips the guard, Core
+  // checks its BMC MAC once when handling the request. It returns
+  // FailedPrecondition if a machine owns an interface with that MAC or an
+  // explored endpoint is at an address currently assigned to an interface
+  // with that MAC.
   rpc DeleteExpectedMachine(ExpectedMachineRequest) returns (google.protobuf.Empty);
   // Update the BMC credentials for a specific username/password
   rpc UpdateExpectedMachine(ExpectedMachine) returns (google.protobuf.Empty);
@@ -684,9 +689,17 @@ service Forge {
   // Get the BMC credentials for all expected machines
   rpc GetAllExpectedMachines(google.protobuf.Empty) returns (ExpectedMachineList);
 
-  // Replace all expected machines in site
+  // Replace all expected machines in the site. Unless the request skips the
+  // guard, Core checks any omitted BMC MACs once when handling the request.
+  // It returns FailedPrecondition if a machine owns an interface with an
+  // omitted MAC or an explored endpoint is at an address currently assigned
+  // to an interface with that MAC.
+  // An empty list removes all expected machines, subject to the same guard.
   rpc ReplaceAllExpectedMachines(ExpectedMachineList) returns (google.protobuf.Empty);
-  // Delete all expected machines in site
+  // Delete all expected machines in the site. Core checks any BMC MACs in the
+  // set once when handling the request. It returns FailedPrecondition if a
+  // machine owns an interface with a checked MAC or an explored endpoint is
+  // at an address currently assigned to an interface with that MAC.
   rpc DeleteAllExpectedMachines(google.protobuf.Empty) returns (google.protobuf.Empty);
   // Expected machines connected to Explored Endpoints and Machines
   rpc GetAllExpectedMachinesLinked(google.protobuf.Empty) returns (LinkedExpectedMachineList);
@@ -1225,11 +1238,22 @@ service Forge {
   rpc WaiveAttestation(common.UUID) returns (google.protobuf.Empty);
   // Records the latest failure target with the same cleanup and replacement semantics.
   rpc FailAttestation(common.UUID) returns (google.protobuf.Empty);
+  // Sets the machine's standing waiver, replacing any earlier one. While set, its
+  // attestation failures do not block allocation. Returns UNAVAILABLE while SPDM is
+  // disabled, INVALID_ARGUMENT for an empty reason, and NOT_FOUND for an unknown machine.
+  rpc SetAttestationStandingWaiver(SetAttestationStandingWaiverRequest) returns (AttestationStandingWaiver);
+  // Clears the machine's standing waiver; a machine without one is left unchanged.
+  // Returns UNAVAILABLE while SPDM is disabled, and NOT_FOUND for an unknown machine.
+  rpc ClearAttestationStandingWaiver(common.MachineId) returns (google.protobuf.Empty);
 
   rpc ListAttestation(SpdmListAttestationRequest) returns (SpdmListAttestationResponse);
   rpc GetAttestation(common.UUID) returns (SpdmGetAttestationResponse);
   // Lists fleet predictions in pages or assesses one machine using current attesters.
   rpc ListMachineAttestationStatuses(ListMachineAttestationStatusesRequest) returns (ListMachineAttestationStatusesResponse);
+  // Returns the machine's last attestation event message, from the database only.
+  // A machine with no message yet returns its state built from what is stored,
+  // with revision 0. Returns NOT_FOUND for an unknown or removed machine.
+  rpc GetMachineAttestationState(common.MachineId) returns (MachineAttestationState);
   // Attestation profiles APIs
   rpc CreateAttestationProfile(CreateAttestationProfileRequest) returns (AttestationProfile);
   rpc UpdateAttestationProfile(UpdateAttestationProfileRequest) returns (AttestationProfile);
@@ -1428,11 +1452,12 @@ service Forge {
   // Release the DPF maintenance hold for named machines and complete their
   // pending DPU service sync.
   //
-  // Bypasses the host-state requirement carbide applies to itself -- that is
-  // what strands a host which can never reach Ready, and a site that has turned
-  // the automatic rollout off. It does not bypass the DPU currency check: new
-  // services must never land on a DPU whose OS is about to be replaced, and that
-  // holds however the release was asked for.
+  // Operators can release a hold outside Ready or with automatic rollout off.
+  // No outstanding request returns NOT_PENDING. Failure to claim the request
+  // or observe its hold returns FAILED. After observing the hold, Core checks
+  // DPU currency first. With current DPUs it rechecks the request, idle NIC
+  // reservation and tenant before releasing. An idle reservation keeps the
+  // hold pending and returns FAILED. Retry when the host returns to Ready.
   rpc ReleaseDPUServiceSyncHold(ReleaseDPUServiceSyncHoldRequest) returns (ReleaseDPUServiceSyncHoldResponse);
 
   // --- Component management (unified switch + power shelf operations) ---
@@ -1558,6 +1583,10 @@ enum SpdmAttestationStatus{
   SPDM_ATT_CANCELLED = 1 [deprecated = true];
   SPDM_ATT_PASSED = 2;
   SPDM_ATT_FAILED = 3;
+  // Only in attestation messages: the machine is not attested, or not fully.
+  SPDM_ATT_NOT_ATTESTED = 4;
+  // Only in attestation messages: SPDM is disabled for the site.
+  SPDM_ATT_SPDM_DISABLED = 5;
 }
 
 message SpdmAttestationJobStatus {
@@ -1648,11 +1677,183 @@ message SpdmAttestationDetails{
   optional google.protobuf.Timestamp completed_at = 9;
   // Latest operator target. Terminal stored state remains the historical attestation result.
   optional SpdmCancellationTarget cancellation_target = 10;
+  // Why the device failed, after any operator override. Absent when it did not fail.
+  optional SpdmFailureCategory failure_category = 11;
+  // Absent when it did not fail, and when no reason is known (category UNKNOWN).
+  optional SpdmFailureReason failure_reason = 12;
+}
+
+enum SpdmFailureCategory {
+  SPDM_FAILURE_CATEGORY_UNSPECIFIED = 0;
+  SPDM_FAILURE_CATEGORY_ATTESTER = 1;
+  SPDM_FAILURE_CATEGORY_VERIFIER = 2;
+  SPDM_FAILURE_CATEGORY_EVIDENCE = 3;
+  SPDM_FAILURE_CATEGORY_ATTESTATION_RESULT = 4;
+  SPDM_FAILURE_CATEGORY_OPERATOR = 5;
+  SPDM_FAILURE_CATEGORY_UNKNOWN = 6;
+}
+
+enum SpdmFailureReason {
+  SPDM_FAILURE_REASON_UNSPECIFIED = 0;
+  // Attester
+  SPDM_FAILURE_REASON_CERTIFICATE_LINK_MISSING = 1;
+  SPDM_FAILURE_REASON_EVIDENCE_LINK_MISSING = 2;
+  SPDM_FAILURE_REASON_FIRMWARE_VERSION_UNAVAILABLE = 3;
+  SPDM_FAILURE_REASON_EVIDENCE_COLLECTION_FAILED = 4;
+  SPDM_FAILURE_REASON_REDFISH_RETRIES_EXHAUSTED = 5;
+  // Verifier
+  SPDM_FAILURE_REASON_VERIFIER_RETRIES_EXHAUSTED = 6;
+  SPDM_FAILURE_REASON_VERIFIER_REQUEST_REJECTED = 7;
+  // Evidence
+  SPDM_FAILURE_REASON_VERIFIER_REJECTED_EVIDENCE = 8;
+  SPDM_FAILURE_REASON_NONCE_MISMATCH = 9;
+  // AttestationResult
+  SPDM_FAILURE_REASON_RESULT_SIGNATURE_INVALID = 10;
+  SPDM_FAILURE_REASON_RESULT_EXPIRED = 11;
+  SPDM_FAILURE_REASON_RESULT_ISSUER_MISMATCH = 12;
+  SPDM_FAILURE_REASON_RESULT_MALFORMED = 13;
+  // Operator
+  SPDM_FAILURE_REASON_FAILED_BY_OPERATOR = 14;
 }
 
 message SpdmGetAttestationResponse {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated SpdmAttestationDetails attestations_details = 1;
+}
+
+message SetAttestationStandingWaiverRequest {
+  common.MachineId machine_id = 1;
+  // Why the failures are waived. Must not be empty.
+  string reason = 2;
+}
+
+// An admin's waiver of a machine's attestation failures, until it is cleared.
+message AttestationStandingWaiver {
+  option (carbide.codegen.v1.message_derive) = "serde::Serialize";
+  // Who set it.
+  string set_by = 1;
+  google.protobuf.Timestamp set_at = 2;
+  string reason = 3;
+}
+
+// A machine's full attestation state, as its last attestation event message.
+message MachineAttestationState {
+  common.MachineId machine_id = 1;
+  // A machine that is removed and found again gets a new value, and its
+  // revision starts over.
+  google.protobuf.Timestamp machine_created_at = 2;
+  // Goes up by one with each message for the machine. 0 when it has none yet.
+  uint64 revision = 3;
+  // When the message was built. Absent with revision 0.
+  optional google.protobuf.Timestamp updated_at = 4;
+  // Absent with revision 0.
+  optional AttestationChange what_changed = 5;
+  reserved 7;
+  reserved "status_reason";
+  SpdmAttestationStatus status = 6;
+  // Present only when status is NOT_ATTESTED.
+  optional AttestationNotAttestedReason not_attested_reason = 12;
+  optional AttestationStandingWaiver standing_waiver = 8;
+  optional AttestationSchedulingDecision scheduling_decision = 9;
+  // The machine's attestation health alerts.
+  repeated health.HealthProbeAlert health_alerts = 10;
+  // One entry for each selected attester, ordered by attester ID.
+  repeated AttesterState attesters = 11;
+}
+
+// The change behind an attestation event message.
+message AttestationChange {
+  AttestationChangeKind kind = 1;
+  // Present when the change is about a job.
+  optional common.UUID job_id = 2;
+}
+
+enum AttestationChangeKind {
+  ATTESTATION_CHANGE_KIND_UNSPECIFIED = 0;
+  ATTESTATION_CHANGE_KIND_JOB_STARTED = 1;
+  ATTESTATION_CHANGE_KIND_JOB_FINISHED = 2;
+  ATTESTATION_CHANGE_KIND_JOB_WAIVED = 3;
+  ATTESTATION_CHANGE_KIND_OPERATOR_FAILED = 4;
+  ATTESTATION_CHANGE_KIND_STANDING_WAIVER_SET = 5;
+  ATTESTATION_CHANGE_KIND_STANDING_WAIVER_CLEARED = 6;
+  ATTESTATION_CHANGE_KIND_SPDM_DISABLED = 7;
+  ATTESTATION_CHANGE_KIND_SPDM_ENABLED = 8;
+  ATTESTATION_CHANGE_KIND_MACHINE_REMOVED = 9;
+  ATTESTATION_CHANGE_KIND_NOT_SCHEDULED = 10;
+}
+
+// Why a machine is not attested. The list can grow.
+enum AttestationNotAttestedReason {
+  ATTESTATION_NOT_ATTESTED_REASON_UNSPECIFIED = 0;
+  ATTESTATION_NOT_ATTESTED_REASON_MACHINE_REMOVED = 1;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_DECISION = 2;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_PROFILE = 3;
+  ATTESTATION_NOT_ATTESTED_REASON_CLASS_NOT_RECORDED = 4;
+  ATTESTATION_NOT_ATTESTED_REASON_ATTESTATION_DISABLED = 5;
+  ATTESTATION_NOT_ATTESTED_REASON_NO_ATTESTERS_FOUND = 6;
+  ATTESTATION_NOT_ATTESTED_REASON_POLICY_MATCHED_NOTHING = 7;
+  ATTESTATION_NOT_ATTESTED_REASON_PARTIALLY_SATISFIED = 8;
+  // A selected attester has no result.
+  ATTESTATION_NOT_ATTESTED_REASON_NO_RESULT = 9;
+}
+
+// The machine's latest scheduling decision.
+message AttestationSchedulingDecision {
+  SpdmSchedulingOutcome outcome = 1;
+  optional string hardware_class = 2;
+  bool used_any_fallback = 3;
+  optional string profile_version = 4;
+  // Which requirement went unsatisfied. Absent when none did.
+  oneof unsatisfied {
+    // These patterns matched no eligible attester.
+    ComponentIdMatchList unsatisfied_allowlist_patterns = 5;
+    // A denylist removed every attester the BMC offered.
+    google.protobuf.Empty denylist_excluded_everything = 6;
+  }
+  // The attesters an attester override selected. Empty when a profile did.
+  repeated string attester_override = 7;
+  // Present when the decision created a job.
+  optional common.UUID job_id = 8;
+}
+
+message ComponentIdMatchList {
+  repeated ComponentIdMatch patterns = 1;
+}
+
+message AttesterState {
+  string attester_id = 1;
+  optional string firmware_version = 2;
+  // The attester's newest result that counts. Absent when it has none.
+  optional AttesterResult result = 3;
+  // A job newer than the result that has not finished this attester.
+  optional AttesterUnfinishedJob unfinished_job = 4;
+}
+
+message AttesterResult {
+  common.UUID job_id = 1;
+  google.protobuf.Timestamp started_at = 2;
+  optional google.protobuf.Timestamp completed_at = 3;
+  AttesterOutcome outcome = 4;
+  // Present when the outcome is FAILED.
+  optional SpdmFailureCategory failure_category = 5;
+  // Present when the outcome is FAILED and a reason is known.
+  optional SpdmFailureReason failure_reason = 6;
+  // Present when the outcome is FAILED.
+  optional string failure_text = 7;
+  // The operator's waive or fail request on this job.
+  optional SpdmCancellationTarget operator_request = 8;
+}
+
+enum AttesterOutcome {
+  ATTESTER_OUTCOME_UNSPECIFIED = 0;
+  ATTESTER_OUTCOME_PASSED = 1;
+  ATTESTER_OUTCOME_FAILED = 2;
+  ATTESTER_OUTCOME_WAIVED = 3;
+}
+
+message AttesterUnfinishedJob {
+  common.UUID job_id = 1;
+  google.protobuf.Timestamp started_at = 2;
 }
 
 message SpdmMachineAttestationTriggerRequest {
@@ -2701,8 +2902,6 @@ message VpcCreationRequest {
   // An existing ID found during admission fails ALREADY_EXISTS before
   // allocation preparation. Concurrent insertion remains subject to uniqueness
   // enforcement when the VPC is persisted.
-  // CancelVpcCreation also reserves cancelled IDs. Reusing one returns
-  // FAILED_PRECONDITION before allocation preparation; choose a new ID.
   optional common.VpcId id = 6;
   Metadata metadata = 12;
 
@@ -5313,6 +5512,9 @@ message MachineConfig {
   repeated NicFirmwareCardSelection nic_firmware_card_selections = 9;
   reserved 8;
   reserved "nic_firmware_card_overrides";
+
+  // Set by SetAttestationStandingWaiver. Absent when none is set.
+  optional AttestationStandingWaiver attestation_standing_waiver = 10;
 }
 
 message MachineStatus {
@@ -6994,10 +7196,12 @@ message ForgeAgentControlRequest {
   reserved 2;
   reserved "capabilities";
   // This Scout can pass authenticated SiteCache delivery to the durable
-  // firmware supervisor. Omission is false. This advertises code support, not
-  // transport readiness. Unsupported SiteCache polls return FAILED_PRECONDITION
-  // without changing saved progress or selecting anonymous Direct delivery.
-  // Receipt observation and recovery do not require current download settings.
+  // firmware supervisor. Omission is false. Local transport settings are
+  // checked separately. Under SiteCache, an unsupported physical Scout gets
+  // NOOP for idle preparation on Ready. For an admitted SiteCache operation,
+  // the observation, unlock and update phases require this capability and
+  // return FAILED_PRECONDITION if absent. Inventory and restoration remain
+  // available. Existing receipt observation needs no current download settings.
   bool nic_firmware_site_cache_supported = 3;
 }
 
@@ -7214,17 +7418,19 @@ message ForgeAgentControlResponse {
     }
   }
 
-  // Publish a fresh, complete NIC inventory through PublishMlxDeviceReport.
-  // Used during initial preparation, when locating a selected card, and after activation.
-  // The report has no correlation token. A confirmed empty inventory is accepted
-  // only during an eligible firmware phase and if Scout collected it strictly
-  // after the applicable inventory cutoff. During missing-target recovery, Core
-  // infers eligibility from the phase, target absence and a recorded Scout contact
-  // (which need not be in the current phase);
-  // the state revision, reboot and settled hardware-command times bound freshness,
-  // not later heartbeats. It does not require a matching inventory request.
-  // Core can advance the cutoff
-  // after activation when it needs another collection.
+  // Collect whole-host NIC inventory for preparation, missing-target recovery
+  // or post-activation verification. The action field determines whether Scout
+  // includes report.machine_id for S-VPC interface processing. Both forms use
+  // PublishMlxDeviceReport and follow mlx_device.PublishMlxDeviceReportRequest.
+  // A confirmed empty inventory requires a collection strictly after the
+  // applicable cutoff. During preparation the saved request must need inventory.
+  // On Ready, idle updates must be enabled and the host eligible for preflight.
+  // Publication checks neither a preceding handout nor SiteCache capability.
+  // During missing-target recovery, Core infers eligibility from the phase,
+  // target absence and a recorded Scout contact, which can predate the phase.
+  // The state revision, reboot and settled hardware-command times bound
+  // freshness. Later heartbeats do not advance the cutoff. Core can advance
+  // it after activation when another collection is needed.
   // Eligible collection times are compared at the database's
   // microsecond precision. An older report is acknowledged without replacing the
   // stored inventory; equal times may replace it.
@@ -7252,6 +7458,13 @@ message ForgeAgentControlResponse {
     // Skip the mlxconfig reset and link settings on all InfiniBand cards.
     // A separate action keeps older Scouts from performing ordinary discovery.
     Discovery rediscovery = 14;
+    // Collect idle Ready inventory when DPA and S-VPC are both enabled.
+    // Scout omits report.machine_id from PublishMlxDeviceReport. Its authenticated
+    // identity supplies the host for inventory storage, and the report cannot
+    // register or refresh S-VPC interfaces. Startup publication stays independent.
+    // Older Scouts ignore this action (legacy NOOP). The host remains allocatable
+    // while preparation waits for fresh inventory.
+    MlxDeviceInfoReport idle_mlx_device_info_report = 15;
   }
 }
 
@@ -8647,11 +8860,23 @@ message ExpectedMachineRequest {
   // Optional unique identifier for selecting an expected machine.
   // If provided, server will use this to select the record.
   optional common.UUID id = 2;
+  // For DeleteExpectedMachine only: skip checking for a machine-owned
+  // interface with this BMC MAC or an explored endpoint at an address
+  // currently assigned to an interface with this MAC.
+  // Internal RBAC allows the admin CLI and Site Agent roles to call this
+  // RPC. REST sets the flag only for a Provider Admin of the Site.
+  bool allow_delete_with_actual_inventory = 3;
 }
 
 message ExpectedMachineList {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
   repeated ExpectedMachine expected_machines = 1;
+  // For ReplaceAllExpectedMachines only: skip checking omitted BMC MACs for
+  // machine-owned interfaces or explored endpoints at addresses currently
+  // assigned to interfaces with those MACs.
+  // Internal RBAC allows the admin CLI and Site Agent roles to call this
+  // RPC. REST sets the flag only for a Provider Admin of the Site.
+  bool allow_delete_with_actual_inventory = 2;
 }
 
 message LinkedExpectedMachineList {
@@ -10976,7 +11201,8 @@ message ProbeBmcVendorRequest {
 }
 
 message ProbeBmcVendorResponse {
-  // Resolved Redfish vendor, in the RedfishVendor `Display` form (e.g. "Dell").
+  // The vendor the BMC names in its Redfish service root, or else the
+  // manufacturer of its first chassis that reports one (e.g. "Dell", "Lite-On").
   string vendor = 1;
 }
 
@@ -14250,7 +14476,8 @@ message ListMachineAttestationStatusesResponse {
 // Membership and attributes are immutable; delete and recreate to change them.
 message NvLinkDomain {
   option (carbide.codegen.v1.message_derive) = "serde::Serialize";
-  // Core-generated declaration UUID, not an NMX-C domain UUID.
+  // Domain ID, not an NMX-C domain UUID. The value is an opaque string: Core
+  // uses the rack group ID for a Domain it manages for a group.
   common.UUID id = 1;
   common.RackGroupId rack_group_id = 2;
   // Absent when no name was supplied. Names are not unique.
@@ -14291,12 +14518,12 @@ message CreateNvLinkDomainRequest {
 }
 
 message NvLinkDomainRequest {
-  // Required non-nil declaration UUID.
+  // Required Domain ID, nonblank and at most 128 characters.
   common.UUID id = 1;
 }
 
 message NvLinkDomainSearchFilter {
-  // Optional group filter; omission lists all declaration IDs, sorted by UUID.
+  // Optional group filter; omission lists all declaration IDs, sorted by ID.
   common.RackGroupId rack_group_id = 1;
 }
 
@@ -14305,8 +14532,8 @@ message NvLinkDomainIdList {
 }
 
 message NvLinkDomainsByIdsRequest {
-  // Nonempty batch of non-nil UUIDs, limited by max_find_by_ids. Missing IDs are
-  // omitted and duplicates collapsed; results are sorted by UUID.
+  // Nonempty batch of Domain IDs, limited by max_find_by_ids. Missing IDs are
+  // omitted and duplicates collapsed; results are sorted by ID.
   repeated common.UUID ids = 1;
 }
 
@@ -15336,20 +15563,19 @@ message ComponentFirmwareLocalStage {
   string system_image_job_id = 2;
 }
 
-// Resolves a saved creation without starting or deleting a committed VPC.
-// Both fields are required. A tenant mismatch returns FAILED_PRECONDITION.
+// Deprecated request message for the retired CancelVpcCreation RPC.
+// Core no longer persists VPC creation cancellation state and returns UNIMPLEMENTED.
 message CancelVpcCreationRequest {
   common.VpcId id = 1;
   string tenant_organization_id = 2;
 }
 
+// Deprecated response message for the retired CancelVpcCreation RPC.
 message CancelVpcCreationResponse {
-  // Exactly one result is required. A missing result, timeout or error is
-  // inconclusive; retry cancellation with the same ID and tenant.
   oneof result {
     // Creation committed first; this operation did not delete the VPC.
     Vpc created_vpc = 1;
-    // This ID cannot be created later and unfinished allocation cleanup is complete.
+    // Unfinished allocation cleanup completed in earlier builds.
     google.protobuf.Empty cancelled = 2;
   }
 }

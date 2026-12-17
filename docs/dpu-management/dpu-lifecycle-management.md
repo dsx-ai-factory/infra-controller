@@ -196,12 +196,12 @@ configuration does not remove an address already assigned to the interface.
 For the coordinated FMDS and HBN settings in DPF, refer to
 [IPv6 Metadata Transport](../manuals/dpf.md#ipv6-metadata-transport).
 
-The existing Ethernet Virtualizer (ETV) and Forge Native Networking (FNN)
-attachments remain in use. FNN's HBN export filters
-exclude the metadata IPv6 prefix from EVPN IP-prefix export and underlay
-leaking. This transport option does not enable an IPv6-only DPU underlay or
-establish firmware boot support. Validate the deployed HBN and guest path before
-production use; these configuration instructions are not hardware qualification.
+The existing Ethernet Virtualizer (ETV) and [FNN](../glossary.md#fnn) attachments
+remain in use. FNN's HBN export filters exclude the metadata IPv6 prefix from
+EVPN IP-prefix export and underlay leaking. This transport option does not enable
+an IPv6-only DPU underlay or establish firmware boot support. Validate the
+deployed HBN and guest path before production use; these configuration
+instructions are not hardware qualification.
 
 ### HBN and Containerized Cumulus
 
@@ -256,7 +256,7 @@ For DPUs whose BMC firmware does not support Redfish-based BFB install, NICo fal
 2. The managed host enters `DpuDiscoveringState`.
 3. NICo enables rshim access and disables DPU Secure Boot (the `DisableSecureBoot` sub-flow). Secure Boot must be off because the network boot image is not signed for the DPU Secure Boot chain.
 4. NICo configures the DPU to boot once from UEFI HTTP (`SetUefiHttpBoot` state) and reboots all DPUs.
-5. The DPU boots via HTTP and requests PXE instructions from `nico-pxe`. NICo serves a DPU-specific boot payload: a `nico.efi` kernel, a `nico.root` initrd, and a BlueField Kickstart script (`bfks`) delivered via cloud-init user-data. The kickstart script drives the BFB installation on the DPU.
+5. The DPU boots over HTTP and requests PXE instructions from `nico-pxe`. NICo serves a DPU-specific boot payload: a `carbide.efi` kernel, a `carbide.root` initrd, and a BlueField Kickstart script (`bfks`) with `machine_id` and `server_uri` kernel arguments (refer to [DPU Provisioning](../architecture/redfish_workflow.md#4-dpu-provisioning)). The kickstart script drives the BFB installation on the DPU.
 6. After boot, NICo enters `DPUInit/Init`, restarts all DPUs, power-cycles the host, and waits for the DPU to come up with the new image.
 7. NICo proceeds through `WaitingForPlatformConfiguration` and `WaitingForNetworkConfig`, waiting for the `dpu-agent` to apply configuration and report healthy, before moving to host initialization.
 
@@ -365,7 +365,10 @@ complete behavior.
 
 ### Isolation Behavior
 
-If the `dpu-agent` calls `GetManagedHostNetworkConfig` and receives a `NotFound` error (the site controller does not recognize this DPU), the agent automatically configures the DPU into an isolated mode. This prevents unknown or removed DPUs from consuming network resources.
+A failed configuration lookup, including `NOT_FOUND`, leaves any previously
+accepted configuration in place. Refer to
+[Host isolation](dpu_configuration.md#host-isolation) for the retry behavior
+and how to verify cleanup.
 
 ## DPU Health Monitoring
 

@@ -10,6 +10,7 @@
 	<thead>
 		<tr>
 			<th>Switch</th>
+			<th>Rack</th>
 			<th>State</th>
 			<th>Placement</th>
 			<th class="no-sort"></th>
@@ -22,6 +23,7 @@
 				{{ switch.id|switch_id_link|safe }}
 				{% if !switch.name.is_empty() %}<span class="cell-sub">{{ switch.name }}</span>{% endif %}
 			</td>
+			<td class="cell-nowrap">{% if switch.rack_id.is_empty() %}<span class="text-muted">—</span>{% else %}{{ switch.rack_id|rack_id_link|safe }}{% endif %}</td>
 			<td class="state-cell">{{ switch.state_display|safe }}</td>
 			<td class="cell-nowrap">
 				{% if switch.slot_number == "N/A" && switch.tray_index == "N/A" %}
@@ -33,7 +35,7 @@
 			<td class="cell-nowrap"><a href="/admin/switch/{{ switch.id }}/state-history">State history</a></td>
 		</tr>
 		{% else %}
-		<tr><td colspan="4">No switches found.</td></tr>
+		<tr><td colspan="5">No switches found.</td></tr>
 		{% endfor %}
 	</tbody>
 </table>

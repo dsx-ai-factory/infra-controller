@@ -60,7 +60,9 @@ impl From<&fac::Action> for ScoutAction {
             fac::Action::LogError(_) => Self::LogError,
             fac::Action::MachineValidation(_) => Self::MachineValidation,
             fac::Action::MlxAction(_) => Self::MlxAction,
-            fac::Action::MlxDeviceInfoReport(_) => Self::MlxDeviceInfoReport,
+            fac::Action::MlxDeviceInfoReport(_) | fac::Action::IdleMlxDeviceInfoReport(_) => {
+                Self::MlxDeviceInfoReport
+            }
             fac::Action::FirmwareUpgrade(_) => Self::FirmwareUpgrade,
         }
     }
@@ -1552,6 +1554,12 @@ mod tests {
                 Check {
                     scenario: "requested mlx inventory",
                     input: fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
+                    expect: ScoutAction::MlxDeviceInfoReport,
+                },
+                // The authenticated snapshot also counts as an inventory collection.
+                Check {
+                    scenario: "idle mlx inventory",
+                    input: fac::Action::IdleMlxDeviceInfoReport(fac::MlxDeviceInfoReport {}),
                     expect: ScoutAction::MlxDeviceInfoReport,
                 },
                 Check {

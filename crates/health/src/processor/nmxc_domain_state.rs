@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use rpc::protos::nmx_c::NmxControllerHealth;
 
 use super::{CollectorEvent, EventContext, EventProcessor};
@@ -58,7 +58,7 @@ impl NmxcDomainStateProcessor {
         let expected_domain_id = context.nvlink_domain_uuid()?;
 
         let reported_domain_id = Self::attr(record, "domain_uuid")?
-            .parse::<NvLinkDomainId>()
+            .parse::<NvLinkFabricId>()
             .ok()?;
 
         if reported_domain_id != expected_domain_id {

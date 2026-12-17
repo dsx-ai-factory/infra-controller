@@ -42,7 +42,7 @@ use carbide_network::ip::prefix::{IpNet, aggregate};
 use carbide_network::virtualization::RouteTargetContributions;
 use carbide_nvlink_manager::config::NvLinkConfig;
 use carbide_preingestion_manager::PreingestionManagerConfig;
-use carbide_rack_controller::config::{RackValidationConfig, RmsConfig};
+use carbide_rack_controller::config::RmsConfig;
 use carbide_site_explorer::config::SiteExplorerConfig;
 use carbide_state_controller_common::config::StateControllerConfig;
 use carbide_utils::config::{as_duration, as_option_duration, as_std_duration};
@@ -670,7 +670,7 @@ pub struct CarbideConfig {
     pub rack_state_controller: RackStateControllerConfig,
 
     /// Create a default NVLink Domain for each expected rack group that has no Domain.
-    #[serde(default)]
+    #[serde(default = "default_to_true")]
     pub managed_domain: bool,
 
     /// NVLink Domain controller scheduling, independent of the Rack controller.
@@ -764,11 +764,13 @@ pub struct CarbideConfig {
     #[serde(default)]
     pub machine_validation_config: MachineValidationConfig,
 
-    /// Rack-level validation configuration. Runs
-    /// multi-node partition tests after firmware upgrade
-    /// and maintenance to verify rack health.
-    #[serde(default)]
-    pub rack_validation_config: RackValidationConfig,
+    /// Deprecated compatibility key. Rack validation was removed, so this
+    /// section no longer affects runtime behavior. It remains accepted so
+    /// strict unknown-field validation does not block upgrades from
+    /// configurations that still contain it.
+    #[doc(hidden)]
+    #[serde(default, rename = "rack_validation_config", skip_serializing)]
+    pub deprecated_rack_validation_config: Option<serde::de::IgnoredAny>,
 
     /// Machine identity (SPIFFE JWT-SVID) settings,
     /// used by `SignMachineIdentity` to issue short-lived
@@ -2211,17 +2213,22 @@ pub struct DpfConfig {
     /// endpoints plus fixed allocations.
     #[serde(default = "default_dpf_pf_total_sf_reserved")]
     pub pf_total_sf_reserved: u32,
-    /// Chains the DHCP server on every static VF (VF0 through VF13) for topology-free BF3,
-    /// BF3 GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF7 subset.
+    /// Claims every static VF (VF0 through VF15) with HBN and DHCP for topology-free BF3, BF3
+    /// GB200 and generic BF4 deployments, instead of only the legacy VF0 through VF13 HBN
+    /// inventory with its VF0 through VF7 DHCP subset. VFs at or above `dpu_config.num_of_vfs`
+    /// are still omitted, and VF15 is the highest VF claimed, matching the intercept-bridging
+    /// bound.
     ///
     /// Defaults to false, which keeps existing ServiceInterfaces and SF use unchanged. When true,
-    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and consumes one more SF,
-    /// so the managed endpoints must fit `pf_total_sf_reserved`. NICo counts 33 endpoints for
-    /// BF3 or 34 for generic BF4 with the default 16-VF inventory and rejects a smaller pool at
-    /// startup; DPF and DPU services can use a few SFs that NICo does not count, so use 40.
-    /// Enabling or disabling it on a site with ingested DPUs is an inventory transition that
-    /// requires controlled cleanup and DPU re-ingestion. Ignored when intercept bridging is
-    /// configured, which already chains DHCP on every selected VF, and for BF4 Astra.
+    /// each retained VF8 through VF13 gains one DHCP ServiceInterface and one SF, and VF14 and
+    /// VF15 each gain an HBN and a DHCP ServiceInterface and two SFs. NICo counts 37 endpoints
+    /// for BF3 or 38 for generic BF4 with the default 16-VF inventory and rejects a smaller
+    /// `pf_total_sf_reserved` at startup; use 48 to leave room for SFs that DPF and DPU services
+    /// use without NICo counting them. VF14 and VF15 also lower the number of service-VPC slots
+    /// that fit HBN's 32-interface limit by two. Enabling or disabling it on a site with ingested
+    /// DPUs is an inventory transition that requires controlled cleanup and DPU re-ingestion.
+    /// Ignored when intercept bridging is configured, which already chains DHCP on every selected
+    /// VF, and for BF4 Astra.
     #[serde(default)]
     pub dhcp_on_all_static_vfs: bool,
     /// Whether carbide automatically releases DPF maintenance holds for changed
@@ -2417,7 +2424,7 @@ impl DpfConfig {
 }
 
 fn default_dpf_bfb_url() -> String {
-    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.0-86_26.10_ubuntu-24.04_64k_prod.bfb".to_string()
+    "https://content.mellanox.com/BlueField/BFBs/Ubuntu24.04/bf-bundle-3.6.1-20_26.11_ubuntu-24.04_64k_prod.bfb".to_string()
 }
 
 fn default_dpf_deployment_name() -> String {
@@ -4426,10 +4433,10 @@ pub struct SwitchStateControllerConfig {
     pub controller: StateControllerConfig,
 
     /// Switch services that receive installed mTLS certificates during RMS
-    /// `configure_switch_certificate` calls initiated by the switch state
-    /// machine or the direct `ComponentConfigureSwitchCertificate` RPC path.
-    /// The switch state machine omits primary-only cluster applications on
-    /// non-primary switches; the direct RPC is unchanged. Rack
+    /// `configure_switch_certificate` calls initiated by switch preingestion,
+    /// the switch state machine, or the direct `ComponentConfigureSwitchCertificate` RPC path.
+    /// Preingestion and non-primary switches omit primary-only cluster applications;
+    /// the direct RPC uses the full list. Rack
     /// `ConfigureNmxCluster` uses the effective list for the primary NMX-T
     /// binding, but applies gNMI only when explicitly listed.
     ///
@@ -4913,6 +4920,7 @@ impl Default for DpuConfig {
                                         Regex::new("BMC_Firmware").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_BMC_VERSION)],
                                 },
                             ),
@@ -4923,6 +4931,7 @@ impl Default for DpuConfig {
                                         Regex::new("Bluefield_FW_ERoT").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_CEC_VERSION)],
                                 },
                             ),
@@ -4933,6 +4942,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_NIC").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_NIC_VERSION)],
                                 },
                             ),
@@ -4943,6 +4953,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_UEFI").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF2_UEFI_VERSION)],
                                 },
                             ),
@@ -4964,6 +4975,7 @@ impl Default for DpuConfig {
                                         Regex::new("BMC_Firmware").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![
                                         // BF-24.10-33 (DOCA 2.9) is the expected BMC FW that we expect on BF3s after ingesting them
                                         FirmwareEntry::standard(BF3_BMC_VERSION),
@@ -4978,6 +4990,7 @@ impl Default for DpuConfig {
                                     ),
 
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_CEC_VERSION)],
                                 },
                             ),
@@ -4988,6 +5001,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_NIC").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_NIC_VERSION)],
                                 },
                             ),
@@ -4998,6 +5012,7 @@ impl Default for DpuConfig {
                                         Regex::new("DPU_UEFI").unwrap(),
                                     ),
                                     preingest_upgrade_when_below: None,
+                                    version_format: None,
                                     known_firmware: vec![FirmwareEntry::standard(BF3_UEFI_VERSION)],
                                 },
                             ),
@@ -5346,7 +5361,7 @@ impl From<CarbideConfig> for rpc::forge::RuntimeConfig {
             max_find_by_ids: value.max_find_by_ids,
             dpu_network_pinger_type: value.dpu_network_monitor_pinger_type,
             machine_validation_enabled: value.machine_validation_config.enabled,
-            rack_validation_enabled: value.rack_validation_config.enabled,
+            rack_validation_enabled: false,
             bom_validation_enabled: value.bom_validation.enabled,
             bom_validation_ignore_unassigned_machines: value
                 .bom_validation

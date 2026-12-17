@@ -25,7 +25,7 @@ var _ MappedNullable = &FirmwareObservation{}
 
 // FirmwareObservation Live firmware inventory. Individual member failures remain alongside healthy members. Reported versions do not establish active or staged image choice, or update completion.
 type FirmwareObservation struct {
-	// Selected `Redfish` or `RMS` reader, including after a read failure. Null if selection did not complete or the source is unavailable or unrecognized.
+	// Selected hardware reader, including when preparation or collection fails. Null before reader selection or when the source is unavailable or unrecognized.
 	Source NullableFirmwareSource `json:"source"`
 	// NICo receipt time, not device time. Null without a collection or a valid receipt timestamp.
 	Observed NullableTime `json:"observed"`

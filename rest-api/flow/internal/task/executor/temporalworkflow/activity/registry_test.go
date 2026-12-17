@@ -23,6 +23,7 @@ func TestActivities_All_ContainsAllActivities(t *testing.T) {
 		NameNVOSResetCompleted,
 		NameInjectExpectation,
 		NamePowerControl,
+		NamePowerControlWithCredentials,
 		NameGetPowerStatus,
 		NameUpdateTaskStatus,
 		NameUpdateTaskReport,

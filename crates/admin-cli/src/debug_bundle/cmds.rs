@@ -2093,3 +2093,267 @@ fn create_debug_bundle_zip(
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::fs::File;
+    use std::io::Read;
+
+    use serde_json::json;
+    use zip::{CompressionMethod, ZipArchive};
+
+    use super::{
+        DebugBundle, LogEntry, MachineAnalysis, SiteControllerAnalysis, ZipBundleCreator,
+        format_timestamp_header,
+    };
+
+    #[test]
+    fn create_bundle_preserves_archive_entries_and_contents() {
+        let output_dir = tempfile::tempdir().expect("create bundle output directory");
+        let config = DebugBundle {
+            host_id: "test-host".to_string(),
+            start_time: "2026-01-02 03:04:05".to_string(),
+            end_time: Some("2026-01-02 04:00:00".to_string()),
+            utc: true,
+            output_path: output_dir
+                .path()
+                .to_str()
+                .expect("UTF-8 output path")
+                .to_string(),
+            grafana_url: None,
+            batch_size: 5000,
+        };
+        let host_logs = [LogEntry {
+            message: "host ready: ✓\nsecond line".to_string(),
+            timestamp_ms: 0,
+            unique_id: "host-log".to_string(),
+            nanosecond_timestamp: 0,
+        }];
+        let carbide_logs = [LogEntry {
+            message: "API request complete".to_string(),
+            timestamp_ms: 0,
+            unique_id: "api-log".to_string(),
+            nanosecond_timestamp: 0,
+        }];
+        let dpu_logs = [LogEntry {
+            message: "DPU agent ready".to_string(),
+            timestamp_ms: 0,
+            unique_id: "dpu-log".to_string(),
+            nanosecond_timestamp: 0,
+        }];
+        let health_alerts = ::rpc::forge::HealthHistories {
+            histories: [(
+                config.host_id.clone(),
+                ::rpc::forge::HealthHistoryRecords {
+                    records: vec![::rpc::forge::HealthHistoryRecord {
+                        time: Some(
+                            chrono::DateTime::from_timestamp(60, 0)
+                                .expect("health record timestamp")
+                                .into(),
+                        ),
+                        health: Some(::rpc::health::HealthReport {
+                            source: "forge-dpu-agent".to_string(),
+                            alerts: vec![::rpc::health::HealthProbeAlert {
+                                id: "NetworkLinkDown".to_string(),
+                                target: Some("uplink0".to_string()),
+                                in_alert_since: Some(
+                                    chrono::DateTime::from_timestamp(30, 0)
+                                        .expect("alert start timestamp")
+                                        .into(),
+                                ),
+                                message: "DPU uplink is down".to_string(),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                    }],
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let site_controller = SiteControllerAnalysis {
+            exploration_report: Default::default(),
+            credential_status: Default::default(),
+            bmc_ip: "192.0.2.10".to_string(),
+            bmc_mac: None,
+        };
+        let machine = MachineAnalysis {
+            machine: ::rpc::forge::Machine {
+                state: "Ready".to_string(),
+                state_version: "V1".to_string(),
+                ..Default::default()
+            },
+            validation_results: Vec::new(),
+        };
+
+        let path = ZipBundleCreator::new(&config)
+            .create_bundle(
+                &host_logs,
+                &carbide_logs,
+                &dpu_logs,
+                &[],
+                &[],
+                &[],
+                None,
+                &health_alerts,
+                &Default::default(),
+                &site_controller,
+                &machine,
+            )
+            .expect("create debug bundle");
+        let mut archive = ZipArchive::new(File::open(&path).expect("read debug bundle"))
+            .expect("open debug bundle ZIP");
+        assert_eq!(archive.len(), 8);
+        let contents: BTreeMap<_, _> = (0..archive.len())
+            .map(|index| {
+                let mut entry = archive.by_index(index).expect("open bundle entry");
+                assert_eq!(entry.compression(), CompressionMethod::Deflated);
+                let name = entry.name().expect("decode bundle entry name").into_owned();
+                let mut contents = String::new();
+                entry
+                    .read_to_string(&mut contents)
+                    .expect("read bundle entry");
+                (name, contents)
+            })
+            .collect();
+
+        assert_eq!(
+            contents.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "carbide_api_logs.txt",
+                "dpu_agent_logs_test-host.txt",
+                "health_alert_overrides.json",
+                "health_alerts.json",
+                "host_logs_test-host.txt",
+                "machine_info.json",
+                "metadata.txt",
+                "site_controller_details.json",
+            ]
+        );
+        let header = format_timestamp_header(0);
+        for (name, expected) in [
+            (
+                "host_logs_test-host.txt",
+                format!("{header} host ready: ✓\nsecond line\n"),
+            ),
+            (
+                "carbide_api_logs.txt",
+                format!("{header} API request complete\n"),
+            ),
+            (
+                "dpu_agent_logs_test-host.txt",
+                format!("{header} DPU agent ready\n"),
+            ),
+        ] {
+            assert_eq!(contents[name], expected, "{name}");
+        }
+        for (name, expected) in [
+            (
+                "health_alerts.json",
+                json!({
+                    "summary": {"total_records": 1, "total_alerts": 1},
+                    "records": [{
+                        "alert_count": 1,
+                        "timestamp": "1970-01-01T00:01:00+00:00",
+                        "source": "forge-dpu-agent",
+                        "alerts": [{
+                            "id": "NetworkLinkDown",
+                            "target": "uplink0",
+                            "in_alert_since": "1970-01-01T00:00:30+00:00",
+                            "message": "DPU uplink is down",
+                        }],
+                    }],
+                }),
+            ),
+            (
+                "health_alert_overrides.json",
+                json!({"summary": {"total_overrides": 0}, "overrides": []}),
+            ),
+            (
+                "site_controller_details.json",
+                json!({
+                    "host_id": "test-host",
+                    "bmc": {"ip": "192.0.2.10", "mac": null},
+                    "credentials": {"have_credentials": false},
+                    "redfish_exploration": {
+                        "endpoint_type": "",
+                        "vendor": null,
+                        "systems": [],
+                        "managers": [],
+                        "chassis": [],
+                        "firmware_inventory": [],
+                        "machine_setup_status": null,
+                    },
+                }),
+            ),
+            (
+                "machine_info.json",
+                json!({
+                    "machine_id": null,
+                    "state_information": {"current_state": "Ready", "state_version": "V1"},
+                    "sla": null,
+                    "controller_state": null,
+                    "failure_details": null,
+                    "reboot_information": {
+                        "last_reboot_time": null,
+                        "last_reboot_requested": {"time": null, "mode": null},
+                    },
+                    "validation_results": {"failed_tests": 0, "tests": []},
+                }),
+            ),
+        ] {
+            let payload: serde_json::Value =
+                serde_json::from_str(&contents[name]).expect("parse bundle JSON");
+            assert_eq!(payload, expected, "{name}");
+        }
+        let metadata = &contents["metadata.txt"];
+        assert!(metadata.starts_with("Debug Bundle: test-host\n"));
+        assert!(metadata.contains("Time Range: 2026-01-02 03:04:05 to 2026-01-02 04:00:00\n"));
+        assert!(
+            metadata.contains("Host Logs: 1\nCarbide-API Logs: 1\nDPU Agent Logs: 1\nTotal: 3\n")
+        );
+        assert!(metadata.contains("Health Alerts:\n  Total Records: 1\n  Total Alerts: 1\n"));
+
+        drop(archive);
+
+        let path = ZipBundleCreator::new(&config)
+            .create_bundle(
+                &host_logs,
+                &carbide_logs,
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                &health_alerts,
+                &Default::default(),
+                &site_controller,
+                &machine,
+            )
+            .expect("create bundle with an empty DPU stream");
+        let mut archive = ZipArchive::new(File::open(path).expect("read empty-stream bundle"))
+            .expect("open empty-stream ZIP");
+        let mut dpu_contents = String::new();
+        {
+            let mut entry = archive
+                .by_name("dpu_agent_logs_test-host.txt")
+                .expect("empty stream retains its archive member");
+            assert_eq!(entry.compression(), zip::CompressionMethod::Deflated);
+            entry
+                .read_to_string(&mut dpu_contents)
+                .expect("read empty DPU log entry");
+        }
+        assert!(dpu_contents.is_empty());
+        let mut metadata = String::new();
+        archive
+            .by_name("metadata.txt")
+            .expect("read empty-stream metadata")
+            .read_to_string(&mut metadata)
+            .expect("read empty-stream counts");
+        assert!(
+            metadata.contains("Host Logs: 1\nCarbide-API Logs: 1\nDPU Agent Logs: 0\nTotal: 2\n")
+        );
+    }
+}

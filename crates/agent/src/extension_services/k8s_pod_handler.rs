@@ -849,7 +849,7 @@ impl KubernetesPodServicesHandler {
         for k in keys {
             let prefix = k.trim_end_matches('/'); // tolerate trailing slash in config
             let up = &credential_list[k];
-            let _ = writeln!(&mut tsv, "{}\t{}\t{}", prefix, up.username, up.password);
+            writeln!(&mut tsv, "{}\t{}\t{}", prefix, up.username, up.password).ok();
         }
 
         let script = format!(

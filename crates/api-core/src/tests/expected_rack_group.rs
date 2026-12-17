@@ -206,7 +206,7 @@ async fn managed_domain_creation_is_reconciled_after_group_writes(pool: sqlx::Pg
     txn.commit().await.unwrap();
     let initial = lifecycle::find_ids(&pool).await.unwrap();
     assert_eq!(initial.len(), 1);
-    let snapshot = lifecycle::find_snapshot(&pool, initial[0])
+    let snapshot = lifecycle::find_snapshot(&pool, &initial[0])
         .await
         .unwrap()
         .unwrap();
@@ -231,11 +231,11 @@ async fn managed_domain_creation_is_reconciled_after_group_writes(pool: sqlx::Pg
     assert_eq!(blocked.code(), Code::FailedPrecondition);
     assert_eq!(lifecycle::find_ids(&pool).await.unwrap(), initial);
     let mut txn = db::TransactionVending::txn_begin(&pool).await.unwrap();
-    db::nvlink_domain::delete(&mut txn, initial[0])
+    db::nvlink_domain::delete(&mut txn, &initial[0])
         .await
         .unwrap();
     assert!(
-        lifecycle::delete_pre_hardware(&mut txn, initial[0])
+        lifecycle::delete_pre_hardware(&mut txn, &initial[0])
             .await
             .unwrap()
     );
@@ -260,7 +260,7 @@ async fn managed_domain_creation_is_reconciled_after_group_writes(pool: sqlx::Pg
     assert_eq!(ids.len(), 2);
     let mut created = Vec::new();
     for id in ids {
-        let snapshot = lifecycle::find_snapshot(&pool, id).await.unwrap().unwrap();
+        let snapshot = lifecycle::find_snapshot(&pool, &id).await.unwrap().unwrap();
         created.push(snapshot.domain.rack_group_id.as_str().to_owned());
     }
     created.sort();

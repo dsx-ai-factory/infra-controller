@@ -1934,13 +1934,13 @@ mod tests {
     async fn connect_with_retry_does_not_retry_once_the_window_is_already_gone() {
         let retry_timeout = std::time::Duration::from_millis(50);
         let start = std::time::Instant::now();
-        let _ = connect_with_retry(
+        let result = connect_with_retry(
             bounded_pool_options(),
             unreachable_connect_options(),
             retry_timeout,
         )
-        .await
-        .expect_err("an unreachable database must fail");
+        .await;
+        assert!(result.is_err(), "an unreachable database must fail");
         assert!(
             start.elapsed() < std::time::Duration::from_millis(500),
             "must give up as soon as the window closes rather than sleeping for a full \

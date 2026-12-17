@@ -26,7 +26,7 @@ var _ MappedNullable = &FirmwareTaskTargetGroup{}
 type FirmwareTaskTargetGroup struct {
 	// Recorded component type.
 	Type string `json:"type"`
-	// External inventory component IDs in recorded selection order.
+	// External inventory component IDs in ascending lexical order within each component type.
 	ComponentIds []string `json:"componentIds"`
 }
 

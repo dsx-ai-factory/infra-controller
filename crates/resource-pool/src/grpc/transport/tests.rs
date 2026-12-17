@@ -144,8 +144,8 @@ mod native_roots {
     impl Drop for ChildProcess {
         fn drop(&mut self) {
             // Also reap the child if an assertion fails before normal completion.
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            self.0.kill().ok();
+            self.0.wait().ok();
         }
     }
 

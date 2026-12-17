@@ -81,11 +81,12 @@ fn content_hash(report: &HealthReport) -> u64 {
     use std::collections::BTreeSet;
     let mut hasher = DefaultHasher::new();
 
-    let mut successes = BTreeSet::new();
-    for s in &report.successes {
-        successes.insert((s.probe_id.as_str(), s.target.as_deref()));
-    }
-    successes.hash(&mut hasher);
+    report
+        .successes
+        .iter()
+        .map(|s| (s.probe_id.as_str(), s.target.as_deref()))
+        .collect::<BTreeSet<_>>()
+        .hash(&mut hasher);
 
     hasher.finish()
 }
