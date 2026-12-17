@@ -16,9 +16,6 @@
  */
 
 //! Fixed RSA2048/SHA256 TPM 2.0 wire forms.
-//!
-//! Modified to support selectable boot measurements and expose the same events for
-//! machine-a-tron diagnostics.
 
 use std::sync::LazyLock;
 
@@ -31,7 +28,8 @@ use crate::{Error, Rsa2048Block, Sha256Digest};
 // https://medias.cdn.trustedcomputinggroup.org/production/TCG_TPM_2_r1p59_Part2_Structures_pub_eba2e82d6a.pdf#page=43
 const TPM_ALG_RSA: u16 = 0x0001;
 const TPM_ALG_AES: u16 = 0x0006;
-const TPM_ALG_SHA256: u16 = 0x000b;
+/// TPM algorithm identifier for SHA-256.
+pub const TPM_ALG_SHA256: u16 = 0x000b;
 const TPM_ALG_NULL: u16 = 0x0010;
 const TPM_ALG_RSAPSS: u16 = 0x0016;
 const TPM_ALG_CFB: u16 = 0x0043;
@@ -65,18 +63,15 @@ const TPM_GENERATED_VALUE: u32 = 0xff54_4347;
 // https://medias.cdn.trustedcomputinggroup.org/production/TCG_TPM_2_r1p59_Part2_Structures_pub_eba2e82d6a.pdf#page=62
 const TPM_ST_ATTEST_QUOTE: u16 = 0x8018;
 
-// TCG PC Client Platform Firmware Profile v1.06, §10.4.1, Table 27.
-// https://cdn.trustedcomputinggroup.org/production/TCG_PC_Client_Platform_Firmware_Profile_Version_1_06_Revision_52_pub_3_1184065dfc.pdf#page=128
-const EV_NO_ACTION: u32 = 0x0000_0003;
-const EV_ACTION: u32 = 0x0000_0005;
-
 // Match TPM2_MAX_PCRS in tss2/tss2_tpm2_types.h, the capacity of the TSS selection bitmap.
-pub(crate) const MAX_PCR_COUNT: u8 = 32;
+/// Maximum number of PCRs in a supported SHA-256 selection.
+pub const MAX_PCR_COUNT: u8 = 32;
 
 // TCG EK Credential Profile v2.7, §A.2.2 gives the PolicyA inputs and hash steps.
 // Table 19 on the same page supplies the SHA-256 test vector.
 // https://cdn.trustedcomputinggroup.org/production/TCG_EK_Credential_Profile_for_TPM_Family_2_0_Level_0_Version_2_7_Pub_cafa3d55b0.pdf#page=67
-pub(crate) const TPM_RH_ENDORSEMENT: u32 = 0x4000_000b;
+/// Permanent TPM handle for the endorsement hierarchy.
+pub const TPM_RH_ENDORSEMENT: u32 = 0x4000_000b;
 const TPM_CC_POLICY_SECRET: u32 = 0x0000_0151;
 
 static EK_POLICY: LazyLock<Sha256Digest> = LazyLock::new(|| {
@@ -88,12 +83,12 @@ static EK_POLICY: LazyLock<Sha256Digest> = LazyLock::new(|| {
     Sha256Digest(Sha256::digest(policy.finalize()).into())
 });
 
-/// Length of the random secret generated in api-core/src/handlers/measured_boot.rs.
-pub(super) const CREDENTIAL_SIZE: usize = 32;
+/// Size of the verifier's credential in bytes.
+pub const CREDENTIAL_SIZE: usize = 32;
 
 /// A bounded native `MakeCredential` challenge, parsed before private-key operations.
 /// The RPC fields omit the outer TPM2B lengths and tpm2-tools transport header.
-pub(crate) struct CredentialChallenge {
+pub struct CredentialChallenge {
     pub(super) encrypted_seed: Rsa2048Block,
     pub(super) integrity_hmac: [u8; Sha256Digest::size()],
     // The credential's TPM2B length prefix is inside the ciphertext.
@@ -105,7 +100,7 @@ impl CredentialChallenge {
     ///
     /// # Errors
     /// Rejects any other length, HMAC algorithm size, or trailing bytes.
-    pub(crate) fn parse(blob: &[u8], encrypted_seed: &[u8]) -> Result<Self, Error> {
+    pub fn parse(blob: &[u8], encrypted_seed: &[u8]) -> Result<Self, Error> {
         let (integrity_hmac, encrypted_credential) =
             parse_tpm2b(blob).ok_or(Error::ChallengeFormat)?;
         let encrypted_credential = encrypted_credential
@@ -124,7 +119,7 @@ impl CredentialChallenge {
 
 /// The verifier's secret, recovered only after authenticating the challenge.
 #[derive(ZeroizeOnDrop)]
-pub(super) struct Credential([u8; CREDENTIAL_SIZE]);
+pub struct Credential([u8; CREDENTIAL_SIZE]);
 
 impl Credential {
     pub(super) fn from_tpm2b(plaintext: &[u8]) -> Result<Self, Error> {
@@ -135,7 +130,8 @@ impl Credential {
         Ok(Self(*credential))
     }
 
-    pub(super) fn as_bytes(&self) -> &[u8; CREDENTIAL_SIZE] {
+    /// Borrows the recovered credential bytes.
+    pub fn as_bytes(&self) -> &[u8; CREDENTIAL_SIZE] {
         &self.0
     }
 }
@@ -152,7 +148,8 @@ fn parse_tpm2b<const N: usize>(input: &[u8]) -> Option<(&[u8; N], &[u8])> {
 
 // The RSA-2048 EK uses template L-1 from the TCG EK Credential Profile v2.7, §5.3.3, Table 4.
 // https://cdn.trustedcomputinggroup.org/production/TCG_EK_Credential_Profile_for_TPM_Family_2_0_Level_0_Version_2_7_Pub_cafa3d55b0.pdf#page=43
-pub(super) fn ek_public_area(modulus: &Rsa2048Block) -> Vec<u8> {
+/// Encodes the RSA-2048 endorsement key's TPMT_PUBLIC area.
+pub fn ek_public_area(modulus: &Rsa2048Block) -> Vec<u8> {
     const AES_KEY_BITS: u16 = 128;
 
     TpmBuffer::with_capacity(RSA_PUBLIC_AREA_CAPACITY)
@@ -171,7 +168,8 @@ pub(super) fn ek_public_area(modulus: &Rsa2048Block) -> Vec<u8> {
 }
 
 // The RSA-PSS/SHA-256 AK matches create_ak_public in tss-esapi/src/abstraction/ak.rs.
-pub(super) fn ak_public_area(modulus: &Rsa2048Block) -> Vec<u8> {
+/// Encodes the RSA-PSS/SHA-256 attestation key's TPMT_PUBLIC area.
+pub fn ak_public_area(modulus: &Rsa2048Block) -> Vec<u8> {
     TpmBuffer::with_capacity(RSA_PUBLIC_AREA_CAPACITY)
         .u16_be(TPM_ALG_RSA)
         .u16_be(TPM_ALG_SHA256)
@@ -203,12 +201,16 @@ impl TpmName {
         size_of::<Self>()
     }
 
-    pub(super) fn from_public_area(public_area: &[u8]) -> Self {
+    /// Computes the object Name by hashing its marshalled TPMT_PUBLIC area.
+    pub fn from_public_area(public_area: &[u8]) -> Self {
         Self::from_digest(Sha256Digest(Sha256::digest(public_area).into()))
     }
 
-    // A primary key has a hierarchy handle as its parent. A child key uses the parent's Qualified Name.
-    pub(super) fn qualified_by(&self, parent: &[u8]) -> Self {
+    /// Computes the Qualified Name from the parent's encoded Name and this Name.
+    ///
+    /// For a primary key, supply the hierarchy handle in big-endian order.
+    /// For a child key, supply the parent's Qualified Name without its length prefix.
+    pub fn qualified_by(&self, parent: &[u8]) -> Self {
         let digest = Sha256::new()
             .chain_update(parent)
             .chain_update(self)
@@ -235,12 +237,24 @@ impl AsRef<[u8]> for TpmName {
 pub struct TpmsAttest(Vec<u8>);
 
 impl TpmsAttest {
-    pub(super) fn quote(
+    /// Encodes a quote of the given SHA-256 PCR bank starting at PCR0.
+    ///
+    /// # Errors
+    /// Qualifying data may contain at most 64 bytes and the bank must contain
+    /// between 1 and 32 PCRs.
+    pub fn quote(
         signer: &TpmName,
         qualification: &[u8],
         clock: u64,
         pcrs: &[Sha256Digest],
-    ) -> Self {
+    ) -> Result<Self, Error> {
+        if qualification.len() > 64 {
+            return Err(Error::QualificationTooLarge);
+        }
+        if !(1..=usize::from(MAX_PCR_COUNT)).contains(&pcrs.len()) {
+            return Err(Error::InvalidPcrCount(pcrs.len()));
+        }
+
         // PCR 0 is the low bit of the first byte. Keep the PC Client profile's
         // three-byte minimum (TPM_PT_PCR_SELECT_MIN) even for small selections.
         // https://medias.cdn.trustedcomputinggroup.org/production/PC_Client_Specific_Platform_TPM_Profile_for_TPM_2p0_Version_1p06_pub_dfe1482304.pdf#page=16
@@ -268,7 +282,7 @@ impl TpmsAttest {
             .bytes(&bitmap[..usize::from(select_size)])
             .sized(&digest)
             .into_vec();
-        Self(message)
+        Ok(Self(message))
     }
 }
 
@@ -288,7 +302,8 @@ impl From<TpmsAttest> for Vec<u8> {
 pub struct TpmtSignature(Vec<u8>);
 
 impl TpmtSignature {
-    pub(super) fn rsa_pss_sha256(raw: &Rsa2048Block) -> Self {
+    /// Encodes a full-width RSA-2048 signature with the RSA-PSS and SHA-256 identifiers.
+    pub fn rsa_pss_sha256(raw: &Rsa2048Block) -> Self {
         let signature = TpmBuffer::with_capacity(3 * size_of::<u16>() + Rsa2048Block::size())
             .u16_be(TPM_ALG_RSAPSS)
             .u16_be(TPM_ALG_SHA256)
@@ -310,93 +325,45 @@ impl From<TpmtSignature> for Vec<u8> {
     }
 }
 
-/// Deterministic boot measurements and their SHA256 PCR extensions.
-pub(crate) struct BootEvidence {
-    pub(crate) pcrs: Vec<Sha256Digest>,
-    pub(crate) eventlog: Vec<u8>,
-    pub(crate) events: Vec<BootEvent>,
-}
-
-pub(crate) struct BootEvent {
-    pub(crate) digest: Sha256Digest,
-    pub(crate) measurement: String,
-}
-
-impl BootEvidence {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "event descriptions are bounded by the measurement size and the SpecID is 33 bytes"
-    )]
-    pub(crate) fn new(measurement: &str, pcr_count: u8) -> Self {
-        let mut log = Vec::with_capacity(2048);
-        // TCG PC Client Platform Firmware Profile v1.06, Table 33 defines the Spec ID Event03 header.
-        // The boot events below are synthetic.
-        // https://cdn.trustedcomputinggroup.org/production/TCG_PC_Client_Platform_Firmware_Profile_Version_1_06_Revision_52_pub_3_1184065dfc.pdf#page=150
-        log.extend_from_slice(&0_u32.to_le_bytes());
-        log.extend_from_slice(&EV_NO_ACTION.to_le_bytes());
-        log.extend_from_slice(&[0; 20]);
-        let mut spec = Vec::from(*b"Spec ID Event03\0");
-        spec.extend_from_slice(&0_u32.to_le_bytes()); // platformClass
-        spec.extend_from_slice(&[0, 2, 0, 2]); // minor, major, errata, uintnSize
-        spec.extend_from_slice(&1_u32.to_le_bytes());
-        spec.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
-        spec.extend_from_slice(&(Sha256Digest::size() as u16).to_le_bytes());
-        spec.push(0); // vendorInfoSize
-        log.extend_from_slice(&(spec.len() as u32).to_le_bytes());
-        log.extend_from_slice(&spec);
-        let events: Vec<_> = (0..pcr_count)
-            .map(|index| {
-                let event = if index == 0 {
-                    format!("Carbide machine-a-tron simulated firmware {measurement}")
-                } else {
-                    format!("Carbide machine-a-tron simulated boot PCR{index}")
-                };
-                let digest = Sha256Digest(Sha256::digest(event.as_bytes()).into());
-                log.extend_from_slice(&u32::from(index).to_le_bytes());
-                log.extend_from_slice(&EV_ACTION.to_le_bytes());
-                log.extend_from_slice(&1_u32.to_le_bytes());
-                log.extend_from_slice(&TPM_ALG_SHA256.to_le_bytes());
-                log.extend_from_slice(digest.as_ref());
-                log.extend_from_slice(&(event.len() as u32).to_le_bytes());
-                log.extend_from_slice(event.as_bytes());
-                BootEvent {
-                    digest,
-                    measurement: event,
-                }
-            })
-            .collect();
-        let pcrs = events
-            .iter()
-            .map(|event| {
-                let mut extend = Sha256::new();
-                extend.update(Sha256Digest::ZERO);
-                extend.update(event.digest);
-                Sha256Digest(extend.finalize().into())
-            })
-            .collect();
-        Self {
-            pcrs,
-            eventlog: log,
-            events,
-        }
-    }
-}
-
+/// A byte buffer for sequentially encoding TPM structures and event logs.
 #[derive(Default)]
-struct TpmBuffer(Vec<u8>);
+#[must_use]
+pub struct TpmBuffer(Vec<u8>);
 
 impl TpmBuffer {
-    fn with_capacity(capacity: usize) -> Self {
+    /// Creates an empty buffer with space for at least `capacity` bytes.
+    pub fn with_capacity(capacity: usize) -> Self {
         Self(Vec::with_capacity(capacity))
     }
 
-    fn bytes(mut self, bytes: &[u8]) -> Self {
+    /// Appends raw bytes.
+    pub fn bytes(mut self, bytes: &[u8]) -> Self {
         self.0.extend_from_slice(bytes);
         self
     }
 
-    fn byte(self, value: u8) -> Self {
+    /// Appends a single byte.
+    pub fn byte(self, value: u8) -> Self {
         self.bytes(&[value])
+    }
+
+    /// Appends a little-endian 16-bit integer.
+    pub fn u16_le(self, value: u16) -> Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends a little-endian 32-bit integer.
+    pub fn u32_le(self, value: u32) -> Self {
+        self.bytes(&value.to_le_bytes())
+    }
+
+    /// Appends a little-endian 32-bit byte length followed by the payload.
+    ///
+    /// # Panics
+    /// Panics if the payload is larger than `u32::MAX` bytes.
+    pub fn sized_u32_le(self, bytes: &[u8]) -> Self {
+        let len = u32::try_from(bytes.len()).expect("TPM field length fits in a u32");
+        self.u32_le(len).bytes(bytes)
     }
 
     fn u16_be(self, value: u16) -> Self {
@@ -417,7 +384,8 @@ impl TpmBuffer {
         self.u16_be(len).bytes(bytes)
     }
 
-    fn into_vec(self) -> Vec<u8> {
+    /// Returns the encoded bytes.
+    pub fn into_vec(self) -> Vec<u8> {
         self.0
     }
 }
@@ -427,8 +395,8 @@ mod tests {
     use sha2::{Digest as _, Sha256};
 
     use super::{
-        BootEvidence, CREDENTIAL_SIZE, Credential, CredentialChallenge, EK_POLICY, TpmBuffer,
-        TpmName, TpmsAttest, ak_public_area, ek_public_area,
+        CREDENTIAL_SIZE, Credential, CredentialChallenge, EK_POLICY, MAX_PCR_COUNT, TPM_ALG_SHA256,
+        TpmBuffer, TpmName, TpmsAttest, ak_public_area, ek_public_area,
     };
     use crate::{Error, Rsa2048Block, Sha256Digest};
 
@@ -591,11 +559,10 @@ mod tests {
         let signer =
             TpmName::from_public_area(&ak_public_area(&ak_modulus)).qualified_by(parent.as_ref());
         for &(pcr_count, bitmap) in cases {
-            let boot = BootEvidence::new("firmware1", pcr_count);
-            assert_eq!(boot.events.len(), usize::from(pcr_count));
-            assert_eq!(boot.pcrs.len(), usize::from(pcr_count));
-
-            let message = TpmsAttest::quote(&signer, &[], 0x0102_0304_0506_0708, &boot.pcrs);
+            let pcrs: Vec<_> = (0..pcr_count)
+                .map(|index| Sha256Digest::from_bytes([index; Sha256Digest::size()]))
+                .collect();
+            let message = TpmsAttest::quote(&signer, &[], 0x0102_0304_0506_0708, &pcrs).unwrap();
             let message = message.as_ref();
             assert_eq!(&message[6..8], &[0x00, 0x22]);
             assert_eq!(&message[8..42], signer.as_ref());
@@ -606,10 +573,41 @@ mod tests {
             assert_eq!(usize::from(selection[6]), bitmap.len());
             assert_eq!(&selection[7..], bitmap);
 
-            let pcr_bytes: Vec<u8> = boot.pcrs.iter().flat_map(|pcr| pcr.0).collect();
+            let pcr_bytes: Vec<u8> = pcrs.iter().flat_map(|pcr| pcr.0).collect();
             let expected = Sha256::digest(pcr_bytes);
             assert_eq!(&digest[..2], &32_u16.to_be_bytes());
             assert_eq!(&digest[2..], expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn encodes_length_prefixed_event_data() {
+        let payload = b"boot";
+        let encoded = TpmBuffer::default()
+            .u16_le(TPM_ALG_SHA256)
+            .sized_u32_le(payload)
+            .into_vec();
+        let tag = TPM_ALG_SHA256.to_le_bytes();
+        let length = u32::try_from(payload.len()).unwrap().to_le_bytes();
+        assert_eq!(encoded, [tag.as_slice(), &length, payload].concat());
+    }
+
+    #[test]
+    fn quote_rejects_unsupported_input_lengths() {
+        let signer = TpmName::from_public_area(b"test");
+        let pcr = [Sha256Digest::ZERO];
+        assert!(TpmsAttest::quote(&signer, &[0; 64], 0, &pcr).is_ok());
+        assert!(matches!(
+            TpmsAttest::quote(&signer, &[0; 65], 0, &pcr),
+            Err(Error::QualificationTooLarge)
+        ));
+
+        for pcr_count in [0, usize::from(MAX_PCR_COUNT) + 1] {
+            let pcrs = vec![Sha256Digest::ZERO; pcr_count];
+            assert!(matches!(
+                TpmsAttest::quote(&signer, &[], 0, &pcrs),
+                Err(Error::InvalidPcrCount(count)) if count == pcr_count
+            ));
         }
     }
 }
