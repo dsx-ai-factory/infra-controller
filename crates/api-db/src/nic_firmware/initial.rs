@@ -17,7 +17,7 @@ use model::nic_firmware::{
     NicFirmwareSelections, resolve_nic_firmware,
 };
 
-use crate::db_read::DbReader;
+use crate::db_read::{AsDbReader, DbReader};
 use crate::{DatabaseError, DatabaseResult};
 
 /// A selected physical card in the supplied whole-host inventory.
@@ -72,28 +72,45 @@ pub async fn lock_catalog_for_read(txn: &mut crate::Transaction<'_>) -> Database
 }
 
 /// Check retained whole-host inventory for work worth preparing on an idle host.
-/// Missing or incomplete evidence requests fresh inventory. Current cards without
-/// a saved approval also need one fresh check so later image changes are visible.
+/// Missing inventory requests a fresh collection only if a firmware policy could
+/// apply. Incomplete evidence for a selected card also needs a fresh collection.
+/// Current cards without a saved approval need one fresh check so later image
+/// changes are visible.
 /// Approved current cards and hosts without a selection need no request. This does not
 /// qualify an update or approve firmware: admission still requires a new
 /// collection and a locked assessment of the current policy and hardware.
 /// An invalid selection returns true so preparation can record its diagnostic.
 ///
 /// # Arguments
-/// * `db` - Reader shared across the policy and retained-approval queries.
+/// * `db` - Caller’s handle for the policy and retained-approval queries. This
+///   function does not start a transaction; pool-backed reads can see different snapshots.
 /// * `host` - Host snapshot supplying configured selections and retained inventory.
-pub async fn needs_update<DB>(db: &mut DB, host: &HostMachine) -> DatabaseResult<bool>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+///
+/// # Examples
+///
+/// Forward a handle to the candidate check without requiring a transaction:
+///
+/// ```rust,no_run
+/// use db::db_read::AsDbReader;
+/// use db::nic_firmware::initial::needs_update;
+/// use model::machine::HostMachine;
+///
+/// async fn check_candidate(
+///     db: &mut impl AsDbReader,
+///     host: &HostMachine,
+/// ) -> db::DatabaseResult<bool> {
+///     needs_update(db, host).await
+/// }
+/// ```
+pub async fn needs_update<DB: AsDbReader>(db: &mut DB, host: &HostMachine) -> DatabaseResult<bool> {
     let inventory = current_inventory(host).map(|(report, _)| report);
-    let Plan::Selected(cards) = plan(&mut *db, host, inventory).await? else {
+    let Plan::Selected(cards) = plan(db.as_db_reader(), host, inventory).await? else {
         return Ok(true);
     };
     if cards.is_empty() {
         return Ok(false);
     }
-    let baseline = super::baseline::find(&mut *db, host.id)
+    let baseline = super::baseline::find(db.as_db_reader(), host.id)
         .await?
         .unwrap_or_default();
     Ok(inventory.is_none_or(|report| {
@@ -446,6 +463,10 @@ mod tests {
         };
         let mut older_version = current.clone();
         older_version.devices[0].fw_version_running = Some("older".into());
+        let mut replacement = current.clone();
+        replacement.devices[0].part_number = Some("incompatible-replacement".into());
+        let mut second_card = current.clone();
+        second_card.devices.push(card(2));
         // Even a matching report needs preparation until the first approval exists.
         host.status.mlx_device_observation = Some(current.clone());
         assert!(needs_update(&mut txn, &host).await?);
@@ -475,6 +496,10 @@ mod tests {
         for (scenario, report, last_reboot, expected) in [
             // The saved approval and current running image agree.
             ("approved and current", Some(current.clone()), None, false),
+            // A replacement incompatible with the saved policy still needs preparation.
+            ("incompatible replacement", Some(replacement), None, true),
+            // The first card's approval does not cover a newly discovered second card.
+            ("second card unapproved", Some(second_card), None, true),
             // An accepted reboot invalidates the previous boot's current version.
             ("previous boot", Some(current), Some(now), true),
             // Installed firmware alone cannot prove the running image changed.
