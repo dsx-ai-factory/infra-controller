@@ -631,6 +631,8 @@ POST /v2/org/{org}/nico/task/{task-id}/cancel
 
 After cancellation or failure, inspect component status before retrying. Do not
 assume that every component remained on its previous version.
+To read installed versions and expectations for one tray or its rack, see
+[Read Installed and Expected Firmware](../../manuals/rack_level_admin.md#read-installed-and-expected-firmware).
 
 ## Inspect Core component status
 
