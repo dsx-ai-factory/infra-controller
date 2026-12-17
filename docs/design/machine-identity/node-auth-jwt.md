@@ -640,12 +640,20 @@ whose serial does not resolve keeps presenting valid tokens, and its serial was
 in inventory well before DPF provisioned it, so the next scheduled read is
 soon enough.
 
-A failed read keeps what the last successful read produced. A JWKS document
-in which no key is usable counts as a failed read, so an issuer that withdraws
-every key leaves the previous keys trusted. An unreachable issuer therefore
-does not fail API startup and does not invalidate tokens that
-are still good, but it also means a key the issuer has withdrawn stays trusted
-until the next successful read.
+A failed read keeps what the last successful read produced. A JWKS read is
+successful when the endpoint answers within the bounds above with a 2xx status
+and a JSON document that has a `keys` array, and failed otherwise. An
+unreachable issuer therefore does not fail API startup and does not invalidate
+tokens that are still good, but it also means a key the issuer has withdrawn
+stays trusted until the next successful read.
+
+A successful JWKS read replaces the mirrored keys with the usable keys of the
+document it read, even when the document has none. An issuer that publishes an
+empty key set, or only keys that are not usable under
+[Signing keys](#signing-keys), therefore withdraws every key it had published.
+From that read on, the API accepts no DSX token, and counts a token that is
+otherwise valid as `unknown_key`. It logs a WARN on every such read, until a
+read finds a usable key.
 
 Both mirrors start empty, so no DSX token is accepted until each has been read
 once. A restart while the issuer is unreachable therefore costs that replica
@@ -722,7 +730,8 @@ DPU that is not in inventory or shares its serial.
 
 The histogram
 `carbide_external_call_duration_milliseconds{backend="dsx_identity",operation="fetch_jwks"}`
-records every JWKS read with its outcome. Serial reads have no metric.
+records every JWKS read with its outcome. A read that finds no usable key is
+recorded as `ok`, because the issuer answered. Serial reads have no metric.
 
 Under the `node_auth` target, the API logs:
 
@@ -733,6 +742,7 @@ Under the `node_auth` target, the API logs:
 - At WARN, each failed JWKS read with its causes, such as a server
   certificate the `jwks_root_ca` bundle does not cover, each failed serial
   read, and each changed `jwks_root_ca` bundle that could not be used.
+- At WARN, each successful JWKS read that finds no usable key.
 - At WARN, the shared serials described under
   [From serial to machine](#from-serial-to-machine).
 - At DEBUG, each accepted token with the machine ID it resolved to, and each
@@ -753,6 +763,12 @@ empties both mirrors.
   proves that something attested to SPIRE with that serial, so the strength of
   the DPU's identity is the strength of the controls on who can reach the
   SPIRE node-attestation service.
+- **Protection from a duplicated serial.** NICo does not verify a DPU's
+  serial: it records what the DPU reports about itself. If a second DPU is
+  recorded under a serial that a real DPU already has, both are refused, as
+  described under [From serial to machine](#from-serial-to-machine). The
+  second one gains no identity, but the real DPU cannot authenticate with a
+  DSX token until only one DPU is recorded under that serial again.
 - **Isolation between shards that share a JWKS document.** Refer to
   [Signing keys](#signing-keys). A site that must not depend on every other
   shard's key has to point `jwks_url` at a document that holds only its own

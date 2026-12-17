@@ -142,8 +142,6 @@ enum JwksError {
     TooLarge,
     #[error("the JWKS document is not valid JSON")]
     Parse(#[from] serde_json::Error),
-    #[error("none of the {key_count} keys in the JWKS document can verify tokens")]
-    NoUsableKeys { key_count: usize },
 }
 
 /// The usable keys of one JWKS document by key ID. Keys that share an ID are
@@ -164,7 +162,8 @@ enum JwksClient {
 /// Empty until the first successful read, so every token is rejected until
 /// then. A failed read keeps the keys of the last successful one: an issuer
 /// outage must not turn into an authentication outage for tokens that are
-/// still valid.
+/// still valid. A successful read replaces them, even with none: publishing
+/// no usable key is how an issuer withdraws every key it had published.
 pub(super) struct JwksCache {
     url: Url,
     client: JwksClient,
@@ -319,6 +318,15 @@ impl JwksCache {
         }
 
         let keys = usable_keys(&document)?;
+        if keys.is_empty() {
+            // Still the issuer's answer, and not a failed read: keeping the
+            // previous keys here would leave a withdrawn key trusted for as
+            // long as the document stays empty.
+            tracing::warn!(
+                target: "node_auth",
+                "node-auth: the DSX JWKS document has no usable signing key; rejecting every DSX token"
+            );
+        }
         let previous = self.keys.load();
         if keys.len() != previous.len() || keys.keys().any(|kid| !previous.contains_key(kid)) {
             tracing::info!(
@@ -366,20 +374,13 @@ fn usable_keys(document: &[u8]) -> Result<PublishedKeys, JwksError> {
     }
 
     let document: Document = serde_json::from_slice(document)?;
-    let key_count = document.keys.len();
-    let keys: PublishedKeys = document
+    Ok(document
         .keys
         .into_iter()
         .filter_map(|jwk| serde_json::from_value::<Jwk>(jwk).ok())
         .filter_map(|jwk| verification_key(&jwk))
         .map(|(kid, key)| (kid, Arc::new(key)))
-        .into_group_map();
-    if keys.is_empty() {
-        // An issuer always has a signing key, so a document without one is a
-        // fault, not an instruction to stop trusting the cached keys.
-        return Err(JwksError::NoUsableKeys { key_count });
-    }
-    Ok(keys)
+        .into_group_map())
 }
 
 /// Returns `jwk` as a verification key with its `kid`, or `None` for a key
@@ -539,7 +540,7 @@ pub(super) mod test_support {
                 "keys": keys.iter().map(|key| key.jwk.clone()).collect::<Vec<_>>(),
             });
             cache.keys.store(Arc::new(
-                usable_keys(document.to_string().as_bytes()).expect("test keys are usable"),
+                usable_keys(document.to_string().as_bytes()).expect("the test document parses"),
             ));
             cache
         }
@@ -556,13 +557,12 @@ mod tests {
     use super::test_support::IssuerKey;
     use super::*;
 
-    /// The key IDs of `document` that would verify tokens, each with the
-    /// algorithms it permits, or `None` when the document is refused as a
-    /// whole.
-    fn usable(keys: Vec<serde_json::Value>) -> Option<Vec<(String, Vec<Algorithm>)>> {
+    /// The key IDs of a document holding `keys` that would verify tokens, each
+    /// with the algorithms it permits.
+    fn usable(keys: Vec<serde_json::Value>) -> Vec<(String, Vec<Algorithm>)> {
         let document = serde_json::json!({"keys": keys});
         let mut usable: Vec<_> = usable_keys(document.to_string().as_bytes())
-            .ok()?
+            .expect("the test document parses")
             .into_iter()
             .flat_map(|(kid, keys)| {
                 keys.into_iter()
@@ -570,7 +570,7 @@ mod tests {
             })
             .collect();
         usable.sort_by(|a, b| a.0.cmp(&b.0));
-        Some(usable)
+        usable
     }
 
     fn with(jwk: &serde_json::Value, field: &str, value: serde_json::Value) -> serde_json::Value {
@@ -606,7 +606,7 @@ mod tests {
         let p384 = IssuerKey::generate_for("k", Algorithm::ES384).jwk;
         let ed25519 = IssuerKey::generate_for("k", Algorithm::EdDSA).jwk;
         let rsa = rsa_jwk("k", 2048);
-        let only = |algorithms: &[Algorithm]| Some(vec![("k".to_string(), algorithms.to_vec())]);
+        let only = |algorithms: &[Algorithm]| vec![("k".to_string(), algorithms.to_vec())];
 
         value_scenarios!(
             run = |jwk: serde_json::Value| usable(vec![jwk]);
@@ -625,20 +625,20 @@ mod tests {
             }
 
             "a declared algorithm the key type does not allow" {
-                with(&p256, "alg", "ES384".into()) => None,
-                with(&p256, "alg", "HS256".into()) => None,
-                with(&rsa, "alg", "ES256".into()) => None,
+                with(&p256, "alg", "ES384".into()) => vec![],
+                with(&p256, "alg", "HS256".into()) => vec![],
+                with(&rsa, "alg", "ES256".into()) => vec![],
             }
 
             "a curve or size that is not accepted" {
-                with(&p256, "crv", "P-521".into()) => None,
-                with(&ed25519, "x", "AA".into()) => None,
-                rsa_jwk("k", 2047) => None,
-                rsa_jwk("k", 4097) => None,
+                with(&p256, "crv", "P-521".into()) => vec![],
+                with(&ed25519, "x", "AA".into()) => vec![],
+                rsa_jwk("k", 2047) => vec![],
+                rsa_jwk("k", 4097) => vec![],
             }
 
             "material that is not base64url" {
-                with(&p256, "x", "!".into()) => None,
+                with(&p256, "x", "!".into()) => vec![],
             }
         );
     }
@@ -648,11 +648,14 @@ mod tests {
         let good = IssuerKey::generate("good");
         let other = IssuerKey::generate("other");
         let kids = |keys: Vec<serde_json::Value>| {
-            usable(keys).map(|keys| keys.into_iter().map(|(kid, _)| kid).collect::<Vec<_>>())
+            usable(keys)
+                .into_iter()
+                .map(|(kid, _)| kid)
+                .collect::<Vec<_>>()
         };
         let good_jwk = || good.jwk.clone();
-        let good_only = || Some(vec!["good".to_string()]);
-        let both = || Some(vec!["good".to_string(), "other".to_string()]);
+        let good_only = || vec!["good".to_string()];
+        let both = || vec!["good".to_string(), "other".to_string()];
         let symmetric = || serde_json::json!({"kty": "oct", "kid": "shared", "k": "c2VjcmV0"});
 
         value_scenarios!(
@@ -672,9 +675,9 @@ mod tests {
                 vec![good_jwk(), serde_json::json!({"kty": "future", "kid": "new"})] => good_only(),
             }
 
-            "a document with nothing usable is refused" {
-                vec![] => None,
-                vec![symmetric()] => None,
+            "a document with nothing usable holds no keys, and is not refused" {
+                vec![] => vec![],
+                vec![symmetric()] => vec![],
             }
         );
     }
@@ -783,8 +786,9 @@ mod tests {
         );
     }
 
-    /// A read that fails for any reason leaves the previous keys in place, and
-    /// a later good read replaces them.
+    /// A read that fails for any reason leaves the previous keys in place. A
+    /// read that succeeds replaces them, even when the issuer has withdrawn
+    /// every key.
     #[tokio::test]
     async fn a_failed_read_keeps_the_previous_keys() {
         let old = IssuerKey::generate("old");
@@ -805,7 +809,6 @@ mod tests {
         let failures = [
             (500, String::new()),
             (200, "not json".to_string()),
-            (200, serde_json::json!({"keys": []}).to_string()),
             (200, "x".repeat(MAX_DOCUMENT_BYTES + 1)),
         ];
         for (status, body) in failures {
@@ -823,13 +826,28 @@ mod tests {
             failing.remove_async().await;
         }
 
-        server
+        let rotated = server
             .mock("GET", "/jwks.json")
             .with_body(serde_json::json!({"keys": [new.jwk]}).to_string())
             .create_async()
             .await;
         cache.refresh().await.expect("the rotated read succeeds");
         assert!(has("new") && !has("old"));
+        rotated.remove_async().await;
+
+        server
+            .mock("GET", "/jwks.json")
+            .with_body(serde_json::json!({"keys": []}).to_string())
+            .create_async()
+            .await;
+        cache
+            .refresh()
+            .await
+            .expect("a read that finds no key succeeds");
+        assert!(
+            cache.keys.load().is_empty(),
+            "a withdrawn key must not stay trusted"
+        );
     }
 
     /// Drives the task the API runs. The scheduled interval is an hour, so
