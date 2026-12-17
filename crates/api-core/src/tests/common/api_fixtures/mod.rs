@@ -358,7 +358,7 @@ pub(crate) struct TestEnv {
 }
 
 impl TestEnv {
-    /// Reopen Core on this fixture's database with its existing BMCs and secrets.
+    /// Reopen Core on this fixture's database with its existing BMCs, secrets, and DPF backend.
     /// The new API and controllers use the supplied site configuration.
     pub(in crate::tests) fn restart_with_config(
         &self,
@@ -368,6 +368,7 @@ impl TestEnv {
             self.pool.clone(),
             TestEnvOverrides {
                 config: Some(Box::new(config)),
+                dpf_sdk: self.api.dpf_sdk.clone(),
                 ..TestEnvOverrides::no_network_segments()
             },
             self.redfish_sim.clone(),

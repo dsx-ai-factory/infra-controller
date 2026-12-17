@@ -11,7 +11,9 @@ use carbide_machine_controller::config::firmware_global::NicFirmwarePlatform;
 use model::hardware_info::HardwareInfo;
 use model::machine::nic_firmware::NicFirmwareExecutionOptions;
 use model::machine::nic_firmware::idle::NicFirmwareIdleUpdate;
-use model::machine::nic_firmware::initial::{NicFirmwarePreparation, NicFirmwarePreparationTarget};
+use model::machine::nic_firmware::initial::{
+    InitialNicFirmwareStage, NicFirmwarePreparation, NicFirmwarePreparationTarget,
+};
 use model::power_manager::PowerState;
 use model::test_support::ManagedHostConfig;
 
@@ -32,7 +34,7 @@ pub(super) async fn idle_environment(pool: sqlx::PgPool) -> TestEnv {
 }
 
 /// Use the same NIC qualification and slot limit when exercising other site policies.
-pub(super) fn idle_config() -> CarbideConfig {
+pub(in crate::tests) fn idle_config() -> CarbideConfig {
     let target = fixtures::target();
     let firmware = &target.resolution.entry.firmware;
     let dmi = HardwareInfo::from(&ManagedHostConfig::default())
@@ -1101,7 +1103,7 @@ async fn idle_inventory_does_not_register_svpc_interfaces(pool: sqlx::PgPool) {
     config.ewethers_config = get_config().ewethers_config;
     let env = create_test_env_with_overrides(pool, TestEnvOverrides::with_config(config)).await;
     let id = *create_ready_host(&env).await.id;
-    request_inventory(&env, id).await;
+    let mut preparation = request_inventory(&env, id).await;
     assert!(matches!(
         action(&env, id).await,
         fac::Action::IdleMlxDeviceInfoReport(_)
@@ -1145,4 +1147,54 @@ async fn idle_inventory_does_not_register_svpc_interfaces(pool: sqlx::PgPool) {
     assert_eq!(interfaces.len(), 1);
     assert_eq!(interfaces[0].pci_name, supernic.pci_name);
     assert_eq!(interfaces[0].mac_address.to_string(), supernic.base_mac);
+
+    // Release, standalone NIC work and combined DPF maintenance all reach
+    // Checking on the same kind of host. Only the unsubmitted DPF window
+    // requests a report that skips SuperNIC registration.
+    let mut txn = env.db_txn().await;
+    db::machine::mark_machine_ingestion_done_with_dpf(txn.as_mut(), &id.into())
+        .await
+        .unwrap();
+    preparation.requested_at = db::machine::database_now(txn.as_mut()).await.unwrap();
+    db::machine::update_state(
+        &mut txn,
+        &id,
+        &ManagedHostState::HostInit {
+            machine_state: MachineState::CheckingNicFirmware { preparation },
+        },
+    )
+    .await
+    .unwrap();
+    txn.commit().await.unwrap();
+    let ordinary = fac::Action::MlxDeviceInfoReport(fac::MlxDeviceInfoReport {});
+    for (owner, idle_update, cards) in [
+        (
+            "standalone NIC",
+            Some(NicFirmwareIdleUpdate::Started),
+            vec![fixtures::target().selector],
+        ),
+        ("release", None, vec![]),
+    ] {
+        let mut txn = env.db_txn().await;
+        db::nic_firmware::baseline::update(&mut txn, id, |baseline| {
+            baseline.idle_update = idle_update;
+            baseline.initial_preparation = Some(InitialNicFirmwareStage::Requalifying {
+                submitted: cards.clone(),
+                cards,
+            });
+        })
+        .await
+        .unwrap();
+        txn.commit().await.unwrap();
+        assert_eq!(action(&env, id).await, ordinary, "{owner}");
+    }
+    let mut txn = env.db_txn().await;
+    db::nic_firmware::initial::reserve_after_dpu(&mut txn, id)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    assert_eq!(
+        action(&env, id).await,
+        fac::Action::IdleMlxDeviceInfoReport(fac::MlxDeviceInfoReport {})
+    );
 }
