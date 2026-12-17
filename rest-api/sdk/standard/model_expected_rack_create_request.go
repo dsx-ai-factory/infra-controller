@@ -35,7 +35,7 @@ type ExpectedRackCreateRequest struct {
 	Name NullableString `json:"name,omitempty"`
 	// Human-readable description of the Expected Rack
 	Description NullableString `json:"description,omitempty"`
-	// User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location.
+	// User-defined key-value pairs for organizing and categorizing Expected Racks. Well-known keys (`chassis.*`, `location.*`) are used to convey chassis identity and physical location. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 }
 
@@ -229,9 +229,9 @@ func (o *ExpectedRackCreateRequest) UnsetDescription() {
 	o.Description.Unset()
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *ExpectedRackCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -282,7 +282,7 @@ func (o ExpectedRackCreateRequest) ToMap() (map[string]interface{}, error) {
 	if o.Description.IsSet() {
 		toSerialize["description"] = o.Description.Get()
 	}
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	return toSerialize, nil

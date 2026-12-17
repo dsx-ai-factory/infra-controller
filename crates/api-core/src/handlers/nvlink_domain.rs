@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkFabricId};
 use db::nvlink_domain as domains;
 use health_report::HealthReportApplyMode;
 use model::health::HealthReportSources;
@@ -23,20 +23,14 @@ use model::nvlink_domain::{NvLinkDomain, NvLinkDomainRecord, NvLinkDomainState};
 use rpc::forge;
 use rpc::forge::HealthReportEntry;
 use tonic::{Request, Response, Status};
-use uuid::Uuid;
 
 use crate::CarbideError;
 use crate::api::{Api, log_request_data};
 use crate::auth::AuthContext;
 
-fn declaration_id(value: Option<rpc::common::Uuid>) -> Result<Uuid, CarbideError> {
+fn declaration_id(value: Option<rpc::common::Uuid>) -> Result<NvLinkDomainId, CarbideError> {
     let value = value.ok_or(CarbideError::MissingArgument("id"))?;
-    let id = Uuid::parse_str(&value.value)
-        .map_err(|_| CarbideError::InvalidArgument("id must be a UUID".into()))?;
-    if id.is_nil() {
-        return Err(CarbideError::InvalidArgument("id must not be nil".into()));
-    }
-    Ok(id)
+    Ok(rpc::model::nvlink_domain::nvlink_domain_id(&value)?)
 }
 
 pub(crate) async fn create(
@@ -72,7 +66,7 @@ pub(crate) async fn delete(
     log_request_data(&request);
     let id = declaration_id(request.into_inner().id)?;
     let mut txn = api.txn_begin().await?;
-    domains::delete(&mut txn, id)
+    domains::delete(&mut txn, &id)
         .await
         .map_err(CarbideError::from)?;
     txn.commit().await?;
@@ -85,7 +79,7 @@ pub(crate) async fn get(
 ) -> Result<Response<forge::NvLinkDomain>, Status> {
     log_request_data(&request);
     let id = declaration_id(request.into_inner().id)?;
-    let domain = domains::find_by_ids(api.pg_pool(), &[id])
+    let domain = domains::find_by_ids(api.pg_pool(), std::slice::from_ref(&id))
         .await
         .map_err(CarbideError::from)?
         .pop()
@@ -236,7 +230,7 @@ pub(crate) async fn remove_nv_link_domain_health_report(
 
 async fn remove_by_source(
     txn: &mut db::Transaction<'_>,
-    domain_id: &NvLinkDomainId,
+    domain_id: &NvLinkFabricId,
     health_reports: &HealthReportSources,
     source: String,
 ) -> Result<(), CarbideError> {

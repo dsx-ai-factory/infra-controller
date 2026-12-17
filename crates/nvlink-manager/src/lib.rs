@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 
 use carbide_instrument::Instrumentation;
 use carbide_uuid::machine::{HostMachineId, MachineId};
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkLogicalPartitionId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{
+    NvLinkDomainId, NvLinkFabricId, NvLinkLogicalPartitionId, NvLinkPartitionId,
+};
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use chrono::Utc;
@@ -83,7 +85,6 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
-use uuid::Uuid;
 
 /// Default NMX-M instance identifier for credentials and client lookup when none is specified.
 pub const DEFAULT_NMX_M_NAME: &str = "default";
@@ -130,7 +131,7 @@ fn assigned_gpus_by_logical_partition<'a>(
 /// info names the same domain. Chassis groups can share one NVLink domain, and a
 /// physical partition spans the domain, not the group.
 fn hosts_in_nvlink_domain<'a>(
-    domain_uuid: NvLinkDomainId,
+    domain_uuid: NvLinkFabricId,
     group_snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
     all_snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
 ) -> impl Iterator<Item = &'a ManagedHostStateSnapshot> {
@@ -200,15 +201,15 @@ fn managed_host_chassis_serial(snapshot: &ManagedHostStateSnapshot) -> Option<St
 
 type ManagedHostsByChassisSerial<'a> = HashMap<String, Vec<&'a ManagedHostStateSnapshot>>;
 type ManagedHostsByRackId<'a> = HashMap<RackId, Vec<&'a ManagedHostStateSnapshot>>;
-type ManagedHostsByDomainId<'a> = HashMap<Uuid, Vec<&'a ManagedHostStateSnapshot>>;
+type ManagedHostsByDomainId<'a> = HashMap<NvLinkDomainId, Vec<&'a ManagedHostStateSnapshot>>;
 
 /// Managed hosts partitioned into disjoint NMX-C monitor groups.
 #[derive(Default)]
 struct ManagedHostGroups<'a> {
     by_chassis_serial: ManagedHostsByChassisSerial<'a>,
     by_rack_id: ManagedHostsByRackId<'a>,
-    /// Keyed by the declaration UUID of `nvlink_domains`, which is distinct
-    /// from the domain UUID NMX-C reports in Hello.
+    /// Keyed by the `nvlink_domains` ID, which is distinct from the fabric
+    /// UUID NMX-C reports in Hello.
     by_domain_id: ManagedHostsByDomainId<'a>,
 }
 
@@ -220,7 +221,7 @@ struct ManagedHostGroups<'a> {
 /// serial.
 fn group_managed_hosts_by_group_type<'a>(
     snapshots: &'a HashMap<HostMachineId, ManagedHostStateSnapshot>,
-    declared_domains: &HashMap<HostMachineId, Uuid>,
+    declared_domains: &HashMap<HostMachineId, NvLinkDomainId>,
 ) -> ManagedHostGroups<'a> {
     snapshots.iter().fold(
         ManagedHostGroups::default(),
@@ -228,7 +229,7 @@ fn group_managed_hosts_by_group_type<'a>(
             if let Some(domain_id) = declared_domains.get(machine_id) {
                 groups
                     .by_domain_id
-                    .entry(*domain_id)
+                    .entry(domain_id.clone())
                     .or_default()
                     .push(snapshot);
             } else if let Some(rack_id) = snapshot.host_snapshot.rack_id.clone() {
@@ -245,10 +246,18 @@ fn group_managed_hosts_by_group_type<'a>(
     )
 }
 
-/// Maps each discovered host to the first declared Domain, in UUID order, that
+/// Monitor group ID of a declared Domain. The prefix keeps it apart from rack
+/// and chassis group IDs, since a Domain ID can equal a rack ID.
+fn domain_group_id(domain_id: &NvLinkDomainId) -> String {
+    format!("nvlink-domain:{domain_id}")
+}
+
+/// Maps each discovered host to the first declared Domain, in ID order, that
 /// claims its position. Overlapping declarations are logged and the later one
 /// does not group the host.
-fn declared_domain_by_host(domains: &[ResolvedNvLinkDomain]) -> HashMap<HostMachineId, Uuid> {
+fn declared_domain_by_host(
+    domains: &[ResolvedNvLinkDomain],
+) -> HashMap<HostMachineId, NvLinkDomainId> {
     let mut by_host = HashMap::new();
     for domain in domains {
         for machine_id in domain.host_machine_ids() {
@@ -261,7 +270,7 @@ fn declared_domain_by_host(domains: &[ResolvedNvLinkDomain]) -> HashMap<HostMach
                 );
                 continue;
             }
-            by_host.insert(machine_id, domain.id);
+            by_host.insert(machine_id, domain.id.clone());
         }
     }
     by_host
@@ -368,13 +377,13 @@ struct DeclaredDomainEndpoint {
 /// present and well formed, so callers must handle this as protocol data.
 fn domain_uuid_from_nmx_c_hello(
     hello: &libnmxc::nmxc_model::ServerHello,
-) -> NvLinkManagerResult<NvLinkDomainId> {
+) -> NvLinkManagerResult<NvLinkFabricId> {
     hello
         .server_header
         .as_ref()
         .and_then(|header| uuid::Uuid::parse_str(&header.domain_uuid).ok())
-        .map(NvLinkDomainId::from)
-        .filter(|domain_uuid| *domain_uuid != NvLinkDomainId::nil())
+        .map(NvLinkFabricId::from)
+        .filter(|domain_uuid| *domain_uuid != NvLinkFabricId::nil())
         .ok_or_else(|| {
             NvLinkManagerError::internal(format!(
                 "Failed to parse domain UUID from NMX-C hello response: {hello:?}"
@@ -409,7 +418,7 @@ fn build_machine_nvlink_info_from_nmx_c_hello(
     existing: Option<&MachineNvLinkInfo>,
     snapshot: Option<&ManagedHostStateSnapshot>,
     chassis_serial: &str,
-    domain_uuid: NvLinkDomainId,
+    domain_uuid: NvLinkFabricId,
 ) -> MachineNvLinkInfo {
     if let Some(existing) = existing {
         let mut info = existing.clone();
@@ -453,7 +462,7 @@ fn populate_machine_nvlink_info_if_needed(
     managed_host_snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
     snapshot_chassis_serial: Option<&str>,
     machine_ids: &[HostMachineId],
-    domain_uuid: NvLinkDomainId,
+    domain_uuid: NvLinkFabricId,
 ) -> Vec<(HostMachineId, MachineNvLinkInfo)> {
     let mut updates = Vec::new();
     for machine_id in machine_ids {
@@ -526,7 +535,7 @@ fn nmx_c_create_partition_request(
 
 #[derive(Debug, Clone)]
 struct NmxcPartitionOperation {
-    domain_uuid: Option<NvLinkDomainId>,
+    domain_uuid: Option<NvLinkFabricId>,
     operation_type: NmxcPartitionOperationType,
     gpu_uids: Vec<u64>,
     name: String,
@@ -640,7 +649,7 @@ enum GpuAction {
 // Context for GPU helper functions in check_nv_link_partitions
 struct GpuProcessingContext {
     gpu_guid: u64,
-    domain_uuid: NvLinkDomainId,
+    domain_uuid: NvLinkFabricId,
     logical_partition_id: Option<NvLinkLogicalPartitionId>,
     partition_id: Option<NvLinkPartitionId>,
     partition_name: String,
@@ -651,7 +660,7 @@ impl Default for GpuProcessingContext {
     fn default() -> Self {
         Self {
             gpu_guid: 0,
-            domain_uuid: NvLinkDomainId::default(),
+            domain_uuid: NvLinkFabricId::default(),
             logical_partition_id: None,
             partition_id: None,
             partition_name: "".to_string(),
@@ -743,7 +752,7 @@ const STALE_PARTITION_MISSES_BEFORE_DELETE: u32 = 2;
 struct StalePartitionTracker {
     misses: HashMap<NvLinkPartitionId, u32>,
     /// Domains whose listing this iteration has already been counted.
-    observed_domains: HashSet<NvLinkDomainId>,
+    observed_domains: HashSet<NvLinkFabricId>,
 }
 
 impl StalePartitionTracker {
@@ -763,7 +772,7 @@ impl StalePartitionTracker {
     /// count; it only reports the rows already due.
     fn observe(
         &mut self,
-        domain_uuid: NvLinkDomainId,
+        domain_uuid: NvLinkFabricId,
         missing: &[NvLinkPartitionId],
         present: &[NvLinkPartitionId],
         threshold: u32,
@@ -809,12 +818,12 @@ impl StalePartitionTracker {
 /// to that domain's group, which compares them against NMX-C's partition
 /// list, including rows of a group that is unreachable or skipped this pass.
 fn partitions_of_unknown_domains(
-    db_nvl_partitions: impl IntoIterator<Item = (NvLinkPartitionId, NvLinkDomainId)>,
-    host_domains_before_pass: &HashMap<HostMachineId, Option<NvLinkDomainId>>,
+    db_nvl_partitions: impl IntoIterator<Item = (NvLinkPartitionId, NvLinkFabricId)>,
+    host_domains_before_pass: &HashMap<HostMachineId, Option<NvLinkFabricId>>,
     host_groups: &HashMap<HostMachineId, String>,
-    hello_domains: &HashMap<&str, NvLinkDomainId>,
-) -> Vec<(NvLinkPartitionId, NvLinkDomainId)> {
-    let mut known_domains: HashSet<NvLinkDomainId> = hello_domains.values().copied().collect();
+    hello_domains: &HashMap<&str, NvLinkFabricId>,
+) -> Vec<(NvLinkPartitionId, NvLinkFabricId)> {
+    let mut known_domains: HashSet<NvLinkFabricId> = hello_domains.values().copied().collect();
     for (machine_id, domain) in host_domains_before_pass {
         match domain {
             Some(domain) => {
@@ -913,7 +922,7 @@ impl PartitionProcessingContext {
     fn enqueue_tray_default_partition_create(
         &mut self,
         slot_id: i32,
-        domain_uuid: NvLinkDomainId,
+        domain_uuid: NvLinkFabricId,
         gpu_guid: u64,
         partition_name: String,
     ) {
@@ -938,7 +947,7 @@ impl PartitionProcessingContext {
     fn ensure_gpu_enqueued_into_tray_partition(
         &mut self,
         machine_id: &HostMachineId,
-        domain_uuid: NvLinkDomainId,
+        domain_uuid: NvLinkFabricId,
         gpu: &NvLinkGpu,
     ) -> NvLinkManagerResult<()> {
         let tray_partition_nm = tray_default_partition_name(gpu.slot_id);
@@ -1031,7 +1040,7 @@ impl PartitionProcessingContext {
     /// a nil domain are left to their owner.
     fn partition_presence_in_domain(
         &self,
-        domain_uuid: &NvLinkDomainId,
+        domain_uuid: &NvLinkFabricId,
     ) -> (Vec<(NvLinkPartitionId, u32)>, Vec<NvLinkPartitionId>) {
         let (mut missing, mut present) = (Vec::new(), Vec::new());
         for (nmx_c_partition_id, partition) in &self.db_nvl_partitions {
@@ -1672,13 +1681,13 @@ struct GroupResult {
     check_ok: bool,
     /// Domain UUID observed by this pass's Hello for a rack group. `None` for
     /// chassis groups and when Hello did not yield a usable UUID.
-    rack_domain_uuid: Option<NvLinkDomainId>,
+    rack_domain_uuid: Option<NvLinkFabricId>,
     /// Why NMX-C could not be used for the group this pass, when the pass
     /// stopped before reconciling. Feeds the rack's `NmxcUnreachable` alert.
     unreachable_reason: Option<ChassisNmxCUnreachableReason>,
     /// Domain UUID this pass's Hello returned for the group, for any group
     /// type. `None` when the group was skipped or NMX-C was not reached.
-    hello_domain_uuid: Option<NvLinkDomainId>,
+    hello_domain_uuid: Option<NvLinkFabricId>,
 }
 
 impl GroupResult {
@@ -1875,14 +1884,14 @@ impl NvlPartitionMonitor {
             db::nvl_partition::find_by(&self.db_pool, ObjectColumnFilter::<IdColumn>::All).await?;
         // Taken before the shards below consume the map, and resolved against
         // this pass's Hello results once the groups have run.
-        let host_domains_before_pass: HashMap<HostMachineId, Option<NvLinkDomainId>> =
+        let host_domains_before_pass: HashMap<HostMachineId, Option<NvLinkFabricId>> =
             machine_nvlink_info
                 .iter()
                 .map(|(machine_id, info)| {
                     let domain = info
                         .as_ref()
                         .map(|info| info.domain_uuid)
-                        .filter(|domain| *domain != NvLinkDomainId::nil());
+                        .filter(|domain| *domain != NvLinkFabricId::nil());
                     (*machine_id, domain)
                 })
                 .collect();
@@ -1965,7 +1974,7 @@ impl NvlPartitionMonitor {
                         .get(domain_id)
                         .map(|endpoint| &endpoint.rack_id);
                     domain_group_racks(endpoint_rack, snapshots)
-                        .map(|racks| (domain_id.to_string(), racks))
+                        .map(|racks| (domain_group_id(domain_id), racks))
                 })
                 .collect();
         record_stage(
@@ -2020,7 +2029,7 @@ impl NvlPartitionMonitor {
                         .map(|info| (s.host_snapshot.id, info))
                 })
                 .collect();
-            let group_id = domain_id.to_string();
+            let group_id = domain_group_id(domain_id);
             all_group_inputs.push(ProcessMachineGroupInput {
                 rack_id: domain_group_racks
                     .get(&group_id)
@@ -2076,7 +2085,7 @@ impl NvlPartitionMonitor {
         let mut seen_group_ids: HashSet<String> = HashSet::new();
         let mut checked_group_inputs = Vec::new();
         let mut all_group_results = Vec::new();
-        let mut skipped_rack_domains: Vec<(RackId, NvLinkDomainId)> = Vec::new();
+        let mut skipped_rack_domains: Vec<(RackId, NvLinkFabricId)> = Vec::new();
         // This pass's NMX-C outcome per rack group, for the rack's `NmxcUnreachable` alert.
         let mut rack_outcomes: Vec<(RackId, Option<ChassisNmxCUnreachableReason>)> = Vec::new();
         {
@@ -2227,7 +2236,7 @@ impl NvlPartitionMonitor {
                 }
             }
         }
-        let hello_domains: HashMap<&str, NvLinkDomainId> = checked_group_results
+        let hello_domains: HashMap<&str, NvLinkFabricId> = checked_group_results
             .iter()
             .filter_map(|(group_id, _, _, result)| {
                 result
@@ -2338,7 +2347,7 @@ impl NvlPartitionMonitor {
     async fn resolve_declared_domain_endpoints(
         &self,
         domains: &[ResolvedNvLinkDomain],
-    ) -> NvLinkManagerResult<HashMap<Uuid, DeclaredDomainEndpoint>> {
+    ) -> NvLinkManagerResult<HashMap<NvLinkDomainId, DeclaredDomainEndpoint>> {
         let switch_ids: Vec<SwitchId> = domains
             .iter()
             .flat_map(ResolvedNvLinkDomain::switch_ids)
@@ -2360,7 +2369,7 @@ impl NvlPartitionMonitor {
                     .iter()
                     .find(|row| row.is_primary && members.contains(&row.switch_id))?;
                 Some((
-                    domain.id,
+                    domain.id.clone(),
                     DeclaredDomainEndpoint {
                         rack_id: row.rack_id.clone(),
                         endpoint_url: nmx_c_endpoint::nmx_c_endpoint_url_from_nvos_ip(
@@ -2712,7 +2721,7 @@ impl NvlPartitionMonitor {
                 .filter(|(id, _)| machine_ids_in_domain.contains(id))
                 .map(|(k, v)| (*k, v.clone()))
                 .collect();
-        let domain_uuids: HashSet<NvLinkDomainId> = machine_nvlink_info_domain
+        let domain_uuids: HashSet<NvLinkFabricId> = machine_nvlink_info_domain
             .values()
             .filter_map(|info| info.as_ref().map(|info| info.domain_uuid))
             .collect();
@@ -2880,8 +2889,8 @@ impl NvlPartitionMonitor {
     /// check.
     async fn skipped_racks_with_stale_domain_uuid(
         &self,
-        skipped_rack_domains: Vec<(RackId, NvLinkDomainId)>,
-    ) -> Vec<(RackId, NvLinkDomainId)> {
+        skipped_rack_domains: Vec<(RackId, NvLinkFabricId)>,
+    ) -> Vec<(RackId, NvLinkFabricId)> {
         if skipped_rack_domains.is_empty() {
             return skipped_rack_domains;
         }
@@ -2927,8 +2936,8 @@ impl NvlPartitionMonitor {
     ///
     /// Nil observations and database failures leave the last valid value
     /// unchanged. Publication must not block partition reconciliation.
-    async fn record_rack_switch_domain_uuid(&self, rack_id: &RackId, domain_uuid: NvLinkDomainId) {
-        if domain_uuid == NvLinkDomainId::nil() {
+    async fn record_rack_switch_domain_uuid(&self, rack_id: &RackId, domain_uuid: NvLinkFabricId) {
+        if domain_uuid == NvLinkFabricId::nil() {
             return;
         }
 
@@ -2979,7 +2988,7 @@ impl NvlPartitionMonitor {
         &self,
         nmxc_client: &mut dyn Nmxc,
         metrics: &mut NvlPartitionMonitorMetrics,
-        domain_uuid: NvLinkDomainId,
+        domain_uuid: NvLinkFabricId,
         input: CheckPartitionsInput<'_>,
     ) -> NvLinkManagerResult<PartitionCheckOutcome> {
         let domain = domain_uuid.to_string();
@@ -3308,7 +3317,7 @@ impl NvlPartitionMonitor {
     /// the caller keeps the group out of the skip cache until the writes are retried.
     async fn record_nvlink_unhealthy_alerts(
         &self,
-        domain_uuid: &NvLinkDomainId,
+        domain_uuid: &NvLinkFabricId,
         gpu_info_list: &[libnmxc::nmxc_model::GpuInfo],
         machine_nvlink_info: &HashMap<HostMachineId, Option<MachineNvLinkInfo>>,
         mh_snapshots: &HashMap<HostMachineId, ManagedHostStateSnapshot>,
@@ -4483,7 +4492,7 @@ impl NvlPartitionMonitor {
     /// domain's current group like any other partition NICo has no record of.
     async fn delete_partitions_of_unknown_domains(
         &self,
-        partitions: &[(NvLinkPartitionId, NvLinkDomainId)],
+        partitions: &[(NvLinkPartitionId, NvLinkFabricId)],
         metrics: &mut NvlPartitionMonitorMetrics,
     ) -> NvLinkManagerResult<()> {
         if partitions.is_empty() {
@@ -4691,7 +4700,7 @@ mod stale_partition_tracker_tests {
     /// second pass of the same domain in one iteration advances nothing.
     #[test]
     fn stale_partition_tracker_debounces_misses() {
-        let domain = NvLinkDomainId::new();
+        let domain = NvLinkFabricId::new();
         let row = |nmx_c_partition_id: i32| NvlPartition {
             id: NvLinkPartitionId::new(),
             nmx_c_partition_id,
@@ -4735,9 +4744,9 @@ mod stale_partition_tracker_tests {
     #[test]
     fn orphaned_rows_follow_known_host_domains() {
         let (known, learned, stale) = (
-            NvLinkDomainId::new(),
-            NvLinkDomainId::new(),
-            NvLinkDomainId::new(),
+            NvLinkFabricId::new(),
+            NvLinkFabricId::new(),
+            NvLinkFabricId::new(),
         );
         let rows = [
             (NvLinkPartitionId::new(), known),
@@ -4755,8 +4764,8 @@ mod stale_partition_tracker_tests {
         };
         let (a, b) = (host(1), host(2));
         let groups = HashMap::from([(a, "rack-a".to_string()), (b, "rack-b".to_string())]);
-        let select = |hosts: &[(HostMachineId, Option<NvLinkDomainId>)],
-                      hellos: &[(&str, NvLinkDomainId)]| {
+        let select = |hosts: &[(HostMachineId, Option<NvLinkFabricId>)],
+                      hellos: &[(&str, NvLinkFabricId)]| {
             partitions_of_unknown_domains(
                 rows,
                 &hosts.iter().copied().collect(),
@@ -5239,8 +5248,8 @@ mod domain_uuid_observation_tests {
             [1; 32],
             MachineType::Host,
         ))?;
-        let old_domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse()?;
-        let observed_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse()?;
+        let old_domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse()?;
+        let observed_domain: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse()?;
 
         let gpu = NvLinkGpu {
             tray_index: 1,
@@ -5539,7 +5548,7 @@ mod scaled_multicast_limit_tests {
     fn create_for_a_scaled_logical_partition_is_sized_from_assigned_gpus() {
         let scaled = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xa));
         let flat = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0xb));
-        let domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
         let now = Utc::now();
         let logical_partition = |id, scale_multicast_with_gpu_count| LogicalPartition {
             id,
@@ -5886,7 +5895,7 @@ mod machine_group_tests {
     use carbide_test_support::{Check, check_values};
     use carbide_utils::test_support::test_meter::TestMeter;
     use carbide_uuid::machine::{HostMachineId, MachineId, MachineIdSource, MachineType};
-    use carbide_uuid::nvlink::NvLinkDomainId;
+    use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkFabricId};
     use carbide_uuid::rack::{RackId, RackProfileId};
     use db::TransactionVending as _;
     use db::test_support::power_shelf::create_seeded;
@@ -5925,8 +5934,8 @@ mod machine_group_tests {
         domains: BTreeMap<u8, BTreeSet<u8>>,
     }
 
-    fn domain_id(seed: u8) -> Uuid {
-        Uuid::from_u128(u128::from(seed))
+    fn domain_id(seed: u8) -> NvLinkDomainId {
+        NvLinkDomainId::new(seed.to_string())
     }
 
     fn machine_id(byte: u8) -> HostMachineId {
@@ -5942,7 +5951,7 @@ mod machine_group_tests {
         snapshot.host_snapshot.status.hardware_info = None;
         snapshot.host_snapshot.status.nvlink_info =
             spec.chassis_serial.map(|serial| MachineNvLinkInfo {
-                domain_uuid: NvLinkDomainId::nil(),
+                domain_uuid: NvLinkFabricId::nil(),
                 chassis_serial: serial.to_string(),
                 gpus: vec![],
             });
@@ -5953,9 +5962,9 @@ mod machine_group_tests {
     /// hosts of other groups whose stored NVLink info names the same domain, each once.
     #[test]
     fn domain_hosts_include_other_groups_in_the_same_domain() {
-        let domain: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
-        let other_domain: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
-        let host = |id_byte, stored_domain: Option<NvLinkDomainId>| {
+        let domain: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let other_domain: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+        let host = |id_byte, stored_domain: Option<NvLinkFabricId>| {
             let mut host = snapshot(&HostSpec {
                 id_byte,
                 chassis_serial: Some("chassis"),
@@ -5971,7 +5980,7 @@ mod machine_group_tests {
             (host.host_snapshot.id, host)
         };
         // Host 1 is in the group and has no stored domain yet; host 2 is in the group.
-        let hosts = |specs: &[(u8, Option<NvLinkDomainId>)]| -> HashMap<_, _> {
+        let hosts = |specs: &[(u8, Option<NvLinkFabricId>)]| -> HashMap<_, _> {
             specs
                 .iter()
                 .map(|(id_byte, stored_domain)| host(*id_byte, *stored_domain))
@@ -6010,7 +6019,7 @@ mod machine_group_tests {
             .map(|spec| (machine_id(spec.id_byte), spec.id_byte))
             .collect();
 
-        let declared_domains: HashMap<HostMachineId, Uuid> = hosts
+        let declared_domains: HashMap<HostMachineId, NvLinkDomainId> = hosts
             .iter()
             .filter_map(|spec| Some((machine_id(spec.id_byte), domain_id(spec.domain?))))
             .collect();
@@ -6027,7 +6036,7 @@ mod machine_group_tests {
                     .into_iter()
                     .map(|snapshot| id_bytes[&snapshot.host_snapshot.id])
                     .collect();
-                let seed = u8::try_from(domain.as_u128()).expect("test domain ids are seeds");
+                let seed: u8 = domain.as_str().parse().expect("test domain ids are seeds");
                 (seed, ids)
             })
             .collect();
@@ -6270,7 +6279,7 @@ mod machine_group_tests {
 
         const OTHER_SOURCE: &str = "other-monitor";
         let gpu_guid: u64 = 0x1234_5678_9abc_def0;
-        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
         let id = machine_id(41);
 
         let blocks_allocation = |snapshot: &ManagedHostStateSnapshot| {
@@ -6430,7 +6439,7 @@ mod machine_group_tests {
 
         const GROUPS_METRIC: &str = "carbide_nvlink_partition_monitor_groups_total";
         let gpu_guid: u64 = 0x1234_5678_9abc_def0;
-        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
         let id = machine_id(42);
 
         // The per-group check an iteration runs for a chassis, from the persisted machine.
@@ -6709,7 +6718,7 @@ mod machine_group_tests {
             Instrumentation::new(test_meter.meter()),
         );
 
-        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
         let mut managed_snapshot = snapshot(&HostSpec {
             id_byte: 11,
             chassis_serial: Some("CHASSIS-A"),
@@ -6815,7 +6824,7 @@ mod machine_group_tests {
         // observation. It must not erase the value published by the successful
         // rack-group case above.
         monitor
-            .record_rack_switch_domain_uuid(&rack_id, NvLinkDomainId::nil())
+            .record_rack_switch_domain_uuid(&rack_id, NvLinkFabricId::nil())
             .await;
 
         let matching_counts: (i64, i64) = sqlx::query_as(
@@ -7081,7 +7090,7 @@ mod machine_group_tests {
         ]
         .into_iter()
         .map(|members| NvLinkDomain {
-            id: Uuid::new_v4(),
+            id: NvLinkDomainId::new(Uuid::new_v4().to_string()),
             rack_group_id: RackGroupId::new("group"),
             name: None,
             members,
@@ -7186,14 +7195,14 @@ mod machine_group_tests {
             admin_network: bool,
             isolated: bool,
             gpu_guid: u64,
-            domain: NvLinkDomainId,
+            domain: NvLinkFabricId,
             partition_in_domain: bool,
             logical_partition_deleted: bool,
             unrelated_deleted_logical_partition: Option<NvLinkLogicalPartitionId>,
         }
 
-        let domain_a: NvLinkDomainId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
-        let domain_b: NvLinkDomainId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
+        let domain_a: NvLinkFabricId = "11111111-1111-1111-1111-111111111111".parse().unwrap();
+        let domain_b: NvLinkFabricId = "22222222-2222-2222-2222-222222222222".parse().unwrap();
         let logical_partition_id = NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0x10));
         let other_logical_partition_id =
             NvLinkLogicalPartitionId::from(uuid::Uuid::from_u128(0x11));
@@ -7466,7 +7475,7 @@ mod machine_group_tests {
         .await?;
         let test_meter = TestMeter::default();
 
-        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
         let mut managed_snapshot = snapshot(&HostSpec {
             id_byte: 12,
             chassis_serial: Some("CHASSIS-A"),
@@ -7585,7 +7594,7 @@ mod machine_group_tests {
         )
         .await?;
         let test_meter = TestMeter::default();
-        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
 
         struct Case {
             scenario: &'static str,
@@ -7722,7 +7731,7 @@ mod machine_group_tests {
         const GPU_A: u64 = 0x1000;
         const GPU_B: u64 = 0x1001;
         const MARK_SOURCE: &str = "compute-tray-due-for-swap";
-        let domain_uuid: NvLinkDomainId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
+        let domain_uuid: NvLinkFabricId = "ffffffff-ffff-ffff-ffff-ffffffffffff".parse()?;
         let id = machine_id(42);
 
         let mut txn = pool.txn_begin().await?;

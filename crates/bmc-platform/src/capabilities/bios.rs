@@ -22,7 +22,7 @@ use nv_redfish::core::Bmc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{BootInterfaceSelector, DriverOutcome, OpCx, PlatformError};
+use crate::{BootInterfaceSelector, DriverOutcome, IpAddressFamily, OpCx, PlatformError};
 
 /// BIOS attribute names and values.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,23 +115,28 @@ impl FixedBiosSettings {
 /// BIOS setup for machine provisioning.
 ///
 /// Each driver knows the BIOS settings its platform needs; callers pass only
-/// their own profile for the model, which never overrides them. Every operation
-/// defaults to delegating to [`Self::standard`], except
-/// [`Self::clear_uefi_password`], which goes through the driver's own
-/// [`Self::change_uefi_password`]; a driver implements only the operations its
-/// platform deviates on.
+/// their own profile for the model, which never overrides them. IPv4 requests
+/// use the selected driver's existing provisioning policy; IPv6 requires an
+/// explicit implementation. [`Self::clear_uefi_password`] uses the selected
+/// driver's [`Self::change_uefi_password`].
 #[async_trait]
 pub trait Bios<B: Bmc>: Send + Sync {
-    /// The driver every operation this driver does not implement delegates to.
-    ///
-    /// Vendor and model drivers return the capability's standard driver and
-    /// implement only their deviations. The standard driver implements every
-    /// operation and returns `self`.
+    /// Vendor and model drivers return the standard Redfish driver to inherit
+    /// its behavior. That driver returns `self` and implements each operation
+    /// whose default calls [`Self::standard`].
     fn standard(&self) -> &dyn Bios<B>;
 
     /// The BIOS attributes this driver writes itself; the default is empty.
     fn reserved_bios_attributes(&self) -> FixedBiosSettings {
         FixedBiosSettings::default()
+    }
+
+    /// Whether this driver can apply and verify IPv6 HTTP boot settings.
+    /// Return true only when both [`Self::apply_for_family`] and
+    /// [`Self::status_for_family`] implement IPv6. Host setup checks this
+    /// before changing other settings. The default is false.
+    fn supports_ipv6_http_boot(&self) -> bool {
+        false
     }
 
     /// Stages the platform's BIOS settings and `profile` for the next reset,
@@ -153,8 +158,26 @@ pub trait Bios<B: Bmc>: Send + Sync {
         self.standard().apply(cx, profile, boot_interface).await
     }
 
-    /// Whether the platform's BIOS settings and `profile` are in effect for
-    /// `boot_interface`, with every difference.
+    /// Stages the platform's full provisioning settings and `profile` for the
+    /// requested boot family at the next reset. As with [`Self::apply`], this
+    /// may request a TPM clear on the next boot. The default delegates IPv4 to
+    /// [`Self::apply`] without an additional protocol check and rejects IPv6
+    /// without writing.
+    async fn apply_for_family(
+        &self,
+        cx: &OpCx<'_, B>,
+        profile: &BiosSettings,
+        boot_interface: Option<&BootInterfaceSelector>,
+        family: IpAddressFamily,
+    ) -> Result<DriverOutcome, PlatformError> {
+        match family {
+            IpAddressFamily::Ipv4 => self.apply(cx, profile, boot_interface).await,
+            IpAddressFamily::Ipv6 => Err(PlatformError::Unsupported),
+        }
+    }
+
+    /// Whether the platform's persistent BIOS settings and `profile` are in
+    /// effect for `boot_interface`, with every difference.
     async fn status(
         &self,
         cx: &OpCx<'_, B>,
@@ -162,6 +185,23 @@ pub trait Bios<B: Bmc>: Send + Sync {
         boot_interface: Option<&BootInterfaceSelector>,
     ) -> Result<BiosStatus, PlatformError> {
         self.standard().status(cx, profile, boot_interface).await
+    }
+
+    /// Checks the platform's persistent provisioning settings and `profile`
+    /// for the requested boot family, excluding one-shot actions such as TPM
+    /// clear. The default delegates IPv4 to [`Self::status`] without adding a
+    /// protocol check and reports IPv6 as unsupported.
+    async fn status_for_family(
+        &self,
+        cx: &OpCx<'_, B>,
+        profile: &BiosSettings,
+        boot_interface: Option<&BootInterfaceSelector>,
+        family: IpAddressFamily,
+    ) -> Result<BiosStatus, PlatformError> {
+        match family {
+            IpAddressFamily::Ipv4 => self.status(cx, profile, boot_interface).await,
+            IpAddressFamily::Ipv6 => Err(PlatformError::Unsupported),
+        }
     }
 
     /// Restores the BIOS defaults.

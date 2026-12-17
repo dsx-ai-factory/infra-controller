@@ -201,9 +201,9 @@ pub struct NvosUpdateSwitchStatus {
 ///
 /// The state starts at [`Self::NotStarted`], advances to [`Self::InProgress`]
 /// after the backend accepts a recovery job, and reaches [`Self::Completed`]
-/// after the backend confirms the desired password. A backend-reported failure
-/// transitions the rack to [`RackState::Error`]. An unresolved job returns the
-/// state to [`Self::NotStarted`] so the same credentials can be resubmitted.
+/// after the backend confirms the desired password, or [`Self::Failed`] when
+/// recovery cannot succeed. An unresolved job returns the state to
+/// [`Self::NotStarted`] so the same credentials can be resubmitted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum NvosPasswordUpdateState {
@@ -219,6 +219,22 @@ pub enum NvosPasswordUpdateState {
 
     /// RMS confirmed the desired password.
     Completed,
+
+    /// Recovery cannot succeed for this switch; it is not retried.
+    Failed {
+        /// Backend job that reported the failure; None when recovery could not
+        /// be submitted.
+        job_id: Option<String>,
+        /// Why recovery failed.
+        cause: String,
+    },
+}
+
+impl NvosPasswordUpdateState {
+    /// Whether recovery has finished, successfully or not.
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Completed | Self::Failed { .. })
+    }
 }
 
 /// Per-device input passed to RMS when starting a firmware upgrade.
@@ -506,41 +522,31 @@ pub enum RackErrorRecoveryPolicy {
     #[default]
     ComponentsReady,
 
-    /// The rack remains in Error until an operator requests rack maintenance.
+    /// Retired: rack maintenance now runs on the NVLink Domain. A rack
+    /// persisted with this policy recovers as [`Self::ComponentsReady`].
     MaintenanceRequestRequired,
 }
 
 /// State of a Rack as tracked by the controller.
 ///
-/// The rack progresses through discovery and maintenance phases, then enters
-/// validation where partitions (groups of nodes) are validated by an external
-/// service (RVS).
+/// The rack controller only counts discovered devices, checks them against
+/// the rack profile, and raises alerts. Firmware, NVOS, power reset and NMX
+/// configuration run on the rack's NVLink Domain. Rack validation is retired.
 ///
 /// ## State Flow
 ///
 /// ```text
-/// Created -> Discovering -> Maintenance -> Validating -> Ready
-///                ^               |              |          |  |
-///                |               v              v          |  |
-///                |            Error <------  Error         |  |
-///                |                                         |  |
-///                +--- topology_changed --------------------+  |
-///                                                             |
-///           Maintenance <--- reprovision_requested -----------+
+/// Created -> Discovering -> Ready
+///                ^            |  ^
+///                |            |  |
+///                +-- topology_changed
+///                             v  |
+///                            Error
 /// ```
 ///
-/// ### Maintenance Sub-states
-///
-/// ```text
-/// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
-///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
-///
-/// Completed -> FirmwareUpgrade(WaitForComplete) -> Completed
-///   (supplemental compute firmware during automatic ingestion)
-/// ```
-///
-/// During automatic ingestion, Completed may re-enter FirmwareUpgrade for
-/// late compute hosts; supplemental completion returns directly to Completed.
+/// `Maintenance` and `Validating` are retired and stay only so persisted
+/// racks decode. A rack persisted in either state returns to Ready on its next
+/// controller iteration; Ready does not mean validation ran.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RackState {
@@ -554,23 +560,19 @@ pub enum RackState {
     /// Compute tray and power shelf counts and readiness do not gate this state.
     Discovering,
 
-    /// Rack is in the validation phase. The sub-state tracks progress from
-    /// waiting for RVS through partition-level pass/fail to a final verdict.
-    ///
-    /// The active RVS run ID is stored inside each non-`Pending` substate of
-    /// `rack_validation`. It is set on the `Pending -> InProgress` transition
-    /// when Carbide first observes an `rv.run-id` label on a rack machine.
+    /// Retired validation phase, kept so persisted racks decode. A rack in
+    /// this state moves to Ready without running validation.
     #[serde(alias = "validation")]
     Validating {
         #[serde(alias = "rack_validation")]
         validating_state: RackValidationState,
     },
 
-    /// Rack is fully validated and ready for production workloads.
+    /// Rack has its expected devices and no current failure.
     Ready,
 
-    /// Rack is undergoing maintenance (firmware upgrade, power sequencing, etc.).
-    /// Maintenance happens after discovery and before validation.
+    /// Retired maintenance phase, kept so persisted racks decode. Maintenance
+    /// runs on the rack's NVLink Domain; a rack in this state moves to Ready.
     Maintenance {
         #[serde(alias = "rack_maintenance")]
         maintenance_state: RackMaintenanceState,
@@ -596,17 +598,13 @@ pub enum RackState {
     Deleting,
 }
 
-/// Sub-states of rack maintenance.
-///
-/// The rack enters maintenance after discovery (all devices found, all machines
-/// ready) and exits into `Validation(Pending)` once maintenance is complete,
-/// at which point the validation flow takes over.
+/// Sub-states of maintenance, run by an NVLink Domain.
 ///
 /// ## Sub-state Flow
 ///
 /// ```text
 /// FirmwareUpgrade -> NVOSUpdate -> [PowerSequence(PowerReset)]
-///   -> ConfigureNmxCluster -> Completed -> Validating(Pending)
+///   -> ConfigureNmxCluster -> Completed -> Ready
 /// ```
 /// Ingestion resets compute hosts only after an actual NVOS update succeeds.
 /// On-demand maintenance resets only for an explicit PowerSequence activity,
@@ -873,29 +871,6 @@ impl Display for RackState {
     }
 }
 
-/// Machine metadata labels set by RVS to communicate validation state.
-pub enum MachineRvLabels {
-    /// Partition ID grouping nodes into validation partitions.
-    PartitionId,
-    /// Run correlation ID -- used to filter stale labels from prior runs.
-    RunId,
-    /// Per-node validation status.
-    State,
-    /// Failure description (only when status is `fail`).
-    FailDesc,
-}
-
-impl MachineRvLabels {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MachineRvLabels::PartitionId => "rv.part-id",
-            MachineRvLabels::RunId => "rv.run-id",
-            MachineRvLabels::State => "rv.st",
-            MachineRvLabels::FailDesc => "rv.fail-desc",
-        }
-    }
-}
-
 /// Individual maintenance activities that can be performed during on-demand
 /// rack maintenance. When the activities list on [`MaintenanceScope`] is
 /// empty, all non-power activities are performed. Compute resets require an
@@ -978,6 +953,11 @@ pub struct MaintenanceScope {
     /// this request's result from a leftover of the previous one.
     #[serde(default)]
     pub requested_at: Option<DateTime<Utc>>,
+    /// Rack the request was made through, stamped by the server on acceptance.
+    /// Selected devices always belong to it, so a scope that is not full-rack
+    /// applies only to this rack of its NVLink Domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_rack_id: Option<RackId>,
 }
 
 impl MaintenanceScope {
@@ -985,6 +965,13 @@ impl MaintenanceScope {
     /// maintenance applies to every device in the rack.
     pub fn is_full_rack(&self) -> bool {
         self.machine_ids.is_empty() && self.switch_ids.is_empty() && self.power_shelf_ids.is_empty()
+    }
+
+    /// Whether this request applies to `rack_id`: a full-rack request covers
+    /// every rack of the Domain, any other covers only the rack it was made
+    /// through.
+    pub fn applies_to_rack(&self, rack_id: &RackId) -> bool {
+        self.is_full_rack() || self.requested_rack_id.as_ref() == Some(rack_id)
     }
 
     /// Selects an activity; PowerSequence requires explicit membership even
@@ -1000,10 +987,11 @@ impl MaintenanceScope {
     /// (`AlreadyPending`) from a different one arriving while it is still in
     /// flight (`Busy`).
     ///
-    /// This deliberately ignores [`Self::requested_at`]. That field is stamped
-    /// on acceptance, so the pending scope always carries one and an incoming
-    /// scope never does; comparing it would make every resubmission look like a
-    /// different request and turn an idempotent retry into a spurious `Busy`.
+    /// This deliberately ignores [`Self::requested_at`] and
+    /// [`Self::requested_rack_id`]. They are stamped on acceptance, so the
+    /// pending scope always carries them and an incoming scope never does;
+    /// comparing them would make every resubmission look like a different
+    /// request and turn an idempotent retry into a spurious `Busy`.
     pub fn same_request(&self, other: &Self) -> bool {
         let Self {
             machine_ids,
@@ -1011,6 +999,7 @@ impl MaintenanceScope {
             power_shelf_ids,
             activities,
             requested_at: _,
+            requested_rack_id: _,
             action_id: _,
         } = self;
         *machine_ids == other.machine_ids
@@ -1028,8 +1017,8 @@ pub struct RackConfig {
     #[serde(default)]
     pub ingestion_in_progress: bool,
 
-    /// When set, the Ready state handler will transition back to Maintenance
-    /// to re-provision the rack to a new version.
+    /// Retired: the rack controller no longer acts on this flag; reprovision
+    /// the rack through its NVLink Domain.
     #[serde(default)]
     pub reprovision_requested: bool,
 
@@ -1038,9 +1027,8 @@ pub struct RackConfig {
     #[serde(default)]
     pub topology_changed: bool,
 
-    /// On-demand maintenance request. When `Some`, the rack state handler
-    /// (in Ready or Error) transitions the rack to Maintenance. The scope
-    /// selects full-rack vs partial-rack and which activities to run.
+    /// Retired: on-demand maintenance requests go to the rack's NVLink Domain.
+    /// The rack controller clears a value left by a retired workflow.
     #[serde(default)]
     pub maintenance_requested: Option<MaintenanceScope>,
 
@@ -1130,6 +1118,38 @@ mod tests {
     use carbide_uuid::switch::{SwitchIdSource, SwitchType};
 
     use super::*;
+
+    #[test]
+    fn maintenance_scope_applies_to_selected_rack() {
+        use carbide_test_support::value_scenarios;
+
+        let rack_a = RackId::new("rack-a");
+        let rack_b = RackId::new("rack-b");
+        let gpu_on_a = MaintenanceScope {
+            machine_ids: vec![
+                "fm100htes3rn1npvbtm5qd57dkilaag7ljugl1llmm7rfuq1ov50i0rpl30"
+                    .parse()
+                    .unwrap(),
+            ],
+            requested_rack_id: Some(rack_a.clone()),
+            ..Default::default()
+        };
+        value_scenarios!(
+            run = |(scope, rack): (MaintenanceScope, &RackId)| scope.applies_to_rack(rack);
+            "a full-rack request covers every rack of the Domain" {
+                (MaintenanceScope::default(), &rack_b) => true,
+            }
+            "a device request covers the rack it was made through" {
+                (gpu_on_a.clone(), &rack_a) => true,
+            }
+            "a device request does not cover the other racks" {
+                (gpu_on_a.clone(), &rack_b) => false,
+            }
+            "a device request without a requested rack covers none" {
+                (MaintenanceScope { requested_rack_id: None, ..gpu_on_a }, &rack_a) => false,
+            }
+        );
+    }
 
     #[test]
     fn rack_firmware_summary_preserves_evidence_and_override_semantics() {

@@ -478,8 +478,8 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
     }
     let mut resource_pool_monitor = crate::resource_pool::ResourcePoolMonitor::new(
         db_pool.clone(),
-        &carbide_config.resource_pool_backends,
-    )?;
+        crate::resource_pool::configured_providers(&carbide_config.resource_pool_backends)?,
+    );
     let registry = resource_pool_monitor
         .resolve_registry(
             pool_definition_source,
@@ -2664,7 +2664,6 @@ async fn initialize_and_start_controllers<'a>(
                 db_pool: db_pool.clone(),
                 site_config: RackConfig {
                     rms: carbide_config.rms.clone(),
-                    rack_validation_config: carbide_config.rack_validation_config.clone(),
                     rack_profiles: carbide_config.rack_profiles.clone(),
                 }
                 .into(),
@@ -2710,6 +2709,16 @@ async fn initialize_and_start_controllers<'a>(
         .processor_id(state_controller_id.clone())
         .services(Arc::new(NvLinkDomainStateHandlerServices {
             db_pool: db_pool.clone(),
+            rack_profiles: Arc::new(carbide_config.rack_profiles.clone()),
+            firmware_object_fetcher: firmware_object_fetcher.clone(),
+            credential_manager: credential_manager.clone(),
+            rack_firmware_update_manager: rack_firmware_update_manager.clone(),
+            nvos_update_manager: nvos_update_manager.clone(),
+            component_manager: component_manager.clone().map(Arc::new),
+            switch_mtls_services: carbide_config
+                .switch_state_controller
+                .switch_mtls_services
+                .clone(),
         }))
         .per_object_state_metrics(per_object_state_recorder("nvlink_domain"))
         .iteration_config((&carbide_config.nvlink_domain_state_controller.controller).into())
@@ -2906,8 +2915,13 @@ async fn initialize_and_start_controllers<'a>(
     .with_driver_connector(driver_connector.clone());
 
     let preingestion_manager = match component_manager.as_ref() {
-        Some(manager) => preingestion_manager
-            .with_component_manager(Arc::new(manager.clone()), credential_manager.clone()),
+        Some(manager) => preingestion_manager.with_component_manager(
+            Arc::new(manager.clone()),
+            credential_manager.clone(),
+            carbide_config
+                .switch_state_controller
+                .effective_switch_mtls_services_as_i32(),
+        ),
         None => preingestion_manager,
     };
 

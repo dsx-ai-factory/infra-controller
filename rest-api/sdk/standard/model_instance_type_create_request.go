@@ -30,7 +30,7 @@ type InstanceTypeCreateRequest struct {
 	Description NullableString `json:"description,omitempty"`
 	// ID of the site
 	SiteId string `json:"siteId"`
-	// User-defined key-value labels for the Instance Type
+	// User-defined key-value labels for the Instance Type. Omitting `labels` or sending `null` or an empty object creates the resource without labels.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Site Controller assigned Machine type
 	ControllerMachineType NullableString `json:"controllerMachineType,omitempty"`
@@ -150,9 +150,9 @@ func (o *InstanceTypeCreateRequest) SetSiteId(v string) {
 	o.SiteId = v
 }
 
-// GetLabels returns the Labels field value if set, zero value otherwise.
+// GetLabels returns the Labels field value if set, zero value otherwise (both if not set or set to explicit null).
 func (o *InstanceTypeCreateRequest) GetLabels() map[string]string {
-	if o == nil || IsNil(o.Labels) {
+	if o == nil {
 		var ret map[string]string
 		return ret
 	}
@@ -272,7 +272,7 @@ func (o InstanceTypeCreateRequest) ToMap() (map[string]interface{}, error) {
 		toSerialize["description"] = o.Description.Get()
 	}
 	toSerialize["siteId"] = o.SiteId
-	if !IsNil(o.Labels) {
+	if o.Labels != nil {
 		toSerialize["labels"] = o.Labels
 	}
 	if o.ControllerMachineType.IsSet() {

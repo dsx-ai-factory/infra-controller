@@ -236,17 +236,31 @@ async fn test_delete_expected_machine(pool: sqlx::PgPool) {
 async fn test_delete_expected_machine_error(pool: sqlx::PgPool) {
     let env = create_test_env(pool).await;
     let bmc_mac_address: MacAddress = "2A:2B:2C:2D:2E:2F".parse().unwrap();
-    for (selector, expected) in [
-        // A valid selector with no row must retain the Core not-found metadata.
+    let missing_id = Uuid::new_v4();
+    for (scenario, id, mac, expected) in [
         (
+            "missing MAC",
+            None,
             bmc_mac_address.to_string(),
             CarbideError::NotFoundError {
                 kind: "expected_machine",
                 id: bmc_mac_address.to_string(),
             },
         ),
-        // An omitted selector is invalid, not a missing row.
         (
+            "UUID takes precedence over MAC",
+            Some(::rpc::common::Uuid {
+                value: missing_id.to_string(),
+            }),
+            bmc_mac_address.to_string(),
+            CarbideError::NotFoundError {
+                kind: "expected_machine",
+                id: missing_id.to_string(),
+            },
+        ),
+        (
+            "no selector",
+            None,
             String::new(),
             CarbideError::InvalidArgument("either id or bmc_mac_address must be provided".into()),
         ),
@@ -255,18 +269,19 @@ async fn test_delete_expected_machine_error(pool: sqlx::PgPool) {
         let err = env
             .api
             .delete_expected_machine(tonic::Request::new(rpc::forge::ExpectedMachineRequest {
-                bmc_mac_address: selector,
+                id,
+                bmc_mac_address: mac,
                 ..Default::default()
             }))
             .await
-            .unwrap_err();
-        assert_eq!(err.code(), expected.code());
-        assert_eq!(err.message(), expected.message());
+            .expect_err(scenario);
+        assert_eq!(err.code(), expected.code(), "{scenario}");
+        assert_eq!(err.message(), expected.message(), "{scenario}");
         for key in ["nico-error-code", "nico-error-text"] {
             assert_eq!(
                 err.metadata().get(key),
                 expected.metadata().get(key),
-                "{key}"
+                "{scenario}: {key}"
             );
         }
     }

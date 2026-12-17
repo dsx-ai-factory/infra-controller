@@ -447,6 +447,9 @@ pub enum DatabaseError {
     },
     #[error("all network segments are not allocated yet")]
     NetworkSegmentNotAllocated,
+    /// The physical IP of an uncommitted assignment that can be retried for an SVI.
+    #[error("physical address {0} is being assigned; retry SVI allocation")]
+    SviAddressBusy(std::net::IpAddr),
     #[error("find one returned no results but should return one for uuid - {0}")]
     FindOneReturnedNoResultsError(uuid::Uuid),
     #[error("find one returned many results but should return one for uuid - {0}")]
@@ -733,6 +736,7 @@ impl From<DatabaseError> for tonic::Status {
                 Status::failed_precondition(error.to_string())
             }
             error @ (DatabaseError::FailedPrecondition(_)
+            | DatabaseError::SviAddressBusy(_)
             | DatabaseError::UnconfirmedMeasurementProfile { .. }) => {
                 Status::failed_precondition(error.to_string())
             }

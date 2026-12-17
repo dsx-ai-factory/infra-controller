@@ -38,6 +38,7 @@
 mod tests {
     use std::collections::HashMap;
 
+    use carbide_uuid::measured_boot::MeasurementSystemProfileId;
     use db::TransactionVending as _;
     use db::measured_boot::interface::profile::{
         get_all_measurement_profile_attr_records, get_all_measurement_profile_records,
@@ -65,6 +66,29 @@ mod tests {
                 .await?;
         assert_eq!(profile1.name, String::from("my-profile"));
         assert_eq!(profile1.attrs.len(), 3);
+
+        let missing_id = MeasurementSystemProfileId::new();
+        let missing_name = "missing-profile";
+        for (missing, result) in [
+            (
+                missing_id.to_string(),
+                db::measured_boot::profile::load_from_id(&mut txn, missing_id).await,
+            ),
+            (
+                missing_name.to_owned(),
+                db::measured_boot::profile::load_from_name(&mut txn, missing_name.to_owned()).await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(db::DatabaseError::NotFoundError { kind: "MeasurementSystemProfile", id }) if id == missing)
+            );
+        }
+        let subset = HashMap::from([("sys_vendor".to_string(), "dell".to_string())]);
+        assert!(
+            db::measured_boot::profile::load_from_attrs(&mut txn, &subset)
+                .await?
+                .is_none()
+        );
 
         // And now get the profile in various ways to make sure the
         // various ways work.
@@ -374,6 +398,26 @@ mod tests {
             }
             Err(e) => return Err(eyre::eyre!("failed to create profile5: {}", e).into()),
         }
+
+        // An almost-matching profile is not a candidate when a required key is missing.
+        let vendor_only = HashMap::from([("sys_vendor".to_string(), "dell".to_string())]);
+        assert!(
+            db::measured_boot::profile::match_from_attrs(&mut txn, &vendor_only)
+                .await?
+                .is_none()
+        );
+        // Distinct profiles with equally many matching pairs have no unique winner.
+        let overlapping = HashMap::from([
+            ("sys_vendor".to_string(), "dell".to_string()),
+            ("bios_version".to_string(), "v2".to_string()),
+        ]);
+        db::measured_boot::profile::new(&mut txn, None, &overlapping).await?;
+        let mut tied = vals1.clone();
+        tied.extend(overlapping);
+        assert!(
+            matches!(db::measured_boot::profile::match_from_attrs(&mut txn, &tied).await,
+            Err(db::DatabaseError::Internal { message }) if message == "cannot determine most specific profile match")
+        );
 
         Ok(())
     }

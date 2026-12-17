@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use chrono::prelude::*;
@@ -120,7 +120,7 @@ pub struct PowerShelf {
     /// The NVLink domain of the shelf's rack, as last reported by the rack's
     /// NMX-C endpoint. Written by NVLink Manager alongside the rack's switches;
     /// `None` until a valid domain has been observed.
-    pub nvlink_domain_uuid: Option<NvLinkDomainId>,
+    pub nvlink_domain_uuid: Option<NvLinkFabricId>,
 
     pub power_shelf_maintenance_requested: Option<PowerShelfMaintenanceRequest>,
 

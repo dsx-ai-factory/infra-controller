@@ -4,6 +4,7 @@
 package activity
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -13,6 +14,15 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/workflow"
+
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/firmwareauth"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/nicoapi"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager"
+	computenico "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/compute/nico"
+	cmconfig "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/config"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/providerapi"
+	"github.com/NVIDIA/infra-controller/rest-api/flow/pkg/common/devicetypes"
+	pb "github.com/NVIDIA/infra-controller/rest-api/flow/pkg/proto/v1"
 
 	taskcommon "github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/common"
 	"github.com/NVIDIA/infra-controller/rest-api/flow/internal/task/componentmanager/capability"
@@ -46,6 +56,56 @@ func TestDispatchTaskID(t *testing.T) {
 }
 
 func TestActivities_PowerControl(t *testing.T) {
+	t.Run("opens power credentials for Core dispatch", func(t *testing.T) {
+		client := nicoapi.NewMockClient()
+		manager := computenico.New(client, nil)
+		descriptor := manager.Descriptor()
+		registry, err := componentmanager.NewRegistry(
+			[]componentmanager.FactorySpec{{
+				Descriptor: descriptor,
+				Factory: func(*providerapi.ProviderRegistry) (componentmanager.ComponentManager, error) {
+					return manager, nil
+				},
+			}},
+			cmconfig.Config{ComponentManagers: map[devicetypes.ComponentType]string{descriptor.Type: descriptor.Implementation}},
+			providerapi.NewProviderRegistry(),
+		)
+		require.NoError(t, err)
+		cipher := newActivityTestCipher(t)
+		envelope, err := firmwareauth.EncryptPowerDeviceCredentials(cipher, &pb.DeviceCredentialOverrides{
+			Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"},
+		})
+		require.NoError(t, err)
+		info := operations.PowerControlTaskInfo{
+			Operation:              operations.PowerOperationPowerOn,
+			OverrideReadinessCheck: true,
+			DeviceCredentials:      envelope,
+		}
+		activities := New(nil, nil, registry, cipher)
+		err = activities.PowerControl(context.Background(), newActivityTestTarget(), info)
+		require.NoError(t, err)
+		request := client.LastComponentPowerControlRequest()
+		require.True(t, request.GetBypassStateController())
+		require.Equal(t, "device-secret", request.GetCredentialOverrides().GetBmc().GetPassword())
+	})
+	t.Run("fails closed on a manager without override support", func(t *testing.T) {
+		activities, manager := newCapabilityTestActivities(t, capability.CapabilityPowerControl)
+		activities.dataCipher = newActivityTestCipher(t)
+		envelope, err := firmwareauth.EncryptPowerDeviceCredentials(activities.dataCipher, &pb.DeviceCredentialOverrides{
+			Bmc: &pb.DeviceLogin{Username: "operator", Password: "device-secret"},
+		})
+		require.NoError(t, err)
+		err = activities.PowerControl(context.Background(), newActivityTestTarget(), operations.PowerControlTaskInfo{
+			Operation:              operations.PowerOperationPowerOn,
+			OverrideReadinessCheck: true,
+			DeviceCredentials:      envelope,
+		})
+		var applicationErr *temporal.ApplicationError
+		require.ErrorAs(t, err, &applicationErr)
+		require.True(t, applicationErr.NonRetryable())
+		require.False(t, manager.called)
+	})
+
 	for _, tc := range []struct {
 		name   string
 		status taskcommon.TaskStatus

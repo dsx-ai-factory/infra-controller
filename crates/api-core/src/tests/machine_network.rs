@@ -2233,10 +2233,8 @@ async fn test_managed_host_network_config_omits_admin_ipv6_when_svi_matches_vrr_
     assert_admin_ipv6_omitted_while_ipv4_survives(&env, dpu_machine_id, persisted_ipv4).await;
 }
 
-/// Verifies Core omits admin IPv6 when public static assignment gives the host the SVI address.
-///
-/// SVI storage is separate from machine-address ownership, so the response boundary must reject
-/// this reachable collision while continuing to return the interface's IPv4 configuration.
+/// Older static assignments could give a host its SVI's address. Until that collision is
+/// repaired, omit the conflicting IPv6 configuration without breaking IPv4.
 #[crate::sqlx_test]
 #[allow(deprecated)]
 async fn test_managed_host_network_config_omits_admin_ipv6_when_host_matches_svi_address(
@@ -2267,7 +2265,6 @@ async fn test_managed_host_network_config_omits_admin_ipv6_when_host_matches_svi
         dpu::create_dpu_machine_in_waiting_for_network_install(&env, &host_config).await;
     let dpu_machine_id = managed_host.dpu().id;
 
-    // Read the public-assignment target and interface identity from persistence.
     let persisted_interface = db::machine_interface::find_by_machine_and_segment(
         &env.pool,
         managed_host.id.as_machine_id(),
@@ -2278,35 +2275,17 @@ async fn test_managed_host_network_config_omits_admin_ipv6_when_host_matches_svi
     .into_iter()
     .find(|interface| interface.primary_interface)
     .expect("primary admin interface");
-    let primary_interface_id = persisted_interface.id;
     let persisted_admin_segment = db::network_segment::admin(&env.pool)
         .await
         .unwrap()
         .into_iter()
         .find(|segment| segment.id == admin_segment_id)
         .expect("persisted admin segment");
-    let persisted_svi = persisted_admin_segment
+    let ipv6_prefix = persisted_admin_segment
         .prefixes
         .iter()
         .find(|prefix| prefix.prefix.is_ipv6())
-        .and_then(|prefix| prefix.svi_ip)
-        .expect("persisted IPv6 SVI");
-
-    // Public static assignment can select an SVI because it is not a machine-address owner.
-    env.api
-        .assign_static_address(tonic::Request::new(
-            rpc::forge::AssignStaticAddressRequest {
-                interface_id: Some(primary_interface_id),
-                ip_address: persisted_svi.to_string(),
-            },
-        ))
-        .await
-        .unwrap();
-
-    // Re-read persistence to prove this case exercises host=SVI independently.
-    let persisted_interface = db::machine_interface::find_one(&env.pool, primary_interface_id)
-        .await
-        .unwrap();
+        .expect("persisted IPv6 prefix");
     let persisted_ipv4 = persisted_interface
         .addresses
         .iter()
@@ -2319,8 +2298,46 @@ async fn test_managed_host_network_config_omits_admin_ipv6_when_host_matches_svi
         .copied()
         .find(std::net::IpAddr::is_ipv6)
         .expect("persisted IPv6 address");
-    assert_eq!(persisted_interface.segment_id, admin_segment_id);
-    assert_eq!(persisted_ipv6, persisted_svi);
+
+    // An IPv6 assignment on the same interface segment must honor the IPv6
+    // gateway too. Keep the observed host addresses for the legacy read below.
+    let gateway = ipv6_prefix.svi_ip.expect("persisted IPv6 SVI");
+    let error = env
+        .api
+        .assign_static_address(tonic::Request::new(
+            rpc::forge::AssignStaticAddressRequest {
+                interface_id: Some(persisted_interface.id),
+                ip_address: gateway.to_string(),
+            },
+        ))
+        .await
+        .expect_err("cannot assign the existing IPv6 SVI");
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    assert!(error.message().contains(&gateway.to_string()), "{error}");
+    let host = db::machine_interface::find_one(&env.pool, persisted_interface.id)
+        .await
+        .unwrap();
+    assert_eq!(host.addresses.len(), 2);
+    assert!(host.addresses.contains(&persisted_ipv4));
+    assert!(host.addresses.contains(&persisted_ipv6));
+    assert_eq!(
+        db::network_prefix::find(&env.pool, ipv6_prefix.id)
+            .await
+            .unwrap()
+            .svi_ip,
+        Some(gateway)
+    );
+
+    // Restore the legacy collision directly to exercise old stored data.
+    let mut txn = env.db_txn().await;
+    db::network_prefix::set_svi_ip(txn.as_mut(), ipv6_prefix.id, &persisted_ipv6)
+        .await
+        .unwrap();
+    txn.commit().await.unwrap();
+    let prefix = db::network_prefix::find(&env.pool, ipv6_prefix.id)
+        .await
+        .unwrap();
+    assert_eq!(prefix.svi_ip, Some(persisted_ipv6));
 
     assert_admin_ipv6_omitted_while_ipv4_survives(&env, dpu_machine_id, persisted_ipv4).await;
 }

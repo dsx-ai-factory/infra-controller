@@ -23,7 +23,7 @@ use axum::Json;
 use axum::extract::{OriginalUri, Path as AxumPath, Query, State as AxumState};
 use axum::response::{Html, IntoResponse, Response};
 use carbide_api_core::Api;
-use carbide_uuid::nvlink::{NvLinkDomainId, NvLinkPartitionId};
+use carbide_uuid::nvlink::{NvLinkFabricId, NvLinkPartitionId};
 use hyper::http::StatusCode;
 use rpc::forge as forgerpc;
 use rpc::forge::forge_server::Forge;
@@ -105,8 +105,8 @@ impl From<ShowLogicalPartition> for LogicalPartitionRowDisplay {
     }
 }
 
-impl From<NvLinkDomainId> for NvLinkDomainHealthRow {
-    fn from(id: NvLinkDomainId) -> Self {
+impl From<NvLinkFabricId> for NvLinkDomainHealthRow {
+    fn from(id: NvLinkFabricId) -> Self {
         Self {
             id: id.to_string(),
             health_url: health::nvlink_domain_health_url(&id),

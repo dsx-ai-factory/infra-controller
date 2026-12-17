@@ -35,7 +35,7 @@ use tonic::{Request, Response, Status};
 use uuid::Uuid;
 
 use crate::cfg::resource_pool::ResourcePoolBackendConfig;
-use crate::resource_pool::ResourcePoolMonitor;
+use crate::resource_pool::{ResourcePoolMonitor, configured_providers};
 use crate::test_support::builder::TestApiBuilder;
 use crate::tests::common::api_fixtures::{
     TestEnv, TestEnvOverrides, create_test_env_with_overrides,
@@ -533,10 +533,22 @@ impl RemotePoolFixture {
         source: PoolDefinitionSource,
         initial_definitions: &HashMap<String, ResourcePoolDef>,
     ) -> eyre::Result<Vec<CapturedLog>> {
-        let mut monitor = ResourcePoolMonitor::new(
+        let monitor = ResourcePoolMonitor::new(
             self.env.pool.clone(),
-            &self.env.config.resource_pool_backends,
-        )?;
+            configured_providers(&self.env.config.resource_pool_backends)?,
+        );
+        self.initialize_with_monitor(monitor, source, initial_definitions)
+            .await
+    }
+
+    /// `initialize_with_monitor` uses the same startup sequence for supplied
+    /// providers and configured gRPC clients.
+    pub(in crate::tests) async fn initialize_with_monitor(
+        &mut self,
+        mut monitor: ResourcePoolMonitor,
+        source: PoolDefinitionSource,
+        initial_definitions: &HashMap<String, ResourcePoolDef>,
+    ) -> eyre::Result<Vec<CapturedLog>> {
         let mut txn = self.env.pool.txn_begin().await?;
         let registry = monitor
             .resolve_registry(

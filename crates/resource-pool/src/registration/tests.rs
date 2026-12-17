@@ -26,7 +26,8 @@ use super::{
     read_accepted_definition, resume,
 };
 use crate::grpc::test_server::{Fault, FaultProvider, Gate, TestServer, bounded, pool, provider};
-use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError, MAX_MESSAGE_BYTES};
+use crate::grpc::{GrpcResourcePoolBackend, GrpcResourcePoolError};
+use crate::provider::{MAX_MESSAGE_BYTES, ResourcePoolProvider};
 use crate::transaction::DATABASE_WAIT_TIMEOUT;
 use crate::value::ResourcePoolEligibility;
 
@@ -38,7 +39,7 @@ struct Harness {
     database: PgPool,
     binding: ResourcePoolBinding,
     server: TestServer,
-    backend: GrpcResourcePoolBackend,
+    backend: ResourcePoolProvider,
     provider: FaultProvider,
 }
 
@@ -287,15 +288,18 @@ async fn initial_registration_reuses_the_winner_after_describe(database: PgPool)
     Ok(())
 }
 
-/// An ambiguous Define stays unavailable to allocation callers until a restarted
-/// client receives and saves acknowledgement. The database keeps the original
-/// request bytes, including the removed site field. Decoding and sending that
-/// request again omits the site field from the wire message.
+/// An ambiguous in-process Define stays unavailable to allocation callers until
+/// a gRPC replay receives and saves acknowledgement. Crossing transports keeps
+/// the original database request bytes, including the removed site field.
+/// Decoding and sending that request again omits the site field from the wire message.
 #[carbide_macros::sqlx_test]
 async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
     database: PgPool,
 ) -> TestResult {
     let mut harness = Harness::new(database, Fault::DefineReplyUnavailableOnce).await;
+    // Lose the in-process reply, then replay the saved request over gRPC below.
+    harness.backend =
+        ResourcePoolProvider::in_process(harness.binding.backend_kind, harness.provider.clone())?;
     let eligibility = eligibility();
     let error = bounded(define(
         &harness.database,
@@ -334,11 +338,24 @@ async fn lost_define_reply_resumes_saved_bytes_after_client_restart(
 
     // Stats resolves a saved provider definition, proving the lost reply
     // happened after acceptance rather than before the provider applied it.
-    bounded(harness.backend.stats(v1::StatsRequest {
+    let stats = bounded(harness.backend.stats(v1::StatsRequest {
         pool: request.pool.clone(),
         eligibility_revision: request.eligibility_revision.clone(),
     }))
-    .await?;
+    .await?
+    .stats
+    .expect("provider reports accepted eligibility");
+    assert_eq!(
+        stats,
+        v1::PoolStats {
+            used: 0,
+            free: 4,
+            auto_assign_used: 0,
+            auto_assign_free: 3,
+            non_auto_assign_used: 0,
+            non_auto_assign_free: 1,
+        }
+    );
     assert_eq!(
         accepted(&harness.database, &harness.binding, 1).await?,
         None
@@ -825,7 +842,9 @@ async fn invalid_registration_input_never_saves_or_defines(database: PgPool) -> 
             check: |error| {
                 matches!(
                     error,
-                    RegistrationError::Invalid("registration requires a named gRPC pool binding")
+                    RegistrationError::Invalid(
+                        "registration requires a named provider pool binding"
+                    )
                 )
             },
             ..defaults.clone()

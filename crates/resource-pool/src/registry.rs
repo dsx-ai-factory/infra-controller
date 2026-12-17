@@ -388,21 +388,20 @@ fn resolve_backend(
     remote_pool: &str,
     remotes: &HashMap<String, RemoteResourcePool>,
 ) -> Result<ResourcePoolBackend, ResourcePoolRegistryError> {
-    match backend_kind {
-        ResourcePoolBackendKind::Integrated => {
-            validate_integrated(name, backend_kind, authority_id, remote_pool)?;
-            Ok(ResourcePoolBackend::Integrated(
-                IntegratedResourcePoolBackend,
-            ))
-        }
-        ResourcePoolBackendKind::Grpc => remotes
+    if backend_kind.uses_provider() {
+        remotes
             .get(authority_id)
-            .filter(|remote| remote.authority_id() == authority_id)
+            .filter(|remote| remote.serves(backend_kind, authority_id))
             .cloned()
-            .map(ResourcePoolBackend::Grpc)
+            .map(ResourcePoolBackend::Provider)
             .ok_or_else(|| ResourcePoolRegistryError::UnsupportedAuthority {
                 name: name.to_owned(),
-            }),
+            })
+    } else {
+        validate_integrated(name, backend_kind, authority_id, remote_pool)?;
+        Ok(ResourcePoolBackend::Integrated(
+            IntegratedResourcePoolBackend,
+        ))
     }
 }
 

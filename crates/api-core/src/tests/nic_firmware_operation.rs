@@ -15,8 +15,9 @@
  * limitations under the License.
  */
 
-//! Exercise admitted NIC work through authenticated reporting, Scout delivery,
-//! and persisted controller iterations. Admission itself remains disabled.
+//! Exercise NIC work through authenticated reporting, Scout delivery, and
+//! persisted controller iterations. Delivery fixtures keep new starts disabled;
+//! initial, release, and idle modules also exercise their preparation paths.
 
 use std::error::Error as _;
 
@@ -79,6 +80,13 @@ use crate::tests::mlx_device_report::{
     live_report, observation as stored_inventory, scout_connection,
 };
 
+mod idle_allocation;
+mod idle_dpu_restart;
+mod idle_lifecycle;
+mod idle_power;
+mod idle_preflight;
+mod idle_preparation;
+mod idle_requests;
 mod initial_preparation;
 mod release;
 
@@ -411,6 +419,28 @@ async fn inventory_at(
         .expect("publish ordinary inventory");
 }
 
+/// Build Scout's authenticated whole-host report for a completed empty scan.
+///
+/// # Arguments
+/// * `id` - Host used for both the report and the authenticated caller.
+/// * `observed_at` - Scout collection time compared with the request cutoff.
+fn empty_inventory_report(
+    id: HostMachineId,
+    observed_at: chrono::DateTime<Utc>,
+) -> Request<pb::PublishMlxDeviceReportRequest> {
+    authenticated(
+        pb::PublishMlxDeviceReportRequest {
+            report: Some(pb::MlxDeviceReport {
+                machine_id: Some(id.into()),
+                timestamp: Some(observed_at.into()),
+                ..Default::default()
+            }),
+            is_partial: false,
+        },
+        id.into(),
+    )
+}
+
 /// Seed a completed burn that now needs a whole-host inventory. The caller
 /// exercises the report RPC or changes phase while that RPC is waiting.
 async fn seed_inventory_request(
@@ -686,7 +716,7 @@ async fn empty_scout_inventory_waits_for_the_current_firmware_phase(pool: sqlx::
     let error = result.unwrap_err();
     assert_eq!(error.code(), Code::InvalidArgument);
     assert!(error.message().contains(
-        "requires an eligible firmware phase and a collection after its inventory cutoff"
+        "requires eligible firmware preparation or execution and a collection after its inventory cutoff"
     ));
     assert_eq!(
         stored_inventory(&env.pool, id).await.as_ref(),
@@ -3627,20 +3657,54 @@ async fn lost_allocation_owner_recovery(pool: sqlx::PgPool) {
 // lockdown is independently observed, then consume the same pending request.
 #[crate::sqlx_test]
 async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::PgPool) {
-    let env = environment(pool).await;
-    let host = create_managed_host(&env).await;
+    use model::machine::nic_firmware::initial::InitialNicFirmwareStage;
+
+    let env = idle_preflight::idle_environment(pool).await;
+    let manager = idle_preparation::manager(&env);
+    let card = fixtures::target();
+    let (host, approved) =
+        idle_allocation::prepared_idle_update(&env, &manager, card.clone()).await;
     let host_id = *host.id;
-    let mut admitted = fixtures::operation();
-    admitted.phase = NicFirmwarePhase::UpdatingFirmware { target_index: 0 };
-    admitted.targets[0].supervisor_instance_id = Some("decommission-helper".into());
-    admitted.targets[0].receipt = Some(FirmwareOperation {
-        operation_id: admitted.operation_id.clone(),
+    manager.run_single_iteration().await.unwrap();
+    let reserved = operation(&env, host_id).await;
+    // Settle preflight and deliver the actual handout before decommission arrives.
+    publish(
+        &env,
+        host_id,
+        missing(&reserved, &card, "decommission-helper"),
+    )
+    .await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    report_lockdown(&env, host_id, &card, status(&card, false)).await;
+    env.run_machine_state_controller_iteration_without_requeue()
+        .await;
+    assert!(matches!(
+        command(action(&env, host_id).await),
+        fac::mlx_device_action::Command::UpdateFirmware(_)
+    ));
+    let running = FirmwareOperation {
+        operation_id: reserved.operation_id.clone(),
         state: FirmwareOperationState::Running,
         phase: Some(FirmwareOperationPhase::Prepare),
         report: FirmwareFlashReport::default(),
         diagnostic: None,
+    };
+    publish(
+        &env,
+        host_id,
+        observation(&reserved, &card, FirmwareResult::Receipt(running.into())),
+    )
+    .await;
+    let admitted = operation(&env, host_id).await;
+    let submitted = saved_baseline(&env, host_id).await;
+    let stage = Some(InitialNicFirmwareStage::Requalifying {
+        cards: vec![reserved.targets[0].selector.clone()],
+        submitted: vec![reserved.targets[0].selector.clone()],
     });
-    seed(&env, host_id, admitted.clone()).await;
+    assert_eq!(submitted.initial_preparation, stage);
+    assert_eq!(submitted.cards, approved.cards);
+    assert_eq!(submitted.writes.len(), 1);
     let state_version = machine(&env, host_id).await.state.version;
     env.api
         .decommission_managed_host(Request::new(rpc::forge::DecommissionManagedHostRequest {
@@ -3698,7 +3762,7 @@ async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::P
     assert_eq!(operation(&env, host_id).await, restoring);
     assert!(machine(&env, host_id).await.decommission_requested);
 
-    report_lockdown(&env, host_id, target, status(target, false)).await;
+    report_lockdown(&env, host_id, &card, status(&card, false)).await;
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let settled = operation(&env, host_id).await;
@@ -3707,6 +3771,17 @@ async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::P
     assert!(machine(&env, host_id).await.decommission_requested);
 
     // Safe failure must not strand the request in the firmware intervention state.
+    let mut recovery_evidence = saved_baseline(&env, host_id).await;
+    assert!(recovery_evidence.idle_update.is_some());
+    assert_eq!(recovery_evidence.initial_preparation, stage);
+    assert_eq!(recovery_evidence.cards, approved.cards);
+    assert!(recovery_evidence.writes.is_empty());
+    assert!(
+        db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&host_id)
+    );
     env.run_machine_state_controller_iteration_without_requeue()
         .await;
     let decommissioning = machine(&env, host_id).await;
@@ -3717,6 +3792,14 @@ async fn decommission_waits_for_nic_firmware_and_lockdown_recovery(pool: sqlx::P
         }
     );
     assert!(!decommissioning.decommission_requested);
+    recovery_evidence.idle_update = None;
+    assert_eq!(saved_baseline(&env, host_id).await, recovery_evidence);
+    assert!(
+        !db::nic_firmware::idle::in_progress(&env.pool)
+            .await
+            .unwrap()
+            .contains(&host_id)
+    );
 }
 
 // An operation that has never submitted must not wait for a supervisor to

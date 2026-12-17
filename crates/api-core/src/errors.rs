@@ -23,7 +23,7 @@ use ::rpc::errors::RpcDataConversionError;
 use carbide_ib_fabric::errors::IbError;
 use carbide_redfish::libredfish::RedfishClientCreationError;
 use carbide_redfish::libredfish::dpu_bios::is_dpu_bios_attributes_not_ready;
-use carbide_resource_pool::grpc::GrpcResourcePoolError;
+use carbide_resource_pool::provider::ResourcePoolProviderError;
 use carbide_resource_pool::registration::RegistrationError;
 use carbide_resource_pool::remote::RemoteResourcePoolError;
 use carbide_resource_pool::{ResourcePoolBackendError, ResourcePoolRegistryError};
@@ -483,7 +483,8 @@ impl From<DatabaseError> for CarbideError {
                 ExpectedSwitchDuplicateNvosMacAddress(e)
             }
             DatabaseError::FailedPrecondition(e) => FailedPrecondition(e),
-            error @ DatabaseError::UnconfirmedMeasurementProfile { .. } => {
+            error @ (DatabaseError::SviAddressBusy(_)
+            | DatabaseError::UnconfirmedMeasurementProfile { .. }) => {
                 FailedPrecondition(error.to_string())
             }
             DatabaseError::FindOneReturnedManyResultsError(e) => FindOneReturnedManyResultsError(e),
@@ -773,10 +774,10 @@ fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::C
             }
         },
         RemoteResourcePoolError::Incomplete
-        | RemoteResourcePoolError::Provider(GrpcResourcePoolError::DeadlineExceeded) => {
+        | RemoteResourcePoolError::Provider(ResourcePoolProviderError::DeadlineExceeded) => {
             tonic::Code::DeadlineExceeded
         }
-        RemoteResourcePoolError::Provider(GrpcResourcePoolError::Rpc(error))
+        RemoteResourcePoolError::Provider(ResourcePoolProviderError::Rpc(error))
             if error.code() == tonic::Code::DeadlineExceeded =>
         {
             tonic::Code::DeadlineExceeded
@@ -785,9 +786,9 @@ fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::C
         // exhausted pool; only `Rejected` reports exhaustion.
         RemoteResourcePoolError::Busy
         | RemoteResourcePoolError::Provider(
-            GrpcResourcePoolError::Busy
-            | GrpcResourcePoolError::Connect(_)
-            | GrpcResourcePoolError::Rpc(_),
+            ResourcePoolProviderError::Busy
+            | ResourcePoolProviderError::Connect(_)
+            | ResourcePoolProviderError::Rpc(_),
         )
         | RemoteResourcePoolError::Acquire(
             AcquireLockError::WorkAlreadyLocked(_)
@@ -802,11 +803,12 @@ fn remote_resource_pool_status_code(error: &RemoteResourcePoolError) -> tonic::C
         | RemoteResourcePoolError::InvalidRecord(_)
         | RemoteResourcePoolError::InvalidResponse(_)
         | RemoteResourcePoolError::Provider(
-            GrpcResourcePoolError::InvalidConfiguration(_)
-            | GrpcResourcePoolError::Preparation(_)
-            | GrpcResourcePoolError::Credentials { .. }
-            | GrpcResourcePoolError::Tls(_)
-            | GrpcResourcePoolError::InvalidResponse(_),
+            ResourcePoolProviderError::InvalidConfiguration(_)
+            | ResourcePoolProviderError::InvalidBackendKind(_)
+            | ResourcePoolProviderError::Preparation(_)
+            | ResourcePoolProviderError::Credentials { .. }
+            | ResourcePoolProviderError::Tls(_)
+            | ResourcePoolProviderError::InvalidResponse(_),
         ) => tonic::Code::Internal,
     }
 }
@@ -817,18 +819,18 @@ fn registration_status_code(error: &RegistrationError) -> tonic::Code {
     match error {
         RegistrationError::Conflict => tonic::Code::FailedPrecondition,
         RegistrationError::DeadlineExceeded
-        | RegistrationError::Provider(GrpcResourcePoolError::DeadlineExceeded) => {
+        | RegistrationError::Provider(ResourcePoolProviderError::DeadlineExceeded) => {
             tonic::Code::DeadlineExceeded
         }
-        RegistrationError::Provider(GrpcResourcePoolError::Rpc(status))
+        RegistrationError::Provider(ResourcePoolProviderError::Rpc(status))
             if status.code() == tonic::Code::DeadlineExceeded =>
         {
             tonic::Code::DeadlineExceeded
         }
         RegistrationError::Provider(
-            GrpcResourcePoolError::Busy
-            | GrpcResourcePoolError::Connect(_)
-            | GrpcResourcePoolError::Rpc(_),
+            ResourcePoolProviderError::Busy
+            | ResourcePoolProviderError::Connect(_)
+            | ResourcePoolProviderError::Rpc(_),
         ) => tonic::Code::Unavailable,
         _ => tonic::Code::Internal,
     }
@@ -1374,7 +1376,7 @@ fn resource_pool_errors_preserve_status() {
             Check {
                 scenario: "provider credentials do not belong to the API caller",
                 input: CarbideError::from(RemoteResourcePoolError::Provider(
-                    GrpcResourcePoolError::Rpc(
+                    ResourcePoolProviderError::Rpc(
                         tonic::Status::permission_denied("provider credentials rejected").into(),
                     ),
                 )),
@@ -1383,7 +1385,7 @@ fn resource_pool_errors_preserve_status() {
             Check {
                 scenario: "provider deadline remains distinguishable from unavailability",
                 input: CarbideError::from(RemoteResourcePoolError::Provider(
-                    GrpcResourcePoolError::Rpc(
+                    ResourcePoolProviderError::Rpc(
                         tonic::Status::deadline_exceeded("provider operation timed out").into(),
                     ),
                 )),
@@ -1413,9 +1415,11 @@ fn resource_pool_errors_preserve_status() {
             },
             Check {
                 scenario: "an unavailable registration provider preserves retry status",
-                input: CarbideError::from(RegistrationError::Provider(GrpcResourcePoolError::Rpc(
-                    tonic::Status::unavailable("provider unavailable").into(),
-                ))),
+                input: CarbideError::from(RegistrationError::Provider(
+                    ResourcePoolProviderError::Rpc(
+                        tonic::Status::unavailable("provider unavailable").into(),
+                    ),
+                )),
                 expect: (
                     tonic::Code::Unavailable,
                     "NICO-API-503".to_owned(),
@@ -1474,7 +1478,7 @@ fn resource_pool_errors_preserve_status() {
             Check {
                 scenario: "overloaded provider is unavailable, not exhausted",
                 input: CarbideError::from(RemoteResourcePoolError::Provider(
-                    GrpcResourcePoolError::Rpc(
+                    ResourcePoolProviderError::Rpc(
                         tonic::Status::resource_exhausted("provider overloaded").into(),
                     ),
                 )),

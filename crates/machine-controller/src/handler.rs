@@ -29,7 +29,7 @@ use attestation::{
 use bmc_backend::{BackendBmc, idrac_job, redfish_task};
 use bmc_platform::{
     BootController, FirmwareComponent, FirmwareFile, HostPrivilegeLevel, ImageUpdate,
-    LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
+    IpAddressFamily, LockdownDesiredState, LockdownScope, LockdownState as PlatformLockdownState,
     OperationReference, OperationStatus, PlatformError, PowerState, ResetType, RshimState,
     SecureBootStatus, VendorJobId,
 };
@@ -100,6 +100,7 @@ use model::machine::{
 };
 use model::machine_boot_interface::MachineBootInterfaceTarget;
 use model::machine_update_module::AutomaticFirmwareUpdateReference;
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_manager::PowerHandlingOutcome;
 use model::predicted_machine_interface::PredictedMachineInterface;
 use model::resource_pool::common::CommonPools;
@@ -959,6 +960,12 @@ impl MachineStateHandler {
                 .await
                 .map_err(StateHandlerError::from_transaction)?;
             db::machine::clear_decommission_requested(&mut txn, *host_machine_id).await?;
+            // Decommission owns the host from this transition onward. Release
+            // idle scheduling capacity without discarding firmware recovery evidence.
+            db::nic_firmware::baseline::update(&mut txn, *host_machine_id, |baseline| {
+                baseline.idle_update = None;
+            })
+            .await?;
             // Takeover replaces an active reset. A queued reset can still interrupt cleanup.
             if mh_snapshot
                 .host_snapshot
@@ -5332,7 +5339,7 @@ fn is_rack_level_reprovisioning(state: &ManagedHostStateSnapshot) -> bool {
         .host_snapshot
         .host_reprovision_requested
         .as_ref()
-        .is_some_and(|req| req.initiator.starts_with("rack-"))
+        .is_some_and(|req| is_rack_firmware_initiator(&req.initiator))
 }
 
 /// This function waits for DPU to finish discovery and reboots it.
@@ -11889,8 +11896,8 @@ impl std::fmt::Debug for HostUpgradeState {
     }
 }
 
-/// If the machine's parent rack is in `RackState::Error`, clear
-/// `host_reprovisioning_requested` and short-circuit back to the machine's
+/// If the rack or NVLink Domain maintenance that requested this update has
+/// failed, clear `host_reprovisioning_requested` and short-circuit back to the machine's
 /// pre-reprovisioning steady state (`Ready`, or `Assigned { instance_state:
 /// Ready }` if currently assigned). The rack will never advance the
 /// remaining `HostReprovision` sub-states once it has bailed out.
@@ -11902,26 +11909,21 @@ async fn rack_failed_abort_host_reprovision_outcome(
     ctx: &mut StateHandlerContext<'_, MachineStateHandlerContextObjects>,
     machine_id: &HostMachineId,
 ) -> Result<Option<StateHandlerOutcome<ManagedHostState>>, StateHandlerError> {
-    if !is_rack_level_reprovisioning(state) {
-        return Ok(None);
-    }
-
-    let Some(rack_id) = state.host_snapshot.rack_id.as_ref() else {
+    let Some(request) = state
+        .host_snapshot
+        .host_reprovision_requested
+        .as_ref()
+        .filter(|request| is_rack_firmware_initiator(&request.initiator))
+    else {
         return Ok(None);
     };
-
-    let racks = db::rack::find_by(
-        &ctx.services.db_pool,
-        db::ObjectColumnFilter::One(db::rack::IdColumn, rack_id),
+    if !db::nvlink_domain::lifecycle::maintenance_initiator_failed(
+        &mut db::db_read::PgPoolReader::from(ctx.services.db_pool.clone()),
+        &request.initiator,
+        state.host_snapshot.rack_id.as_ref(),
     )
-    .await?;
-    let Some(rack) = racks.into_iter().next() else {
-        return Ok(None);
-    };
-    if !matches!(
-        rack.controller_state.value,
-        model::rack::RackState::Error { .. }
-    ) {
+    .await?
+    {
         return Ok(None);
     }
 
@@ -11936,10 +11938,10 @@ async fn rack_failed_abort_host_reprovision_outcome(
 
     tracing::info!(
         machine_id = %machine_id,
-        rack_id = %rack_id,
+        initiator = %request.initiator,
         previous_state = ?state.managed_state,
         next_state = ?target_state,
-        "Rack is in Error; aborting machine HostReprovision and returning to Ready",
+        "Requesting maintenance failed or no longer runs; aborting machine HostReprovision and returning to Ready",
     );
 
     let mut txn = ctx
@@ -15770,9 +15772,10 @@ async fn set_host_boot_order(
             // re-applied this pass -- no pending BIOS job for the boot-order set
             // to collide with. If the boot order is already set too, there's
             // nothing to re-apply: go straight to verification.
-            let is_boot_order_setup = platform_config::boot_order_in_effect(bmc, &boot_interface)
-                .await
-                .map_err(|e| platform_error("is_boot_order_setup", e))?;
+            let is_boot_order_setup =
+                platform_config::boot_order_in_effect(bmc, &boot_interface, IpAddressFamily::Ipv4)
+                    .await
+                    .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
             if is_boot_order_setup {
                 tracing::info!(
@@ -15791,6 +15794,7 @@ async fn set_host_boot_order(
                 bmc,
                 &boot_interface,
                 expected_dpu_count,
+                IpAddressFamily::Ipv4,
             )
             .await
             {
@@ -16203,9 +16207,10 @@ async fn set_host_boot_order(
                 return Ok(SetBootOrderOutcome::Done);
             }
 
-            let boot_order_configured = platform_config::boot_order_in_effect(bmc, &boot_interface)
-                .await
-                .map_err(|e| platform_error("is_boot_order_setup", e))?;
+            let boot_order_configured =
+                platform_config::boot_order_in_effect(bmc, &boot_interface, IpAddressFamily::Ipv4)
+                    .await
+                    .map_err(|e| platform_error("is_boot_order_setup", e))?;
 
             if boot_order_configured {
                 tracing::info!(

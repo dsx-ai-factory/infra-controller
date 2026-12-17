@@ -284,6 +284,8 @@ async fn test_node_effect_maintenance_then_ready() {
         metadata: ObjectMeta {
             name: Some("n1-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("n1-hold-uid".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },
@@ -397,6 +399,8 @@ async fn test_reboot_then_node_effect_then_ready() {
         metadata: ObjectMeta {
             name: Some("n1-hold".into()),
             namespace: Some(TEST_NS.into()),
+            uid: Some("n1-hold-uid".into()),
+            resource_version: Some("1".into()),
             annotations: Some(BTreeMap::from([(HOLD_ANNOTATION.into(), "true".into())])),
             ..Default::default()
         },

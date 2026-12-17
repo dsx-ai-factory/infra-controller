@@ -42,9 +42,7 @@ state-controller = { path = "../state-controller", default-features = false }
 
 async-trait = { workspace = true }
 chrono = { workspace = true }
-duration-str = { workspace = true }
 eyre = { workspace = true }
-mac_address = { workspace = true }
 opentelemetry = { workspace = true }
 reqwest = { workspace = true, default-features = false, features = ["rustls"] }
 serde = { workspace = true }
@@ -63,6 +61,7 @@ carbide-test-harness = { path = "../test-harness" }
 carbide-test-support = { path = "../test-support" }
 component-manager = { path = "../component-manager", features = ["test-support"] }
 librms = { workspace = true }
+mac_address = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }

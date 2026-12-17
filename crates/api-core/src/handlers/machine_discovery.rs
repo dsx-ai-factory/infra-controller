@@ -28,7 +28,7 @@ use carbide_uuid::machine::{
     HostMachineId, MachineId, MachineIdSource, MachineIdSubtype, MachineInterfaceId,
     PredictedHostMachineId, StableHostMachineId,
 };
-use carbide_uuid::nvlink::NvLinkDomainId;
+use carbide_uuid::nvlink::NvLinkFabricId;
 use db::WithTransaction;
 use futures_util::FutureExt;
 use model::hardware_info::{GpuPlatformInfo, HardwareInfo, MachineNvLinkInfo, NvLinkGpu};
@@ -1127,7 +1127,7 @@ fn nvlink_info_from_gpu_platform_infos(
         .collect();
 
     Some(MachineNvLinkInfo {
-        domain_uuid: NvLinkDomainId::nil(),
+        domain_uuid: NvLinkFabricId::nil(),
         chassis_serial,
         gpus,
     })

@@ -15,11 +15,13 @@ use bmc_vendor::BMCVendor;
 use carbide_firmware::FirmwareConfigSnapshot;
 use carbide_uuid::machine::HostMachineId;
 use carbide_uuid::power_shelf::PowerShelfId;
+use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
 use chrono::{DateTime, Utc};
 use mac_address::MacAddress;
 use model::firmware::{DesiredFirmwareVersions, FirmwareComponentType};
 use model::machine::{HostMachine, HostReprovisionState, InstanceState, ManagedHostState};
+use model::nvlink_domain::is_rack_firmware_initiator;
 use model::power_shelf::{PowerShelf, PowerShelfControllerState};
 use model::rack::{
     FirmwareUpgradeDeviceStatus, FirmwareUpgradeJob, FirmwareUpgradeState, MaintenanceActivity,
@@ -132,10 +134,7 @@ pub(super) fn machine(
     let mut actions = rack_actions(member, rack);
     let request = machine.host_reprovision_requested.as_ref();
     let associated_request = request.filter(|request| {
-        machine
-            .rack_id
-            .as_ref()
-            .is_some_and(|id| request.initiator == format!("rack-{id}"))
+        owning_maintenance_initiator(machine.rack_id.as_ref(), &request.initiator)
     });
     let reprovision = match &machine.state.value {
         ManagedHostState::HostReprovision {
@@ -161,9 +160,9 @@ pub(super) fn machine(
         None => {}
     }
     if let Some(request) = request {
-        // The controller routes every `rack-` initiator to rack firmware, but
-        // only the exact owning rack can associate its per-device metadata.
-        let rack_initiated = request.initiator.starts_with("rack-");
+        // The controller routes every rack or Domain initiator to rack firmware,
+        // but only the owning maintenance can associate its per-device metadata.
+        let rack_initiated = is_rack_firmware_initiator(&request.initiator);
         // The saved request is cleared by the host controller, not by a
         // hardware result. Assigned hosts may still be awaiting approval, and
         // an exhausted failure cannot identify a replacement or reset request.
@@ -182,6 +181,15 @@ pub(super) fn machine(
         });
     }
     actions
+}
+
+/// Whether a device request came from the maintenance owning the device's rack:
+/// the rack itself or, since a maintained rack belongs to one NVLink Domain,
+/// any Domain.
+pub(super) fn owning_maintenance_initiator(rack_id: Option<&RackId>, initiator: &str) -> bool {
+    rack_id.is_some_and(|id| {
+        initiator == format!("rack-{id}") || initiator.starts_with("nvlink-domain-")
+    })
 }
 
 /// Preserves the target frozen in the controller state, even if the request or
@@ -252,12 +260,9 @@ pub(super) fn switch(switch: &Switch, rack: Option<&Rack>) -> StoredFirmwareActi
     let request = switch
         .switch_reprovisioning_requested
         .as_ref()
-        .filter(|request| request.initiator.starts_with("rack-"));
+        .filter(|request| is_rack_firmware_initiator(&request.initiator));
     let associated_request = request.filter(|request| {
-        switch
-            .rack_id
-            .as_ref()
-            .is_some_and(|id| request.initiator == format!("rack-{id}"))
+        owning_maintenance_initiator(switch.rack_id.as_ref(), &request.initiator)
     });
     let state = match &switch.controller_state.value {
         SwitchControllerState::ReProvisioning {
@@ -345,13 +350,9 @@ pub(super) fn shelf(shelf: &PowerShelf, rack: Option<&Rack>) -> StoredFirmwareAc
     let request = shelf
         .power_shelf_reprovisioning_requested
         .as_ref()
-        .filter(|request| request.initiator.starts_with("rack-"));
-    let associated_request = request.filter(|request| {
-        shelf
-            .rack_id
-            .as_ref()
-            .is_some_and(|id| request.initiator == format!("rack-{id}"))
-    });
+        .filter(|request| is_rack_firmware_initiator(&request.initiator));
+    let associated_request = request
+        .filter(|request| owning_maintenance_initiator(shelf.rack_id.as_ref(), &request.initiator));
     if actions.current.is_empty()
         && matches!(
             shelf.controller_state.value,
@@ -644,9 +645,9 @@ fn rack_actions(member: RackMember<'_>, rack: Option<&Rack>) -> StoredFirmwareAc
 
 /// Both image progress and desired-password recovery belong to one member's
 /// NVOS workflow, including a failed image whose recovery has not started yet.
+/// A failed recovery is not retried, so it settles the workflow too.
 fn nvos_device_settled(device: &NvosUpdateSwitchStatus) -> bool {
-    matches!(device.status.as_str(), "completed" | "failed")
-        && device.password_update == NvosPasswordUpdateState::Completed
+    matches!(device.status.as_str(), "completed" | "failed") && device.password_update.is_terminal()
 }
 
 /// A scope outlives individual members. Retained jobs under Ready/Error need a
