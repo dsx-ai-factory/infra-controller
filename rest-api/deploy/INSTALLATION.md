@@ -995,6 +995,46 @@ Each agent pod also reports its own bootstrap, Temporal, and Core gRPC state as 
 | `TEMPORAL_CERT_PATH` | `/etc/temporal-certs` | Path to mounted Temporal TLS certs |
 | `BOOTSTRAP_SECRET_NAME` | `site-registration` | Name of the registration Secret mounted at `/etc/sitereg`. When Cloud rotates the Temporal certificate, the Site Agent writes the new OTP to this Secret's `otp` key. The binary falls back to `bootstrap-info` when it is unset |
 
+### Optional environment variables
+
+The base ConfigMap does not set the variables in this table, so the Site Agent uses its built-in defaults. To change one, add it to the `nico-rest-site-agent-config` ConfigMap. The `nico-rest-site-agent` Helm chart sets none of them either. With the chart, set `envConfig.<NAME>`, which the chart renders into that ConfigMap.
+
+Each setting applies to one Site Agent pod. The Site Agent reads the settings at startup. A Helm upgrade that changes the rendered ConfigMap restarts the pods. Editing the ConfigMap directly, including with the Kustomize base, takes effect after the pods restart. Refer to [Site Agent resources and sizing](#site-agent-resources-and-sizing).
+
+An unset or empty variable uses the default. A flag overrides a parsed environment value. The Site Agent checks the range of the resulting value after parsing flags. Zero is outside every range, and values are never clamped.
+
+- A malformed environment value stops startup before flag parsing. The log contains `error loading config, <NAME> "<value>" is not a valid integer`.
+- A malformed flag value reports `invalid value "<value>" for flag -<flag>: parse error`, followed by flag usage.
+- A final `TEMPORAL_WORKER_*` value outside its range reports `error loading config, <NAME> (flag -<flag>) <value> must be between <minimum> and <maximum>`.
+- A final `INVENTORY_CLOUD_PAGE_SIZE` value outside its range reports `error loading config, INVENTORY_CLOUD_PAGE_SIZE <value> must be at least 1` or `error loading config, INVENTORY_CLOUD_PAGE_SIZE <value> exceeds the 100 maximum`.
+
+| Variable | Binary default | Range | Description |
+|---|---|---|---|
+| `INVENTORY_CLOUD_PAGE_SIZE` | `25` | `1` to `100` | Starting item count per Cloud inventory page. Flag `-inventoryCloudPageSize`. |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_POLLERS` | `10` | `1` to `20` | Maximum activity task pollers. Each holds one long poll to Temporal. Flag `-temporalWorkerMaxConcurrentActivityPollers`. |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_WORKFLOW_TASK_POLLERS` | `10` | `2` to `20` | Maximum workflow task pollers. Each holds one long poll to Temporal. The SDK rejects `1`. Flag `-temporalWorkerMaxConcurrentWorkflowTaskPollers`. |
+| `TEMPORAL_WORKER_MAX_CONCURRENT_ACTIVITY_EXECUTION_SIZE` | `128` | `1` to `1000` | Maximum concurrent activities per pod. This caps concurrency and does not bound memory. Flag `-temporalWorkerMaxConcurrentActivityExecutionSize`. |
+
+The Site Agent lowers the starting page size when it can split a page to fit the Temporal payload budget. A single item or a page carrying the site-wide ID list can still exceed the budget. `INVENTORY_CLOUD_PAGE_SIZE` applies to every paged inventory except five. Expected Machine, Expected Switch, and Expected Power Shelf start at up to 100 items per page. Expected Rack and Expected Rack Group keep a fixed size of 25. Site configuration inventory uses one unpaged message.
+
+Cloud fetches SSH Key Group recovery details in batches of up to 25 IDs. If Core's `max_find_by_ids` is lower than 25, set `INVENTORY_CLOUD_PAGE_SIZE` at or below that limit to keep recovery requests within it.
+
+The Cloud activity timeout was sized for 25 items per page. It is 60 seconds for most inventories and 5 minutes for SSH Key Group. Larger pages can exceed that timeout, particularly for Instance Type, Machine, and Instance database work or SSH Key Group calls back to the Site. Cloud retries a timed-out page once. If the retry also times out, Cloud does not finish applying that page in that cycle.
+
+### Site Agent resources and sizing
+
+The `nico-rest-site-agent` Helm chart defaults each Site Agent pod to requests of `100m` CPU and `128Mi` memory and limits of `1000m` CPU and `1Gi` memory, under `resources`. At startup, the Go runtime reads `GOMEMLIMIT` as a soft memory limit. The chart derives it from 85 percent of `resources.limits.memory`, rounded down to whole MiB. At the default limit, it sets `870MiB`. The chart omits the derived value when the memory limit is absent, its format differs from a whole number of `Mi` or `Gi` with at most nine digits, or the result is below 1 MiB.
+
+Set `envConfig.GOMEMLIMIT` to a quoted string to override the derived value. For example, use `"1500MiB"` or use `"off"` or `""` to disable the soft limit. A `null` value uses the derived value. Other non-string values fail to render with `envConfig.GOMEMLIMIT must be a quoted string, for example "1500MiB" or "off"`.
+
+The chart passes strings to the Go runtime without validating their format. Go accepts a nonnegative integer byte count with an optional `B`, `KiB`, `MiB`, `GiB`, or `TiB` suffix, plus the special values `off` and the empty string. A value such as `1Gi` stops the Site Agent at startup.
+
+A change to `resources`, including a chart upgrade that changes these defaults, changes the pod template, so the pods restart. The pod template also carries a `checksum/config` annotation, the checksum of the rendered Site Agent ConfigMap. A `helm upgrade` that changes the rendered ConfigMap changes the annotation, so the pods restart. Examples are a change to `envConfig.GOMEMLIMIT`, `envConfig.INVENTORY_CLOUD_PAGE_SIZE`, or an `envConfig.TEMPORAL_WORKER_*` value. The checksum covers the ConfigMap labels, which include the chart version, so an upgrade to another chart version also restarts the pods. The StatefulSet does not replace a pod that is not Ready. Delete that pod to apply the change, as in [Configuring a site for bootstrap](#configuring-a-site-for-bootstrap). A change made to the ConfigMap directly, such as with `kubectl patch`, does not change the annotation and does not restart the pods.
+
+The Kustomize base in `base/site-agent/statefulset.yaml` keeps limits of `500m` CPU and `512Mi` memory and sets no `GOMEMLIMIT`. To use the chart defaults with Kustomize, set the limits and `GOMEMLIMIT` in an overlay.
+
+Site Agent CPU and memory use at the default limits was not measured.
+
 ### Secrets mounted at runtime
 
 | Secret | Mount path | Description |
