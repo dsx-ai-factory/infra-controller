@@ -332,6 +332,18 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPatch, dpuPath+"/:id/power")
 			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/power")
 			assertRouteExists(t, got, http.MethodGet, machineAdminPath+"/state-history")
+			// Verify the read routes use their own handlers, not the power mutation handler.
+			for _, route := range got {
+				if route.Method != http.MethodGet {
+					continue
+				}
+				switch route.Path {
+				case machineAdminPath + "/power":
+					assert.IsType(t, apiHandler.GetMachinePowerStateHandler{}, route.Handler)
+				case machineAdminPath + "/state-history":
+					assert.IsType(t, apiHandler.GetMachineStateHistoryHandler{}, route.Handler)
+				}
+			}
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/bmc/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/chassis/:chassisId/reset")
 			assertRouteExists(t, got, http.MethodPatch, machineAdminPath+"/dpu/reprovision")
