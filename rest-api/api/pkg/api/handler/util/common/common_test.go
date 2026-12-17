@@ -1238,137 +1238,7 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 		return false
 	}
 
-	tests := []struct {
-		name         string
-		instancetype *cdbm.InstanceType
-		request      *cam.APIInstanceCreateRequest
-		expectErr    bool
-		wantErr      error
-	}{
-		{
-			name:         "missing SpectrumX capabilities must not fall back to incompatible machines",
-			instancetype: inst1,
-			request: &cam.APIInstanceCreateRequest{
-				SpectrumXAttachments: []cam.APISpectrumXAttachmentCreateOrUpdateRequest{{
-					Device:         "ConnectX-8",
-					DeviceInstance: cutil.GetPtr(0),
-				}},
-			},
-			expectErr: true,
-			wantErr:   ErrSpectrumXMachineSelection,
-		},
-		{
-			name:         "SpectrumX request without available candidates preserves capacity error",
-			instancetype: inst1,
-			request: &cam.APIInstanceCreateRequest{
-				MachineLabelSelector: map[string]string{"failure-domain": "missing"},
-				SpectrumXAttachments: []cam.APISpectrumXAttachmentCreateOrUpdateRequest{{
-					Device:         "ConnectX-8",
-					DeviceInstance: cutil.GetPtr(0),
-				}},
-			},
-			expectErr: true,
-			wantErr:   ErrInstanceTypeMachineNotFound,
-		},
-		{
-			name:         "error when no Machine matches label selector",
-			instancetype: inst1,
-			request: &cam.APIInstanceCreateRequest{
-				MachineLabelSelector: map[string]string{"failure-domain": "missing"},
-			},
-			expectErr: true,
-		},
-		{
-			name:         "success when Machine matches all label selector",
-			instancetype: inst1,
-			request: &cam.APIInstanceCreateRequest{
-				MachineLabelSelector: map[string]string{"failure-domain": "fd-a"},
-			},
-			expectErr: false,
-		},
-		{
-			name:         "success when machine and machine instance type exists",
-			instancetype: inst1,
-			expectErr:    false,
-		},
-		{
-			name:         "error when allocation does not exist",
-			instancetype: nil,
-			expectErr:    true,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			s, err := GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, tc.instancetype, tc.request, nil)
-			assert.Equal(t, tc.expectErr, err != nil)
-			if tc.wantErr != nil {
-				assert.ErrorIs(t, err, tc.wantErr)
-			}
-			if err == nil {
-				require.NotNil(t, s)
-				persisted, getErr := cdbm.NewMachineDAO(dbSession).GetByID(ctx, tx, s.ID, nil, false)
-				require.NoError(t, getErr)
-				assert.True(t, persisted.IsAssigned)
-				assert.Equal(t, cdbm.MachineStatusInUse, persisted.Status)
-				assert.True(t, machineLockedElsewhere(t, s.ID), "selected Machine must stay locked until the transaction ends")
-				details, _, historyErr := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{s.ID}}, cdbp.PageInput{})
-				require.NoError(t, historyErr)
-				require.Len(t, details, 1)
-				assert.Equal(t, persisted.Status, details[0].Status)
-				assert.Equal(t, cutil.GetPtr(cdbm.MachineStatusInUseMessage), details[0].Message)
-				if tc.request != nil {
-					assert.True(t, s.MatchesLabelSelector(tc.request.MachineLabelSelector))
-				}
-			}
-		})
-	}
-
-	t.Run("autoNetwork picks the host bound to the requested VPC", func(t *testing.T) {
-		instanceType := testCommonBuildInstanceType(t, dbSession, "auto-network", site1, ip, tnuser)
-		good := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, &instanceType.ID, uuid.New(), nil, nil, nil, cdbm.MachineStatusReady)
-		bad := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, &instanceType.ID, uuid.New(), nil, nil, nil, cdbm.MachineStatusReady)
-		testCommonBuildMachineInstanceType(t, dbSession, good.ID, instanceType.ID)
-		testCommonBuildMachineInstanceType(t, dbSession, bad.ID, instanceType.ID)
-
-		vpcID := uuid.New()
-		vpc := &cdbm.Vpc{SiteID: site1.ID, ControllerVpcID: &vpcID}
-		machineDAO := cdbm.NewMachineDAO(dbSession)
-		for _, candidate := range []struct {
-			id    string
-			vpcID uuid.UUID
-		}{{bad.ID, uuid.New()}, {good.ID, vpcID}} {
-			metadata := &cdbm.SiteControllerMachine{Machine: &corev1.Machine{
-				Status: &corev1.MachineStatus{
-					InstanceNetworkRestrictions: &corev1.InstanceNetworkRestrictions{
-						NetworkSegmentMembershipType: corev1.InstanceNetworkSegmentMembershipType_STATIC,
-						VpcBinding:                   corev1.HostVpcBindingType_VPC_BINDING_BOUND,
-						BoundVpcIds:                  []*corev1.VpcId{{Value: candidate.vpcID.String()}},
-					},
-				},
-			}}
-			_, err := machineDAO.Update(ctx, nil, cdbm.MachineUpdateInput{MachineID: candidate.id, Metadata: metadata})
-			require.NoError(t, err)
-		}
-
-		request := &cam.APIInstanceCreateRequest{AutoNetwork: true}
-		selected, err := GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, instanceType, request, vpc)
-		require.NoError(t, err)
-		require.NotNil(t, selected)
-		assert.Equal(t, good.ID, selected.ID)
-
-		selected, err = GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, instanceType, request, vpc)
-		var apiErr *cutil.APIError
-		require.ErrorAs(t, err, &apiErr)
-		assert.Equal(t, http.StatusBadRequest, apiErr.Code)
-		assert.Nil(t, selected)
-
-		persisted, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, tx, bad.ID, nil, false)
-		require.NoError(t, err)
-		assert.False(t, persisted.IsAssigned)
-		assert.Equal(t, cdbm.MachineStatusReady, persisted.Status)
-	})
-
-	t.Run("rechecks labels after a concurrent update, unlocks the rejected Machine", func(t *testing.T) {
+	checkConcurrentLabelUpdate := func(t *testing.T) {
 		concurrentInstanceType := testCommonBuildInstanceType(t, dbSession, "concurrent-label-update", site1, ip, tnuser)
 		machine := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, cutil.GetPtr(concurrentInstanceType.ID), uuid.New(), nil, nil, nil, cdbm.MachineStatusReady)
 		_, err := cdbm.NewMachineDAO(dbSession).Update(ctx, nil, cdbm.MachineUpdateInput{
@@ -1438,7 +1308,147 @@ func TestGetUnallocatedMachineForInstanceType(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("Machine selection did not resume after the concurrent label update committed")
 		}
-	})
+	}
+
+	autoInstanceType := testCommonBuildInstanceType(t, dbSession, "auto-network", site1, ip, tnuser)
+	vpcID := uuid.New()
+	placementVpc := &cdbm.Vpc{SiteID: site1.ID, ControllerVpcID: &vpcID}
+	buildBoundMachine := func(boundVpcID uuid.UUID) *cdbm.Machine {
+		metadata := &cdbm.SiteControllerMachine{Machine: &corev1.Machine{
+			Status: &corev1.MachineStatus{
+				InstanceNetworkRestrictions: &corev1.InstanceNetworkRestrictions{
+					NetworkSegmentMembershipType: corev1.InstanceNetworkSegmentMembershipType_STATIC,
+					VpcBinding:                   corev1.HostVpcBindingType_VPC_BINDING_BOUND,
+					BoundVpcIds:                  []*corev1.VpcId{{Value: boundVpcID.String()}},
+				},
+			},
+		}}
+		machine := testCommonBuildMachine(t, dbSession, ip.ID, site1.ID, &autoInstanceType.ID, uuid.New(), nil, metadata, nil, cdbm.MachineStatusReady)
+		testCommonBuildMachineInstanceType(t, dbSession, machine.ID, autoInstanceType.ID)
+		return machine
+	}
+	incompatible := buildBoundMachine(uuid.New())
+	compatible := buildBoundMachine(vpcID)
+	autoRequest := &cam.APIInstanceCreateRequest{AutoNetwork: true}
+
+	tests := []struct {
+		name         string
+		instancetype *cdbm.InstanceType
+		request      *cam.APIInstanceCreateRequest
+		expectErr    bool
+		wantErr      error
+		placementVpc *cdbm.Vpc
+		check        func(*testing.T, *cdbm.Machine)
+		run          func(*testing.T)
+	}{
+		{
+			name:         "missing SpectrumX capabilities must not fall back to incompatible machines",
+			instancetype: inst1,
+			request: &cam.APIInstanceCreateRequest{
+				SpectrumXAttachments: []cam.APISpectrumXAttachmentCreateOrUpdateRequest{{
+					Device:         "ConnectX-8",
+					DeviceInstance: cutil.GetPtr(0),
+				}},
+			},
+			expectErr: true,
+			wantErr:   ErrSpectrumXMachineSelection,
+		},
+		{
+			name:         "SpectrumX request without available candidates preserves capacity error",
+			instancetype: inst1,
+			request: &cam.APIInstanceCreateRequest{
+				MachineLabelSelector: map[string]string{"failure-domain": "missing"},
+				SpectrumXAttachments: []cam.APISpectrumXAttachmentCreateOrUpdateRequest{{
+					Device:         "ConnectX-8",
+					DeviceInstance: cutil.GetPtr(0),
+				}},
+			},
+			expectErr: true,
+			wantErr:   ErrInstanceTypeMachineNotFound,
+		},
+		{
+			name:         "error when no Machine matches label selector",
+			instancetype: inst1,
+			request: &cam.APIInstanceCreateRequest{
+				MachineLabelSelector: map[string]string{"failure-domain": "missing"},
+			},
+			expectErr: true,
+		},
+		{
+			name:         "success when Machine matches all label selector",
+			instancetype: inst1,
+			request: &cam.APIInstanceCreateRequest{
+				MachineLabelSelector: map[string]string{"failure-domain": "fd-a"},
+			},
+			expectErr: false,
+		},
+		{
+			name:         "success when machine and machine instance type exists",
+			instancetype: inst1,
+			expectErr:    false,
+		},
+		{
+			name:         "error when allocation does not exist",
+			instancetype: nil,
+			expectErr:    true,
+		},
+		{
+			name:         "autoNetwork picks the host bound to the requested VPC",
+			instancetype: autoInstanceType,
+			request:      autoRequest,
+			placementVpc: placementVpc,
+			check: func(t *testing.T, selected *cdbm.Machine) {
+				require.Equal(t, compatible.ID, selected.ID)
+
+				selected, err := GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, autoInstanceType, autoRequest, placementVpc)
+				var apiErr *cutil.APIError
+				require.ErrorAs(t, err, &apiErr)
+				assert.Equal(t, http.StatusBadRequest, apiErr.Code)
+				assert.Nil(t, selected)
+
+				persisted, err := cdbm.NewMachineDAO(dbSession).GetByID(ctx, tx, incompatible.ID, nil, false)
+				require.NoError(t, err)
+				assert.False(t, persisted.IsAssigned)
+				assert.Equal(t, cdbm.MachineStatusReady, persisted.Status)
+			},
+		},
+		{
+			name: "rechecks labels after a concurrent update, unlocks the rejected Machine",
+			run:  checkConcurrentLabelUpdate,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.run != nil {
+				tc.run(t)
+				return
+			}
+			s, err := GetUnallocatedMachineForInstanceType(ctx, zerolog.Nop(), tx, dbSession, tc.instancetype, tc.request, tc.placementVpc)
+			assert.Equal(t, tc.expectErr, err != nil)
+			if tc.wantErr != nil {
+				assert.ErrorIs(t, err, tc.wantErr)
+			}
+			if err == nil {
+				require.NotNil(t, s)
+				persisted, getErr := cdbm.NewMachineDAO(dbSession).GetByID(ctx, tx, s.ID, nil, false)
+				require.NoError(t, getErr)
+				assert.True(t, persisted.IsAssigned)
+				assert.Equal(t, cdbm.MachineStatusInUse, persisted.Status)
+				assert.True(t, machineLockedElsewhere(t, s.ID), "selected Machine must stay locked until the transaction ends")
+				details, _, historyErr := cdbm.NewStatusDetailDAO(dbSession).GetAll(ctx, tx, cdbm.StatusDetailFilterInput{EntityIDs: []string{s.ID}}, cdbp.PageInput{})
+				require.NoError(t, historyErr)
+				require.Len(t, details, 1)
+				assert.Equal(t, persisted.Status, details[0].Status)
+				assert.Equal(t, cutil.GetPtr(cdbm.MachineStatusInUseMessage), details[0].Message)
+				if tc.request != nil {
+					assert.True(t, s.MatchesLabelSelector(tc.request.MachineLabelSelector))
+				}
+				if tc.check != nil {
+					tc.check(t, s)
+				}
+			}
+		})
+	}
 }
 
 func TestGetSiteMachineCountStats(t *testing.T) {
