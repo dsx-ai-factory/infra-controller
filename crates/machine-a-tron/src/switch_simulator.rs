@@ -892,6 +892,7 @@ impl SwitchHandle {
             observed_machine_id: None,
             installed_os: OsImage::None,
             tpm_ek_certificate: None,
+            tpm_ek_private_key: None,
             hw_mac_addr_pool: Some(config::MacAddressPoolConfig {
                 base: self.0.host_info.hw_mac_addr_pool.base(),
                 host_bits: self.0.host_info.hw_mac_addr_pool.host_bits(),

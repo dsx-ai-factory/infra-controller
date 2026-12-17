@@ -25,6 +25,7 @@ authors = ["NVIDIA Carbide Engineering <carbide-dev@exchange.nvidia.com>"]
 repository = "https://github.com/dsx-ai-factory/infra-controller"
 
 [workspace.dependencies]
+aws-lc-rs = "1.19"
 clap = { version = "4", features = ["derive", "env"] }
 libredfish = { git = "https://github.com/NVIDIA/libredfish.git", tag = "v0.48.7" }
 librms = { git = "https://github.com/dsx-ai-factory/nv-rms-client.git", tag = "v0.11.0", features = [

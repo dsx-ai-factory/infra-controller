@@ -29,7 +29,10 @@ use bmc_mock::{
 use carbide_network::virtualization::build_dual_stack_list;
 use carbide_uuid::machine::{DpuMachineId, InvalidMachineType, MachineId, MachineInterfaceId};
 use nv_redfish::schema::resource::PowerState;
-use rpc::forge::{MachineArchitecture, MachineDiscoveryResult, ManagedHostNetworkConfigResponse};
+use rpc::forge::{
+    ForgeAgentControlResponse, MachineArchitecture, MachineDiscoveryResult,
+    ManagedHostNetworkConfigResponse,
+};
 use rpc::forge_agent_control_response::Action;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -53,7 +56,10 @@ use crate::machine_utils::{
 };
 use crate::run_jitter::{first_run_offset, jitter_interval};
 use crate::tenant_network::TenantNetworkConfig;
-use crate::{Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine, scout_stream};
+use crate::tpm::{EkCertificate, TpmIdentity};
+use crate::{
+    BootTpm, Guid, InfinibandPortState, PersistedDevice, PersistedDpuMachine, scout_stream,
+};
 
 type DpuDhcpRelayHandle = oneshot::Sender<()>;
 
@@ -299,7 +305,7 @@ pub(super) struct LiveState {
     pub(super) booted_os: MaybeOsImage,
     pub(super) installed_os: OsImage,
     pub(super) state_string: Option<&'static str>,
-    pub(super) tpm_ek_certificate: Option<Vec<u8>>,
+    pub(super) tpm_identity: TpmIdentity,
     pub(super) ssh_host_key: Option<String>,
     pub(super) infiniband_port_states: HashMap<Guid, InfinibandPortState>,
     /// For a DPU machine, whether its BlueField has flipped to NIC mode. Lets the
@@ -341,7 +347,7 @@ impl Default for LiveState {
             booted_os: Default::default(),
             installed_os: Default::default(),
             state_string: None,
-            tpm_ek_certificate: None,
+            tpm_identity: TpmIdentity::default(),
             ssh_host_key: None,
             infiniband_port_states: HashMap::new(),
             dpu_flipped_to_nic_mode: false,
@@ -362,7 +368,7 @@ impl LiveState {
     fn for_machine(
         machine_info: &MachineInfo,
         power_state: PowerState,
-        tpm_ek_certificate: Option<Vec<u8>>,
+        tpm_identity: TpmIdentity,
     ) -> Self {
         let infiniband_port_states = match machine_info {
             MachineInfo::Host(host) => host
@@ -378,7 +384,7 @@ impl LiveState {
         Self {
             is_up: matches!(power_state, PowerState::On),
             power_state,
-            tpm_ek_certificate,
+            tpm_identity,
             infiniband_port_states,
             ..Default::default()
         }
@@ -443,15 +449,18 @@ impl MachineStateMachine {
         dpu_dhcp_relay: Option<DpuDhcpRelay>,
         mat_host_id: Uuid,
     ) -> MachineStateMachine {
-        let (initial_os_image, tpm_ek_certificate, bmc_persistence) = match persisted_machine {
+        let (initial_os_image, tpm_identity, bmc_persistence) = match persisted_machine {
             PersistedMachine::Host(h) => (
                 h.installed_os,
-                h.tpm_ek_certificate,
+                TpmIdentity::Stored {
+                    certificate: h.tpm_ek_certificate,
+                    private_key: h.tpm_ek_private_key,
+                },
                 crate::bmc_mock_wrapper::BmcPersistence::from_saved(h.bmc_state),
             ),
             PersistedMachine::Dpu(d) => (
                 d.installed_os,
-                None,
+                TpmIdentity::default(),
                 crate::bmc_mock_wrapper::BmcPersistence::from_saved(d.bmc_state),
             ),
         };
@@ -472,8 +481,7 @@ impl MachineStateMachine {
                     initial_os_image,
                 )
             });
-        let mut live_state =
-            LiveState::for_machine(&machine_info, PowerState::On, tpm_ek_certificate);
+        let mut live_state = LiveState::for_machine(&machine_info, PowerState::On, tpm_identity);
         live_state.bmc_persistence = bmc_persistence;
         MachineStateMachine {
             fsm,
@@ -516,7 +524,7 @@ impl MachineStateMachine {
         config: Arc<MachineConfig>,
         app_context: Arc<MachineATronContext>,
         bmc_command_channel: mpsc::UnboundedSender<BmcCommand>,
-        tpm_ek_certificate: Option<Vec<u8>>,
+        tpm_ek_certificate: Option<EkCertificate>,
         dpu_dhcp_relay: Option<DpuDhcpRelay>,
         mat_host_id: Uuid,
     ) -> MachineStateMachine {
@@ -531,7 +539,10 @@ impl MachineStateMachine {
             live_state: Arc::new(RwLock::new(LiveState::for_machine(
                 &machine_info,
                 PowerState::Off,
-                tpm_ek_certificate,
+                TpmIdentity::Stored {
+                    certificate: tpm_ek_certificate,
+                    private_key: None,
+                },
             ))),
             fsm,
             actions: actions.into_iter().collect(),
@@ -1218,6 +1229,14 @@ impl MachineStateMachine {
                     )),
                 }
             }
+            Err(
+                e @ MachineStateError::ClientApi(
+                    ClientApiError::Tpm(_) | ClientApiError::AttestationDenied(_),
+                ),
+            ) => {
+                tracing::warn!(error = %e, "Host enrollment failed, retrying with a new TPM session");
+                Err(e)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1241,12 +1260,31 @@ impl MachineStateMachine {
             "forge_agent_control action received",
         );
 
+        self.handle_agent_control_response(os_image, machine_id, &control_response)
+            .await
+    }
+
+    async fn handle_agent_control_response(
+        &self,
+        os_image: OsImage,
+        machine_id: MachineId,
+        control_response: &ForgeAgentControlResponse,
+    ) -> Result<(), MachineStateError> {
         match &control_response.action {
             Some(Action::Discovery(_) | Action::Rediscovery(_)) => {
                 self.send_discovery_complete(&machine_id).await?
             }
+            Some(Action::Measure(_))
+                if os_image == OsImage::Scout && self.app_context.app_config.tpm.is_some() =>
+            {
+                // Scout repeats enrollment for Measure. On failure the next control poll
+                // checks whether the API still requests it before starting a new exchange.
+                if let Err(error) = self.run_machine_discovery().await {
+                    tracing::warn!(%machine_id, %error, "Host measurement requested by Scout control failed");
+                }
+            }
             Some(Action::MachineValidation(_)) if os_image == OsImage::Scout => {
-                if let Some(validation_id) = get_validation_id(&control_response) {
+                if let Some(validation_id) = get_validation_id(control_response) {
                     self.app_context
                         .api_client()
                         .machine_validation_complete(&machine_id, &validation_id)
@@ -1447,7 +1485,32 @@ impl MachineStateMachine {
         };
 
         let start = Instant::now();
-        let tpm_ek_certificate = self.live_state.read().unwrap().tpm_ek_certificate.clone();
+        let (tpm, tpm_ek_certificate) = match (&self.machine_info, &self.app_context.app_config.tpm)
+        {
+            (MachineInfo::Host(_), Some(config)) => {
+                let ek = match &self.live_state.read().unwrap().tpm_identity {
+                    TpmIdentity::Active(ek) => Arc::clone(ek),
+                    TpmIdentity::Stored { .. } => {
+                        return Err(ClientApiError::Tpm(eyre::eyre!(
+                            "host TPM identity was not initialized"
+                        ))
+                        .into());
+                    }
+                };
+                // Generating a fresh attestation key must not block the actor runtime.
+                let measurement = config.measurement.clone();
+                let boot = tokio::task::spawn_blocking(move || BootTpm::new(ek, &measurement))
+                    .await
+                    .map_err(|err| ClientApiError::Tpm(err.into()))?
+                    .map_err(ClientApiError::Tpm)?;
+                (Some(boot), None)
+            }
+            (MachineInfo::Host(_), None) => {
+                let certificate = self.live_state.read().unwrap().tpm_identity.certificate();
+                (None, certificate)
+            }
+            (MachineInfo::Dpu(_), _) => (None, None),
+        };
         let machine_discovery_result = self
             .app_context
             .api_client()
@@ -1456,6 +1519,7 @@ impl MachineStateMachine {
                 MockDiscoveryData {
                     machine_interface_id,
                     tpm_ek_certificate,
+                    tpm,
                 },
             )
             .await?;
@@ -1827,6 +1891,7 @@ mod tests {
     use bmc_mock::mac_address_pool::{MacAddressPool, PoolConfig as MacAddressPoolConfig};
     use carbide_test_support::Outcome::*;
     use carbide_test_support::{Case, Check, check_cases, check_values};
+    use carbide_uuid::machine::{MachineIdSource, MachineType};
     use mac_address::MacAddress;
     use rpc::admission_retry::ADMISSION_RETRY_PUSHBACK_HEADER;
     use rpc::carbide_api_client::CarbideApiClient;
@@ -2378,6 +2443,62 @@ mod tests {
 
         fn connection_url(&self) -> &str {
             "https://api.test"
+        }
+    }
+
+    #[tokio::test]
+    async fn scout_measure_action_attempts_enrollment_only_with_tpm_simulation() {
+        let ca = tpm_mock::LabCa::generate().unwrap();
+        let tpm = crate::TpmConfig {
+            ca_key_path: None,
+            measurement: "firmware1".into(),
+        };
+        let machine_id = MachineId::new(MachineIdSource::Tpm, [0; 32], MachineType::Host);
+        let response = ForgeAgentControlResponse::measure();
+
+        for (tpm, expected_attempts) in [(None, 0), (Some(tpm), 1)] {
+            let simulate_tpm = tpm.is_some();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut app_context = MachineATronContext::for_test();
+            let context = Arc::get_mut(&mut app_context).unwrap();
+            context.app_config.tpm = tpm;
+            context.carbide_api_client = CarbideApiClient::build(
+                AdmissionRejectingApi(calls.clone()),
+                carbide_instrument::Instrumentation::noop(),
+            );
+            let config = context.app_config.machines["config"].clone();
+            let mac = MacAddress::new([2, 0, 0, 0, 0, 0]);
+            let pool_config = MacAddressPoolConfig::new(mac, 24).unwrap();
+            let mut mac_pool = MacAddressPool::new_pool(pool_config);
+            let host = HostMachineInfo::new(config.hw_type, Vec::new(), &mut mac_pool, pool_config);
+            let host_id = host.bmc_mac_address.to_string();
+            let (bmc_command_tx, _bmc_command_rx) = mpsc::unbounded_channel();
+            let mut machine = MachineStateMachine::new(
+                MachineInfo::Host(host),
+                config,
+                app_context,
+                bmc_command_tx,
+                Some(vec![1].into()),
+                None,
+                Uuid::new_v4(),
+            );
+            machine.machine_interface_id = Some(MachineInterfaceId::new());
+            if simulate_tpm {
+                machine
+                    .live_state
+                    .write()
+                    .unwrap()
+                    .tpm_identity
+                    .initialize(&ca, &host_id)
+                    .unwrap();
+            }
+
+            // Admission failure must return control to the poll loop after one attempt.
+            machine
+                .handle_agent_control_response(OsImage::Scout, machine_id, &response)
+                .await
+                .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), expected_attempts);
         }
     }
 
