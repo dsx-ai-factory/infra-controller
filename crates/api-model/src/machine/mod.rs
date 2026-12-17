@@ -30,6 +30,7 @@ use carbide_uuid::network::NetworkSegmentId;
 use carbide_uuid::power_shelf::PowerShelfId;
 use carbide_uuid::rack::RackId;
 use carbide_uuid::switch::SwitchId;
+use carbide_uuid::vpc::VpcId;
 use chrono::{DateTime, Duration, Utc};
 use config_version::{ConfigVersion, Versioned};
 use duration_str::deserialize_duration_chrono;
@@ -3681,8 +3682,10 @@ pub struct MachineInterfaceSnapshot {
     pub created: DateTime<Utc>,
     pub last_dhcp: Option<DateTime<Utc>>,
     pub addresses: Vec<IpAddr>,
-    // Note: this field is denormalized, brought in from a JOIN when coming from machine_interface::find_by. It is otherwise not set.
+    // Note: this field is denormalized, brought in from a JOIN when coming from machine_interface::find_by or machine::find_by. It is otherwise not set.
     pub network_segment_type: Option<NetworkSegmentType>,
+    // Note: this field is denormalized, brought in from a JOIN when coming from machine_interface::find_by or machine::find_by. It is otherwise not set.
+    pub network_segment_vpc_id: Option<VpcId>,
     pub power_shelf_id: Option<PowerShelfId>,
     pub switch_id: Option<SwitchId>,
     pub association_type: Option<InterfaceAssociationType>,
@@ -3727,6 +3730,7 @@ impl MachineInterfaceSnapshot {
             power_shelf_id: None,
             switch_id: None,
             association_type: None,
+            network_segment_vpc_id: None,
         }
     }
 }
@@ -4149,6 +4153,7 @@ impl<'r> FromRow<'r, PgRow> for MachineInterfaceSnapshot {
             power_shelf_id: row.try_get("power_shelf_id")?,
             switch_id: row.try_get("switch_id")?,
             association_type: row.try_get("association_type")?,
+            network_segment_vpc_id: row.try_get("network_segment_vpc_id")?,
         })
     }
 }

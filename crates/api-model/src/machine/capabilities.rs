@@ -633,6 +633,7 @@ mod tests {
                 power_shelf_id: None,
                 switch_id: None,
                 association_type: None,
+                network_segment_vpc_id: None,
             }],
         );
 

@@ -1558,8 +1558,16 @@ func (cih CreateInstanceHandler) Handle(c echo.Context) error {
 			}
 
 			// Select unallocated Machine for the requested instance type
-			machine, err = common.GetUnallocatedMachineForInstanceType(ctx, logger, tx, cih.dbSession, instanceType, &apiRequest)
+			var placementVpc *cdbm.Vpc
+			if apiRequest.AutoNetwork {
+				placementVpc = vpc
+			}
+			machine, err = common.GetUnallocatedMachineForInstanceType(ctx, logger, tx, cih.dbSession, instanceType, &apiRequest, placementVpc)
 			if err != nil {
+				var apiErr *cutil.APIError
+				if errors.As(err, &apiErr) {
+					return apiErr
+				}
 				var ibSelErr *common.InfiniBandMachineSelectionError
 				if errors.As(err, &ibSelErr) {
 					return cutil.NewAPIError(http.StatusBadRequest, ibSelErr.Error(), ibSelErr.ValidationError())
