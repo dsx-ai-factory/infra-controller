@@ -530,6 +530,8 @@ navigation:
                   path: automation/ansible/modules/machine_spectrumx_multiplane.md
                 - page: machine_spectrumx_multiplane_info
                   path: automation/ansible/modules/machine_spectrumx_multiplane_info.md
+                - page: machine_state_history_info
+                  path: automation/ansible/modules/machine_state_history_info.md
                 - page: machine_validation_result_info
                   path: automation/ansible/modules/machine_validation_result_info.md
                 - page: machine_validation_run
