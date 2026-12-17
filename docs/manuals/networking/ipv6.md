@@ -1,39 +1,49 @@
 # IPv6 Customer Guide
 
-Use this guide to plan and verify IPv6 for Forge Native Networking (FNN) and
-Flat VPCs. Ethernet Virtualizer (ETV) IPv6 is excluded. Start with dual-stack
-networking unless the individual IPv6-only path below meets your requirements.
+Use this guide to plan and verify IPv6 for FNN and Flat VPCs. FNN provides
+DPU-managed virtual networks; see the [FNN glossary entry](../../glossary.md#fnn).
+Ethernet Virtualizer (ETV) IPv6 is excluded. Start with dual-stack networking
+unless the individual IPv6-only path below meets your requirements.
 
-This guide describes the implementation on the development branch for the
-[2.6 documentation work](https://github.com/dsx-ai-factory/infra-controller/issues/2411).
-Merged code is not a promise of inclusion in an installed release. Compare your
-Core, REST, DPU-agent, DHCP, and chart builds with the
-[release notes](../../../fern/changelog/overview.mdx) before enabling a feature.
-The [v2.4 release notes](../../../fern/changelog/2026-12-01.mdx) classify IPv6-only
-FNN admin overlays and opt-in IPv6 metadata transport as Beta; this guide does
-not promote those features to general availability.
+## Release Applicability
+
+The feature matrix and REST walkthrough use **NICo v2.4.0 as their release
+baseline**, verified against the
+[published v2.4.0 source and API contracts](https://github.com/dsx-ai-factory/infra-controller/tree/v2.4.0).
+Use the Core, REST, DPU-agent, DHCP, and chart artifacts for your selected
+release together. Consult the
+[v2.4 release notes](../../../fern/changelog/2026-12-01.mdx) and the
+[release history](../../../fern/changelog/overview.mdx) for patch fixes and
+upgrade requirements. For earlier installations, use that release's
+documentation before applying this walkthrough.
+
+The v2.4 release notes classify IPv6-only FNN admin overlays and opt-in IPv6
+metadata transport as **Beta**. Their presence in the matrix retains that
+classification. Additions beyond the v2.4 baseline have separate build
+requirements under [Planning a 2.6 Deployment](#planning-a-26-deployment).
 
 ## Feature Matrix
 
-“Implemented” means the development branch contains the path. Each row's
-prerequisites still apply, including validation on your deployed fabric and HBN.
+Each row describes the v2.4.0 baseline, including its exclusions. Fabric, HBN,
+guest OS, firmware, routing, and listener prerequisites still require validation
+on the target deployment.
 
-| Path | Implemented behavior | Boundary / prerequisites |
+| Path | v2.4.0 behavior | Boundary / prerequisites |
 |---|---|---|
 | FNN tenant, stateful | Dual-stack or IPv6-only host-facing interfaces; DHCPv6 address and RA default route | Routed interface: DPU owns first address of a `/127`; guest gets second address as a `/128` binding |
 | FNN tenant, SLAAC | Per-VPC SLAAC; a `/64` per VPC-prefix-backed interface; options-only DHCPv6 | Select at VPC creation; immutable; NICo tenant RA requires routed `/64` interfaces |
-| FNN admin | IPv4-only, dual-stack, or IPv6-only host-facing overlay; stateful DHCPv6 and separate admin RA | Configure FNN admin VPC and compatible Core/agents; admin SLAAC is disabled |
+| FNN admin | IPv4-only, dual-stack, or IPv6-only host-facing overlay; stateful DHCPv6 and separate admin RA | IPv6-only admin overlays are Beta; configure the FNN admin VPC and matching agents; admin SLAAC is disabled |
 | Flat / zero-DPU | IPv6 allocation on physical `HostInband` segments, including dual-stack | Operator supplies fabric routing, RA/default route, reachability and isolation; site Kea serves DHCPv6 |
-| ETV | Outside IPv6 support scope | Do not provision IPv6 ETV Subnets or carry incompatible IPv6 segments through a virtualization-type change |
+| ETV | IPv6 excluded | Do not provision IPv6 ETV Subnets or carry incompatible IPv6 segments through a virtualization-type change |
 | FNN underlay | IPv6 loopbacks, IPv6-unicast routes and host-route leaks | Retain IPv4 router IDs, loopbacks and VXLAN tunnel endpoints; fabric return routes are required |
 | DNS | Inventory-derived AAAA and unambiguous PTR answers; IPv6 DNS transport when configured | Live forward domain and recorded address; VPC-prefix-generated tenant segments have no subdomain and publish no instance records |
 | Resolver delivery | DPU DHCPv6 option 23 and routed FNN RA RDNSS; site Kea option 23 | IPv6 recursive resolver must be present and reachable; guest selects between DNS sources |
 | Core dependencies | IPv6 literals and DNS names for PostgreSQL, Vault and OpenTelemetry | Configure reachable listeners, TLS and actual service operations; DNS resolution alone is insufficient |
-| NTP | Core accepts IPv4 and IPv6 site NTP servers; DPU-local DHCPv6 option 56 | Site Kea6 uses its separate `dhcp.v6NtpServers` value; BMC IPv6 acceptance depends on firmware |
+| NTP | DPU-local DHCPv6 option 56 uses service-discovered IPv6 NTP servers; site Kea6 uses `dhcp.v6NtpServers` | At this baseline, `siteConfig.ntp_servers` accepts IPv4 only; supply reachable AAAA records for the DPU's NTP service name |
 | IPv6 boot | Site DHCPv6 boot URL and embedded iPXE IPv6 paths | Opt-in Kea deployment, relay identity and platform-specific firmware qualification |
-| Metadata | IPv6 address data and opt-in IPv6 FMDS transport | Address reporting and transport are separate; listeners, network and reply routes must all be configured |
-| Entire site without IPv4 | Not established by the rows above | Follow [IPv6-only site work](https://github.com/dsx-ai-factory/infra-controller/issues/6980); do not remove IPv4 transport prerequisites |
-| Spectrum-X DPA / cluster interconnect | Outside this guide's IPv6 scope | [IPv6 support boundary remains tracked separately](https://github.com/dsx-ai-factory/infra-controller/issues/5404) |
+| Metadata | IPv6 address data and opt-in IPv6 FMDS transport | IPv6 transport is Beta; configure listeners, networking and reply routes together |
+| Entire site without IPv4 | Outside this guide's v2.4 support boundary | IPv6-only tenant/admin interfaces do not remove the IPv4 underlay transport prerequisites |
+| Spectrum-X DPA / cluster interconnect | IPv6 excluded from this guide's v2.4 support boundary | Qualify this networking path separately before enabling IPv6 |
 
 For exact RA flags, supported interface shapes, resolver refresh behavior and
 withdrawal lifetimes, see
@@ -41,6 +51,8 @@ withdrawal lifetimes, see
 Stretched L2 and SVI interfaces do not gain tenant RA from this feature.
 
 ## Dual-Stack Walkthrough
+
+Use the v2.4 release baseline and matching artifacts described above.
 
 ### 1. Prepare the site
 
@@ -68,22 +80,21 @@ An IPv6 Service does not assign IPv6 networking to its pods. Verify DNS over
 both UDP and TCP from the managed network before advertising the resolver.
 
 For physical OOB or Flat clients, enable the separate, opt-in site DHCPv6
-workload following [Deploy DHCPv6](../../provisioning/dhcpv6-deployment.md).
+workload following [v2.4 DHCPv6 deployment guide](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/provisioning/dhcpv6-deployment.md).
 Configure relay routing, a stable site-unique server identifier, known client
 MACs, and the documented relay link-address selection. The relay must supply a
 usable Ethernet MAC in option 79, or the client must use an Ethernet DUID-LL or
 DUID-LLT. DUID-EN/UUID clients without usable option 79 are dropped before Core
 discovery. A valid client DUID is required even when option 79 supplies the MAC.
-The DPU-local tenant
-DHCPv6 path receives preallocated bindings from Core and does not require
-turning on the site Kea6 workload.
+The DPU-local tenant DHCPv6 path receives preallocated bindings from Core and
+does not require turning on the site Kea6 workload.
 
 ### 2. Create a stateful FNN VPC and both prefix families
 
 Use the tenant REST API and your normal authenticated request workflow. Paths
 below are relative to `/v2/org/{org}/nico`; replace `{org}` and example IDs with
 your organization and returned resource IDs. The
-[REST API reference](https://github.com/dsx-ai-factory/infra-controller/blob/main/rest-api/openapi/spec.yaml)
+[REST API reference](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/rest-api/openapi/spec.yaml)
 is the complete request contract; the examples show the networking inputs.
 
 Create the VPC with `POST /vpc`. Supply the selected Site ID:
@@ -208,8 +219,8 @@ computed SLAAC address is a separate site-DHCP feature:
   rows. Use stateful DHCPv6 when a recorded address is required; do not expect
   the inference flag to discover a guest's privacy address.
 
-See the [inference change](https://github.com/dsx-ai-factory/infra-controller/pull/4807)
-and [address allocation lifetime](../../provisioning/expected-machine-interfaces.md#address-allocation-lifetime).
+See [address allocation lifetime](../../provisioning/expected-machine-interfaces.md#address-allocation-lifetime)
+for the supported paths for changing recorded addresses.
 
 ## Flat and Admin Networks
 
@@ -254,55 +265,57 @@ Address publication, transport and zone authority are separate contracts.
 For naming, cache lifetimes and deletion behavior, use the canonical
 [DNS reference](../../configuration/dns.md#reverse-dns).
 
-## Limitations and 2.6 Planning
+## v2.4 Support Boundaries
 
-The [2.6 customer-guide issue](https://github.com/dsx-ai-factory/infra-controller/issues/2411)
-tracks this documentation. Its admin-overlay dependency
-[#2399](https://github.com/dsx-ai-factory/infra-controller/issues/2399) and
-resolver-delivery dependency
-[#2644](https://github.com/dsx-ai-factory/infra-controller/issues/2644) are closed.
 Resolver delivery uses both DHCPv6 option 23 and routed FNN RDNSS; guest policy
 determines precedence. A tenant DHCP Option Set can replace option 23 in
 applicable instance states but does not replace the agent's RDNSS list.
 
-Treat the following as verification or development boundaries, not promises
-that every item ships in 2.6:
-
-- [End-to-end IPv6](https://github.com/dsx-ai-factory/infra-controller/issues/84)
-  and [IPv6-only sites](https://github.com/dsx-ai-factory/infra-controller/issues/6980)
-  remain open. Firmware, DPU installation and fabric support need qualification
-  beyond an IPv6-only tenant or admin overlay.
-- Site Kea boot-stage DUID/IAID handoff work is in open
-  [PR #9107](https://github.com/dsx-ai-factory/infra-controller/pull/9107).
-  The opt-in no-MAC relay fallback is in open
-  [PR #9866](https://github.com/dsx-ai-factory/infra-controller/pull/9866).
-  Do not rely on either open PR as installed behavior. Follow the deployed
-  [DHCPv6 client-identity requirements](../../provisioning/dhcpv6-deployment.md).
-- [IPv6-only FNN underlay](https://github.com/dsx-ai-factory/infra-controller/issues/6981),
-  [IPv6-only DPU-served DHCP qualification](https://github.com/dsx-ai-factory/infra-controller/issues/6982),
-  and [Spectrum-X DPA](https://github.com/dsx-ai-factory/infra-controller/issues/5404)
-  are separate open work. Preserve IPv4 infrastructure where required.
-- Tenant RA does not include prefix delegation or RA DNS Search List (DNSSL).
-  DHCPv6 domain search and RDNSS are distinct options. Do not enable IPv6 tenant
-  RA on unsupported interface shapes or infer HBN support from valid YAML.
-- IPv6 FMDS requires its own
+- **Retain IPv4 infrastructure.** The IPv6-only tenant/admin interface paths do
+  not establish support for an entirely IPv6-only site. DPU installation,
+  underlay transport, firmware boot and service reachability must each satisfy
+  their own deployment requirements.
+- **Supply a usable DHCPv6 MAC identity.** For the v2.4 site Kea path, relay
+  option 79 or an Ethernet DUID-LL/LLT is required. DUID-EN/UUID clients without
+  usable relay option 79 are outside this baseline. Qualify address acquisition
+  and renewal across firmware-to-OS boot stages using the
+  [v2.4 DHCPv6 deployment requirements](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/provisioning/dhcpv6-deployment.md).
+- **Use the documented RA shapes.** Tenant RA does not include prefix delegation
+  or RA DNS Search List (DNSSL). DHCPv6 domain search and RDNSS are distinct
+  options. Do not enable IPv6 tenant RA on unsupported interface shapes or
+  infer HBN support from valid YAML.
+- **Enable metadata transport explicitly.** IPv6 FMDS requires its own
   [transport setup](../../dpu-management/dpu-lifecycle-management.md#ipv6-metadata-transport).
   An IPv6 field in metadata does not prove metadata can be fetched over IPv6.
+- **Use the v2.4 NTP sources.** Supply reachable IPv6 NTP service AAAA records for
+  DPU-local option 56, and `dhcp.v6NtpServers` for site Kea6. IPv6 literals in
+  `siteConfig.ntp_servers` are not accepted by the v2.4.0 or v2.4.2 Core config.
 
-The 2.6-targeted [IPv6 NTP issue](https://github.com/dsx-ai-factory/infra-controller/issues/7179)
-remains open, but its [implementation PR](https://github.com/dsx-ai-factory/infra-controller/pull/8352)
-is merged. Core accepts both families in `siteConfig.ntp_servers`; upgraded DPU
-agents use IPv6 entries for option 56. The site Kea6 workload instead uses
-`dhcp.v6NtpServers`. Follow
+## Planning a 2.6 Deployment
+
+Use the selected release's notes and matching component artifacts to establish
+additions beyond the v2.4 baseline. The qualification targets for a 2.6 rollout
+are the intended HBN/fabric, guest OS and firmware together: RA flags and default
+route, DHCPv6 assignment and renewal, resolver membership and reachability,
+AAAA/PTR answers for DNS-publishing addresses, bidirectional traffic,
+firmware-to-OS handoff, reboot/reprovisioning, and release cleanup. Record the
+component versions and observed results for each deployed path.
+
+**IPv6 site-configured NTP is an additional build capability.** Core and DPU
+agents containing the
+[IPv6 NTP configuration change](https://github.com/dsx-ai-factory/infra-controller/pull/8352)
+accept both families in `siteConfig.ntp_servers` and use IPv6 entries for
+DPU-local DHCPv6 option 56. This capability is outside the v2.4.0/v2.4.2 baseline;
+check the selected release's notes before enabling it. The site Kea6 workload
+continues to use `dhcp.v6NtpServers`. Follow
 [NTP configuration](../../provisioning/ip-and-network-configuration.md#configure-ntp-for-dhcp-clients)
-for per-family fallback and rollout requirements. Preserve service-discovered
+for the newer build's per-family fallback behavior. Preserve service-discovered
 IPv6 NTP records until all agents support the configured list.
 
-Before rollout, qualify the intended HBN/fabric, OS and firmware together:
-RA flags and default route, DHCPv6 assignment and renewals, resolver membership
-and reachability, AAAA/PTR answers for DNS-publishing addresses, bidirectional
-traffic, reboot/reprovisioning,
-and release cleanup. Capture the component revisions and observed results.
-The broader [IPv6 DNS and documentation tracker](https://github.com/dsx-ai-factory/infra-controller/issues/2417)
-is planning context; implementation and deployed behavior take precedence over
-older epic descriptions.
+**An entirely IPv6-only site and Spectrum-X IPv6 need separate qualification.**
+Keep the matrix's exclusions when planning 2.6 unless the chosen release
+explicitly documents broader support. The
+[IPv6-only site qualification scope](https://github.com/dsx-ai-factory/infra-controller/issues/6980)
+and [Spectrum-X DPA scope](https://github.com/dsx-ai-factory/infra-controller/issues/5404)
+describe work beyond this guide's release baseline; use release documentation
+to decide what to deploy.
