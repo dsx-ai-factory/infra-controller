@@ -158,6 +158,45 @@ func TestSession_fetchNVLinkDomains(t *testing.T) {
 	}
 }
 
+func TestSession_fetchInfiniBandFabrics(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		site      string
+		wantError string
+	}{
+		{name: "selected site", site: "site-1"},
+		{name: "missing site", wantError: "siteId must be resolved before InfiniBand Fabrics"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				assert.Equal(t, "/v2/org/acme/nico/infiniband-fabric", r.URL.Path)
+				assert.Equal(t, test.site, r.URL.Query().Get("siteId"))
+				_, _ = io.WriteString(w, `[{"id":"default","pkeyRanges":[]},{"id":"storage","pkeyRanges":[]}]`)
+			}))
+			defer server.Close()
+			session := NewSession(appcli.NewClient(server.URL, "acme", "token", nil, false), "acme", "")
+			session.Scope.SiteID = test.site
+
+			items, err := session.Resolver.Fetch(context.Background(), "infiniband-fabric")
+
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				assert.Zero(t, requests)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, 2)
+			// A Fabric has no name, so a selector shows its ID.
+			assert.Equal(t, "default", items[0].Name)
+			assert.Equal(t, "default", items[0].ID)
+			assert.Equal(t, "storage", items[1].ID)
+			assert.Equal(t, 1, requests)
+		})
+	}
+}
+
 func TestSession_fetchSpectrumXPartitions(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {

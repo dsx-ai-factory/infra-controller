@@ -118,6 +118,28 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for ResourcePoolSnapshot {
     }
 }
 
+/// `IntegerRange` is a run of consecutive values of an integer pool that share
+/// an assignment partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegerRange {
+    /// Smallest value of the run.
+    pub first: i64,
+    /// Largest value of the run. The run includes it.
+    pub last: i64,
+    /// Whether the values are in the auto-assign partition.
+    pub auto_assign: bool,
+}
+
+impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for IntegerRange {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+        Ok(IntegerRange {
+            first: row.try_get("first")?,
+            last: row.try_get("last")?,
+            auto_assign: row.try_get("auto_assign")?,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct ResourcePoolEntry {
     pub pool_name: String,

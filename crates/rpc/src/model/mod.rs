@@ -38,6 +38,7 @@ pub mod firmware;
 mod firmware_baseline;
 pub mod hardware_info;
 pub mod health;
+pub mod ib_fabric;
 pub mod ib_partition;
 pub mod instance;
 pub mod instance_type;

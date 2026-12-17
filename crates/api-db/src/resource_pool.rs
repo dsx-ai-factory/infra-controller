@@ -34,8 +34,8 @@ use model::resource_pool::common::{
 };
 use model::resource_pool::define::{ResourcePoolDef, ResourcePoolType};
 use model::resource_pool::{
-    OwnerType, ResourcePool, ResourcePoolEntry, ResourcePoolEntryState, ResourcePoolError,
-    ResourcePoolSnapshot, ResourcePoolStats, ValueType,
+    IntegerRange, OwnerType, ResourcePool, ResourcePoolEntry, ResourcePoolEntryState,
+    ResourcePoolError, ResourcePoolSnapshot, ResourcePoolStats, ValueType,
 };
 use sqlx::{PgConnection, Row};
 
@@ -805,6 +805,35 @@ pub async fn stats(
         .await
         .map_err(|e| DatabaseError::query(query, e))?;
     Ok(s)
+}
+
+/// `integer_ranges` folds the stored values of an integer pool into runs of
+/// consecutive values that share an assignment partition, ordered by value.
+///
+/// It reads Integrated inventory whatever its allocation state, including
+/// values added after the pool was seeded. A pool without stored values has no
+/// ranges.
+pub async fn integer_ranges(
+    conn: impl DbReader<'_>,
+    name: &str,
+) -> Result<Vec<IntegerRange>, DatabaseError> {
+    // Consecutive values of one partition differ from their position in that
+    // partition by the same amount, which identifies the run they belong to.
+    let query = "SELECT min(value) AS first, max(value) AS last, auto_assign
+        FROM (
+            SELECT value::bigint AS value, auto_assign,
+                value::bigint - row_number() OVER (
+                    PARTITION BY auto_assign ORDER BY value::bigint
+                ) AS run
+            FROM resource_pool WHERE name = $1
+        ) numbered
+        GROUP BY auto_assign, run
+        ORDER BY first";
+    sqlx::query_as(query)
+        .bind(name)
+        .fetch_all(conn)
+        .await
+        .map_err(|e| DatabaseError::query(query, e))
 }
 
 /// Insert the `ResourcePoolDef` snapshot for a pool that has never been
@@ -1810,6 +1839,42 @@ mod tests {
     use super::*;
     use crate::TransactionVending as _;
     use crate::db_read::PgPoolReader;
+
+    /// Consecutive values fold into one range per assignment partition. A gap or
+    /// a change of partition starts a new range, values order as numbers and
+    /// other pools are left out.
+    #[crate::sqlx_test]
+    async fn integer_ranges_fold_consecutive_values_by_partition(
+        pool: sqlx::PgPool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let pool_handle = ResourcePool::<i32>::new("ranges".to_owned(), ValueType::Integer);
+        let other = ResourcePool::<i32>::new("other-ranges".to_owned(), ValueType::Integer);
+        let unrelated = ResourcePool::<Ipv4Addr>::new("unrelated-ip".to_owned(), ValueType::Ipv4);
+        let mut txn = pool.txn_begin().await?;
+        populate(&pool_handle, &mut txn, vec![10, 11, 12], true).await?;
+        populate(&pool_handle, &mut txn, vec![13, 14], false).await?;
+        populate(&pool_handle, &mut txn, vec![15, 9, 20], true).await?;
+        populate(&other, &mut txn, vec![16], true).await?;
+        populate(&unrelated, &mut txn, vec![Ipv4Addr::LOCALHOST], true).await?;
+        txn.commit().await?;
+
+        let range = |first, last, auto_assign| IntegerRange {
+            first,
+            last,
+            auto_assign,
+        };
+        assert_eq!(
+            integer_ranges(&pool, pool_handle.name()).await?,
+            vec![
+                range(9, 12, true),
+                range(13, 14, false),
+                range(15, 15, true),
+                range(20, 20, true),
+            ]
+        );
+        assert_eq!(integer_ranges(&pool, "missing").await?, vec![]);
+        Ok(())
+    }
 
     /// Compact lookup preserves gaps and inclusive endpoints even when intervals
     /// arrive nested or unsorted, without parsing values from another pool type.

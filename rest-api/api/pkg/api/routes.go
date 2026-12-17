@@ -501,6 +501,23 @@ func NewAPIRoutes(dbSession *cdb.Session, tc tClient.Client, tnc tClient.Namespa
 			Method:  http.MethodDelete,
 			Handler: apiHandler.NewDeleteInfiniBandPartitionHandler(dbSession, tc, scp, cfg),
 		},
+		// InfiniBandFabric endpoints. Core owns InfiniBand Fabrics, so these
+		// reach it through the generic gRPC proxy and take no Temporal client.
+		{
+			Path:    apiPathPrefix + "/infiniband-fabric",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetAllInfiniBandFabricHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/infiniband-fabric/:id",
+			Method:  http.MethodGet,
+			Handler: apiHandler.NewGetInfiniBandFabricHandler(dbSession, scp),
+		},
+		{
+			Path:    apiPathPrefix + "/infiniband-fabric/:id",
+			Method:  http.MethodPatch,
+			Handler: apiHandler.NewUpdateInfiniBandFabricHandler(dbSession, scp),
+		},
 		// SpectrumXPartition endpoints. These reach Core through the generic gRPC proxy
 		// rather than per-Site workflows, so they take no Temporal client.
 		{

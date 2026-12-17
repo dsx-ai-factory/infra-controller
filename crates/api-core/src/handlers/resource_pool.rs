@@ -60,39 +60,10 @@ pub(crate) async fn grow(
         }
         pools.insert(name, d);
     }
-    match api
-        .resource_pool_registry
+    api.resource_pool_registry
         .grow(&api.database_connection, &pools)
         .await
-    {
-        Ok(()) => {}
-        Err(ResourcePoolGrowthError::Definition(error)) => {
-            return Err(match error {
-                DE::InvalidArgument(message) => CarbideError::InvalidArgument(message).into(),
-                DE::ResourcePoolError(error) => CarbideError::Internal {
-                    message: error.to_string(),
-                }
-                .into(),
-                DE::DatabaseError(error) => CarbideError::Internal {
-                    message: error.to_string(),
-                }
-                .into(),
-                error @ DE::TooBig(_, _) => Status::out_of_range(error.to_string()),
-            });
-        }
-        Err(ResourcePoolGrowthError::Database(error)) => {
-            return Err(CarbideError::from(error).into());
-        }
-        Err(ResourcePoolGrowthError::Registry(error)) => {
-            return Err(CarbideError::from(error).into());
-        }
-        Err(ResourcePoolGrowthError::Registration(error)) => {
-            return Err(CarbideError::from(error).into());
-        }
-        Err(ResourcePoolGrowthError::Value(error)) => {
-            return Err(CarbideError::InvalidArgument(error.to_string()).into());
-        }
-    }
+        .map_err(growth_error_status)?;
     if pools.contains_key(model::resource_pool::common::LOOPBACK_IP_V6) {
         // Backfill reads eligibility in its own transactions, so growth must be
         // committed or acknowledged before those reads begin.
@@ -139,6 +110,30 @@ pub(crate) async fn grow(
         })?;
     }
     Ok(Response::new(rpc::GrowResourcePoolResponse {}))
+}
+
+/// `growth_error_status` maps a failed pool growth to the status a caller receives.
+pub(crate) fn growth_error_status(error: ResourcePoolGrowthError) -> Status {
+    match error {
+        ResourcePoolGrowthError::Definition(error) => match error {
+            DE::InvalidArgument(message) => CarbideError::InvalidArgument(message).into(),
+            DE::ResourcePoolError(error) => CarbideError::Internal {
+                message: error.to_string(),
+            }
+            .into(),
+            DE::DatabaseError(error) => CarbideError::Internal {
+                message: error.to_string(),
+            }
+            .into(),
+            error @ DE::TooBig(_, _) => Status::out_of_range(error.to_string()),
+        },
+        ResourcePoolGrowthError::Database(error) => CarbideError::from(error).into(),
+        ResourcePoolGrowthError::Registry(error) => CarbideError::from(error).into(),
+        ResourcePoolGrowthError::Registration(error) => CarbideError::from(error).into(),
+        ResourcePoolGrowthError::Value(error) => {
+            CarbideError::InvalidArgument(error.to_string()).into()
+        }
+    }
 }
 
 pub(crate) async fn list(

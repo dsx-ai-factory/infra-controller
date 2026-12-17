@@ -196,6 +196,10 @@ service Forge {
   // InfiniBand Fabrics
   // Returns the list of all InfiniBand fabrics available within the site
   rpc FindIBFabricIds(IBFabricSearchFilter) returns (IBFabricIdList);
+  // Returns the requested InfiniBand fabrics with their PKey ranges and usage
+  rpc FindIBFabricsByIds(IBFabricsByIdsRequest) returns (IBFabricList);
+  // Replaces the configuration of an InfiniBand fabric. PKeys can be added but not removed
+  rpc UpdateIBFabric(IBFabricUpdateRequest) returns (IBFabric);
 
   // Manage instances on machines
   // Allocates a Machine as Instance for tenant, with the given configuration
@@ -3886,6 +3890,65 @@ message IBFabricSearchFilter {
 
 message IBFabricIdList {
   repeated string ib_fabric_ids = 1;
+}
+
+message IBFabricsByIdsRequest {
+  // IDs to look up. An ID that matches no fabric is left out of the response.
+  repeated string ib_fabric_ids = 1;
+}
+
+message IBFabricList {
+  repeated IBFabric ib_fabrics = 1;
+}
+
+// `IBFabric` is an InfiniBand fabric that NICo assigns PKeys on.
+message IBFabric {
+  string id = 1;
+  IBFabricConfig config = 2;
+  IBFabricStatus status = 3;
+}
+
+// `IBFabricConfig` holds the values of an InfiniBand fabric that API callers set.
+message IBFabricConfig {
+  // Every PKey NICo can assign on the fabric, whether it is assigned or free.
+  // The ranges are in ascending order and don't overlap. Adjacent PKeys with
+  // the same `auto_assign` value are reported as one range, so the ranges can
+  // differ from the ranges that were declared.
+  repeated IBFabricPkeyRange pkey_ranges = 1;
+}
+
+// `IBFabricStatus` holds the values NICo reports for an InfiniBand fabric.
+message IBFabricStatus {
+  // Number of assigned and free PKeys in the PKey ranges of the fabric.
+  ResourcePoolStats pkey_stats = 1;
+}
+
+// `IBFabricPkeyRange` is a run of consecutive PKeys with the same assignment mode.
+message IBFabricPkeyRange {
+  // First PKey of the range, in hexadecimal, such as 0x100.
+  // A request also accepts decimal.
+  string first = 1;
+  // Last PKey of the range. The range includes it.
+  string last = 2;
+  // True when NICo picks PKeys from this range for partitions that request
+  // none. False keeps the range for partitions that request a PKey explicitly.
+  bool auto_assign = 3;
+}
+
+message IBFabricUpdateRequest {
+  string id = 1;
+  // New configuration of the fabric. It replaces the whole configuration and
+  // is required.
+  //
+  // `pkey_ranges` must include every PKey the fabric already has with an
+  // unchanged `auto_assign` value, since PKeys are never removed. PKeys the
+  // fabric lacks are added and can be assigned at once. An added PKey must be
+  // between 0x1 and 0x7ffe. Ranges must not overlap.
+  //
+  // An added PKey must not be a partition in UFM already. The request fails
+  // with `FAILED_PRECONDITION` when one is. It fails with `UNAVAILABLE` when
+  // the partitions can't be read from UFM. Neither failure adds a PKey.
+  IBFabricConfig config = 2;
 }
 
 enum NetworkSegmentType {

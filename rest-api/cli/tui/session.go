@@ -122,6 +122,7 @@ func (s *Session) registerFetchers() {
 	s.Resolver.RegisterFetcher("tray-component", s.fetchTrayComponents)
 	s.Resolver.RegisterFetcher("domain", s.fetchNVLinkDomains)
 	s.Resolver.RegisterFetcher("site-routing-profile-definition", s.fetchSiteRoutingProfileDefinitions)
+	s.Resolver.RegisterFetcher("infiniband-fabric", s.fetchInfiniBandFabrics)
 }
 
 // fetchAll keeps every page under the fetch owner's context, including autocomplete deadlines.

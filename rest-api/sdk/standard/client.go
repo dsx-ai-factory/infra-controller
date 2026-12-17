@@ -85,6 +85,8 @@ type APIClient struct {
 
 	IPXETemplateAPI *IPXETemplateAPIService
 
+	InfiniBandFabricAPI *InfiniBandFabricAPIService
+
 	InfiniBandPartitionAPI *InfiniBandPartitionAPIService
 
 	InfrastructureProviderAPI *InfrastructureProviderAPIService
@@ -185,6 +187,7 @@ func NewAPIClient(cfg *Configuration) *APIClient {
 	c.HostFirmwareConfigAPI = (*HostFirmwareConfigAPIService)(&c.common)
 	c.IPBlockAPI = (*IPBlockAPIService)(&c.common)
 	c.IPXETemplateAPI = (*IPXETemplateAPIService)(&c.common)
+	c.InfiniBandFabricAPI = (*InfiniBandFabricAPIService)(&c.common)
 	c.InfiniBandPartitionAPI = (*InfiniBandPartitionAPIService)(&c.common)
 	c.InfrastructureProviderAPI = (*InfrastructureProviderAPIService)(&c.common)
 	c.InstanceAPI = (*InstanceAPIService)(&c.common)

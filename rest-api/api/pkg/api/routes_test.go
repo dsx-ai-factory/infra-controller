@@ -56,6 +56,7 @@ func TestNewAPIRoutes(t *testing.T) {
 		"interface":                 1,
 		"infiniband-interface":      2,
 		"infiniband-partition":      5,
+		"infiniband-fabric":         3,
 		"spectrumx-partition":       4,
 		"dhcp-option-set":           5,
 		"nvlink-interface":          2,
@@ -379,6 +380,11 @@ func TestNewAPIRoutes(t *testing.T) {
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/firmware")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/:id/power")
 			assertRouteExists(t, got, http.MethodPatch, domainPath+"/:id/firmware")
+
+			infiniBandFabricPath := "/org/:orgName/" + cfg.GetAPIName() + "/infiniband-fabric"
+			assertRouteExists(t, got, http.MethodGet, infiniBandFabricPath)
+			assertRouteExists(t, got, http.MethodGet, infiniBandFabricPath+"/:id")
+			assertRouteExists(t, got, http.MethodPatch, infiniBandFabricPath+"/:id")
 
 			dnsDomainPath := "/org/:orgName/" + cfg.GetAPIName() + "/domain/dns"
 			assertRouteExists(t, got, http.MethodPost, dnsDomainPath)

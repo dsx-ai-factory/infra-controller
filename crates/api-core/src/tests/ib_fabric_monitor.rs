@@ -360,6 +360,64 @@ async fn retired_membership_outside_managed_range_is_left_alone(pool: sqlx::PgPo
     assert!(retired_membership_exists(&pool, &retired).await);
 }
 
+/// `retired_membership_on_pkey_added_to_fabric_is_removed` verifies the
+/// monitor manages a PKey that was added to the fabric after startup.
+#[crate::sqlx_test]
+async fn retired_membership_on_pkey_added_to_fabric_is_removed(pool: sqlx::PgPool) {
+    let env = ib_monitor_test_env(pool.clone()).await;
+    let pkey = PartitionKey::try_from(UNMANAGED_TEST_PKEY).unwrap();
+    let guid = "retired-added-pkey-guid";
+    let retired = retired_membership(DEFAULT_IB_FABRIC_NAME, pkey, guid);
+
+    let mut pkey_ranges = env
+        .api
+        .find_ib_fabrics_by_ids(tonic::Request::new(rpc::forge::IbFabricsByIdsRequest {
+            ib_fabric_ids: vec![DEFAULT_IB_FABRIC_NAME.to_string()],
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .ib_fabrics
+        .remove(0)
+        .config
+        .unwrap()
+        .pkey_ranges;
+    pkey_ranges.push(rpc::forge::IbFabricPkeyRange {
+        first: pkey.to_string(),
+        last: pkey.to_string(),
+        auto_assign: false,
+    });
+    env.api
+        .update_ib_fabric(tonic::Request::new(rpc::forge::IbFabricUpdateRequest {
+            id: DEFAULT_IB_FABRIC_NAME.to_string(),
+            config: Some(rpc::forge::IbFabricConfig { pkey_ranges }),
+        }))
+        .await
+        .unwrap();
+
+    // The update refuses a PKey that already is a partition in UFM, so the
+    // membership is bound after the PKey was added.
+    let mock = env.ib_fabric_manager.get_mock_manager();
+    mock.register_port(guid.to_string());
+    let fabric = env
+        .ib_fabric_manager
+        .new_client(DEFAULT_IB_FABRIC_NAME)
+        .await
+        .unwrap();
+    fabric
+        .bind_ib_ports(ib_network(pkey), vec![guid.to_string()])
+        .await
+        .unwrap();
+    insert_retired_membership(&pool, &retired).await;
+
+    assert_eq!(
+        new_ib_monitor(&env).run_single_iteration().await.unwrap(),
+        1
+    );
+    assert!(!membership_is_present(&fabric, pkey, guid).await);
+    assert!(retired_membership_exists(&pool, &retired).await);
+}
+
 /// `duplicate_fabric_ownership_leaves_retired_membership_alone` is a
 /// test-specific regression that verifies duplicate GUID reports cannot select
 /// one fabric for cleanup.

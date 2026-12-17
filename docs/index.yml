@@ -478,6 +478,10 @@ navigation:
                   path: automation/ansible/modules/firmware_config_host.md
                 - page: i_pxe_template_info
                   path: automation/ansible/modules/i_pxe_template_info.md
+                - page: infiniband_fabric
+                  path: automation/ansible/modules/infiniband_fabric.md
+                - page: infiniband_fabric_info
+                  path: automation/ansible/modules/infiniband_fabric_info.md
                 - page: infiniband_partition
                   path: automation/ansible/modules/infiniband_partition.md
                 - page: infiniband_partition_info

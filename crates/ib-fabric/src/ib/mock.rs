@@ -42,6 +42,8 @@ struct State {
     next_lid: i32,
     /// Whether unbind requests fail without changing fabric state.
     fail_unbind: bool,
+    /// Whether reading the partitions fails.
+    fail_partition_read: bool,
 }
 
 #[async_trait]
@@ -76,6 +78,12 @@ impl IBFabric for MockIBFabric {
             .state
             .lock()
             .map_err(|_| IbError::IBFabricError("state lock".to_string()))?;
+
+        if state.fail_partition_read {
+            return Err(IbError::IBFabricError(
+                "simulated UFM partition read failure".to_string(),
+            ));
+        }
 
         let mut results = HashMap::new();
         for (&pkey, subnet) in &state.subnets {
@@ -303,6 +311,7 @@ impl MockIBFabric {
                 subnets_to_ports: HashMap::new(),
                 next_lid: 1,
                 fail_unbind: false,
+                fail_partition_read: false,
             })),
         }
     }
@@ -354,6 +363,11 @@ impl MockIBFabric {
     /// Configures whether unbind requests fail without changing fabric state.
     pub fn set_unbind_failure(&self, fail: bool) {
         self.state.lock().unwrap().fail_unbind = fail;
+    }
+
+    /// Configures whether reading the partitions fails.
+    pub fn set_partition_read_failure(&self, fail: bool) {
+        self.state.lock().unwrap().fail_partition_read = fail;
     }
 }
 

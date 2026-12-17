@@ -59,6 +59,13 @@ RESOURCE_OVERRIDES = {
         'no_resource': True,
     },
 
+    # GET+PATCH on a Fabric the caller cannot create or delete, so a managed
+    # resource would expose the same unusable lifecycle. Inspection stays
+    # available as a data source.
+    'infiniband_fabric': {
+        'no_resource': True,
+    },
+
     'machine_health_report': {
         'replace_fields': ['source'],
     },
@@ -200,6 +207,7 @@ TAG_TO_RESOURCE = {
     'SSH Key':                        'ssh_key',
     'IP Block':                       'ip_block',
     'DPU Extension Service':          'dpu_extension_service',
+    'InfiniBand Fabric':              'infiniband_fabric',
     'InfiniBand Partition':           'infiniband_partition',
     'NVLink Logical Partition':       'nvlink_logical_partition',
     'Instance Type':                  'instance_type',

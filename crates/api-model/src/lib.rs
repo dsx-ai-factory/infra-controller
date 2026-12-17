@@ -67,6 +67,7 @@ pub mod hardware_info;
 pub mod health;
 pub mod host_machine_update;
 pub mod ib;
+pub mod ib_fabric;
 pub mod ib_partition;
 pub mod instance;
 pub mod instance_address;
