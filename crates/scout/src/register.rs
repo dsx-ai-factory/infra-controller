@@ -219,92 +219,76 @@ async fn register_once(
         "successfully discovered machine",
     );
 
-    // If we are not on a DPU and have some post-registration things to do,
-    // we do them here.
-    if do_attestation {
-        // If we have received back an attestation key challenge, this means
-        // that Carbide has requested an attestation, so do it!
-        //
-        // This will perform:
-        // -> activate_credential() - to obtain nonce
-        // -> get_pcr_quote() - to obtain pcr values
-        // -> get_eventlog() - to obtain eventlog
-        // -> and, finally, create_quote_request() to create the actual quote
-        if let Some(attest_key_challenge) = attest_key_challenge_opt {
-            tracing::info!(
-                "Sent AttestKeyInfo and received AttestKeyBindChallenge, starting measurements ..."
-            );
-            tracing::info!(
-                credential_blob_bytes = attest_key_challenge.cred_blob.len(),
-                encrypted_secret_bytes = attest_key_challenge.encrypted_secret.len(),
-                "Received attestation key challenge credential sizes",
-            );
+    if do_attestation && let Some(attest_key_challenge) = attest_key_challenge_opt {
+        tracing::info!(
+            "Sent AttestKeyInfo and received AttestKeyBindChallenge, starting measurements ..."
+        );
+        tracing::info!(
+            credential_blob_bytes = attest_key_challenge.cred_blob.len(),
+            encrypted_secret_bytes = attest_key_challenge.encrypted_secret.len(),
+            "Received attestation key challenge credential sizes",
+        );
 
-            let Some(ek_handle) = endorsement_key_handle_opt else {
-                return Err(CarbideClientError::TpmError(
-                    "InternalError: EK is None".to_string(),
-                ));
-            };
+        let Some(ek_handle) = endorsement_key_handle_opt else {
+            return Err(CarbideClientError::TpmError(
+                "InternalError: EK is None".to_string(),
+            ));
+        };
 
-            let Some(ak_handle) = att_key_handle_opt else {
-                return Err(CarbideClientError::TpmError(
-                    "InternalError: AK is None".to_string(),
-                ));
-            };
+        let Some(ak_handle) = att_key_handle_opt else {
+            return Err(CarbideClientError::TpmError(
+                "InternalError: AK is None".to_string(),
+            ));
+        };
 
-            let Some(mut tss_ctx) = tss_ctx_opt else {
-                return Err(CarbideClientError::TpmError(
-                    "InternalError: TSS_CTX is None".to_string(),
-                ));
-            };
+        let Some(mut tss_ctx) = tss_ctx_opt else {
+            return Err(CarbideClientError::TpmError(
+                "InternalError: TSS_CTX is None".to_string(),
+            ));
+        };
 
-            // retrieve credential (kind of AuthToken) from the bind_response
-            let cred = attest::activate_credential(
-                &attest_key_challenge.cred_blob,
-                &attest_key_challenge.encrypted_secret,
-                &mut tss_ctx,
-                &ek_handle,
-                &ak_handle,
-            )
-            .map_err(|e| {
-                CarbideClientError::TpmError(format!("Could not activate credential: {e}"))
-            })?;
+        let credential = attest::activate_credential(
+            &attest_key_challenge.cred_blob,
+            &attest_key_challenge.encrypted_secret,
+            &mut tss_ctx,
+            &ek_handle,
+            &ak_handle,
+        )
+        .map_err(|e| CarbideClientError::TpmError(format!("Could not activate credential: {e}")))?;
 
-            // obtain signed attestation (a hash of pcr values) and actual pcr values
-            let (attest, signature, pcr_values) = attest::get_pcr_quote(&mut tss_ctx, &ak_handle)
-                .map_err(|e| {
+        let (attest, signature, pcr_values) =
+            attest::get_pcr_quote(&mut tss_ctx, &ak_handle, &credential).map_err(|e| {
                 CarbideClientError::TpmError(format!("Could not get PCR Quote: {e}"))
             })?;
 
-            tracing::info!("Obtained PCR quote");
+        tracing::info!("Obtained PCR quote");
 
-            let tpm_eventlog = attest::get_tpm_eventlog();
+        let tpm_eventlog = attest::get_tpm_eventlog();
 
-            // create Quote Request message
-            let quote_request = attest::create_quote_request(
-                attest,
-                signature,
-                pcr_values,
-                &cred,
-                &machine_id,
-                &tpm_eventlog,
-            )
-            .map_err(|e| {
-                CarbideClientError::TpmError(format!("Could not create quote request: {e}"))
-            })?;
-            // send to server
-            if !registration::attest_quote(
-                forge_api,
-                root_ca.clone(),
-                false,
-                retry.clone(),
-                &quote_request,
-            )
-            .await
-            .map_err(quote_error)?
-            {
-                return Err(RegistrationError::AttestationFailed.into());
-            }
+        // create Quote Request message
+        let quote_request = attest::create_quote_request(
+            attest,
+            signature,
+            pcr_values,
+            &credential,
+            &machine_id,
+            &tpm_eventlog,
+        )
+        .map_err(|e| {
+            CarbideClientError::TpmError(format!("Could not create quote request: {e}"))
+        })?;
+        // send to server
+        if !registration::attest_quote(
+            forge_api,
+            root_ca.clone(),
+            false,
+            retry.clone(),
+            &quote_request,
+        )
+        .await
+        .map_err(quote_error)?
+        {
+            return Err(RegistrationError::AttestationFailed.into());
         }
     }
 
