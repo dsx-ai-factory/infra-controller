@@ -42,6 +42,7 @@ nico-admin-cli firmware nic desired fm100ht038bg3qsho433vkg684heguv282qaggmrsh2u
 | [`tenant`](./firmware-nic-tenant.md) | Manage tenant NIC firmware profile selections |
 | [`machine`](./firmware-nic-machine.md) | Manage machine and card NIC firmware configuration |
 | [`desired`](./firmware-nic-desired.md) | Show desired NIC firmware and selection diagnostics |
+| [`update`](./firmware-nic-update.md) | Request or inspect an idle NIC firmware update |
 
 ---
 
