@@ -194,20 +194,41 @@ mod tests {
 
     #[test]
     fn sign_returns_jwt_svid_for_valid_object_payload_and_key() {
+        let now = jsonwebtoken::get_current_timestamp();
         let payload = serde_json::json!({
             "sub": "spiffe://example.org/machine/123",
             "iss": "https://carbide/v1/org/org-id",
             "aud": ["service-a"],
-            "exp": 1678886400,
-            "iat": 1678882800,
+            "exp": now + 60,
+            "iat": now,
         });
-        let key = ec_p256_private_key_pem();
-        let result = sign(&payload, &key);
-        assert!(result.is_ok(), "sign should succeed: {:?}", result.err());
-        let token = result.unwrap();
-        // JWT has three base64url parts separated by dots
-        let parts: Vec<&str> = token.split('.').collect();
-        assert_eq!(parts.len(), 3, "JWT-SVID must have 3 segments");
+        let (key, public_pem) = carbide_secrets::key_encryption::generate_es256_key_pair()
+            .expect("generate production signing key");
+        let kid = "tenant-signing-key";
+        let signer = Es256Signer::new(&key, kid).expect("load signing key");
+        let token = signer
+            .sign(&payload, &SignOptions::default())
+            .expect("sign payload");
+        let jwk = public_pem_to_jwk_value(
+            &public_pem,
+            kid,
+            TENANT_IDENTITY_SIGNING_JWT_ALG,
+            JwkPublicKeyUse::SpiffeJwtSvid,
+        )
+        .expect("publish signing key");
+        let decoding_key = jsonwebtoken::DecodingKey::from_ec_components(
+            jwk["x"].as_str().expect("JWK x coordinate"),
+            jwk["y"].as_str().expect("JWK y coordinate"),
+        )
+        .expect("decode published key");
+        let mut validation = jsonwebtoken::Validation::new(jsonwebtoken::Algorithm::ES256);
+        validation.set_audience(&["service-a"]);
+        let decoded = jsonwebtoken::decode::<Value>(&token, &decoding_key, &validation)
+            .expect("verify signed token with its published key");
+        assert_eq!(decoded.header.alg, jsonwebtoken::Algorithm::ES256);
+        assert_eq!(decoded.header.kid.as_deref(), Some(kid));
+        assert_eq!(jwk["kid"], kid);
+        assert_eq!(decoded.claims, payload);
     }
 
     #[test]

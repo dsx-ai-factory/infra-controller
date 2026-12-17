@@ -48,6 +48,7 @@ fn driver_runs_and_emits_expected_lint() {
 
     let clean_status = Command::new(&cargo)
         .arg("clean")
+        .arg("--locked")
         .arg("--manifest-path")
         .arg(&manifest_path)
         .arg("-p")
@@ -59,6 +60,7 @@ fn driver_runs_and_emits_expected_lint() {
 
     let output = Command::new(cargo)
         .arg("check")
+        .arg("--locked")
         .arg("--manifest-path")
         .arg(&manifest_path)
         .env("RUSTC", driver)
@@ -67,12 +69,15 @@ fn driver_runs_and_emits_expected_lint() {
         .expect("failed to run cargo check with carbide-lints");
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let relevant_stderr = stderr
+    let mut lines = stderr
         .lines()
-        .skip_while(|l| !l.contains("Checking sqlx_app ")) // last line before our stderr
-        .skip(1) // skip that line
-        .collect::<Vec<_>>()
-        .join("\n");
+        .skip_while(|l| !l.contains("Checking sqlx_app "));
+    assert!(
+        lines.next().is_some(),
+        "cargo check did not reach sqlx_app ({}):\n{stderr}",
+        output.status
+    );
+    let relevant_stderr = lines.collect::<Vec<_>>().join("\n");
 
     let diff =
         similar::TextDiff::from_lines(expected_stderr.trim_end(), relevant_stderr.trim_end())

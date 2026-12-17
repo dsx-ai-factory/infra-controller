@@ -134,7 +134,6 @@ opentelemetry_sdk = { workspace = true, features = [
   "spec_unstable_metrics_views",
   "testing",
 ] }
-pkcs1 = { workspace = true }
 p256 = { workspace = true }
 prometheus = { workspace = true }
 rand = { workspace = true }
