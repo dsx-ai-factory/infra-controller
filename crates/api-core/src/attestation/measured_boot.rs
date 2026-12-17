@@ -25,7 +25,7 @@ use carbide_machine_controller::{MeasuringOutcome, handle_measuring_state};
 use carbide_uuid::machine::MachineId;
 use carbide_uuid::measured_boot::MeasurementReportId;
 use chrono::Utc;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use model::machine::MeasuringState;
 use rsa::pkcs1::{EncodeRsaPublicKey, LineEnding};
 use sqlx::PgConnection;
@@ -338,14 +338,11 @@ pub(crate) async fn compare_pub_key_against_cert(
     }
 }
 
-pub(crate) async fn has_passed_attestation<DB>(
+pub(crate) async fn has_passed_attestation<DB: AsDbReader>(
     db: &mut DB,
     machine_id: &MachineId,
     report_id: &MeasurementReportId,
-) -> CarbideResult<bool>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> CarbideResult<bool> {
     let measuring_outcome = handle_measuring_state(
         &MeasuringState::WaitingForMeasurements,
         machine_id,
@@ -362,7 +359,9 @@ where
     }
 
     // Read the report ID and passing state from the same latest journal entry.
-    let current = db::measured_boot::journal::get_latest_for_machine_id(db, *machine_id).await?;
+    let current =
+        db::measured_boot::journal::get_latest_for_machine_id(db.as_db_reader(), *machine_id)
+            .await?;
     Ok(current.is_some_and(|entry| {
         entry.report_id == *report_id
             && entry.state == ::measured_boot::records::MeasurementMachineState::Measured

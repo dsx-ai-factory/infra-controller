@@ -24,7 +24,7 @@
 use carbide_uuid::machine::MachineId;
 use chrono::{DateTime, Duration, Utc};
 use db::attestation::ek_cert_verification_status;
-use db::db_read::DbReader;
+use db::db_read::AsDbReader;
 use db::measured_boot::machine::{get_measurement_bundle_state, get_measurement_machine_state};
 use eyre::eyre;
 use measured_boot::records::{MeasurementBundleState, MeasurementMachineState};
@@ -60,16 +60,8 @@ pub fn extra_logfmt_logging_fields() -> Vec<String> {
     vec!["object_id".to_string()]
 }
 
-/// get_measurement_failure_cause gets the currently associated
-/// measurement bundle for a given machine ID (if one exists), and
-/// maps the state of the bundle to a FailureCause.
-///
-/// This is intended to be used when a machine is in MeasuringFailed,
-/// and we want to dig into the corresponding bundle state to see why
-/// it failed (e.g. retired or revoked).
-///
-/// If a bundle is not associated, or the associated bundle is not
-/// in a retired or revoked state, then this will return an error.
+/// Explain a measurement failure. An unverified endorsement-key signing CA takes
+/// precedence; otherwise the journal must identify a retired or revoked bundle.
 ///
 /// TODO(chet): There's probably a world where the bundle state
 /// could be stored in the journal entry itself (so there's no need
@@ -77,14 +69,11 @@ pub fn extra_logfmt_logging_fields() -> Vec<String> {
 /// ComposedState type of thing where I can join across the journal
 /// and bundle to do a single query + return a single ComposedState
 /// that has everything I want.
-async fn get_measurement_failure_cause<DB>(
+async fn get_measurement_failure_cause<DB: AsDbReader>(
     db: &mut DB,
     machine_id: &MachineId,
-) -> Result<FailureCause, StateHandlerError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let (_, ek_cert_status) = get_measuring_prerequisites(machine_id, &mut *db).await?;
+) -> Result<FailureCause, StateHandlerError> {
+    let (_, ek_cert_status) = get_measuring_prerequisites(machine_id, db).await?;
     if !ek_cert_status.signing_ca_found {
         return Ok(FailureCause::MeasurementsCAValidationFailed {
             err: "Measuremets CA Validation Failed".to_string(),
@@ -151,19 +140,16 @@ pub(crate) fn waiting_for_measurements_outcome(
     ))
 }
 
-async fn get_measuring_prerequisites<DB>(
+async fn get_measuring_prerequisites<DB: AsDbReader>(
     machine_id: &MachineId,
     db_reader: &mut DB,
-) -> Result<(MeasurementMachineState, EkCertVerificationStatus), StateHandlerError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
-    let machine_state = get_measurement_machine_state(&mut *db_reader, *machine_id)
+) -> Result<(MeasurementMachineState, EkCertVerificationStatus), StateHandlerError> {
+    let machine_state = get_measurement_machine_state(db_reader.as_db_reader(), *machine_id)
         .await
         .map_err(StateHandlerError::from)?;
 
     let ek_cert_verification_status =
-        ek_cert_verification_status::get_by_machine_id(&mut *db_reader, *machine_id)
+        ek_cert_verification_status::get_by_machine_id(db_reader.as_db_reader(), *machine_id)
             .await
             .map_err(|e| {
                 StateHandlerError::GenericError(eyre!(
@@ -180,22 +166,25 @@ where
     Ok((machine_state, ek_cert_verification_status))
 }
 
-pub async fn handle_measuring_state<DB>(
+/// Decide whether to wait, proceed or report failure for a host in a measuring state.
+///
+/// With attestation disabled, this returns [`MeasuringOutcome::PassedOk`] without
+/// reading the database. Otherwise each lookup borrows `db`; the caller chooses
+/// whether those reads use a transaction or a pool. A missing endorsement-key
+/// verification record returns [`StateHandlerError::MissingData`].
+pub async fn handle_measuring_state<DB: AsDbReader>(
     measuring_state: &MeasuringState,
     machine_id: &MachineId,
     db: &mut DB,
     attestation_enabled: bool,
     state_entered_at: DateTime<Utc>,
     waiting_for_measurements_timeout: Duration,
-) -> Result<MeasuringOutcome, StateHandlerError>
-where
-    for<'db> &'db mut DB: DbReader<'db>,
-{
+) -> Result<MeasuringOutcome, StateHandlerError> {
     if !attestation_enabled {
         return Ok(MeasuringOutcome::PassedOk);
     }
     let (machine_state, ek_cert_verification_status) =
-        get_measuring_prerequisites(machine_id, &mut *db).await?;
+        get_measuring_prerequisites(machine_id, db).await?;
 
     if !ek_cert_verification_status.signing_ca_found {
         return Ok(MeasuringOutcome::Unsuccessful((
