@@ -14116,6 +14116,64 @@ paths:
         in: path
         required: true
         description: ID of the Machine
+    get:
+      summary: Get Machine power state
+      operationId: get-machine-power-state
+      tags:
+        - Machine
+      description: |-
+        Read the Machine's power state live from its BMC, together with its stored power policy. The read does not issue power commands.
+
+        Use it to confirm the result of a power control request: `202` from `PATCH` means the BMC accepted the request, not that the Machine reached the requested state.
+
+        A failed hardware read returns `actual.state: null` with `actual.error` and keeps the stored policy in `desired`. Treat a null state as unknown, not as `Off`. A Site without a configured component manager reports `Disabled`.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix. The Machine must belong to the Org's Infrastructure Provider, and its Site must be registered.
+      responses:
+        '200':
+          description: Machine power state, including a failed hardware read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MachinePowerState'
+              examples:
+                powered-off:
+                  value:
+                    actual:
+                      state: 'Off'
+                      source: Redfish
+                      observed: '2026-12-14T10:00:02Z'
+                      error: null
+                    desired:
+                      status: Available
+                      state: 'Off'
+                      error: null
+                read-failed:
+                  value:
+                    actual:
+                      state: null
+                      source: null
+                      observed: null
+                      error: DeadlineExceeded
+                    desired:
+                      status: Available
+                      state: 'On'
+                      error: null
+        '400':
+          description: The Machine's Site is not registered.
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: The Machine does not exist or does not belong to the Org's Infrastructure Provider.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '502':
+          description: The Site returned a response without the Machine's power state.
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
     patch:
       summary: Machine power control
       tags:
@@ -14366,6 +14424,61 @@ paths:
         Retrieve validation results for a specific Machine.
 
         Org must have an Infrastructure Provider entity that owns the Machine. User must have authorization role with `PROVIDER_ADMIN` suffix.
+  '/v2/org/{org}/nico/machine/{machineId}/state-history':
+    parameters:
+      - schema:
+          type: string
+        name: org
+        in: path
+        required: true
+        description: Name of the Org
+      - schema:
+          type: string
+        name: machineId
+        in: path
+        required: true
+        description: ID of the Machine
+    get:
+      summary: Get Machine state history
+      operationId: get-machine-state-history
+      tags:
+        - Machine
+      description: |-
+        Read the lifecycle states the Machine went through live from its Site, newest first. Each record is one step, such as erasing the boot disk or waiting for a reboot, so it shows more detail than the Machine's status history.
+
+        The Site keeps a limited number of records per Machine and drops the oldest ones.
+
+        User must have authorization role with `PROVIDER_ADMIN` suffix. The Machine must belong to the Org's Infrastructure Provider, and its Site must be registered.
+      responses:
+        '200':
+          description: Lifecycle states of the Machine, newest first. Empty when the Site has no record.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MachineStateHistoryRecord'
+              examples:
+                cleanup:
+                  value:
+                    - state: '{"state": "waitingforcleanup", "cleanup_state": {"state": "hostcleanup"}}'
+                      version: V18-T1797506762263286
+                      entered: '2026-12-17T11:26:02.261Z'
+                    - state: '{"state": "waitingforcleanup", "cleanup_state": {"state": "init"}}'
+                      version: V15-T1797506755003017
+                      entered: '2026-12-17T11:25:54.999Z'
+        '400':
+          description: The Machine's Site is not registered.
+          $ref: '#/components/responses/ValidationError'
+        '403':
+          $ref: '#/components/responses/ForbiddenError'
+        '404':
+          description: The Machine does not exist or does not belong to the Org's Infrastructure Provider.
+          $ref: '#/components/responses/GenericHttpError'
+        '500':
+          $ref: '#/components/responses/GenericHttpError'
+        '504':
+          $ref: '#/components/responses/GatewayTimeoutError'
   '/v2/org/{org}/nico/machine/{machineId}/status-history':
     parameters:
       - schema:
@@ -33810,6 +33923,55 @@ components:
       - Version
       - Manifest
       example: Unavailable
+    MachinePowerState:
+      title: MachinePowerState
+      type: object
+      description: A Machine's live power observation and its stored power policy. Each section is read independently,
+        so a failed hardware read does not hide the policy.
+      required:
+        - actual
+        - desired
+      properties:
+        actual:
+          $ref: '#/components/schemas/PowerObservation'
+        desired:
+          $ref: '#/components/schemas/PowerPolicy'
+      example:
+        actual:
+          state: 'Off'
+          source: Redfish
+          observed: '2026-12-14T10:00:02Z'
+          error: null
+        desired:
+          status: Available
+          state: 'Off'
+          error: null
+    MachineStateHistoryRecord:
+      title: MachineStateHistoryRecord
+      type: object
+      description: One lifecycle state a Machine entered.
+      required:
+        - state
+        - version
+        - entered
+      properties:
+        state:
+          type: string
+          description: JSON-encoded lifecycle state, including its nested step. Its fields depend on the state and can
+            change between releases, so use it for display and diagnosis.
+        version:
+          type: string
+          description: Identifies the state change and increases with each one
+        entered:
+          type:
+            - string
+            - 'null'
+          format: date-time
+          description: When the Machine entered the state
+      example:
+        state: '{"state": "waitingforcleanup", "cleanup_state": {"state": "hostcleanup"}}'
+        version: V18-T1797506762263286
+        entered: '2026-12-17T11:26:02.261Z'
     PowerObservation:
       title: PowerObservation
       type: object
