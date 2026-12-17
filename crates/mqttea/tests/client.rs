@@ -421,21 +421,21 @@ async fn test_fresh_session_replay_with_full_request_queue() {
         .unwrap();
     client.connect().await.unwrap();
 
-    // First session: the subscription is sent, then the broker drops the connection.
-    let mut stream = accept_connect(&listener).await;
-    send_fresh_connack(&mut stream).await;
-    expect_subscribe(&mut stream, "test/replay").await;
-    drop(stream);
-
-    // Reconnect: fill the one-slot request queue before the CONNACK arrives.
-    let mut stream = accept_connect(&listener).await;
-    client
-        .publish("test/queued", b"queued".to_vec())
-        .await
-        .unwrap();
-    send_fresh_connack(&mut stream).await;
-
     tokio::time::timeout(Duration::from_secs(5), async {
+        // First session: the subscription is sent, then the broker drops the connection.
+        let mut stream = accept_connect(&listener).await;
+        send_fresh_connack(&mut stream).await;
+        expect_subscribe(&mut stream, "test/replay").await;
+        drop(stream);
+
+        // Reconnect: fill the one-slot request queue before the CONNACK arrives.
+        let mut stream = accept_connect(&listener).await;
+        client
+            .publish("test/queued", b"queued".to_vec())
+            .await
+            .unwrap();
+        send_fresh_connack(&mut stream).await;
+
         assert_eq!(read_packet(&mut stream).await.0, PUBLISH);
         expect_subscribe(&mut stream, "test/replay").await;
         client
@@ -445,5 +445,5 @@ async fn test_fresh_session_replay_with_full_request_queue() {
         assert_eq!(read_packet(&mut stream).await.0, PUBLISH);
     })
     .await
-    .expect("MQTT event loop stalled after replaying subscriptions");
+    .expect("MQTT broker scenario did not finish");
 }

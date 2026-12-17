@@ -28,6 +28,7 @@ use std::sync::Arc;
 use carbide_instrument::Instrumentation;
 use rumqttc::{AsyncClient, Event, EventLoop, MqttOptions, Packet, QoS};
 use tokio::sync::{Mutex, RwLock, Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tracing::{debug, error, info, warn};
 
 use crate::auth::CredentialsProvider;
@@ -242,6 +243,7 @@ impl MqtteaClient {
         let mut has_connected = false;
         let mut backoff_strategy = SuperBasicBackoff::new();
         tokio::spawn(async move {
+            let mut replay_tasks = JoinSet::new();
             loop {
                 match event_loop.poll().await {
                     Ok(event) => {
@@ -260,8 +262,11 @@ impl MqtteaClient {
                             if should_replay {
                                 // Replay outside the event loop: subscribe waits for room in
                                 // the request queue, which only this loop's poll() frees.
+                                // A new fresh session replaces any unfinished replay.
+                                replay_tasks.shutdown().await;
                                 let client = client_for_reconnect.clone();
-                                tokio::spawn(async move { client.replay_subscriptions().await });
+                                replay_tasks
+                                    .spawn(async move { client.replay_subscriptions().await });
                             }
                         }
 
