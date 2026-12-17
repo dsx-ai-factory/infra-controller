@@ -13,7 +13,7 @@ baseline**, verified against the
 Use the Core, REST, DPU-agent, DHCP, and chart artifacts for your selected
 release together. Consult the
 [v2.4 release notes](../../../fern/changelog/2026-12-01.mdx) and the
-[release history](../../../fern/changelog/overview.mdx) for patch fixes and
+[release history](https://github.com/dsx-ai-factory/infra-controller/releases) for patch fixes and
 upgrade requirements. For earlier installations, use that release's
 documentation before applying this walkthrough.
 
@@ -48,7 +48,10 @@ on the target deployment.
 For exact RA flags, supported interface shapes, resolver refresh behavior and
 withdrawal lifetimes, see
 [Tenant IPv6 Addressing and Router Advertisements](../../dpu-management/dpu_configuration.md#tenant-ipv6-addressing-and-router-advertisements).
-Stretched L2 and SVI interfaces do not gain tenant RA from this feature.
+Stretched L2 and SVI interfaces do not gain tenant RA from this feature. The
+reference also covers newer tenant DHCP Option Set overrides; at the v2.4
+baseline, option 23 and RDNSS use the agent's IPv6 resolver list without tenant
+overrides.
 
 ## Dual-Stack Walkthrough
 
@@ -74,7 +77,7 @@ alone does not prove the hosting agent supports RA and the `/127` link contract.
 Do not roll back to an incompatible agent while tenant IPv6 is enabled.
 
 Provide reachable IPv6 recursive resolvers. Follow
-[DNS configuration](../../configuration/dns.md#resolvers-handed-to-hosts), including
+[v2.4 DNS deployment guidance](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/provisioning/ip-and-network-configuration.md#3-dns-configuration), including
 Unbound listeners and client access rules before exposing IPv6 Service VIPs.
 An IPv6 Service does not assign IPv6 networking to its pods. Verify DNS over
 both UDP and TCP from the managed network before advertising the resolver.
@@ -238,9 +241,10 @@ IPv4 `gateway`, and IPv6 `prefix_v6` using
 An optional `dhcpv6_link_address` is an exact relay selector, not an IPv6 gateway.
 The same page documents the separate IPv6-only admin shape and its stateful RA.
 Existing seeded definitions are not updated by editing TOML and restarting.
-To extend an existing BMC underlay, use
-[Add IPv6 to an Existing BMC Underlay](../../provisioning/dhcpv6-deployment.md#add-ipv6-to-an-existing-bmc-underlay);
-do not create an overlapping replacement segment.
+The v2.4 baseline has no in-place prefix update. Existing IPv4 segments need a
+reviewed segment migration before enabling DHCPv6 for their clients, as described
+in the [v2.4 DHCPv6 deployment guide](https://github.com/dsx-ai-factory/infra-controller/blob/v2.4.0/docs/provisioning/dhcpv6-deployment.md#prepare-the-managed-network).
+Keep the DHCPv6 workload disabled until its stored segments are ready.
 
 ## Reverse DNS
 
@@ -267,9 +271,9 @@ For naming, cache lifetimes and deletion behavior, use the canonical
 
 ## v2.4 Support Boundaries
 
-Resolver delivery uses both DHCPv6 option 23 and routed FNN RDNSS; guest policy
-determines precedence. A tenant DHCP Option Set can replace option 23 in
-applicable instance states but does not replace the agent's RDNSS list.
+In the v2.4 baseline, DPU DHCPv6 option 23 and routed FNN RDNSS both carry the
+IPv6 members of the agent's resolver list; guest policy determines precedence.
+There is no tenant DHCP Option Set override in this baseline.
 
 - **Retain IPv4 infrastructure.** The IPv6-only tenant/admin interface paths do
   not establish support for an entirely IPv6-only site. DPU installation,
@@ -311,6 +315,21 @@ continues to use `dhcp.v6NtpServers`. Follow
 [NTP configuration](../../provisioning/ip-and-network-configuration.md#configure-ntp-for-dhcp-clients)
 for the newer build's per-family fallback behavior. Preserve service-discovered
 IPv6 NTP records until all agents support the configured list.
+
+**In-place IPv6 adoption requires the prefix-addition capability.** Select a
+release whose Core provides `AddNetworkSegmentPrefix` and whose admin CLI
+supports the matching operation before following
+[Add IPv6 to an Existing BMC Underlay](../../provisioning/dhcpv6-deployment.md#add-ipv6-to-an-existing-bmc-underlay).
+The v2.4 baseline instead requires the reviewed segment migration described
+above.
+
+**Tenant resolver overrides require DHCP Option Set support.** In releases that
+provide tenant DHCP Option Sets across Core, REST and the DPU agent, an applied
+set can replace DHCPv6 option 23 in eligible instance states. It does not replace
+the agent's RA RDNSS list. See the
+[resolver delivery contract](../../configuration/dns.md#resolvers-handed-to-hosts)
+for that additional build capability; do not apply its override behavior to the
+v2.4 baseline.
 
 **An entirely IPv6-only site and Spectrum-X IPv6 need separate qualification.**
 Keep the matrix's exclusions when planning 2.6 unless the chosen release
