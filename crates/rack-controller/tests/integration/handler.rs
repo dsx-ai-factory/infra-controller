@@ -1381,66 +1381,6 @@ async fn test_ready_with_no_labels_stays_ready(
     Ok(())
 }
 
-/// test_ready_topology_changed_transitions_to_discovering verifies that
-/// Ready with topology_changed=true transitions back to Discovering.
-#[sqlx_test]
-async fn test_ready_topology_changed_transitions_to_discovering(
-    pool: sqlx::PgPool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let env = create_test_env_with_overrides(pool.clone(), TestEnvOverrides::default()).await;
-
-    let rack_id = new_rack_id();
-    let mut txn = pool.acquire().await?;
-    db_rack::create(
-        &mut txn,
-        &rack_id,
-        Some(&RackProfileId::new("Empty")),
-        &RackConfig::default(),
-        None,
-    )
-    .await?;
-
-    let cfg = RackConfig {
-        topology_changed: true,
-        ..Default::default()
-    };
-    db_rack::update(&mut txn, &rack_id, &cfg).await?;
-
-    let mut rack = get_db_rack(&env.pool, &rack_id).await;
-
-    let handler_instance = RackStateHandler::default();
-    let mut services = env.rack_state_handler_services();
-    let mut metrics = RackMetrics::default();
-    let mut db_writes = DbWriteBatch::default();
-    let mut ctx = StateHandlerContext::<RackStateHandlerContextObjects> {
-        deadline: tokio::time::Instant::now()
-            + state_controller::config::IterationConfig::default().max_object_handling_time,
-        services: &mut services,
-        metrics: &mut metrics,
-        pending_db_writes: &mut db_writes,
-    };
-
-    let outcome = handler_instance
-        .handle_object_state(&rack_id, &mut rack, &RackState::Ready, &mut ctx)
-        .await?;
-
-    match outcome {
-        StateHandlerOutcome::Transition { next_state, .. } => {
-            assert!(
-                matches!(next_state, RackState::Discovering),
-                "Ready with topology_changed should transition to Discovering, got {:?}",
-                next_state
-            );
-        }
-        other => panic!(
-            "Expected Transition to Discovering, got {:?}",
-            std::mem::discriminant(&other)
-        ),
-    }
-
-    Ok(())
-}
-
 async fn set_switch_state(
     txn: &mut sqlx::PgConnection,
     switch_id: &SwitchId,

@@ -153,6 +153,16 @@ async fn versioned_state_and_deletion_preserve_member_ownership(pool: sqlx::PgPo
         lock_snapshot(&mut txn, &discovering).await.unwrap(),
         ConditionalWrite::NotApplied(ControllerStateNotCurrent)
     );
+    // A step recording what a backend accepted survives a configuration change
+    // but not a controller state change.
+    assert_eq!(
+        lock_controller_state(&mut txn, &discovering).await.unwrap(),
+        ConditionalWrite::Applied(())
+    );
+    assert_eq!(
+        lock_controller_state(&mut txn, &initial).await.unwrap(),
+        ConditionalWrite::NotApplied(ControllerStateNotCurrent)
+    );
     assert_eq!(
         try_update_controller_state(
             &mut txn,
