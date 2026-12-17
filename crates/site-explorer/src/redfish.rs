@@ -1437,6 +1437,7 @@ mod tests {
         InternalLockdownStatus, LockdownState, MachineSetupStatus, PowerDispatch, PowerState,
         ProxiedPools, RedfishClient, ResetType, lockdown_report, map_nv_redfish_explore_error,
         map_redfish_error, nv_bmc_explore_config, record_evaluated_boot_interface,
+        report_without_firmware_inventory,
     };
 
     fn test_addr() -> SocketAddr {

@@ -1929,11 +1929,11 @@ impl SiteExplorer {
             }
         }
 
-        let mut fresh_reports = exploration_results
+        let fresh_reports: Vec<_> = exploration_results
             .iter_mut()
-            .filter_map(EndpointExplorationTaskResult::fresh_report_mut)
-            .peekable();
-        if fresh_reports.peek().is_some() {
+            .filter_map(|probe| probe.fresh_report_mut())
+            .collect();
+        if !fresh_reports.is_empty() {
             let firmware = self
                 .endpoint_exploration_service
                 .firmware_config_snapshot()

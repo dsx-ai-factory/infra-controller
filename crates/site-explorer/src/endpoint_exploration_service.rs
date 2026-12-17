@@ -241,11 +241,12 @@ impl EndpointExplorationService {
                     );
                 }
                 let latency = start.elapsed();
-                let report_with_last_firmware = probe.report_with_last_firmware.map(|mut report| {
-                    report.last_exploration_error = Some(error.clone());
-                    report.last_exploration_latency = Some(latency);
-                    report
-                });
+                let report_with_last_firmware =
+                    probe.report_with_last_firmware.map(|mut report| {
+                        report.last_exploration_error = Some(error.clone());
+                        report.last_exploration_latency = Some(latency);
+                        report
+                    });
                 Err(EndpointProbeFailure {
                     error,
                     latency,
