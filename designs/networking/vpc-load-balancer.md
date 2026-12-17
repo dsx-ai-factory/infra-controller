@@ -34,16 +34,16 @@ On [#8988](https://github.com/dsx-ai-factory/infra-controller/issues/8988) the m
 ### 1.2 Definitions
 
 - **VIP.** A public IP, from the public IP design, with listener bindings.
-- **Listener.** A protocol and port on the VIP and the backend port it goes to. `TCP 443 to 8443` sends VIP port 443 to port 8443 on the backend.
+- **Listener.** A protocol, TCP or UDP, and port on the VIP and the backend port it goes to. `TCP 443 to 8443` sends VIP port 443 to port 8443 on the backend.
 - **Backend.** An instance with a listener binding of the VIP. Its DPU translates for it, checks it and announces the VIP for it.
 - **Health check.** A TCP connect or HTTP request the backend's DPU sends to its own backend, on an interval, with thresholds and a hold-down.
 - **Edge pair.** Two hosts the operator sets aside for shared NAT gateways. NICo never allocates them to tenants.
 
 ### 1.3 Scope
 
-In scope for v1: internet-facing IPv4 VIPs with TCP listeners, backends in the VIP's VPC, and TCP and HTTP health checks. Two parts are proposed as optional, and either can be dropped without changing the rest: the `LoadBalancer` object (open question 1) and the shared NAT gateway (open question 2).
+In scope for v1: internet-facing IPv4 VIPs with TCP and UDP listeners, backends in the VIP's VPC, and TCP and HTTP health checks. Two parts are proposed as optional, and either can be dropped without changing the rest: the `LoadBalancer` object (open question 1) and the shared NAT gateway (open question 2).
 
-Out of scope for v1: internal VIPs (host BGP anycast), UDP listeners (open question 3), TLS termination and anything above layer 4, session affinity, backends in other VPCs, and IPv6.
+Out of scope for v1: internal VIPs (host BGP anycast), SCTP listeners, a health check over UDP (open question 3), TLS termination and anything above layer 4, session affinity, backends in other VPCs, and IPv6.
 
 #### 1.3.1 Assumptions, Constraints, Dependencies
 
@@ -169,7 +169,7 @@ POST /v2/org/acme/nico/public-ip-binding
 }
 ```
 
-A `healthCheck` makes the binding `whileHealthy`. Without one, the DPU announces the VIP for as long as the binding exists. Every listener binding of one public IP must carry the same ports, so a client hashed to any backend finds the same listeners. Core refuses a binding whose ports differ from the others. Within one binding, each protocol and port appears once, and so does each protocol and target port, because two inbound rules or two reply rules would match the same packets. Core also refuses a listener whose private address, protocol and target port are already the target of another public IP's listener, because the two reply rules would match the same packets. Up to eight listeners per binding.
+A `healthCheck` makes the binding `whileHealthy`. Without one, the DPU announces the VIP for as long as the binding exists. The check has its own protocol and port, so a binding with UDP listeners is checked over TCP or HTTP on a port the backend serves for that purpose. Every listener binding of one public IP must carry the same ports, so a client hashed to any backend finds the same listeners. Core refuses a binding whose ports differ from the others. Within one binding, each protocol and port appears once, and so does each protocol and target port, because two inbound rules or two reply rules would match the same packets. Core also refuses a listener whose private address, protocol and target port are already the target of another public IP's listener, because the two reply rules would match the same packets. Up to eight listeners per binding.
 
 ### 3.2 Translation on Each Backend's DPU
 
@@ -221,6 +221,8 @@ sequenceDiagram
 
 Every packet of a flow goes through the same DPU in both directions, so the path is symmetric by construction. A flow needs no state from any other DPU.
 
+A UDP listener renders the same two rules with `protocol: udp`. The rules keep no connection state for either protocol, so a UDP listener costs the same as a TCP one. A datagram larger than the path MTU arrives as fragments, and only the first fragment carries the UDP ports. The later fragments miss the listener rule and the datagram is lost, so a service behind a UDP listener must keep its datagrams within the path MTU. QUIC and DNS already do.
+
 ### 3.3 Health Checks and Announcement
 
 The agent runs each check from the DPU, inside HBN's network namespace and bound to the VPC's VRF, because the agent's own namespace has no route into a tenant VRF. Today the agent reaches HBN through `crictl exec` or the NVUE REST API, and neither is meant to run a probe inside a tenant VRF every few seconds per backend, so the probe mechanism is part of check V3. The check comes from the DPU's gateway address on the backend's interface, so the backend's security group must allow it. Core shows that source address in the binding's status.
@@ -249,6 +251,8 @@ A consumer could get part of this by deleting a failed backend's binding (sectio
 ### 3.4 The Leaf and Flow Stability
 
 Which backend gets a flow is decided by the leaf's ECMP hash over the paths to the VIP. When a backend leaves the set, plain ECMP rehashes and can move flows of healthy backends too. Resilient hashing keeps every flow of the remaining backends where it was and moves only the flows of the backend that left. When a backend joins or recovers, some flows of the others move to it and reset, with either kind of hashing. More hash buckets shrink that share.
+
+UDP has no connection to reset. When ECMP moves a UDP flow, its datagrams reach another backend with no signal to either end. A service that keeps per-client state over UDP has to tolerate that or carry its own session identifier.
 
 With backends behind several leaves, the border picks a leaf first, so each leaf gets an equal share of flows whatever its number of backends. An even spread needs backends placed evenly across leaves or a border that weights paths, for example by BGP link bandwidth, and the border needs resilient hashing as much as the leaf.
 
@@ -411,7 +415,7 @@ message ListenerRules {
 }
 
 message Listener {
-  ListenerProtocol protocol = 1;      // TCP in v1
+  ListenerProtocol protocol = 1;      // TCP or UDP
   uint32 port = 2;
   uint32 target_port = 3;
 }
@@ -435,7 +439,7 @@ message HealthCheck {
 
 Each check must pass on a DPU before the milestone that introduces the behavior merges:
 
-- **V1.** Listener and reply rules with port rewrite, both directions, installed in hardware.
+- **V1.** Listener and reply rules with port rewrite, both directions, installed in hardware, for TCP and for UDP. No connection state is created for either.
 - **V2.** A one-to-one rule and a reply rule on the same link: confirm the ordering problem behind the constraint in section 3.7, and confirm that reply rules match before the egress binding's port translation.
 - **V3.** The health check from HBN's namespace in the VPC's VRF reaches the backend from the interface's gateway address.
 - **V4.** Withdrawal after a backend failure and re-announcement after the hold-down, timed at the leaf.
@@ -488,6 +492,7 @@ Per binding: health, last check result and latency, and whether the VIP is annou
 6. The optional `LoadBalancer` object produces the same bindings, and therefore the same behavior, as the consumer path.
 7. With a NAT gateway, hosts without a binding leave as the gateway address, and hosts with a binding leave from their own addresses. Failing the active edge moves traffic to the standby.
 8. Sites without public pools behave as before, and existing FNN tests pass unchanged.
+9. A UDP listener delivers datagrams to a backend, and the replies leave from the VIP and the listener port.
 
 ## 5. Alternatives Considered
 
@@ -515,7 +520,7 @@ Per binding: health, last check result and latency, and whether the VIP is annou
 
 1. **`LoadBalancer` object.** Should NICo carry the optional object, or stop at bindings and leave load-balancer products to consumers?
 2. **Shared NAT gateway.** In NICo at all, now that each host has its own egress address?
-3. **UDP listeners.** The same rules work for UDP, but health checks and flow stability for UDP services need more thought. In v1, or later?
+3. **Health check over UDP.** A binding with UDP listeners is checked over TCP or HTTP in v1. Should NICo add a check over UDP, and what counts as a pass for a protocol with no handshake?
 4. **Rule order.** If HBN later keeps the order of one-to-one rules, the constraint in section 3.7 can be lifted. Is refusing the right interim?
 5. **No healthy backend.** Withdraw the VIP, as proposed, or announce it from every backend so clients reach something?
 6. **Agent stops on a backend's DPU.** HBN keeps the last announcement. Is that acceptable, or should the announcement be tied to something that expires without the agent?
