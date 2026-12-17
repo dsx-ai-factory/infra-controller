@@ -255,6 +255,7 @@ pub fn get() -> CarbideConfig {
                 backend: None,
                 remote_pool: None,
                 auth: None,
+                request_timeout: IbFabricDefinition::default_request_timeout(),
                 pkeys: vec![resource_pool::Range {
                     start: "1".to_string(),
                     end: "100".to_string(),

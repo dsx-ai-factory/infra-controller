@@ -652,6 +652,17 @@ pub async fn start_runtime(runtime_inputs: RuntimeInputs<'_>) -> eyre::Result<So
             } else {
                 Default::default()
             },
+            request_timeouts: if ib_config.enabled {
+                carbide_config
+                    .ib_fabrics
+                    .iter()
+                    .map(|(fabric_id, fabric_definition)| {
+                        (fabric_id.clone(), fabric_definition.request_timeout)
+                    })
+                    .collect()
+            } else {
+                Default::default()
+            },
             allow_insecure_fabric_configuration: ib_config.allow_insecure,
             manager_type: fabric_manager_type,
             max_partition_per_tenant: ib_config.max_partition_per_tenant,

@@ -187,6 +187,9 @@ pub struct IBFabricManagerConfig {
     pub endpoints: HashMap<String, Vec<String>>,
     /// Explicit UFM authentication modes by fabric; absence preserves legacy selection.
     pub auth_modes: HashMap<String, UfmAuthMode>,
+    /// UFM request timeouts by fabric; absence uses
+    /// [`config::IbFabricDefinition::default_request_timeout`].
+    pub request_timeouts: HashMap<String, std::time::Duration>,
     pub manager_type: IBFabricManagerType,
     pub max_partition_per_tenant: i32,
     pub mtu: IBMtu,
@@ -203,6 +206,7 @@ impl Default for IBFabricManagerConfig {
             allow_insecure_fabric_configuration: false,
             endpoints: HashMap::default(),
             auth_modes: HashMap::default(),
+            request_timeouts: HashMap::default(),
             manager_type: IBFabricManagerType::default(),
             max_partition_per_tenant: config::IBFabricConfig::default_max_partition_per_tenant(),
             mtu: IBMtu::default(),
@@ -294,6 +298,12 @@ impl IBFabricManager for IBFabricManagerImpl {
                         kind: "ib_fabric_endpoint",
                         id: fabric_name.to_string(),
                     })?;
+                let request_timeout = self
+                    .config
+                    .request_timeouts
+                    .get(fabric_name)
+                    .copied()
+                    .unwrap_or(config::IbFabricDefinition::default_request_timeout());
 
                 // Resolve the auth method once and build from that resolution,
                 // so the client loads exactly the on-disk material (if any)
@@ -312,7 +322,7 @@ impl IBFabricManager for IBFabricManagerImpl {
 
                 self.rest_clients
                     .get_or_build(fabric_name, fingerprint, &tls_material, || async {
-                        rest::new_client(endpoint, auth_method.clone())
+                        rest::new_client(endpoint, auth_method.clone(), request_timeout)
                     })
                     .await
             }

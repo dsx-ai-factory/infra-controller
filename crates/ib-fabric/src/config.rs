@@ -175,6 +175,35 @@ pub struct IbFabricDefinition {
     /// Integrated also requires that logical name when supplied explicitly.
     #[serde(default)]
     pub remote_pool: Option<String>,
+    /// Limit for each connect, read, and write of a request to this fabric's
+    /// UFM, such as `"30s"`. Omission uses 10 seconds. Raise it for a UFM that
+    /// answers slowly, for example during its periodic fabric analysis.
+    #[serde(
+        default = "IbFabricDefinition::default_request_timeout",
+        deserialize_with = "IbFabricDefinition::deserialize_request_timeout",
+        serialize_with = "as_std_duration"
+    )]
+    pub request_timeout: std::time::Duration,
+}
+
+impl IbFabricDefinition {
+    pub const fn default_request_timeout() -> std::time::Duration {
+        std::time::Duration::from_secs(10)
+    }
+
+    /// Rejects a zero timeout, which would fail every UFM request.
+    fn deserialize_request_timeout<'de, D>(deserializer: D) -> Result<std::time::Duration, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let timeout: std::time::Duration = deserialize_duration(deserializer)?;
+        if timeout.is_zero() {
+            return Err(serde::de::Error::custom(
+                "request_timeout must be greater than zero",
+            ));
+        }
+        Ok(timeout)
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +258,36 @@ mod test {
             // Serde must reject authentication values outside the two supported modes.
             "unsupported authentication" {
                 "auth = \"password\"" => Fails,
+            }
+        );
+    }
+
+    /// Verifies the UFM request timeout keeps the previous fixed limit by default
+    /// and rejects a zero limit.
+    #[test]
+    fn fabric_definition_request_timeout() {
+        scenarios!(
+            run = |setting| {
+                let input = format!(
+                    "endpoints = [\"https://ufm.example\"]\npkeys = []\n{setting}"
+                );
+                Figment::new()
+                    .merge(Toml::string(&input))
+                    .extract::<IbFabricDefinition>()
+                    .map(|config| config.request_timeout)
+                    .map_err(drop)
+            };
+            // Existing sites keep the previous fixed 10 second limit.
+            "omitted" {
+                "" => Yields(std::time::Duration::from_secs(10)),
+            }
+            // Operators can raise the limit for a slow UFM.
+            "configured" {
+                "request_timeout = \"45s\"" => Yields(std::time::Duration::from_secs(45)),
+            }
+            // A zero limit would fail every request, so it is rejected at startup.
+            "zero" {
+                "request_timeout = \"0s\"" => Fails,
             }
         );
     }
