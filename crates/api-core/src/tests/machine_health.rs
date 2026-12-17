@@ -716,6 +716,17 @@ async fn test_double_insert(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
         health_report::HealthReport::empty("".to_string()),
     );
 
+    // Both reads for the next report must work even when the full snapshot cannot decode.
+    let controller_state: serde_json::Value =
+        sqlx::query_scalar("SELECT controller_state FROM machines WHERE id = $1")
+            .bind(host_machine_id)
+            .fetch_one(&env.pool)
+            .await?;
+    sqlx::query("UPDATE machines SET controller_state = '{}' WHERE id = $1")
+        .bind(host_machine_id)
+        .execute(&env.pool)
+        .await?;
+
     let merge_hr = hr("over", vec![], vec![("Fan2", None, "")]);
     let _ = env
         .api
@@ -728,6 +739,13 @@ async fn test_double_insert(pool: sqlx::PgPool) -> Result<(), Box<dyn std::error
         }))
         .await
         .unwrap();
+
+    // Restore the state so FindMachinesByIds can verify the committed reports.
+    sqlx::query("UPDATE machines SET controller_state = $1 WHERE id = $2")
+        .bind(controller_state)
+        .bind(host_machine_id)
+        .execute(&env.pool)
+        .await?;
     let m = find_machine(&env, &host_machine_id).await;
     assert_eq!(
         m.status.as_ref().unwrap().health_sources,
