@@ -26,12 +26,12 @@ use bmc_mock::{
 };
 use carbide_utils::test_support::certs::create_random_self_signed_cert;
 use carbide_uuid::machine::MachineId;
-#[cfg(test)]
 use eyre::Context;
 use nv_redfish::schema::resource::PowerState;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::Interval;
+use tpm_mock::LabCa;
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -275,7 +275,11 @@ impl HostMachine {
             config,
             app_context.clone(),
             bmc_control_tx.clone(),
-            Some(create_random_self_signed_cert()),
+            app_context
+                .app_config
+                .tpm
+                .is_none()
+                .then(|| create_random_self_signed_cert().into()),
             if !dpus.is_empty() && !dpus_in_nic_mode {
                 Some(DpuDhcpRelay::HostEnd(dpu_dhcp_tx))
             } else {
@@ -301,6 +305,17 @@ impl HostMachine {
             ),
             app_context,
         }
+    }
+
+    pub(super) fn with_tpm(self, ca: &LabCa) -> eyre::Result<Self> {
+        let host_id = self.host_info.bmc_mac_address.to_string();
+        self.live_state
+            .write()
+            .unwrap()
+            .tpm_identity
+            .initialize(ca, &host_id)
+            .wrap_err_with(|| format!("initialize simulated TPM for host {host_id}"))?;
+        Ok(self)
     }
 
     #[instrument(skip_all, fields(mat_host_id = %self.mat_id))]
@@ -790,7 +805,8 @@ impl MachineHandle {
             switch_serial_number: self.0.host_info.switch_serial_number.clone(),
             observed_machine_id: live_state.observed_machine_id,
             installed_os: live_state.installed_os,
-            tpm_ek_certificate: live_state.tpm_ek_certificate.clone(),
+            tpm_ek_certificate: live_state.tpm_identity.certificate(),
+            tpm_ek_private_key: live_state.tpm_identity.snapshot_key(),
             hw_mac_addr_pool: Some(config::MacAddressPoolConfig {
                 base: self.0.host_info.hw_mac_addr_pool.base(),
                 host_bits: self.0.host_info.hw_mac_addr_pool.host_bits(),
