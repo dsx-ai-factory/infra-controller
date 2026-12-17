@@ -8777,6 +8777,19 @@ paths:
                 type: string
                 example: '{"pageNumber":1,"pageSize":20,"total":30,"orderBy": "CREATED_DESC"}'
               description: Pagination result in JSON format
+        '400':
+          description: The request has invalid query parameters, or the organization has no associated Tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NICoAPIError'
+              examples:
+                invalid-site-id:
+                  value:
+                    source: nico
+                    message: Failed to validate request query parameters
+                    data:
+                      siteId: must be a valid UUID
         '403':
           $ref: '#/components/responses/ForbiddenError'
       operationId: get-all-nvlink-logical-partition
@@ -8796,6 +8809,15 @@ paths:
           in: query
           name: status
           description: Filter NVLink Logical Partitions by Status
+        - schema:
+            type: array
+            items:
+              type: string
+          in: query
+          name: name
+          description: Filter NVLink Logical Partitions by Name. Repeat the parameter to match any of the specified names. Empty values are ignored.
+          style: form
+          explode: true
         - schema:
             type: string
           in: query
